@@ -171,6 +171,23 @@ pub struct Selection {
     pub options: BTreeMap<String, Value>,
 }
 
+/// Runtime `aarnn_layer_depth` each biomimicry's pathways are calibrated
+/// at. Primate: 1. The AMPA/GABA kernels spread each spike's charge over
+/// the kernel time constant; at 0 the whole charge lands in one 1 ms step,
+/// and an inhibitory spike (IBN -> EBN) threw Izhikevich cells to the
+/// -185 mV clamp and back into rebound spikes, locking the saccade
+/// generator at 116/190 Hz. At 1 it rests physiologically (EBN/IBN 0-8 Hz,
+/// OPN 38 Hz tonic, fixation 12 Hz), and neuromodulators scale
+/// transmission. Insect: 0, where the optic lobe and LC -> DN drive were
+/// calibrated (at 1 T4 keeps DSI 0.37 but T5 and LC -> DN steering need
+/// recalibrating at their sparse design rates).
+pub fn runtime_depth(b: Biomimicry) -> u8 {
+    match b {
+        Biomimicry::Insect => 0,
+        _ => 1,
+    }
+}
+
 /// Default pathways for a body: every sense whose receptors the body has.
 /// Vision whenever there is a camera; the audition, olfaction and
 /// echolocation modules register their own conditions here.

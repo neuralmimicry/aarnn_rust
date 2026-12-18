@@ -97,7 +97,8 @@ fn main() -> Result<(), String> {
     sel.pathways.retain(|k| *k == PathwayKind::Vision);
     let mut frag = framework::build(&body, &sel)?;
     let outputs = snapshot::body_outputs(&body, &mut frag);
-    let spec = SnapshotSpec::new("nao", tpl, outputs);
+    let mut spec = SnapshotSpec::new("nao", tpl, outputs);
+    spec.depth = framework::runtime_depth(sel.biomimicry);
     let net_path = out.join(format!("nao_vision_{}.network.json", depth.name()));
     snapshot::write_snapshot(&frag, &spec, &net_path)?;
     let records = snapshot::embodiment_sensors(&body, &frag, "HeadPitch_link", "vision_pathway")?;

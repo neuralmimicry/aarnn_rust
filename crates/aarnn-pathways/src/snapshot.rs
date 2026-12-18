@@ -33,7 +33,8 @@ pub struct SnapshotSpec {
     pub template: Value,
     pub outputs: Vec<OutputSpec>,
     pub synaptic_gain: f64,
-    /// Runtime `aarnn_layer_depth`.
+    /// Runtime `aarnn_layer_depth` (see [`crate::framework::runtime_depth`]
+    /// for the depth each biomimicry is calibrated at).
     pub depth: u8,
     /// `None`: growth on unless C. elegans (owner rule: growth on everywhere).
     pub growth: Option<bool>,
@@ -42,6 +43,9 @@ pub struct SnapshotSpec {
     pub extra_net: Map<String, Value>,
     pub labels: Map<String, Value>,
 }
+
+/// Reversal potential of designed inhibitory synapses (mV; GABA-A/glycine).
+pub const INHIBITORY_REVERSAL_MV: f64 = -75.0;
 
 impl SnapshotSpec {
     pub fn new(profile: &str, template: Value, outputs: Vec<OutputSpec>) -> Self {
@@ -197,6 +201,17 @@ pub fn net_block(frag: &Fragment, spec: &SnapshotSpec) -> Map<String, Value> {
             b.insert(
                 "gaba_tau_ms".into(),
                 json!(crate::fragment::DESIGN_GABA_TAU_MS),
+            );
+        }
+        // GABA-A/glycine reversal floor: net inhibition acts as a
+        // conductance towards -75 mV (runtime `inhibitory_reversal_mv`,
+        // integrated semi-implicitly), so an inhibitory transient cannot
+        // overshoot an Izhikevich cell into rebound spikes. Runtimes without
+        // the field ignore it.
+        if !bio.contains_key("inhibitory_reversal_mv") {
+            b.insert(
+                "inhibitory_reversal_mv".into(),
+                json!(INHIBITORY_REVERSAL_MV),
             );
         }
         types.push(json!({"name": name, "bio_params": b}));

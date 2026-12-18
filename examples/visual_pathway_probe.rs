@@ -1189,7 +1189,8 @@ fn main() -> Result<(), String> {
     }
     let outputs = snapshot::body_outputs(&body, &mut frag);
     let labels: Vec<String> = outputs.iter().map(|o| o.label.clone()).collect();
-    let spec = SnapshotSpec::new(&body.profile, tpl, outputs);
+    let mut spec = SnapshotSpec::new(&body.profile, tpl, outputs);
+    spec.depth = framework::runtime_depth(sel.biomimicry);
     let path = out.join(format!(
         "{}_vision_{}.network.json",
         body.profile,

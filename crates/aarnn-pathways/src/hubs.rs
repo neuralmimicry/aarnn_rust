@@ -64,6 +64,8 @@ pub const SC_RATE_HZ: f64 = 60.0;
 pub const DEEP_AZ_HALF_DEG: f64 = 90.0;
 /// Eccentricity at which the saccade-vector weights saturate (deg).
 pub const GAZE_CODE_ECC_DEG: f64 = 60.0;
+/// Radius of the focal deep-SC population that codes one saccade (deg).
+pub const POP_RADIUS_DEG: f64 = 10.0;
 
 /// What [`primate_sc`] built.
 #[derive(Debug, Clone)]
@@ -117,7 +119,10 @@ pub fn primate_sc(
     frag.ty("SC:deep_burst", spiking("CH", 0.0));
     frag.ty("SC:deep_inh_GABA", spiking("FS", 0.0));
     frag.ty("SC:fix", spiking("RS", 4.0));
-    frag.ty("BS:opn_glycine", spiking("RS", 9.0));
+    // Omnipause neurons fire tonically at 60-200 Hz during fixation
+    // (Evinger et al. 1982); at 9 mV/ms they ran at ~35 Hz and could not
+    // gate the EBNs (depth 1 + inhibitory reversal, hearing-pathway probe).
+    frag.ty("BS:opn_glycine", spiking("RS", 18.0));
     frag.ty("BS:ebn", spiking("RS", 0.0));
     frag.ty("BS:ibn_glycine", spiking("FS", 0.0));
     frag.ty("BS:corollary_GABA", graded(15.0, 20.0, 0.0));
@@ -295,6 +300,33 @@ pub fn primate_sc(
             frag.connect(f, o, w_drive_hz(3.0, gain, SC_RATE_HZ));
         }
     }
+    // Rostral fixation cells suppress the caudal (saccade) map, so the map
+    // is silent while the eyes hold (mutual rostral-caudal competition;
+    // Munoz & Istvan 1998).
+    let nf = fix.len().max(1) as f64;
+    for (f, _, _) in &fix {
+        for (b, _, _, _) in &deep {
+            frag.connect(f, b, w_drive_hz(-8.0 / nf, gain, SC_RATE_HZ));
+        }
+    }
+    // A saccade is coded by a focal population of burst sites, not by one
+    // cell: per-site weights onto the brainstem are divided by the mean
+    // number of sites within one population radius, so a focal burst at the
+    // design rate delivers the design drive (an unnormalised sum of the
+    // whole map's spontaneous activity saturated every EBN).
+    let n_act = {
+        let tot: usize = deep
+            .iter()
+            .map(|(_, az, el, _)| {
+                deep.iter()
+                    .filter(|(_, a2, e2, _)| {
+                        crate::lattice::angle_between((*az, *el), (*a2, *e2)) <= POP_RADIUS_DEG
+                    })
+                    .count()
+            })
+            .sum();
+        (tot as f64 / deep.len().max(1) as f64).max(1.0)
+    };
     // Saccade-vector weights grow with the site's eccentricity up to the
     // gaze range the generator codes; farther sites ask for the maximum.
     let max_ecc = GAZE_CODE_ECC_DEG;
@@ -302,7 +334,7 @@ pub fn primate_sc(
         // Burst cells inhibit the OPNs (through local inhibitory relays in
         // the reticular formation; folded into a direct inhibitory weight).
         for o in &opn {
-            frag.connect(b, o, w_drive_hz(-3.0, gain, SC_RATE_HZ));
+            frag.connect(b, o, w_drive_hz(-3.0 * 4.0 / n_act, gain, SC_RATE_HZ));
         }
         let comp = [
             (az - fovea.0).max(0.0),
@@ -315,7 +347,11 @@ pub fn primate_sc(
                 frag.connect(
                     b,
                     &ebn[k],
-                    w_drive_hz(14.0 * c.min(max_ecc) / max_ecc + 3.0, gain, SC_RATE_HZ),
+                    w_drive_hz(
+                        (14.0 * c.min(max_ecc) / max_ecc + 3.0) / n_act,
+                        gain,
+                        SC_RATE_HZ,
+                    ),
                 );
             }
         }
