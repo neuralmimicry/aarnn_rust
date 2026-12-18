@@ -111,6 +111,28 @@ fn rmax() -> f64 {
     50.0
 }
 
+impl GradedClass {
+    /// Whether `n` belongs to the class: one of its super classes (if any
+    /// are given) and one of its types or type prefixes in a type field. A
+    /// class with super classes and no types is the whole super class.
+    pub fn matches(&self, n: &Neuron, type_fields: &[String]) -> bool {
+        if !self.super_classes.is_empty() && !self.super_classes.contains(&n.super_class) {
+            return false;
+        }
+        if self.types.is_empty() && self.type_prefixes.is_empty() {
+            return !self.super_classes.is_empty();
+        }
+        type_fields.iter().any(|f| {
+            n.field(f).is_some_and(|v| {
+                v.split([',', ';']).map(str::trim).any(|t| {
+                    self.types.iter().any(|w| w == t)
+                        || self.type_prefixes.iter().any(|p| t.starts_with(p.as_str()))
+                })
+            })
+        })
+    }
+}
+
 /// The graded class of `n`, the first class in `cfg.graded` order that
 /// matches it.
 pub fn graded_class<'a>(
@@ -118,19 +140,7 @@ pub fn graded_class<'a>(
     n: &Neuron,
     type_fields: &[String],
 ) -> Option<&'a GradedClass> {
-    cfg.graded.iter().find(|g| {
-        if !g.super_classes.is_empty() && !g.super_classes.contains(&n.super_class) {
-            return false;
-        }
-        type_fields.iter().any(|f| {
-            n.field(f).is_some_and(|v| {
-                v.split([',', ';']).map(str::trim).any(|t| {
-                    g.types.iter().any(|w| w == t)
-                        || g.type_prefixes.iter().any(|p| t.starts_with(p.as_str()))
-                })
-            })
-        })
-    })
+    cfg.graded.iter().find(|g| g.matches(n, type_fields))
 }
 
 /// One ommatidium of the lattice.

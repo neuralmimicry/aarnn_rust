@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Default, Clone)]
 pub struct Ledger {
     rows: BTreeMap<String, [u64; 2]>,
+    notes: BTreeMap<String, String>,
 }
 
 impl Ledger {
@@ -35,6 +36,12 @@ impl Ledger {
     /// Add `n` to the output total of `category`.
     pub fn placed(&mut self, category: impl Into<String>, n: u64) {
         self.rows.entry(category.into()).or_default()[1] += n;
+    }
+
+    /// Attach a note to a category's row (for example "accounted, not
+    /// simulated").
+    pub fn note(&mut self, category: impl Into<String>, text: impl Into<String>) {
+        self.notes.insert(category.into(), text.into());
     }
 
     pub fn get(&self, category: &str) -> Option<[u64; 2]> {
@@ -59,10 +66,11 @@ impl Ledger {
             } else {
                 out as f64 / src as f64 * 100.0
             };
-            table.insert(
-                k.clone(),
-                json!({"source": src, "output": out, "retention": format!("{pct:.3} %")}),
-            );
+            let mut row = json!({"source": src, "output": out, "retention": format!("{pct:.3} %")});
+            if let Some(n) = self.notes.get(k) {
+                row["note"] = n.clone().into();
+            }
+            table.insert(k.clone(), row);
         }
         if !bad.is_empty() {
             bail!(

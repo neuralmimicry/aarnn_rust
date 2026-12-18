@@ -100,6 +100,33 @@ pub struct BioConfig {
     /// Eye channels onto the complete optic lobe (`vision.rs`).
     #[serde(default)]
     pub vision: Option<VisionConfig>,
+    /// Non-spiking classes outside vision (glia): imported cells with all
+    /// their synapses and a graded membrane, never an action potential.
+    #[serde(default)]
+    pub graded: Vec<vision::GradedClass>,
+}
+
+impl BioConfig {
+    /// Every graded class, vision first, in config order.
+    pub fn graded_classes(&self) -> impl Iterator<Item = &vision::GradedClass> {
+        self.vision
+            .iter()
+            .flat_map(|v| v.graded.iter())
+            .chain(self.graded.iter())
+    }
+}
+
+/// What to do with edge rows naming a body outside the neuron table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FragmentPolicy {
+    /// The import fails (every row must name two neurons).
+    #[default]
+    Error,
+    /// The bodies are segmentation fragments, not cells: their synapses are
+    /// accounted in the retention table and written losslessly to a sidecar
+    /// beside the network (not loaded by the runner), not simulated.
+    Account,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +157,9 @@ pub struct BioIo {
     /// input. Off: such cells are neurons without an input channel.
     #[serde(default = "yes")]
     pub type_channels: bool,
+    /// Edge rows naming a body outside the neuron table.
+    #[serde(default)]
+    pub fragments: FragmentPolicy,
 }
 
 fn type_fields_default() -> Vec<String> {
@@ -294,6 +324,14 @@ impl BioConfig {
         }
         if !c.signs.contains_key("unknown") {
             bail!("signs.unknown is required (cells without a transmitter keep their synapses)");
+        }
+        for g in c.graded_classes() {
+            if g.types.is_empty() && g.type_prefixes.is_empty() && g.super_classes.is_empty() {
+                bail!(
+                    "graded class {} names no type, prefix or super class",
+                    g.name
+                );
+            }
         }
         Ok(c)
     }
@@ -558,12 +596,13 @@ fn layout(
         lay.output_map.push(m);
     }
 
-    // 2. Graded neuron classes, over the whole dataset.
-    if let Some(vc) = &cfg.vision {
-        for (i, n) in ds.neurons.iter().enumerate() {
-            if let Some(g) = vision::graded_class(vc, n, &cfg.io.type_fields) {
-                lay.type_override.insert(i as u32, g.name.clone());
-            }
+    // 2. Graded (non-spiking) classes, over the whole dataset.
+    for (i, n) in ds.neurons.iter().enumerate() {
+        if let Some(g) = cfg
+            .graded_classes()
+            .find(|g| g.matches(n, &cfg.io.type_fields))
+        {
+            lay.type_override.insert(i as u32, g.name.clone());
         }
     }
 
@@ -852,17 +891,20 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
         in_syn[b as usize] += c as u64;
         e_rec.push((b, a, c as f64 * scale * sign[a as usize]));
     }
+    let account = cfg.io.fragments == FragmentPolicy::Account;
     ledger.source(
         "edge rows naming two neurons of the neuron table",
-        es.rows - es.zero_count_rows,
+        es.rows - es.zero_count_rows - if account { es.unknown_endpoint_rows } else { 0 },
     );
-    // Synapses on rows that name a body outside the neuron table: never
-    // placed, so any makes the import fail with their count.
-    ledger.source(
-        "synapses on rows naming a body outside the neuron table",
-        es.unknown_endpoint_synapses,
-    );
-    ledger.placed("synapses on rows naming a body outside the neuron table", 0);
+    if !account {
+        // Synapses on rows that name a body outside the neuron table: never
+        // placed, so any makes the import fail with their count.
+        ledger.source(
+            "synapses on rows naming a body outside the neuron table",
+            es.unknown_endpoint_synapses,
+        );
+        ledger.placed("synapses on rows naming a body outside the neuron table", 0);
+    }
     ledger.placed(
         "edge rows naming two neurons of the neuron table",
         es.len() as u64,
@@ -1108,6 +1150,114 @@ pub struct BioOutput {
     pub tables: Vec<(String, String)>,
 }
 
+const FRAGMENT_NOTE: &str = "accounted, not simulated: the other end is a segmentation \
+     fragment outside the neuron table (not a cell); the synapses are counted here and kept \
+     in the sidecar, and the runner does not load them";
+
+/// Write the neuron <-> fragment synapses as two zstd Arrow IPC tables in
+/// CSR order (rows = neuron index, then fragment body), add their ledger
+/// rows (counted from what was written) and return the report section.
+fn write_fragments(
+    out: &Path,
+    ds: &Dataset,
+    es: &mut EdgeStore,
+    ledger: &mut Ledger,
+) -> Result<Value> {
+    use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
+    use arrow_ipc::CompressionType;
+    use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    let h = ds.neurons.len();
+    let stem = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("network file name")?
+        .trim_end_matches(".json")
+        .to_string();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("neuron", DataType::UInt32, false),
+        Field::new("neuron_body", DataType::UInt64, false),
+        Field::new("fragment_body", DataType::UInt64, false),
+        Field::new("synapses", DataType::UInt32, false),
+    ]));
+    let mut per = [vec![0u64; h], vec![0u64; h]];
+    let mut files = Vec::new();
+    for (dir, rows, cat) in [
+        (
+            "out",
+            &mut es.frag_out,
+            "unattributed_fragment_synapses: neuron -> fragment",
+        ),
+        (
+            "in",
+            &mut es.frag_in,
+            "unattributed_fragment_synapses: fragment -> neuron",
+        ),
+    ] {
+        ledger.source(cat, rows.iter().map(|r| r.2 as u64).sum::<u64>());
+        rows.sort_unstable();
+        let path = out.with_file_name(format!("{stem}.fragment-synapses-{dir}.feather"));
+        let f = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        let opts = IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD))?;
+        let mut w = FileWriter::try_new_with_options(BufWriter::new(f), &schema, opts)?;
+        let (mut written_rows, mut written_syn) = (0u64, 0u64);
+        let k = if dir == "out" { 0 } else { 1 };
+        for chunk in rows.chunks(1 << 20) {
+            let neuron: Vec<u32> = chunk.iter().map(|r| r.0).collect();
+            let body: Vec<u64> = chunk.iter().map(|r| ds.neurons[r.0 as usize].id).collect();
+            let frag: Vec<u64> = chunk.iter().map(|r| r.1).collect();
+            let syn: Vec<u32> = chunk.iter().map(|r| r.2).collect();
+            for r in chunk {
+                per[k][r.0 as usize] += r.2 as u64;
+            }
+            written_rows += chunk.len() as u64;
+            written_syn += syn.iter().map(|&c| c as u64).sum::<u64>();
+            let cols: Vec<ArrayRef> = vec![
+                Arc::new(UInt32Array::from(neuron)),
+                Arc::new(UInt64Array::from(body)),
+                Arc::new(UInt64Array::from(frag)),
+                Arc::new(UInt32Array::from(syn)),
+            ];
+            w.write(&RecordBatch::try_new(schema.clone(), cols)?)?;
+        }
+        w.finish()?;
+        drop(w);
+        ledger.placed(cat, written_syn);
+        ledger.note(cat, FRAGMENT_NOTE);
+        files.push(json!({"direction": format!("neuron {dir}"), "path": path.display().to_string(),
+            "bytes": std::fs::metadata(&path)?.len(), "sha256": crate::feather::sha256_file(&path)?,
+            "rows": written_rows, "synapses": written_syn,
+            "order": "CSR: sorted by neuron (hidden index), then fragment body; indptr = cumulative rows per neuron"}));
+        rows.clear();
+        rows.shrink_to_fit();
+    }
+    let ff = "unattributed_fragment_synapses: fragment -> fragment";
+    ledger.source(ff, es.frag_frag_synapses);
+    ledger.placed(ff, es.frag_frag_synapses);
+    ledger.note(
+        ff,
+        "accounted, not simulated: neither end is a cell; counted here, the rows stay in the \
+         source file (sha256 in source_files)",
+    );
+    let total: u64 = per[0].iter().chain(per[1].iter()).sum();
+    let touched = (0..h).filter(|&i| per[0][i] + per[1][i] > 0).count();
+    Ok(json!({
+        "policy": "account",
+        "status": "accounted, not simulated",
+        "bodies_outside_the_neuron_table": es.unknown_bodies,
+        "rows": es.unknown_endpoint_rows,
+        "synapses": es.unknown_endpoint_synapses,
+        "neuron_fragment_synapses": total,
+        "fragment_fragment": {"rows": es.frag_frag_rows, "synapses": es.frag_frag_synapses},
+        "neurons_with_fragment_synapses": touched,
+        "sidecar": files,
+        "per_neuron": {"definition": "synapses per neuron (hidden index order) to (out) and from (in) fragment bodies",
+                       "out": per[0], "in": per[1]},
+    }))
+}
+
 fn hidden_label(n: &Neuron) -> String {
     format!(
         "{}:{}:{}:{}",
@@ -1127,7 +1277,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
             dataset::load_malecns(src.meta, src.nts.context("the male CNS needs --nts")?)?
         }
     };
-    let es = match src.kind {
+    let mut es = match src.kind {
         Kind::Banc => dataset::load_banc_edges(&mut ds, src.edges)?,
         Kind::MaleCns => dataset::load_malecns_edges(&mut ds, src.edges)?,
     };
@@ -1159,6 +1309,14 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
         b.w_out.nnz()
     );
 
+    // Fragment synapses (rows naming a body outside the neuron table):
+    // accounted and written losslessly beside the network, not simulated.
+    let fragments = if cfg.io.fragments == FragmentPolicy::Account {
+        Some(write_fragments(out, &ds, &mut es, &mut b.ledger)?)
+    } else {
+        None
+    };
+
     // Neurons: the hidden list as written (every dataset neuron, in order).
     let all: Vec<u32> = (0..h as u32).collect();
     let hidden_labels: Vec<String> = all
@@ -1186,7 +1344,8 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
         if es.unknown_endpoint_rows > 0 {
             format!(
                 "{} edge rows ({} synapses) name {} bodies that are not in the neuron table \
-                 ({}); import them as neurons or use an edge file restricted to the table",
+                 ({}); if they are segmentation fragments, set io.fragments = \"account\" \
+                 (accounted and kept in a sidecar, not simulated)",
                 es.unknown_endpoint_rows,
                 es.unknown_endpoint_synapses,
                 es.unknown_bodies,
@@ -1276,17 +1435,15 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     ] {
         neuron_types.push(json!({"name": t, "bio_params": base_bio}));
     }
-    // Non-spiking classes (vision.graded): graded membrane, release from
-    // the tonic resting potential.
-    if let Some(vc) = &cfg.vision {
-        for g in &vc.graded {
-            neuron_types.push(json!({"name": g.name, "bio_params": {
-                "izh_preset": cfg.dynamics.izh_preset, "synaptic_gain": 1.0,
-                "graded_enabled": true, "graded_tau_ms": g.tau_ms,
-                "graded_release_max_hz": g.release_max_hz,
-                "graded_release_v_half_mv": -50.0, "graded_release_slope_mv": 5.0,
-                "tonic_current": g.tonic_current}}));
-        }
+    // Non-spiking classes (vision.graded, graded): graded membrane, release
+    // from the tonic resting potential.
+    for g in cfg.graded_classes() {
+        neuron_types.push(json!({"name": g.name, "bio_params": {
+            "izh_preset": cfg.dynamics.izh_preset, "synaptic_gain": 1.0,
+            "graded_enabled": true, "graded_tau_ms": g.tau_ms,
+            "graded_release_max_hz": g.release_max_hz,
+            "graded_release_v_half_mv": -50.0, "graded_release_slope_mv": 5.0,
+            "tonic_current": g.tonic_current}}));
     }
     let newborn = "Growth:newborn";
     neuron_types.push(json!({"name": newborn, "bio_params": {
@@ -1443,7 +1600,9 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     drop(w);
 
     // ------------------------------------------------------------ reports
-    let report = reports(cfg, &ds, &es, &lay, &b, &retention, max_total, fmt)?;
+    let mut report = reports(cfg, &ds, &es, &lay, &b, &retention, max_total, fmt)?;
+    report["fragments"] =
+        fragments.unwrap_or_else(|| json!({"policy": "error", "rows": es.unknown_endpoint_rows}));
     let tables = tables(&ds, &lay, &b, &output_labels)?;
     eprintln!("[bio] done in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(BioOutput {
@@ -1738,14 +1897,13 @@ fn reports(
     // Intrinsic drives the importer gives (tonic currents), by type, and
     // the APL cells' types (no tonic drive unless a graded class says so).
     let mut tonic: BTreeMap<String, Value> = BTreeMap::new();
-    if let Some(vc) = &cfg.vision {
-        for g in &vc.graded {
-            let cells = lay.type_override.values().filter(|t| **t == g.name).count();
-            tonic.insert(
-                g.name.clone(),
-                json!({"cells": cells, "tonic_current": g.tonic_current, "assumed_graded": g.assumed}),
-            );
-        }
+    for g in cfg.graded_classes() {
+        let cells = lay.type_override.values().filter(|t| **t == g.name).count();
+        tonic.insert(
+            g.name.clone(),
+            json!({"cells": cells, "tonic_current": g.tonic_current, "assumed_graded": g.assumed,
+                   "why": g.why}),
+        );
     }
     let apl: Vec<Value> = ds
         .neurons

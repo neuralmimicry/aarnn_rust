@@ -5,7 +5,9 @@
 #   aarnn-connectome-import bio --config configs/connectome/drosophila_malecns_bio.toml \
 #     --kind male-cns --meta <body-annotations-male-cns-v1.0-minconf-0.5.feather> \
 #     --nts <body-neurotransmitters-male-cns-v1.0.feather> \
-#     --edges <connectome-weights-male-cns-v1.0-minconf-0.5-significant-only.feather> \
+#     --edges <connectome-weights-male-cns-v1.0-minconf-0.5.feather> \
+#     (the full weights, not the provider's significant-only filter, which
+#     leaves out 459,747 connections between neurons of the table) \
 #     --xref-banc <banc_888_meta.feather> \
 #     --channels docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv \
 #     --matrix-format auto \
@@ -49,6 +51,12 @@ output_effectors = ["front_leg", "middle_leg", "hind_leg", "wing", "neck", "prob
 type_fields = ["cell_type", "xref_type"]
 # Every sensory cell type outside the contract is an input channel.
 type_channels = true
+
+# The full minconf-0.5 weights also have rows naming bodies outside the
+# 211,577-row annotation table: segmentation fragments, not cells. Their
+# synapses are accounted in the retention table and written to a lossless
+# sidecar beside the network (not loaded by the runner, not simulated).
+fragments = "account"
 
 [channels]
 sex = "male"
@@ -254,3 +262,18 @@ types = ["KC", "KCa'b'-ap1", "KCa'b'-ap2", "KCa'b'-m", "KCab-c", "KCab-m", "KCab
 [[pathways.stages]]
 name = "MBON"
 types = ["MBON01", "MBON02", "MBON03", "MBON04", "MBON05", "MBON06", "MBON07", "MBON09", "MBON10", "MBON11", "MBON12", "MBON13", "MBON14", "MBON15", "MBON15-like", "MBON16", "MBON17", "MBON17-like", "MBON18", "MBON19", "MBON20", "MBON21", "MBON22", "MBON23", "MBON24", "MBON25", "MBON25-like", "MBON26", "MBON27", "MBON28", "MBON29", "MBON30", "MBON31", "MBON32", "MBON33", "MBON34", "MBON35"]
+
+# Glia (owner decision via the coordinator, 18 Dec 2026): every glial cell
+# of the release is imported as a cell with all its synapses, but not as a
+# spiking neuron. AARNN has no glia model (astrocyte Ca2+ dynamics,
+# gliotransmission, K+ buffering, myelinating/ensheathing roles); until it
+# has one, glia are passive graded cells: they integrate their inputs and
+# never fire an action potential. A declared gap, not biology.
+[[graded]]
+name = "Glia:passive"
+super_classes = ["glia"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+assumed = true
+why = "no glia model in AARNN (astrocyte Ca2+ / gliotransmission / K+ buffering): passive graded placeholder"
