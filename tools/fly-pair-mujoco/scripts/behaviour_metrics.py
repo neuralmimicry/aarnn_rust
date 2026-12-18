@@ -24,7 +24,10 @@ rows = []
 with open(f'{run}/physics_trace.jsonl') as fh:
     head = json.loads(fh.readline())
     for line in fh:
-        r = json.loads(line)
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:  # a run still writing its last line
+            break
         if t_from <= r['time_s'] <= t_to:
             rows.append(r)
 t = np.array([r['time_s'] for r in rows])
