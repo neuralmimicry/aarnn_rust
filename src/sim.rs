@@ -607,6 +607,14 @@ pub fn run_snn(
     neuron_model: NeuronModel,
     learning: Learning,
 ) -> SimOut {
+    // This batch path integrates only the net E-I sum; refuse the separate
+    // channels loudly rather than run them as the net form.
+    assert!(
+        !(matches!(neuron_model, NeuronModel::Aarnn)
+            && cfg.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate),
+        "aarnn_synaptic_integration = separate is not implemented by the batch \
+         simulator (sim::run_snn); step the network with the Runner instead"
+    );
     let izh_params = match neuron_model {
         NeuronModel::Izh(p) => Some(p),
         NeuronModel::Aarnn => Some(IzhikevichParams::from_preset("RS", lif.dt)),

@@ -740,7 +740,29 @@ pub(crate) mod tests {
         exchange: BoundaryExchange,
         steps: usize,
     ) -> Divergence {
-        let json = snapshot_with_layers(f, depth, layers);
+        compare_json(
+            &snapshot_with_layers(f, depth, layers),
+            shards,
+            exchange,
+            steps,
+        )
+    }
+
+    /// The test network `json` with separate excitatory / inhibitory
+    /// synaptic integration (`aarnn_synaptic_integration = separate`).
+    pub(crate) fn separate_integration(json: &str) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(json).expect("snapshot json");
+        v["net"]["aarnn_synaptic_integration"] = serde_json::Value::from("separate");
+        serde_json::to_string(&v).expect("snapshot json")
+    }
+
+    fn compare_json(
+        json: &str,
+        shards: usize,
+        exchange: BoundaryExchange,
+        steps: usize,
+    ) -> Divergence {
+        let json = json.to_string();
         let mut single = runner_from(&json);
         let layers = execution_layer_count(&single);
         let ranges = even_layer_ranges(layers, shards);
@@ -929,6 +951,43 @@ pub(crate) mod tests {
             }
         }
         assert!(skipped_total > 0, "routing never skipped a frame");
+    }
+
+    /// Separate excitatory / inhibitory synaptic integration across layer
+    /// shards: staged and routed delivery reproduce single-node execution
+    /// exactly at depths 0 and 3, and the mode changes the run (the
+    /// networks carry signed weights), so the check is not vacuous.
+    #[test]
+    fn layer_shards_reproduce_separate_synaptic_integration() {
+        for depth in [0usize, 3] {
+            for (name, f) in CASES {
+                let net_json = snapshot_with_layers(f, depth, LAYERS);
+                let json = separate_integration(&net_json);
+                let layers = LAYERS + usize::from(f.biological_io);
+                for (shards, exchange) in [
+                    (2usize, BoundaryExchange::Staged),
+                    (layers, BoundaryExchange::Staged),
+                    (3, BoundaryExchange::Routed),
+                ] {
+                    let d = compare_json(&json, shards, exchange, 150);
+                    assert!(
+                        d.exact(),
+                        "{name}, depth {depth}, {shards} shards ({exchange:?}) diverged: {d:?}"
+                    );
+                }
+                let (mut a, mut b) = (runner_from(&net_json), runner_from(&json));
+                let mut differs = false;
+                for step in 0..150 {
+                    a.step(Some(&sensory_frame(step)));
+                    b.step(Some(&sensory_frame(step)));
+                    differs |= a.v_h != b.v_h || a.v_o != b.v_o;
+                }
+                assert!(
+                    differs,
+                    "{name}, depth {depth}: separate integration changed nothing"
+                );
+            }
+        }
     }
 
     #[test]

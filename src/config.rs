@@ -311,6 +311,10 @@ pub struct IzhikevichParams {
     /// `AarnnBioParams::inhibitory_reversal_mv`. None = current-based.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inh_reversal_mv: Option<f64>,
+    /// Excitatory reversal potential (mV) for separate synaptic integration;
+    /// see `AarnnBioParams::excitatory_reversal_mv`. None = 0 mV there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exc_reversal_mv: Option<f64>,
 }
 
 impl IzhikevichParams {
@@ -351,6 +355,7 @@ impl IzhikevichParams {
             v_th: 30.0,
             dt,
             inh_reversal_mv: None,
+            exc_reversal_mv: None,
         }
     }
 }
@@ -447,8 +452,23 @@ pub struct AarnnBioParams {
     /// where the membrane catapults back up into a spike, so strongly
     /// inhibited cells fired and inhibitory loops acted as excitatory ones.
     /// Cl- reversal is about -70 to -80 mV in mature neurons (Kaila 1994).
+    ///
+    /// With `NetworkConfig::aarnn_synaptic_integration = separate` this is
+    /// the reversal of the cell's own inhibitory (GABA-A / GluCl) channel,
+    /// which then acts at every depth whatever the excitatory input; None
+    /// there means [`crate::aarnn::dynamics::DEFAULT_INHIBITORY_REVERSAL_MV`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inhibitory_reversal_mv: Option<f64>,
+    /// Reversal potential (mV) of the excitatory (AMPA / kainate / nicotinic
+    /// ACh) channel under `NetworkConfig::aarnn_synaptic_integration =
+    /// separate`; None means
+    /// [`crate::aarnn::dynamics::DEFAULT_EXCITATORY_REVERSAL_MV`] (0 mV:
+    /// cation channels permeable to Na+ and K+ reverse near 0 mV, AMPA
+    /// receptors of hippocampal neurons at about 0 mV, Jonas & Sakmann
+    /// 1992; insect nicotinic receptors at about -5 to 0 mV). Ignored by the
+    /// net integration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excitatory_reversal_mv: Option<f64>,
     /// Neuromodulation enabled (affects plasticity/excitability).
     pub neuromodulation_enabled: bool,
     /// Dopaminergic gain multiplier for plasticity.
@@ -550,6 +570,47 @@ pub enum NmdaGateModel {
     Ungated,
 }
 
+/// How excitatory and inhibitory chemical synaptic input reach an AARNN
+/// membrane (`NetworkConfig::aarnn_synaptic_integration`).
+///
+/// Default: `net`, the engine's form before December 2026, so every network,
+/// preset and snapshot runs as it was tuned (bit-identical).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SynapticIntegration {
+    /// Legacy: each cell's input of a step is the NET sum of its excitatory
+    /// and inhibitory synaptic events (`W s`), split by sign only afterwards,
+    /// so excitation and inhibition arriving in the same step cancel before
+    /// the receptor kinetics and only the remainder enters AMPA/NMDA or
+    /// GABA. Every channel acts as a current.
+    #[default]
+    #[serde(alias = "legacy")]
+    Net,
+    /// Biomimetic: excitatory and inhibitory events are accumulated apart
+    /// and drive separate receptor populations (AMPA/NMDA and GABA-A states),
+    /// as in neurons, where they are different channels with their own
+    /// conductances and time courses. The receptor kinetics run at every
+    /// runtime depth, depth 0 included: the synapse is the same at every
+    /// depth, which differs only in the cell's detail. (The net form's
+    /// depth 0 lands each event's whole kernel charge in one step, a delta
+    /// synapse that inflates excitation and, for inhibition, overshoots the
+    /// Izhikevich quadratic's lower root; real AMPA and GABA-A currents
+    /// decay over milliseconds, Hestrin et al. 1990, Otis & Mody 1992.)
+    /// Each channel acts as a conductance through its own reversal potential
+    /// (`AarnnBioParams::excitatory_reversal_mv`, `inhibitory_reversal_mv`;
+    /// the NMDA Mg2+ block's `aarnn_nmda_e_rev_mv`), normalised to carry the
+    /// same current as the net form at the cell's resting potential (for a
+    /// spiking cell the rest it holds under its `tonic_current`, where a
+    /// unitary PSP is measured; for a graded cell `graded_v_rest_mv`, as its
+    /// net input), and integrated semi-implicitly so no channel drives the
+    /// membrane past its reversal.
+    /// The receptor class of an event is the sign of its synapse's weight.
+    /// AARNN neuron model only; the OpenCL core pipeline has no kernel for it
+    /// and is refused (the CPU reference runs), see `Runner::device_blocker`.
+    #[serde(alias = "conductance", alias = "split")]
+    Separate,
+}
+
 /// Selectable signal sources for neuromodulator dynamics (AARNN).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -593,6 +654,7 @@ impl Default for AarnnBioParams {
             homeostasis_tau_ms: 2000.0,
             homeostasis_gain: 0.25,
             inhibitory_reversal_mv: None,
+            excitatory_reversal_mv: None,
             neuromodulation_enabled: true,
             dopamine_gain: 1.0,
             acetylcholine_gain: 1.0,
@@ -3517,6 +3579,10 @@ pub struct NetworkConfig {
     /// NMDA reversal potential (mV). Default 0; bounded to -10..10 mV when
     /// used.
     pub aarnn_nmda_e_rev_mv: f64,
+    /// How excitatory and inhibitory synaptic input reach the membrane:
+    /// `net` (the default, legacy) or `separate` (separate receptor channels,
+    /// conductance-based); see [`SynapticIntegration`].
+    pub aarnn_synaptic_integration: SynapticIntegration,
     /// Enable neuromodulator volume transmission (diffusive local field).
     pub volume_transmission_enabled: bool,
     /// Spatial radius for local neuromodulator diffusion.
@@ -3936,6 +4002,7 @@ impl Default for NetworkConfig {
             aarnn_nmda_mg_mm: 1.0,
             aarnn_nmda_mg_slope_per_mv: 0.062,
             aarnn_nmda_e_rev_mv: 0.0,
+            aarnn_synaptic_integration: SynapticIntegration::Net,
             volume_transmission_enabled: false,
             volume_transmission_radius: 0.3,
             volume_transmission_strength: 0.0,
