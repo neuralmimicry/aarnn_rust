@@ -5133,14 +5133,41 @@ impl Runner {
         self.released_events = events;
     }
 
-    /// Validate `w_gap` and build its sparse per-neuron view.
+    /// Validate `w_gap` and build its sparse per-neuron view, sized to the
+    /// current hidden layers.
     fn rebuild_gap_routes(&mut self) -> anyhow::Result<()> {
+        let sizes: Vec<usize> = (0..self.net.num_hidden_layers)
+            .map(|l| self.layer_size(l))
+            .collect();
+        self.rebuild_gap_routes_for(&sizes)
+    }
+
+    /// [`Self::rebuild_gap_routes`] for hidden layers of `sizes` cells. A
+    /// matrix smaller than its layer is padded: the cells past it (grown
+    /// after the junctions were written) have none. A matrix with no cells
+    /// means the layer has no junctions.
+    fn rebuild_gap_routes_for(&mut self, sizes: &[usize]) -> anyhow::Result<()> {
         self.gap_routes.clear();
+        if self.w_gap.len() > sizes.len() {
+            anyhow::bail!(
+                "w_gap holds {} matrices for {} hidden layers",
+                self.w_gap.len(),
+                sizes.len()
+            );
+        }
         for (l, m) in self.w_gap.iter().enumerate() {
             if m.nrows() != m.ncols() {
                 anyhow::bail!("electrical synapse matrix {l} must be square");
             }
-            let mut routes = vec![Vec::new(); m.nrows()];
+            if m.nrows() > sizes[l] {
+                anyhow::bail!(
+                    "electrical synapse matrix {l} has {} cells, the layer {}",
+                    m.nrows(),
+                    sizes[l]
+                );
+            }
+            let cells = if m.nrows() == 0 { 0 } else { sizes[l] };
+            let mut routes = vec![Vec::new(); cells];
             for ((post, pre), g) in m.indexed_iter() {
                 if !g.is_finite() || *g < 0.0 {
                     anyhow::bail!("electrical conductance ({post},{pre}) must be finite and >= 0");
@@ -5154,32 +5181,37 @@ impl Runner {
             }
             self.gap_routes.push(routes);
         }
-        self.rebuild_gap_routes_out()
+        self.rebuild_gap_routes_out(sizes)
     }
 
     /// Validate `w_gap_out` and build the joint routes of the readout layer
     /// and the output cells (the readout layer's own junctions included).
-    fn rebuild_gap_routes_out(&mut self) -> anyhow::Result<()> {
+    /// Like `w_gap`, a `[0]` narrower than the readout layer is padded.
+    fn rebuild_gap_routes_out(&mut self, sizes: &[usize]) -> anyhow::Result<()> {
         self.gap_routes_out.clear();
         self.gap_out_hidden = 0;
         self.gap_pending_o.clear();
         if self.w_gap_out.is_empty() {
             return Ok(());
         }
-        let (o, h) = (self.w_out.nrows(), self.w_out.ncols());
+        let out_l = self.get_io_layers().1;
+        let (o, h) = (
+            self.net.num_output_neurons,
+            sizes.get(out_l).copied().unwrap_or(0),
+        );
         if self.w_gap_out.len() > 2 {
             anyhow::bail!("w_gap_out holds output x readout and output x output only");
         }
         let ho = &self.w_gap_out[0];
-        if ho.dim() != (o, h) {
+        if ho.nrows() != o || ho.ncols() > h {
             anyhow::bail!(
                 "w_gap_out[0] must be outputs x readout cells ({o} x {h}), got {:?}",
                 ho.dim()
             );
         }
-        let out_l = self.get_io_layers().1;
         let mut routes = match self.gap_routes.get(out_l) {
             Some(r) if r.len() == h => r.clone(),
+            Some(r) if r.is_empty() => vec![Vec::new(); h],
             Some(r) => anyhow::bail!(
                 "w_gap[{out_l}] has {} cells, the readout layer {h}",
                 r.len()
@@ -5231,38 +5263,62 @@ impl Runner {
         }
         self.gap_routes
             .iter()
-            .map(|routes| {
-                let n = routes.len();
-                let mut m = Array2::<f64>::zeros((n, n));
+            .enumerate()
+            .map(|(l, routes)| {
+                // Sized to the layer: growth pads the routes only when the
+                // layer is next solved (`gap_routes_fit_layer`).
+                let n = if routes.is_empty() {
+                    0
+                } else {
+                    routes.len().max(self.layer_size(l))
+                };
+                let mut data = vec![0.0; n * n];
                 for (post, r) in routes.iter().enumerate() {
                     for &(pre, g) in r {
-                        m[(post, pre)] = g;
+                        data[post * n + pre] = g;
                     }
                 }
-                mat_from_nd(&m)
+                Matrix2 {
+                    rows: n,
+                    cols: n,
+                    data,
+                }
             })
             .collect()
     }
 
-    /// `w_gap_out` from the joint routes (see [`Self::gap_matrices_for_snapshot`]).
+    /// `w_gap_out` from the joint routes (see [`Self::gap_matrices_for_snapshot`]),
+    /// `[0]` as wide as the readout layer is now.
     fn gap_out_matrices_for_snapshot(&self) -> Vec<Matrix2> {
         if self.gap_routes_out.is_empty() {
             return self.w_gap_out.iter().map(mat_from_nd).collect();
         }
         let h = self.gap_out_hidden;
         let o = self.gap_routes_out.len() - h;
-        let mut ho = Array2::<f64>::zeros((o, h));
-        let mut oo = Array2::<f64>::zeros((o, o));
+        let cells = h.max(self.layer_size(self.get_io_layers().1));
+        let mut ho = vec![0.0; o * cells];
+        let mut oo = vec![0.0; o * o];
         for k in 0..o {
             for &(i, g) in &self.gap_routes_out[h + k] {
                 if i < h {
-                    ho[(k, i)] = g;
+                    ho[k * cells + i] = g;
                 } else {
-                    oo[(k, i - h)] = g;
+                    oo[k * o + (i - h)] = g;
                 }
             }
         }
-        vec![mat_from_nd(&ho), mat_from_nd(&oo)]
+        vec![
+            Matrix2 {
+                rows: o,
+                cols: cells,
+                data: ho,
+            },
+            Matrix2 {
+                rows: o,
+                cols: o,
+                data: oo,
+            },
+        ]
     }
 
     #[cfg_attr(not(feature = "growth3d"), allow(dead_code))]
@@ -10067,8 +10123,6 @@ impl Runner {
         let l_count = self.w_hh_fwd.len() + 1;
         // Trust matrix topology from snapshot payload so multi-layer imports stay consistent.
         self.net.num_hidden_layers = l_count.max(1);
-        // After the layer count: output-cell junctions attach to the readout layer.
-        self.rebuild_gap_routes()?;
         // Determine per-layer sizes directly from matrices to avoid stale self.v_h
         let layer_size_from_weights =
             |l: usize, _w_in: &Array2<f64>, w_fwd: &Vec<Array2<f64>>| -> usize {
@@ -10084,6 +10138,9 @@ impl Runner {
         let sizes: Vec<usize> = (0..l_count)
             .map(|l| layer_size_from_weights(l, &self.w_in, &self.w_hh_fwd))
             .collect();
+        // After the layer count and sizes: output-cell junctions attach to
+        // the readout layer, and every route spans its whole layer.
+        self.rebuild_gap_routes_for(&sizes)?;
         if l_count > 0 {
             self.net.num_hidden_per_layer_initial = sizes[0];
         }
@@ -38241,49 +38298,77 @@ mod tests {
         );
     }
 
-    #[test]
-    fn output_cell_electrical_synapses_join_the_readout_solve_and_round_trip() {
-        // One readout layer of 3 cells, 2 output cells: neuron 0 - muscle 0
-        // (g 0.3), muscle 0 - muscle 1 (g 0.2), neurons 1 - 2 (g 0.1).
+    /// A one-layer snapshot of `hidden` cells and 2 output cells, with the
+    /// given electrical junctions; `null` junctions leave the field out.
+    fn gap_test_snapshot(
+        hidden: usize,
+        w_gap: serde_json::Value,
+        gap_out: serde_json::Value,
+    ) -> String {
         let net = NetworkConfig {
             clumping_design: crate::config::ClumpingDesign::None,
             brain_regions: Vec::new(),
             num_sensory_neurons: 1,
             num_output_neurons: 2,
             num_hidden_layers: 1,
-            num_hidden_per_layer_initial: 3,
+            num_hidden_per_layer_initial: hidden,
+            max_total_neurons: 0,
             growth_enabled: false,
             morpho_growth_enabled: false,
             use_morphology: false,
             ..NetworkConfig::default()
         };
         let node = |x: f64| serde_json::json!({"x": x, "y": 0.0, "z": 0.0, "layer": 0});
-        let snap = |gap_out: serde_json::Value| {
-            serde_json::json!({
-                "net": net,
-                "topo": {
-                    "layers": [[node(0.0), node(0.5), node(1.0)]],
-                    "sensory_nodes": [node(-0.5)],
-                    "output_nodes": [node(1.5), node(2.0)],
-                },
-                "w_in": {"rows": 3, "cols": 1, "data": [1.0, 0.0, 0.0]},
-                "w_hh_fwd": [], "w_hh_bwd": [],
-                "w_hh_rec": [{"rows": 3, "cols": 3, "data": vec![0.0; 9]}],
-                "w_out": {"rows": 2, "cols": 3, "data": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0]},
-                "w_gap": [{"rows": 3, "cols": 3, "data": [0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.1, 0.0]}],
-                "w_gap_out": gap_out,
-            })
-            .to_string()
-        };
-        let fresh = || {
-            Runner::new(
-                LIFParams::default(),
-                STDPParams::default(),
-                NetworkConfig::default(),
-                NeuronModel::Aarnn,
-                Learning::Aarnn,
-            )
-        };
+        let mut w_in = vec![0.0; hidden];
+        w_in[0] = 1.0;
+        let mut w_out = vec![0.0; 2 * hidden];
+        w_out[0] = 0.5;
+        let mut snap = serde_json::json!({
+            "net": net,
+            "topo": {
+                "layers": [(0..hidden).map(|j| node(j as f64 * 0.5)).collect::<Vec<_>>()],
+                "sensory_nodes": [node(-0.5)],
+                "output_nodes": [node(1.5), node(2.0)],
+            },
+            "w_in": {"rows": hidden, "cols": 1, "data": w_in},
+            "w_hh_fwd": [], "w_hh_bwd": [],
+            "w_hh_rec": [{"rows": hidden, "cols": hidden, "data": vec![0.0; hidden * hidden]}],
+            "w_out": {"rows": 2, "cols": hidden, "data": w_out},
+        });
+        if !w_gap.is_null() {
+            snap["w_gap"] = w_gap;
+        }
+        if !gap_out.is_null() {
+            snap["w_gap_out"] = gap_out;
+        }
+        snap.to_string()
+    }
+
+    /// Hidden cells 1 - 2 coupled (g 0.1), as a `w_gap` of `n` cells.
+    fn gap_test_hidden_junction(n: usize) -> serde_json::Value {
+        let mut data = vec![0.0; n * n];
+        data[n + 2] = 0.1;
+        data[2 * n + 1] = 0.1;
+        serde_json::json!([{"rows": n, "cols": n, "data": data}])
+    }
+
+    fn gap_test_runner() -> Runner {
+        Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        )
+    }
+
+    #[test]
+    fn output_cell_electrical_synapses_join_the_readout_solve_and_round_trip() {
+        // One readout layer of 3 cells, 2 output cells: neuron 0 - muscle 0
+        // (g 0.3), muscle 0 - muscle 1 (g 0.2), neurons 1 - 2 (g 0.1).
+        let snap =
+            |gap_out: serde_json::Value| gap_test_snapshot(3, gap_test_hidden_junction(3), gap_out);
+        let fresh = gap_test_runner;
         let gap_out = serde_json::json!([
             {"rows": 2, "cols": 3, "data": [0.3, 0.0, 0.0, 0.0, 0.0, 0.0]},
             {"rows": 2, "cols": 2, "data": [0.0, 0.2, 0.2, 0.0]},
@@ -38376,10 +38461,70 @@ mod tests {
         r.gap_routes_fit_layer(0, 5);
         assert_eq!(r.gap_routes[0].len(), 5);
         assert_eq!(r.gap_routes[0][1], vec![(2, 0.25)]);
-        // The saved matrix is built from the routes.
+        // The saved matrix is built from the routes, as wide as the layer.
+        r.v_h = vec![Array1::zeros(6)];
         let m = &r.gap_matrices_for_snapshot()[0];
-        assert_eq!((m.rows, m.cols), (5, 5));
-        assert_eq!(m.data[5 + 2], 0.25);
+        assert_eq!((m.rows, m.cols), (6, 6));
+        assert_eq!(m.data[6 + 2], 0.25);
+    }
+
+    #[test]
+    #[cfg(feature = "growth3d")]
+    fn electrical_junctions_survive_growth_then_a_snapshot_round_trip() {
+        let gap_out = || {
+            serde_json::json!([
+                {"rows": 2, "cols": 3, "data": [0.3, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"rows": 2, "cols": 2, "data": [0.0, 0.2, 0.2, 0.0]},
+            ])
+        };
+        let mut r = gap_test_runner();
+        r.import_network_json(&gap_test_snapshot(
+            3,
+            gap_test_hidden_junction(3),
+            gap_out(),
+        ))
+        .unwrap();
+        let imported = r.gap_routes[0].clone();
+        r.ensure_biological_growth_state();
+        assert!(r.spawn_neuron_l0(0), "growth appends a readout cell");
+        assert_eq!(r.layer_size(0), 4);
+        // Exported before any step pads the routes: both writers size the
+        // junction matrices to the layer as it is now.
+        let json = r.export_network_json().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["w_gap"][0]["rows"], 4);
+        assert_eq!(v["w_gap_out"][0]["cols"], 4);
+        let mut back = gap_test_runner();
+        back.import_network_json(&json)
+            .expect("a grown network re-imports");
+        // The imported junctions stay on their cells; the grown cell has none.
+        assert_eq!(back.gap_routes[0][..3], imported[..]);
+        assert!(back.gap_routes[0][3].is_empty());
+        assert_eq!(back.gap_out_hidden, 4);
+        assert_eq!(back.gap_routes_out[0], vec![(4, 0.3)]);
+        assert_eq!(back.gap_routes_out[4], vec![(0, 0.3), (5, 0.2)]);
+        // Matrices narrower than their layer (written before the writers
+        // were sized) are padded on import, to the same routes.
+        let mut padded = gap_test_runner();
+        padded
+            .import_network_json(&gap_test_snapshot(
+                4,
+                gap_test_hidden_junction(3),
+                gap_out(),
+            ))
+            .expect("narrow junction matrices are padded");
+        assert_eq!(padded.gap_routes, back.gap_routes);
+        assert_eq!(padded.gap_routes_out, back.gap_routes_out);
+        // A matrix wider than its layer is refused.
+        assert!(
+            gap_test_runner()
+                .import_network_json(&gap_test_snapshot(
+                    3,
+                    gap_test_hidden_junction(4),
+                    serde_json::Value::Null
+                ))
+                .is_err()
+        );
     }
 
     /// CPU serial/parallel parity of `Runner::step`. Whether a population's
