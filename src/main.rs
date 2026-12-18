@@ -4057,11 +4057,14 @@ fn handle_fetch_network_snapshot(args: &Cli) -> anyhow::Result<()> {
             .connect_timeout(std::time::Duration::from_secs(10));
         // The URL actually used (https:// when gRPC TLS is configured).
         let addr = endpoint.uri().to_string();
-        let mut client = DistributedNeuromorphicClient::connect(endpoint)
-            .await
-            .with_context(|| format!("failed to connect to {addr}"))?
-            // Frames are at most 1 MiB; leave room for the metadata frame.
-            .max_decoding_message_size(64 * 1024 * 1024);
+        let mut client = crate::distributed::with_grpc_compression(
+            DistributedNeuromorphicClient::connect(endpoint)
+                .await
+                .with_context(|| format!("failed to connect to {addr}"))?
+                // Frames are at most 1 MiB; leave room for the metadata frame.
+                .max_decoding_message_size(64 * 1024 * 1024),
+            crate::distributed::grpc_client_compression(),
+        );
         let mut request = tonic::Request::new(NetworkSnapshotRequest {
             network_id: network_id.clone(),
             cut_epoch: 0,
@@ -6117,10 +6120,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     use crate::distributed::proto::{
         HeartbeatRequest, JoinRequest, NetworkCommand, NetworkCommandResult,
     };
-    use crate::distributed::{
-        DistributedNode, ManagedNetwork,
-        proto::distributed_neuromorphic_server::DistributedNeuromorphicServer,
-    };
+    use crate::distributed::{DistributedNode, ManagedNetwork};
     #[cfg(feature = "management_v1")]
     use crate::generated_management::proto::management_server::ManagementServer;
     #[cfg(feature = "management_v1")]
@@ -6605,10 +6605,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             .connect()
             .await
             .map_err(|e| format!("connect: {e}"))?;
-        let mut client = DistributedNeuromorphicClient::new(channel);
-        client = client
-            .max_decoding_message_size(grpc_max_msg_bytes)
-            .max_encoding_message_size(grpc_max_msg_bytes);
+        let mut client = crate::distributed::with_grpc_compression(
+            DistributedNeuromorphicClient::new(channel)
+                .max_decoding_message_size(grpc_max_msg_bytes)
+                .max_encoding_message_size(grpc_max_msg_bytes),
+            crate::distributed::grpc_client_compression(),
+        );
         let resources = node.get_resources().await;
         let network_resources = node.get_network_resources().await;
         let stable_executors = node.get_stable_executor_registrations().await;
@@ -6880,12 +6882,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         return;
                     }
                 };
-                let server = builder
-                    .add_service(
-                        DistributedNeuromorphicServer::new(node_clone.clone())
-                            .max_decoding_message_size(grpc_max_msg_bytes)
-                            .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                let server = crate::distributed::configure_grpc_server(builder)
+                    .add_service(crate::distributed::distributed_grpc_service(
+                        node_clone.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
@@ -6916,12 +6916,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     },
                     None => Server::builder(),
                 };
-                let server = builder
-                    .add_service(
-                        DistributedNeuromorphicServer::new(node_clone.clone())
-                            .max_decoding_message_size(grpc_max_msg_bytes)
-                            .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                let server = crate::distributed::configure_grpc_server(builder)
+                    .add_service(crate::distributed::distributed_grpc_service(
+                        node_clone.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
@@ -6937,12 +6935,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             };
             #[cfg(not(feature = "management_v1"))]
             let result = {
-                let server = Server::builder()
-                    .add_service(
-                        DistributedNeuromorphicServer::new(node_clone.clone())
-                            .max_decoding_message_size(grpc_max_msg_bytes)
-                            .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                let server = crate::distributed::configure_grpc_server(Server::builder())
+                    .add_service(crate::distributed::distributed_grpc_service(
+                        node_clone.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
