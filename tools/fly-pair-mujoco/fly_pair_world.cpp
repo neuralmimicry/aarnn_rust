@@ -45,6 +45,7 @@
 #include "fly_proboscis.hpp"
 #include "fly_senses.hpp"
 #include "fly_wings.hpp"
+#include "fly_mn_rate_drive.hpp"
 
 using namespace nm_webots::fly;
 
@@ -107,7 +108,8 @@ struct Fly {
   FlyProboscisMuscles proboscis;
   FlyWingMuscles wings;
   FlySenses senses;
-  FlySpikeDrive drive;
+  FlySpikeDrive drive;      // fleet decoder (--mn-decoder legacy)
+  MnRateDrive rate_drive;   // per-spike decoder for the 2 ms loop (default)
   SubstanceTable cuticle;
   const SubstanceTable *cuticle_ptr = nullptr;  // own cuticle entry in body_surface
   // physics steps with any contact on the other fly, and with its cuticle on a tarsus or lobe
@@ -153,6 +155,7 @@ class World {
   std::vector<int> wet;  // body ids of wet surfaces
   double ambient_rh = 0.5;
   double now_ms = 0.0;
+  bool legacy_decoder = false;  // --mn-decoder legacy: the fleet's 600 ms spike trace
 
   int body(const std::string &name) const { return mj_name2id(m, mjOBJ_BODY, name.c_str()); }
 
@@ -218,6 +221,7 @@ class World {
     f.wings.configure(f.map);
     f.senses.configure(f.sens_labels, male);
     f.drive.resize(f.out_labels.size());
+    f.rate_drive.configure(f.map, male);
     f.q.assign(kDofCount, 0.0);
     f.qdot.assign(kDofCount, 0.0);
     f.torque.assign(kDofCount, 0.0);
@@ -330,7 +334,10 @@ class World {
       f.q[i] = d->qpos[f.qadr[i]] + joint_zero(i);  // anatomical
       f.qdot[i] = d->qvel[f.dadr[i]];                // model rad/s
     }
-    f.drive.excitation(now_ms, f.exc);
+    if (legacy_decoder)
+      f.drive.excitation(now_ms, f.exc);
+    else
+      f.rate_drive.excitation(now_ms, f.exc);
     for (double e : f.exc)
       f.exc_sum += e;
     f.exc_n += f.exc.size();
@@ -634,7 +641,8 @@ class World {
 int main(int argc, char **argv) {
   if (argc < 6) {
     std::cerr << "usage: fly_pair_world MODEL.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR FRAMES "
-                 "[--frame-ms 2] [--trace-every 10] [--placement xf yf yawf xm ym yawm]"
+                 "[--frame-ms 2] [--trace-every 10] [--mn-decoder rate|legacy] "
+                 "[--placement xf yf yawf xm ym yawm]"
               << std::endl;
     return 2;
   }
@@ -643,17 +651,21 @@ int main(int argc, char **argv) {
   double frame_ms = 2.0;
   int trace_every = 10;
   double place[6] = {0.0, 0.0, 0.0, -0.03, 0.0, 0.0};
+  bool legacy = false;
   for (int i = 6; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--frame-ms" && i + 1 < argc)
       frame_ms = std::atof(argv[++i]);
     else if (a == "--trace-every" && i + 1 < argc)
       trace_every = std::atoi(argv[++i]);
+    else if (a == "--mn-decoder" && i + 1 < argc)
+      legacy = std::string(argv[++i]) == "legacy";
     else if (a == "--placement" && i + 6 < argc)
       for (double &p : place)
         p = std::atof(argv[++i]);
   }
   World w;
+  w.legacy_decoder = legacy;
   w.load(model);
   w.setup_fly(w.fly[0], "f_", false, argv[2]);
   w.setup_fly(w.fly[1], "m_", true, argv[3]);
@@ -661,21 +673,67 @@ int main(int argc, char **argv) {
   w.place(w.fly[1], place[3], place[4], place[5]);
   mj_forward(w.m, w.d);
   const int sub = std::max(1, static_cast<int>(std::lround(frame_ms / (w.m->opt.timestep * 1e3))));
+  std::cerr << "[world] MN decoder: "
+            << (legacy ? "legacy (600 ms trace, 3 spikes = full)"
+                       : "per spike (full at 20 Hz power, 2x wingbeat steering, 100 Hz other)")
+            << std::endl;
   std::cerr << "[world] timestep " << w.m->opt.timestep * 1e3 << " ms, " << sub
             << " physics steps per " << frame_ms << " ms frame, " << frames << " frames, nq "
             << w.m->nq << std::endl;
 
   std::ofstream trace(out_dir + "/physics_trace.jsonl");
   std::ofstream diag(out_dir + "/world_diag.jsonl");
-  trace << "{\"schema\":\"fly-pair-physics-v1\",\"model\":\"" << model << "\",\"nq\":" << w.m->nq
+  // Wing joints (stroke, deviation, pitch; left then right) of each fly in qpos: while a
+  // fly beats its wings the trace also carries their pose at every physics step of the
+  // frame ("wing_qpos"), so a renderer can integrate the beat over its shutter.
+  std::array<std::array<int, 6>, 2> wing_qpos{};
+  for (int f = 0; f < 2; ++f) {
+    int n = 0;
+    for (const char *side : {"lw_", "rw_"})
+      for (const char *dof : {"stroke", "deviation", "pitch"})
+        wing_qpos[f][n++] = w.fly[f].qadr[dof_index(std::string(side) + dof)];
+  }
+  trace << "{\"schema\":\"fly-pair-physics-v2\",\"model\":\"" << model << "\",\"nq\":" << w.m->nq
         << ",\"timestep_ms\":" << w.m->opt.timestep * 1e3 << ",\"frame_ms\":" << frame_ms
-        << ",\"trace_every_frames\":" << trace_every << "}\n";
+        << ",\"trace_every_frames\":" << trace_every << ",\"wing_qpos_index\":[";
+  for (int f = 0; f < 2; ++f) {
+    trace << (f ? ",[" : "[");
+    for (int i = 0; i < 6; ++i)
+      trace << (i ? "," : "") << wing_qpos[f][i];
+    trace << "]";
+  }
+  trace << "]}\n";
   trace.precision(9);
+  std::array<std::vector<double>, 2> wing_steps;
   auto write_trace = [&](long k) {
     trace << "{\"frame\":" << k << ",\"time_s\":" << w.now_ms * 1e-3 << ",\"qpos\":[";
     for (int i = 0; i < w.m->nq; ++i)
       trace << (i ? "," : "") << w.d->qpos[i];
-    trace << "]}\n";
+    trace << "]";
+    // per fly: wings beating, and which legs (bit per leg, lf lm lh rf rm rh order of
+    // the senses) touch anything
+    trace << ",\"flying\":[" << w.fly[0].wings.flying() << "," << w.fly[1].wings.flying()
+          << "],\"legs\":[";
+    for (int f = 0; f < 2; ++f) {
+      int mask = 0;
+      for (std::size_t leg = 0; leg < w.fly[f].in.leg_contact.size(); ++leg)
+        for (bool b : w.fly[f].in.leg_contact[leg])
+          if (b)
+            mask |= 1 << leg;
+      trace << (f ? "," : "") << mask;
+    }
+    trace << "]";
+    if (!wing_steps[0].empty() || !wing_steps[1].empty()) {
+      trace << ",\"wing_qpos\":[";
+      for (int f = 0; f < 2; ++f) {
+        trace << (f ? ",[" : "[");
+        for (std::size_t i = 0; i < wing_steps[f].size(); ++i)
+          trace << (i ? "," : "") << wing_steps[f][i];
+        trace << "]";
+      }
+      trace << "]";
+    }
+    trace << "}\n";
   };
   const std::size_t ns[2] = {w.fly[0].sens_labels.size(), w.fly[1].sens_labels.size()};
   const std::size_t no[2] = {w.fly[0].out_labels.size(), w.fly[1].out_labels.size()};
@@ -701,11 +759,19 @@ int main(int argc, char **argv) {
       for (std::size_t o = 0; o < no[f]; ++o)
         if (out_buf[base + o]) {
           w.fly[f].drive.spike(o, w.now_ms);
+          w.fly[f].rate_drive.spike(o, w.now_ms);
           ++w.fly[f].out_spikes;
         }
     }
-    for (int s = 0; s < sub; ++s)
+    wing_steps[0].clear();
+    wing_steps[1].clear();
+    for (int s = 0; s < sub; ++s) {
       w.step();
+      for (int f = 0; f < 2; ++f)
+        if (w.fly[f].wings.flying())
+          for (int i : wing_qpos[f])
+            wing_steps[f].push_back(w.d->qpos[i]);
+    }
     if ((k + 1) % trace_every == 0)
       write_trace(k + 1);
     if ((k + 1) % 250 == 0) {

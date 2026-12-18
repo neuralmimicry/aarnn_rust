@@ -20,7 +20,7 @@
 //! cargo run --release --features ui_screenshot,growth3d,morpho --example fly_pair_brains -- \
 //!   --female network_drosophila_banc_bio.json --male network_drosophila_malecns_bio.json \
 //!   --world fly_pair_world --model fly_pair_arena.xml --female-labels f.json \
-//!   --male-labels m.json --out DIR --seconds 60
+//!   --male-labels m.json --out DIR --seconds 60 [--trace-every 1]
 //! ```
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
@@ -42,6 +42,7 @@ struct Args {
     seconds: f64,
     seed: u64,
     placement: Vec<String>,
+    trace_every: Option<u32>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -56,6 +57,7 @@ fn parse() -> Result<Args, String> {
         seconds: 60.0,
         seed: 7,
         placement: Vec::new(),
+        trace_every: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -70,6 +72,7 @@ fn parse() -> Result<Args, String> {
             "--out" => a.out = v()?.into(),
             "--seconds" => a.seconds = v()?.parse().map_err(|_| "seconds")?,
             "--seed" => a.seed = v()?.parse().map_err(|_| "seed")?,
+            "--trace-every" => a.trace_every = Some(v()?.parse().map_err(|_| "trace-every")?),
             "--placement" => {
                 for _ in 0..6 {
                     a.placement.push(v()?);
@@ -278,6 +281,9 @@ fn main() -> Result<(), String> {
         .arg(frames.to_string());
     if !a.placement.is_empty() {
         cmd.arg("--placement").args(&a.placement);
+    }
+    if let Some(n) = a.trace_every {
+        cmd.arg("--trace-every").arg(n.to_string());
     }
     let mut child = cmd
         .stdin(Stdio::piped())
