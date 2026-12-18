@@ -345,6 +345,37 @@ class CelegansImport(unittest.TestCase):
                     self.assertEqual(gap_m[i][j], 0.0)
         self.assertLessEqual({('VB', 'DD'), ('DB', 'VD'), ('VD', 'VB')}, kinds)
         self.assertEqual(self.dense(mini['w_out']), out_i)
+        # Neuron-muscle gap junctions follow the neuromuscular rule.
+        if iso['w_gap_out']:
+            gho = self.dense(iso['w_gap_out'][0])
+            for k in range(len(O)):
+                for j in range(n):
+                    if gho[k][j]:
+                        self.assertIn(cls[j], circuit, (H[j], O[k]))
+            self.assertEqual(iso['w_gap_out'][1], full['w_gap_out'][1], 'muscle-muscle coupling is kept')
+
+    def test_isolation_filters_neuron_muscle_gap_junctions(self):
+        import build_celegans_network_json as B
+        from collections import Counter
+        saved = dict(B.ISOLATE)
+        try:
+            pairs = {('DB1', 'VB2'): 3, ('AVBL', 'DB3'): 9, ('AVAL', 'AVAR'): 4}
+            nm = {('DD1', 'MVL08'): 2, ('AVL', 'MDL01'): 1, ('AVBL', 'MVR05'): 1}
+            B.ISOLATE.update(mode=None, add=[])
+            self.assertEqual(B.isolate_electrical(pairs, nm, Counter()), (pairs, nm))
+            B.ISOLATE.update(mode='bbc', add=[])
+            removed = Counter()
+            kept, kept_nm = B.isolate_electrical(pairs, nm, removed)
+            self.assertEqual(kept, {('DB1', 'VB2'): 3, ('AVAL', 'AVAR'): 4})
+            self.assertEqual(kept_nm, {('DD1', 'MVL08'): 2})
+            self.assertEqual(removed, Counter(electrical_pairs=1, electrical_neuromuscular_pairs=2))
+            B.ISOLATE.update(mode='bbc', add=['AVB'])
+            kept, kept_nm = B.isolate_electrical(pairs, nm, Counter())
+            self.assertEqual(kept, pairs)
+            self.assertEqual(kept_nm, {('DD1', 'MVL08'): 2, ('AVBL', 'MVR05'): 1})
+        finally:
+            B.ISOLATE.clear()
+            B.ISOLATE.update(saved)
 
 
 if __name__ == '__main__':

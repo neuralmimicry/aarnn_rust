@@ -1368,6 +1368,22 @@ def isolation_keeps_gap(a: str, b: str) -> bool:
     return ca in BBC_CIRCUIT and cb in BBC_CIRCUIT
 
 
+def isolate_electrical(gap_pairs: Dict[Tuple[str, str], int], gap_nm: Dict[Tuple[str, str], int],
+                       removed: Counter) -> Tuple[Dict[Tuple[str, str], int], Dict[Tuple[str, str], int]]:
+    """``--isolate`` for electrical synapses, by the chemical rules: gap
+    junctions between cells follow :func:`isolation_keeps_gap`, and a
+    neuron's junctions onto muscle are kept only for circuit (and added-back)
+    classes, like its neuromuscular chemical synapses. Muscle-muscle
+    coupling is not neural input and is kept."""
+    if ISOLATE["mode"] is None:
+        return gap_pairs, gap_nm
+    kept = {k: c for k, c in gap_pairs.items() if isolation_keeps_gap(*k)}
+    kept_nm = {(n, m): c for (n, m), c in gap_nm.items() if isolation_keeps_edge(n, m, True)}
+    removed["electrical_pairs"] += len(gap_pairs) - len(kept)
+    removed["electrical_neuromuscular_pairs"] += len(gap_nm) - len(kept_nm)
+    return kept, kept_nm
+
+
 def is_graded_motor(name: str) -> bool:
     return (GRADED["motor"] and anatomy.class_info(name).modality == anatomy.MOTOR
             and anatomy.neuron_class(name) not in SPIKING_MOTOR_CLASSES)
@@ -1670,11 +1686,10 @@ def main() -> None:
             raise SystemExit(f"Missing electrical synapse edge list {gap_path}; fetch {GAP_EDGELIST_URL} or pass --gap-junctions none")
         gap_pairs, gap_nm, gap_mm, gap_meta = load_electrical_synapses(gap_path, hidden_nodes, output_nodes)
         if ISOLATE["mode"] is not None:
-            before = len(gap_pairs)
-            gap_pairs = {k: c for k, c in gap_pairs.items() if isolation_keeps_gap(*k)}
-            removed["electrical_pairs"] = before - len(gap_pairs)
+            gap_pairs, gap_nm = isolate_electrical(gap_pairs, gap_nm, removed)
             gap_meta["pairs"] = len(gap_pairs)
             gap_meta["contacts"] = int(sum(gap_pairs.values()))
+            gap_meta["isolation_removed"] = {k: removed[k] for k in ("electrical_pairs", "electrical_neuromuscular_pairs")}
     w_gap = make_matrix(hidden_count, hidden_count)
     gap_unit = 0.0
     if gap_pairs:
