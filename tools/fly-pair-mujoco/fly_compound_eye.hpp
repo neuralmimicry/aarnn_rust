@@ -20,10 +20,12 @@
 // cameras hide (kEyeHidden: thorax, head, rostrum, haustellum, front coxae) are looked
 // through. Colours are linear (sRGB decoded); no shadows or speculars.
 //
-// Column-reduced networks: a network that keeps fewer than 721 eye channels (the
-// importer keeps one ommatidium per kept optic-lobe column) gets, in each kept
-// ommatidium's slot, the mean over the ommatidia nearest to it (its Voronoi cell on the
-// eye), so a kept column sees the patch of the visual field it stands for.
+// Pooling: complete connectome imports keep every neuron, so a network labels all 721
+// ommatidia per eye and each channel sees its own facet (the output is the raw sample).
+// A network with fewer eye channels (an older column-reduced import, or a hand-made
+// subset) gets, in each kept ommatidium's slot, the mean over the ommatidia nearest to it
+// (its Voronoi cell on the eye), so a kept channel sees the patch it stands for.
+// tests/compound_eye_tests.cpp covers the lattice, label parsing, sampling and pooling.
 #pragma once
 
 #include <mujoco/mujoco.h>
