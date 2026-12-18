@@ -7,21 +7,33 @@
 //!
 //! Every neuron of the release is a hidden cell, in release order, and every
 //! edge-list row with a non-zero count is an edge (rows naming the same pair
-//! are summed), signed by its presynaptic cell's transmitter:
-//! weight = count x sign x scale. Nothing is selected out: the import fails
-//! if the document holds fewer neurons, connections or synapses than the
-//! source ([`crate::retention`]).
+//! are summed), typed by its presynaptic cell ([`SignClass`]):
+//! - fast transmitters (acetylcholine, GABA, glutamate, glycine, histamine)
+//!   give signed chemical edges, weight = count x sign x scale;
+//! - modulatory transmitters (`signs.modulatory`: the monoamines dopamine,
+//!   serotonin, octopamine, tyramine) give `class = "modulatory"` edges
+//!   with the count and the transmitter tag and no sign: they are
+//!   metabotropic, not fast synapses;
+//! - an unknown transmitter takes `signs.other`, marked provisional.
 //!
-//! The view only says what an experiment touches:
+//! Motor neurons' central outputs take `signs.motor_outputs`. Non-neurons
+//! (glia, trachea, `not_a_neuron`: [`crate::config::PassiveClass`]) are
+//! passive graded cells that never fire. Nothing is selected out: the import
+//! fails if the document holds fewer neurons, connections or synapses than
+//! the source ([`crate::retention`]).
+//!
+//! The view only says what an experiment touches. Its synapse thresholds
+//! apply to connections (edge-list rows of one pair summed):
 //! 1. record: motor neurons of the view's legs and sides, each driving one
 //!    output readout through the declared relay weight;
-//! 2. show: premotor neurons, cells of the configured super classes with an
-//!    edge of at least `premotor_min_synapses` onto a recorded motor neuron;
-//! 3. stimulate: descending neurons and leg sensory neurons with an edge of
-//!    at least their threshold onto a shown or recorded cell. Each gets one
-//!    electrode input `stim_<id>` (role sensory) that drives the real cell
-//!    through the declared electrode weight, so the stimulated cell keeps
-//!    every one of its own inputs.
+//! 2. show: premotor neurons, cells of the configured super classes with a
+//!    connection of at least `premotor_min_synapses` onto a recorded motor
+//!    neuron;
+//! 3. stimulate: descending neurons and leg sensory neurons with a
+//!    connection of at least their threshold onto a shown or recorded cell.
+//!    Each gets one electrode input `stim_<id>` (role sensory) that drives
+//!    the real cell through the declared electrode weight, so the
+//!    stimulated cell keeps every one of its own inputs.
 //!
 //! Every other cell is a `context` cell: simulated with all its synapses,
 //! not stimulated or recorded by the view's tasks.
@@ -34,7 +46,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::banc::{self, Cell, Edge, Meta};
-use crate::config::{ExtractConfig, NtSource, SignRule};
+use crate::config::{ExtractConfig, NtSource, PassiveClass, SignRule};
 use crate::feather;
 use crate::retention::Ledger;
 
@@ -73,6 +85,17 @@ impl Group {
     }
 }
 
+/// What a cell's transmitter selects.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NtRule {
+    /// A fast transmitter with its own sign rule (signs.acetylcholine ...).
+    Fast(SignRule),
+    /// A modulatory transmitter (`signs.modulatory`): no fast sign.
+    Modulatory,
+    /// Unknown, missing, below-score or unlisted: `signs.other`, provisional.
+    Other(SignRule),
+}
+
 /// The transmitter a cell's sign derives from, and where it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NtDecision {
@@ -81,19 +104,82 @@ pub struct NtDecision {
     /// `verified`, `predicted`, `predicted-below-min-score` or `missing`.
     pub source: &'static str,
     pub score: Option<f64>,
-    pub rule: SignRule,
+    pub rule: NtRule,
 }
 
-const FAST: &[&str] = &["acetylcholine", "gaba", "glutamate", "glycine"];
+/// Transmitters with a fast (ionotropic) sign rule of their own. Histamine
+/// is one: in the fly its receptors (ort, HisCl1) are chloride channels.
+pub const FAST: &[&str] = &["acetylcholine", "gaba", "glutamate", "glycine", "histamine"];
+
+/// How a cell's synapses act, after the transmitter and motor rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignClass {
+    Excitatory,
+    Inhibitory,
+    /// A modulatory transmitter: written as `class = "modulatory"` edges
+    /// without a sign, never as fast synapses.
+    Modulatory,
+    /// `signs.other` for a cell whose transmitter is unknown: kept with
+    /// that sign, marked provisional.
+    ProvisionalExcitatory,
+    ProvisionalInhibitory,
+}
+
+impl SignClass {
+    pub const ALL: [SignClass; 5] = [
+        SignClass::Excitatory,
+        SignClass::Inhibitory,
+        SignClass::Modulatory,
+        SignClass::ProvisionalExcitatory,
+        SignClass::ProvisionalInhibitory,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SignClass::Excitatory => "excitatory",
+            SignClass::Inhibitory => "inhibitory",
+            SignClass::Modulatory => "modulatory",
+            SignClass::ProvisionalExcitatory => "excitatory-provisional",
+            SignClass::ProvisionalInhibitory => "inhibitory-provisional",
+        }
+    }
+
+    /// The sign of the cell's synapses, 0 for a modulatory cell.
+    pub fn sign(self) -> i8 {
+        match self {
+            SignClass::Excitatory | SignClass::ProvisionalExcitatory => 1,
+            SignClass::Inhibitory | SignClass::ProvisionalInhibitory => -1,
+            SignClass::Modulatory => 0,
+        }
+    }
+
+    pub fn provisional(self) -> bool {
+        matches!(
+            self,
+            SignClass::ProvisionalExcitatory | SignClass::ProvisionalInhibitory
+        )
+    }
+
+    fn of(rule: SignRule, provisional: bool) -> Option<SignClass> {
+        Some(match (rule.sign()?, provisional) {
+            (1, false) => SignClass::Excitatory,
+            (_, false) => SignClass::Inhibitory,
+            (1, true) => SignClass::ProvisionalExcitatory,
+            (_, true) => SignClass::ProvisionalInhibitory,
+        })
+    }
+}
 
 pub fn nt_decision(c: &Cell, cfg: &ExtractConfig) -> NtDecision {
     let s = &cfg.signs;
     let rule_of = |nt: &str| match nt {
-        "acetylcholine" => s.acetylcholine,
-        "gaba" => s.gaba,
-        "glutamate" => s.glutamate,
-        "glycine" => s.glycine,
-        _ => s.other,
+        "acetylcholine" => NtRule::Fast(s.acetylcholine),
+        "gaba" => NtRule::Fast(s.gaba),
+        "glutamate" => NtRule::Fast(s.glutamate),
+        "glycine" => NtRule::Fast(s.glycine),
+        "histamine" => NtRule::Fast(s.histamine),
+        x if s.modulatory.iter().any(|m| m == x) => NtRule::Modulatory,
+        _ => NtRule::Other(s.other),
     };
     if s.nt_source == NtSource::VerifiedThenPredicted {
         if let Some(v) = &c.nt_verified {
@@ -121,7 +207,7 @@ pub fn nt_decision(c: &Cell, cfg: &ExtractConfig) -> NtDecision {
                     nt,
                     source: "predicted-below-min-score",
                     score: c.nt_score,
-                    rule: s.other,
+                    rule: NtRule::Other(s.other),
                 }
             } else {
                 NtDecision {
@@ -136,9 +222,31 @@ pub fn nt_decision(c: &Cell, cfg: &ExtractConfig) -> NtDecision {
             nt: "unknown".into(),
             source: "missing",
             score: None,
-            rule: s.other,
+            rule: NtRule::Other(s.other),
         },
     }
+}
+
+/// The sign class of a cell: motor neurons take `signs.motor_outputs`,
+/// every other cell its transmitter's rule.
+pub fn sign_class(c: &Cell, nt: &NtDecision, cfg: &ExtractConfig) -> Result<SignClass> {
+    let refused = || format!("cell {}: no sign (exclude is refused)", c.id);
+    if c.is(&c.super_class, &cfg.view.motor_super_class) {
+        return SignClass::of(cfg.signs.motor_outputs, false).with_context(refused);
+    }
+    match nt.rule {
+        NtRule::Fast(r) => SignClass::of(r, false).with_context(refused),
+        NtRule::Modulatory => Ok(SignClass::Modulatory),
+        NtRule::Other(r) => SignClass::of(r, true).with_context(refused),
+    }
+}
+
+/// The passive (non-spiking) class of a non-neuron, if any.
+pub fn passive_class<'a>(c: &Cell, cfg: &'a ExtractConfig) -> Option<&'a PassiveClass> {
+    let sc = c.super_class.as_deref()?;
+    cfg.passive
+        .iter()
+        .find(|p| p.super_classes.iter().any(|x| x == sc))
 }
 
 fn nt_short(nt: &str) -> String {
@@ -157,27 +265,45 @@ pub struct Neuron {
     pub id: u64,
     pub group: Group,
     pub nt: NtDecision,
-    /// Sign of every synapse the cell makes.
+    pub class: SignClass,
+    /// Sign of every synapse the cell makes; 0 for a modulatory cell (its
+    /// synapses are modulatory edges).
     pub sign: i8,
     /// Dynamics type (the key into `dynamics.cell_types`).
     pub dyn_type: String,
+    /// Passive (non-spiking) class of a non-neuron.
+    pub passive: Option<String>,
 }
 
 /// The result of a conversion: the document (without its edges, which are
 /// streamed by [`Extract::write_doc`]), the edges and the report.
 pub struct Extract {
     pub head: Value,
-    /// Every connection, sorted by (pre, post), with its sign.
+    /// Every connection, sorted by (pre, post), with its presynaptic sign
+    /// (0: a modulatory edge).
     pub edges: Vec<(Edge, i8)>,
     /// Electrode -> cell and motor neuron -> readout relays.
     pub relays: Vec<Value>,
     pub report: Value,
     pub neurons: Vec<Neuron>,
+    /// Cell ID -> index into `neurons`.
+    pub index: HashMap<u64, usize>,
 }
 
 impl Extract {
-    fn edge_json(e: &Edge, sign: i8) -> Value {
-        json!({"pre": e.pre.to_string(), "post": e.post.to_string(), "count": e.count, "sign": sign, "class": "chemical"})
+    /// One edge: a signed chemical synapse, or a modulatory edge (no sign,
+    /// the presynaptic transmitter as its tag).
+    fn edge_json(&self, e: &Edge, sign: i8) -> Value {
+        if sign == 0 {
+            let nt = self
+                .index
+                .get(&e.pre)
+                .map(|&i| self.neurons[i].nt.nt.as_str())
+                .unwrap_or("unknown");
+            json!({"pre": e.pre.to_string(), "post": e.post.to_string(), "count": e.count, "class": "modulatory", "transmitter": nt})
+        } else {
+            json!({"pre": e.pre.to_string(), "post": e.post.to_string(), "count": e.count, "sign": sign, "class": "chemical"})
+        }
     }
 
     /// The whole document as one value (small networks and tests; use
@@ -187,7 +313,7 @@ impl Extract {
         let mut edges: Vec<Value> = self
             .edges
             .iter()
-            .map(|(e, s)| Self::edge_json(e, *s))
+            .map(|(e, s)| self.edge_json(e, *s))
             .collect();
         edges.extend(self.relays.iter().cloned());
         d["edges"] = Value::Array(edges);
@@ -211,7 +337,7 @@ impl Extract {
                 w.write_all(b",")?;
             }
             first = false;
-            serde_json::to_writer(&mut w, &Self::edge_json(e, *s))?;
+            serde_json::to_writer(&mut w, &self.edge_json(e, *s))?;
         }
         for r in &self.relays {
             if !first {
@@ -310,7 +436,9 @@ pub fn run(cfg: &ExtractConfig, src: &Sources) -> Result<Extract> {
 }
 
 /// The view: which cells the experiment records, shows and stimulates
-/// (pure; every other cell is context).
+/// (pure; every other cell is context). `edges` are connections (rows of
+/// one pair summed, [`merge_pairs`]), so the thresholds see whole
+/// connections.
 pub fn view(cfg: &ExtractConfig, meta: &Meta, edges: &[Edge]) -> HashMap<u64, Group> {
     let s = &cfg.view;
     let eligible = |c: &Cell| !s.proofread_only || c.proofread;
@@ -409,41 +537,45 @@ pub fn convert(
             .map(|c| c.super_class.clone().unwrap_or_else(|| "(none)".into()))
             .unwrap_or_else(|| "(id not in the metadata)".into())
     };
-    let mut ledger = Ledger::new();
+    // Transmitter, sign class and passive class of every cell (pure
+    // functions of the metadata and the configuration).
+    let mut decided: Vec<(NtDecision, SignClass, Option<&PassiveClass>)> =
+        Vec::with_capacity(meta.cells.len());
     for c in &meta.cells {
+        let nt = nt_decision(c, cfg);
+        let class = sign_class(c, &nt, cfg)?;
+        decided.push((nt, class, passive_class(c, cfg)));
+    }
+    let index: HashMap<u64, usize> = meta
+        .cells
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id, i))
+        .collect();
+    let mut ledger = Ledger::new();
+    for (c, (_, class, passive)) in meta.cells.iter().zip(&decided) {
         ledger.source(
             format!("neurons: {}", c.super_class.as_deref().unwrap_or("(none)")),
             1,
         );
+        if class.provisional() {
+            ledger.source(PROVISIONAL_CELLS, 1);
+        }
+        if *class == SignClass::Modulatory {
+            ledger.source(MODULATORY_CELLS, 1);
+        }
+        if passive.is_some() {
+            ledger.source(PASSIVE_CELLS, 1);
+        }
     }
     let raw_rows = rows.len() as u64;
     ledger.source("edge rows with a non-zero count", raw_rows);
     for e in &rows {
         ledger.source(format!("synapses from {}", super_of(e.pre)), e.count as u64);
+        if index.get(&e.pre).map(|&i| decided[i].1) == Some(SignClass::Modulatory) {
+            ledger.source(MODULATORY_SYNAPSES, e.count as u64);
+        }
     }
-    let groups = view(cfg, meta, &rows);
-    // Neurons, in release order.
-    let mut neurons: Vec<Neuron> = Vec::with_capacity(meta.cells.len());
-    for c in &meta.cells {
-        let group = groups.get(&c.id).copied().unwrap_or(Group::Context);
-        let nt = nt_decision(c, cfg);
-        let rule = if c.is(&c.super_class, &s.motor_super_class) {
-            cfg.signs.motor_outputs
-        } else {
-            nt.rule
-        };
-        let sign = rule
-            .sign()
-            .with_context(|| format!("cell {}: no sign (exclude is refused)", c.id))?;
-        neurons.push(Neuron {
-            id: c.id,
-            group,
-            dyn_type: dyn_type(c, group, &nt),
-            nt,
-            sign,
-        });
-    }
-    let index: HashMap<u64, usize> = neurons.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
     // Edges: every row whose two ends are known; rows naming the same pair
     // are summed into one connection.
     let mut rows = rows;
@@ -460,15 +592,60 @@ pub fn convert(
         .collect();
     let known_rows = known.len() as u64;
     let merged = merge_pairs(known)?;
+    // The view's synapse thresholds apply to connections (summed rows),
+    // never to single edge-list rows.
+    let groups = view(cfg, meta, &merged);
+    // Neurons, in release order.
+    let mut neurons: Vec<Neuron> = Vec::with_capacity(meta.cells.len());
+    for (c, (nt, class, passive)) in meta.cells.iter().zip(decided) {
+        let group = groups.get(&c.id).copied().unwrap_or(Group::Context);
+        neurons.push(Neuron {
+            id: c.id,
+            group,
+            dyn_type: match passive {
+                Some(p) => p.name.clone(),
+                None => dyn_type(c, group, &nt),
+            },
+            nt,
+            class,
+            sign: class.sign(),
+            passive: passive.map(|p| p.name.clone()),
+        });
+    }
     let edges: Vec<(Edge, i8)> = merged
         .into_iter()
         .map(|e| (e, neurons[index[&e.pre]].sign))
         .collect();
     ledger.placed("edge rows with a non-zero count", known_rows);
     ledger.placed("connections (distinct pre -> post)", edges.len() as u64);
-    for (e, _) in &edges {
+    for (e, sign) in &edges {
         ledger.placed(format!("synapses from {}", super_of(e.pre)), e.count as u64);
+        if *sign == 0 {
+            ledger.placed(MODULATORY_SYNAPSES, e.count as u64);
+        }
     }
+    ledger.note(
+        PROVISIONAL_CELLS,
+        format!(
+            "kept; transmitter unknown, so their synapses carry signs.other ({:?}): provisional",
+            cfg.signs.other
+        ),
+    );
+    ledger.note(
+        MODULATORY_CELLS,
+        format!(
+            "kept with their transmitter tag ({}): metabotropic, recorded modulatory, not as fast synapses",
+            cfg.signs.modulatory.join(", ")
+        ),
+    );
+    ledger.note(
+        MODULATORY_SYNAPSES,
+        "kept as class = \"modulatory\" edges (count and transmitter, no sign)",
+    );
+    ledger.note(
+        PASSIVE_CELLS,
+        "non-neurons kept with every synapse as passive graded cells: they never fire an action potential (AARNN has no glia model)",
+    );
     // Neurons placed: counted from the document's cells below.
     let mut neurons_j: Vec<Value> = Vec::with_capacity(neurons.len());
     let cell = |id: u64| meta.get(id).context("cell missing from metadata");
@@ -480,6 +657,27 @@ pub fn convert(
             c.body_part_sensory.clone()
         } else {
             c.body_part_effector.clone()
+        };
+        let sign_source = if c.is(&c.super_class, &s.motor_super_class) {
+            format!(
+                "motor outputs: {:?} ({})",
+                cfg.signs.motor_outputs, cfg.signs.rule_set
+            )
+        } else {
+            let rule = match n.nt.rule {
+                NtRule::Fast(r) => format!("{r:?}"),
+                NtRule::Modulatory => "Modulatory".to_string(),
+                NtRule::Other(r) => format!("{r:?} (signs.other, provisional)"),
+            };
+            format!(
+                "{} {}{} -> {rule} ({})",
+                n.nt.source,
+                n.nt.nt,
+                n.nt.score
+                    .map(|x| format!(" (score {x:.4})"))
+                    .unwrap_or_default(),
+                cfg.signs.rule_set
+            )
         };
         let mut o = json!({
             "id": n.id.to_string(),
@@ -507,15 +705,16 @@ pub fn convert(
             "nt": n.nt.nt,
             "nt_source": n.nt.source,
             "nt_score": n.nt.score,
-            "sign": n.sign,
-            "sign_source": if c.is(&c.super_class, &s.motor_super_class) {
-                format!("motor outputs: {:?} ({})", cfg.signs.motor_outputs, cfg.signs.rule_set)
-            } else {
-                format!("{} {}{} -> {:?} ({})", n.nt.source, n.nt.nt,
-                    n.nt.score.map(|x| format!(" (score {x:.4})")).unwrap_or_default(),
-                    n.nt.rule, cfg.signs.rule_set)
-            },
+            "transmitter": n.nt.nt,
+            "transmission": if n.class == SignClass::Modulatory { "modulatory" } else { "fast" },
+            "sign": if n.sign == 0 { Value::Null } else { n.sign.into() },
+            "sign_class": n.class.name(),
+            "sign_provisional": n.class.provisional(),
+            "sign_source": sign_source,
         });
+        if let Some(p) = &n.passive {
+            o["passive"] = p.clone().into();
+        }
         if let Some(p) = c.position_nm {
             o["position"] = json!(p);
         }
@@ -523,6 +722,15 @@ pub fn convert(
             format!("neurons: {}", c.super_class.as_deref().unwrap_or("(none)")),
             1,
         );
+        if n.class.provisional() {
+            ledger.placed(PROVISIONAL_CELLS, 1);
+        }
+        if n.class == SignClass::Modulatory {
+            ledger.placed(MODULATORY_CELLS, 1);
+        }
+        if n.passive.is_some() {
+            ledger.placed(PASSIVE_CELLS, 1);
+        }
         neurons_j.push(o);
     }
     // View nodes: one electrode per stimulated cell, one readout per
@@ -588,6 +796,17 @@ pub fn convert(
         neurons_j.push(o);
         relays.push(json!({"pre": m.to_string(), "post": readout_id(m), "weight": s.readout_weight, "class": "chemical", "relay": "readout"}));
     }
+    for p in &cfg.passive {
+        for sc in &p.super_classes {
+            ledger.note(
+                format!("neurons: {sc}"),
+                format!(
+                    "imported as {} (passive graded, non-spiking): {}",
+                    p.name, p.why
+                ),
+            );
+        }
+    }
     // Retention: every neuron, row and synapse of the source is placed.
     let retention = ledger.check()?;
     // Dynamics: one declared type per dynamics class present.
@@ -601,6 +820,20 @@ pub fn convert(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        if let Some(p) = cfg.passive.iter().find(|p| &p.name == t) {
+            // Graded membrane, release from the resting potential; never an
+            // action potential (as the bio import's passive classes).
+            for (k, v) in [
+                ("graded_enabled", json!(true)),
+                ("graded_tau_ms", json!(p.tau_ms)),
+                ("graded_release_max_hz", json!(p.release_max_hz)),
+                ("graded_release_v_half_mv", json!(-50.0)),
+                ("graded_release_slope_mv", json!(5.0)),
+                ("tonic_current", json!(p.tonic_current)),
+            ] {
+                b.insert(k.to_string(), v);
+            }
+        }
         if let Some(o) = cfg.dynamics.type_bio.get(t) {
             for (k, v) in o {
                 b.insert(k.clone(), v.clone());
@@ -624,6 +857,7 @@ pub fn convert(
     );
     let syn: u64 = edges.iter().map(|(e, _)| e.count as u64).sum();
     let inh = edges.iter().filter(|(_, s)| *s < 0).count();
+    let modulatory_edges = edges.iter().filter(|(_, s)| *s == 0).count();
     let selfs = edges.iter().filter(|(e, _)| e.pre == e.post).count();
     let coverage = format!(
         "complete release: {} neurons, {} connections ({} synapses); view {} ({}): legs {} sides {}, proofread_only {}; records {} motor neurons (one readout each), shows {} premotor ({} >= {} syn onto a recorded motor neuron), stimulates {} descending (>= {} syn) and {} sensory {:?} (>= {} syn) through one electrode each; {} context cells",
@@ -674,12 +908,20 @@ pub fn convert(
     let mut by_super: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_view: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
+    let mut by_nt: BTreeMap<String, (u64, BTreeSet<&'static str>)> = BTreeMap::new();
+    let mut unclassed: Vec<String> = Vec::new();
     for n in &neurons {
         let c = cell(n.id)?;
         *by_super
             .entry(c.super_class.clone().unwrap_or_else(|| "(none)".into()))
             .or_insert(0) += 1;
         *by_type.entry(n.dyn_type.clone()).or_insert(0) += 1;
+        let t = by_nt.entry(n.nt.nt.clone()).or_default();
+        t.0 += 1;
+        t.1.insert(n.class.name());
+        if c.super_class.is_none() {
+            unclassed.push(n.id.to_string());
+        }
         if n.group != Group::Context {
             *by_view
                 .entry(format!(
@@ -693,6 +935,49 @@ pub fn convert(
                 ))
                 .or_insert(0) += 1;
         }
+    }
+    // Per sign class: cells, the connections they make and their synapses.
+    let slot = |k: SignClass| SignClass::ALL.iter().position(|x| *x == k).unwrap_or(0);
+    let mut per = [(0u64, 0u64, 0u64); SignClass::ALL.len()];
+    for n in &neurons {
+        per[slot(n.class)].0 += 1;
+    }
+    for (e, _) in &edges {
+        let p = &mut per[slot(neurons[index[&e.pre]].class)];
+        p.1 += 1;
+        p.2 += e.count as u64;
+    }
+    let mut classes = serde_json::Map::new();
+    for (k, (cells, conn, sy)) in SignClass::ALL.iter().zip(per) {
+        classes.insert(
+            k.name().into(),
+            json!({"neurons": cells, "connections": conn, "synapses": sy}),
+        );
+    }
+    let mut passive_j = serde_json::Map::new();
+    for p in &cfg.passive {
+        let cells: BTreeMap<&str, usize> = p
+            .super_classes
+            .iter()
+            .map(|sc| {
+                (
+                    sc.as_str(),
+                    neurons
+                        .iter()
+                        .filter(|n| n.passive.as_deref() == Some(p.name.as_str()))
+                        .filter(|n| {
+                            meta.get(n.id).and_then(|c| c.super_class.as_deref()) == Some(sc)
+                        })
+                        .count(),
+                )
+            })
+            .collect();
+        passive_j.insert(
+            p.name.clone(),
+            json!({"cells": cells.values().sum::<usize>(), "by_super_class": cells,
+                   "tonic_current": p.tonic_current, "tau_ms": p.tau_ms,
+                   "release_max_hz": p.release_max_hz, "why": p.why}),
+        );
     }
     // How much of each viewed cell's input comes from other viewed cells
     // (the rest arrives from context cells, which the old extract dropped).
@@ -741,6 +1026,20 @@ pub fn convert(
             "view_by_group_leg_side": by_view,
             "by_type": by_type,
         },
+        "sign_classes": {
+            "definition": "per sign class: the cells (motor neurons by signs.motor_outputs, every other cell by its transmitter), the connections they make and the synapses on them. modulatory: signs.modulatory transmitters, written as class = \"modulatory\" edges without a sign. *-provisional: transmitter unknown, so signs.other",
+            "classes": classes,
+            "by_transmitter": by_nt.iter().map(|(k, (n, c))| (k.clone(), json!({"neurons": n, "sign_classes": c}))).collect::<serde_json::Map<_, _>>(),
+            "provisional": {"rule": cfg.signs.other, "neurons": neurons.iter().filter(|n| n.class.provisional()).count(),
+                            "note": "transmitter unknown (no prediction, a prediction of unknown, below min_nt_score or an unlisted transmitter): these cells keep signs.other, provisionally"},
+            "modulatory": {"transmitters": cfg.signs.modulatory, "connections": modulatory_edges},
+        },
+        "passive": passive_j,
+        "cells_without_class": {
+            "definition": "cells with no super_class in the metadata: imported as neurons (context cells) with every synapse",
+            "count": unclassed.len(),
+            "ids": unclassed,
+        },
         "edges": {
             "rows": total,
             "zero_count_rows": zero,
@@ -748,7 +1047,8 @@ pub fn convert(
             "connections": edges.len(),
             "synapses": syn,
             "inhibitory": inh,
-            "excitatory": edges.len() - inh,
+            "excitatory": edges.len() - inh - modulatory_edges,
+            "modulatory": modulatory_edges,
             "self_connections": selfs,
             "relays": {"electrodes": electrodes, "readouts": mn,
                        "electrode_weight": s.electrode_weight, "readout_weight": s.readout_weight},
@@ -766,5 +1066,11 @@ pub fn convert(
         relays,
         report,
         neurons,
+        index,
     })
 }
+
+const PROVISIONAL_CELLS: &str = "neurons with a provisional sign (transmitter unknown)";
+const MODULATORY_CELLS: &str = "neurons recorded modulatory (signs.modulatory)";
+const MODULATORY_SYNAPSES: &str = "synapses from modulatory cells (modulatory edges)";
+const PASSIVE_CELLS: &str = "non-neurons imported as passive graded cells";

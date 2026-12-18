@@ -56,10 +56,17 @@ gaba = "inhibitory"
 # Switch with `extract --glutamate excitatory|inhibitory` for an ensemble.
 glutamate = "inhibitory"
 glycine = "inhibitory"
-# Dopamine, serotonin, octopamine, tyramine, histamine and unknown: these
-# cells are imported like every other. Assumption: their synapses are
-# excitatory fast synapses (as the fly bio import's D38); the modulatory
-# action itself is not modelled here.
+# Histamine is inhibitory in the fly: its receptors ort and HisCl1 are
+# chloride channels (R1-6 photoreceptors hyperpolarise the LMCs).
+histamine = "inhibitory"
+# The monoamines are metabotropic, modulatory and partly volume
+# transmission, not fast synapses: their cells carry the transmitter tag
+# and their synapses are written as class = "modulatory" edges without a
+# sign (data-formats.md says what the runtime does with them today).
+modulatory = ["dopamine", "serotonin", "octopamine", "tyramine"]
+# Unknown transmitter (no prediction, a prediction of "unknown", or an
+# unlisted transmitter): imported like every other cell, with this sign,
+# marked PROVISIONAL in the document, the retention ledger and the report.
 other = "excitatory"
 min_nt_score = 0.0
 # Central output synapses of every motor neuron are kept. Their transmitter
@@ -89,3 +96,34 @@ homeostasis_gain = 0.0
 nmda_ratio = 0.0
 stp_enabled = false
 tonic_current = 0.0
+
+# Non-neurons: every cell of the release is imported with all its synapses,
+# but glia, trachea and not_a_neuron segments are not spiking neurons.
+# AARNN has no glia model (astrocyte Ca2+ dynamics, gliotransmission, K+
+# buffering, ensheathing roles); until it has one they are passive graded
+# cells that integrate their inputs and never fire an action potential (the
+# bio import's Glia:passive). A declared gap, not biology. Cells with no
+# super class stay neurons and are listed in the report.
+[[passive]]
+name = "Glia:passive"
+super_classes = ["glia"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+why = "no glia model in AARNN (astrocyte Ca2+ / gliotransmission / K+ buffering): passive graded placeholder"
+
+[[passive]]
+name = "Trachea:passive"
+super_classes = ["trachea"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+why = "tracheal cells are not neurons: passive graded placeholder so they never spike"
+
+[[passive]]
+name = "NotANeuron:passive"
+super_classes = ["not_a_neuron"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+why = "segments the release marks not_a_neuron: passive graded placeholder so they never spike"

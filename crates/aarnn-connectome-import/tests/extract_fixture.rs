@@ -41,6 +41,14 @@ const S2: &str = "720575943000000003";
 const S3: &str = "720575943000000005";
 const S4: &str = "720575943000000007";
 const UNKNOWN: &str = "720575949999999999";
+// Histamine (inhibitory), glia / trachea / not_a_neuron (passive), a cell
+// without a class, and an octopaminergic (modulatory) cell.
+const H1: &str = "720575944000000001";
+const G1: &str = "720575945000000001";
+const T1: &str = "720575945000000003";
+const NN1: &str = "720575945000000005";
+const U1: &str = "720575946000000001";
+const O1: &str = "720575947000000001";
 
 const COLS: &[&str] = &[
     "banc_888_id",
@@ -174,6 +182,12 @@ fn fixture_rows() -> Vec<Row> {
             "proprioception",
             "hair_plate",
         ),
+        row(H1, vi, "histamine"),
+        row(G1, "glia", ""),
+        row(T1, "trachea", ""),
+        row(NN1, "not_a_neuron", "acetylcholine"),
+        row(U1, "", "unknown"),
+        row(O1, "ascending", "octopamine"),
     ]
 }
 
@@ -199,10 +213,18 @@ fn edges() -> Vec<(&'static str, &'static str, i32)> {
         (MN1, P1, 6),
         (P1, P2, 5),
         (P2, P1, 2),
+        (H1, P4, 3),
+        (G1, P6, 2),
+        (P6, G1, 4),
+        (P4, T1, 1),
+        (NN1, P4, 2),
+        (U1, P1, 3),
+        (O1, P2, 4),
     ]
 }
 
-const SYNAPSES: u64 = 182;
+const SYNAPSES: u64 = 201;
+const CONNECTIONS: usize = 27;
 
 fn write(path: &Path, batch: RecordBatch, lz4: bool) {
     let f = std::fs::File::create(path).unwrap();
@@ -346,7 +368,9 @@ fn edge_signs(doc: &Value) -> BTreeMap<(String, String), Value> {
                     e["pre"].as_str().unwrap().to_string(),
                     e["post"].as_str().unwrap().to_string(),
                 ),
-                if e["sign"].is_null() {
+                if e["class"] == "modulatory" {
+                    Value::from("modulatory")
+                } else if e["sign"].is_null() {
                     e["weight"].clone()
                 } else {
                     e["sign"].clone()
@@ -356,8 +380,9 @@ fn edge_signs(doc: &Value) -> BTreeMap<(String, String), Value> {
         .collect()
 }
 
-const CELLS: [&str; 19] = [
-    MN1, MN2, MN3, MN4, P1, P2, P3, P4, P5, P6, P7, P8, D1, D2, D3, S1, S2, S3, S4,
+const CELLS: [&str; 25] = [
+    MN1, MN2, MN3, MN4, P1, P2, P3, P4, P5, P6, P7, P8, D1, D2, D3, S1, S2, S3, S4, H1, G1, T1,
+    NN1, U1, O1,
 ];
 
 #[test]
@@ -387,22 +412,51 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
         assert_eq!(el["stim_of"], id);
         assert_eq!(el["group"], n[id]["group"]);
     }
-    for id in [MN3, MN4, P4, P6, P7, D2, S2, S3] {
+    for id in [MN3, MN4, P4, P6, P7, D2, S2, S3, H1, G1, T1, NN1, U1, O1] {
         assert_eq!(view(id), "context", "{id}");
     }
     assert_eq!(n[&format!("readout_{MN1}")]["role"], "output");
     assert_eq!(n[&format!("readout_{MN1}")]["readout_of"], MN1);
-    assert_eq!(n.len(), 19 + 4 + 2);
+    assert_eq!(n.len(), 25 + 4 + 2);
     // Sign sources.
     assert_eq!(n[P3]["nt"], "glutamate");
     assert_eq!(n[P3]["sign"], -1);
     assert_eq!(n[P8]["nt"], "gaba");
     assert_eq!(n[P8]["nt_source"], "verified");
     assert_eq!(n[P1]["nt_source"], "predicted");
-    assert_eq!(n[P5]["sign"], 1);
+    // Dopamine and octopamine are modulatory: a transmitter tag, no sign.
+    for id in [P5, O1] {
+        assert_eq!(n[id]["sign"], Value::Null, "{id}");
+        assert_eq!(n[id]["sign_class"], "modulatory", "{id}");
+        assert_eq!(n[id]["transmission"], "modulatory", "{id}");
+    }
+    assert_eq!(n[P5]["transmitter"], "dopamine");
+    assert_eq!(n[O1]["transmitter"], "octopamine");
+    assert_eq!(n[P1]["transmission"], "fast");
+    // Histamine is inhibitory (ort / HisCl1 chloride channels).
+    assert_eq!(n[H1]["sign"], -1);
+    assert_eq!(n[H1]["sign_class"], "inhibitory");
+    // Unknown transmitters keep signs.other, provisionally.
     assert_eq!(n[D3]["nt_source"], "missing");
-    assert_eq!(n[D3]["sign"], 1);
+    for id in [D3, G1, T1, U1] {
+        assert_eq!(n[id]["sign"], 1, "{id}");
+        assert_eq!(n[id]["sign_provisional"], true, "{id}");
+        assert_eq!(n[id]["sign_class"], "excitatory-provisional", "{id}");
+    }
+    assert_eq!(n[P1]["sign_provisional"], false);
     assert_eq!(n[MN3]["sign"], -1, "motor outputs rule");
+    // Non-neurons are passive graded cells with all their synapses; a cell
+    // without a class stays a neuron.
+    assert_eq!(n[G1]["type"], "Glia:passive");
+    assert_eq!(n[G1]["passive"], "Glia:passive");
+    assert_eq!(n[T1]["type"], "Trachea:passive");
+    assert_eq!(n[NN1]["type"], "NotANeuron:passive");
+    assert_eq!(
+        n[NN1]["sign"], 1,
+        "a passive cell keeps its transmitter's sign"
+    );
+    assert!(n[U1].get("passive").is_none());
+    assert_eq!(n[U1]["type"], "unknown:unknown");
     assert_eq!(n[P1]["type"], "IN:ACh");
     assert_eq!(n[D1]["type"], "DN:ACh");
     assert_eq!(n[S1]["type"], "SN:proprioception:ACh");
@@ -420,15 +474,28 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
     assert_eq!(e[&k(P2, MN1)], -1);
     assert_eq!(e[&k(P3, MN2)], -1);
     assert_eq!(e[&k(P8, MN2)], -1);
-    assert_eq!(e[&k(P5, MN2)], 1);
     assert_eq!(e[&k(D1, MN1)], 1, "direct descending -> motor");
     assert_eq!(e[&k(MN1, P1)], -1, "motor-neuron central output");
     assert_eq!(e[&k(P1, D1)], 1, "onto a stimulated cell");
     assert_eq!(e[&k(P2, P1)], -1, "two synapses");
     assert_eq!(e[&k(D2, P2)], 1, "three synapses");
+    assert_eq!(e[&k(P5, MN2)], "modulatory");
+    assert_eq!(e[&k(O1, P2)], "modulatory");
+    assert_eq!(e[&k(H1, P4)], -1);
+    assert_eq!(e[&k(G1, P6)], 1);
+    assert_eq!(e[&k(P6, G1)], 1);
+    let me = doc["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["pre"] == P5 && x["post"] == MN2)
+        .unwrap();
+    assert_eq!(me["count"], 9);
+    assert_eq!(me["transmitter"], "dopamine");
+    assert!(me.get("sign").is_none());
     assert_eq!(e[&k(&format!("stim_{D1}"), D1)], 20.0);
     assert_eq!(e[&k(MN1, &format!("readout_{MN1}"))], 20.0);
-    assert_eq!(e.len(), 20 + 4 + 2);
+    assert_eq!(e.len(), CONNECTIONS + 4 + 2);
     let pe = doc["edges"]
         .as_array()
         .unwrap()
@@ -444,12 +511,54 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
     assert_eq!(r["retention"]["neurons: motor"]["output"], 4);
     assert_eq!(
         r["retention"]["connections (distinct pre -> post)"]["output"],
-        20
+        CONNECTIONS
     );
     assert_eq!(r["edges"]["synapses"], SYNAPSES);
-    assert_eq!(r["edges"]["connections"], 20);
-    assert_eq!(r["counts"]["neurons"], 19);
-    assert_eq!(r["counts"]["view"]["context"], 8);
+    assert_eq!(r["edges"]["connections"], CONNECTIONS);
+    assert_eq!(r["edges"]["modulatory"], 2);
+    assert_eq!(r["counts"]["neurons"], 25);
+    assert_eq!(r["counts"]["view"]["context"], 14);
+    // Sign classes, provisional and modulatory cells in the ledger.
+    let ret = &r["retention"];
+    assert_eq!(
+        ret["neurons with a provisional sign (transmitter unknown)"]["output"],
+        4
+    );
+    assert_eq!(
+        ret["neurons recorded modulatory (signs.modulatory)"]["output"],
+        2
+    );
+    assert_eq!(
+        ret["synapses from modulatory cells (modulatory edges)"]["output"],
+        13
+    );
+    assert_eq!(
+        ret["non-neurons imported as passive graded cells"]["output"],
+        3
+    );
+    assert!(
+        ret["neurons: glia"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("Glia:passive")
+    );
+    let c = &r["sign_classes"]["classes"];
+    assert_eq!(c["excitatory"]["neurons"], 11);
+    assert_eq!(c["inhibitory"]["neurons"], 8);
+    assert_eq!(c["modulatory"]["neurons"], 2);
+    assert_eq!(c["modulatory"]["synapses"], 13);
+    assert_eq!(c["excitatory-provisional"]["neurons"], 4);
+    assert_eq!(c["inhibitory-provisional"]["neurons"], 0);
+    let total: u64 = c
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v["synapses"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, SYNAPSES);
+    assert_eq!(r["passive"]["Glia:passive"]["cells"], 1);
+    assert_eq!(r["cells_without_class"]["count"], 1);
+    assert_eq!(r["cells_without_class"]["ids"][0], U1);
     assert_eq!(r["counts"]["nodes"]["electrodes"], 4);
     let share = &r["view_input_share"]["motor"];
     // MN1: 10 + 5 + 8 from viewed cells of 57 (P4 and P7 are context);
@@ -479,25 +588,39 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
     assert_eq!(dy["scale"], config().dynamics.scale);
     let av = dy["assumption_version"].as_str().unwrap();
     assert!(av.contains("glu-inh") && av.contains("/complete/"), "{av}");
+    assert!(
+        av.contains("his-inh") && av.contains("mod-dopamine+octopamine"),
+        "{av}"
+    );
     let types: Vec<&String> = dy["cell_types"].as_object().unwrap().keys().collect();
     assert_eq!(
         types,
         vec![
             "AN:ACh",
+            "AN:octopamine",
             "DN:ACh",
             "DN:unknown",
+            "Glia:passive",
             "IN:ACh",
             "IN:GABA",
             "IN:Glu",
             "IN:dopamine",
+            "IN:histamine",
             "MN-readout",
             "MN:GABA",
             "MN:leg",
+            "NotANeuron:passive",
             "SN:proprioception:ACh",
-            "sensory:ACh"
+            "Trachea:passive",
+            "sensory:ACh",
+            "unknown:unknown"
         ]
     );
     assert_eq!(dy["cell_types"]["IN:GABA"]["izh_preset"], "RS");
+    let g = &dy["cell_types"]["Glia:passive"];
+    assert_eq!(g["graded_enabled"], true);
+    assert_eq!(g["tonic_current"], 0.0);
+    assert_eq!(dy["cell_types"]["IN:ACh"]["graded_enabled"], false);
 }
 
 #[test]
@@ -518,11 +641,12 @@ fn an_edge_naming_an_unknown_cell_fails_the_import() {
 
 #[test]
 fn exclusion_and_selection_configs_are_refused() {
-    for k in ["other", "glutamate", "motor_outputs"] {
+    for k in ["other", "glutamate", "histamine", "motor_outputs"] {
         let mut cfg = config();
         match k {
             "other" => cfg.signs.other = SignRule::Exclude,
             "glutamate" => cfg.signs.glutamate = SignRule::Exclude,
+            "histamine" => cfg.signs.histamine = SignRule::Exclude,
             _ => cfg.signs.motor_outputs = SignRule::Exclude,
         }
         let e = cfg.validate().unwrap_err().to_string();
@@ -539,6 +663,58 @@ fn exclusion_and_selection_configs_are_refused() {
     .replace("schema_version = 2", "schema_version = 1");
     let e = ExtractConfig::parse(&text).unwrap_err().to_string();
     assert!(e.contains("dropped every"), "{e}");
+    // A fast transmitter cannot be listed as modulatory.
+    let mut cfg = config();
+    cfg.signs.modulatory.push("histamine".into());
+    assert!(cfg.validate().is_err());
+}
+
+/// Review A5: a real schema-1 configuration (origin/main's T1 extract)
+/// reaches the migration message, not a strict-parse unknown-field error.
+#[test]
+fn a_real_schema1_config_gets_the_migration_message() {
+    let text = include_str!("fixtures/banc_v888_leg_t1.schema1.toml");
+    let e = ExtractConfig::parse(text).unwrap_err().to_string();
+    assert!(e.contains("schema_version 1"), "{e}");
+    assert!(
+        e.contains("rename [selection]") && e.contains("drop motor_mode"),
+        "{e}"
+    );
+    assert!(!e.contains("unknown field"), "{e}");
+    // Bumped to 2 with its schema-1 tables still in place: also recognised.
+    let bumped = text.replace("schema_version = 1", "schema_version = 2");
+    let e = ExtractConfig::parse(&bumped).unwrap_err().to_string();
+    assert!(
+        e.contains("schema-1 tables") && e.contains("selection"),
+        "{e}"
+    );
+    assert!(e.contains("rename [selection]"), "{e}");
+}
+
+/// Review A7: the view's thresholds apply to a connection's summed count,
+/// not to single edge-list rows of the pair.
+#[test]
+fn view_thresholds_apply_to_summed_connections() {
+    let mut cfg = config();
+    cfg.view.hidden.premotor_min_synapses = 6;
+    // P2 -> MN1 has 5 synapses: below 6, P2 is context.
+    let x = run(&cfg, tempfile::tempdir().unwrap().path());
+    assert_eq!(by_id(&x.doc())[P2]["view"], "context");
+    // A second row of the same pair (1 synapse): neither row reaches 6, the
+    // connection (6) does, so P2 is shown.
+    let dir = tempfile::tempdir().unwrap();
+    let x = try_run(&cfg, dir.path(), &[(P2, MN1, 1)]).unwrap();
+    let doc = x.doc();
+    assert_eq!(by_id(&doc)[P2]["view"], "show");
+    let pe = doc["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["pre"] == P2 && e["post"] == MN1)
+        .unwrap();
+    assert_eq!(pe["count"], 6, "rows of one pair are one connection");
+    assert_eq!(x.report["edges"]["connections"], CONNECTIONS);
+    assert_eq!(x.report["edges"]["rows_with_synapses"], CONNECTIONS + 1);
 }
 
 #[test]
@@ -602,7 +778,7 @@ fn view_thresholds_change_the_view_not_the_network() {
     assert_eq!(n[S4]["view"], "context");
     assert!(!n.contains_key(&format!("stim_{S4}")));
     assert_eq!(n[P1]["view"], "show");
-    assert_eq!(x.report["counts"]["neurons"], 19);
+    assert_eq!(x.report["counts"]["neurons"], 25);
     assert_eq!(x.report["edges"]["synapses"], SYNAPSES);
     assert!(edge_signs(&doc).contains_key(&(S4.to_string(), MN2.to_string())));
 }
@@ -676,9 +852,10 @@ fn explorer_importer_accepts_and_compiles_the_extract() {
     assert_eq!(topo.capability, Capability::DeclaredColdStart);
     assert!(snap.is_some());
     assert_eq!(topo.count(Role::Sensory), 4);
-    assert_eq!(topo.count(Role::Hidden), 19);
+    assert_eq!(topo.count(Role::Hidden), 25);
     assert_eq!(topo.count(Role::Output), 2);
-    assert_eq!(topo.synapses.len(), 20 + 4 + 2);
+    // Every connection is in the topology, modulatory edges included.
+    assert_eq!(topo.synapses.len(), CONNECTIONS + 4 + 2);
     // Exact large IDs survive the importer.
     assert!(topo.neurons.iter().any(|n| n.id == MN1));
     // count x sign x scale: P2 -> MN1 = 5 x -1 x scale.

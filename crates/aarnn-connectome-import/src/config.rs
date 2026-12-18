@@ -24,6 +24,30 @@ pub struct ExtractConfig {
     pub view: View,
     pub signs: Signs,
     pub dynamics: Dynamics,
+    /// Cells that are not neurons (glia, trachea, `not_a_neuron`): imported
+    /// with every synapse as passive graded cells that never fire an action
+    /// potential. Required (an empty list is allowed), so no configuration
+    /// silently makes a non-neuron a spiking cell.
+    pub passive: Vec<PassiveClass>,
+}
+
+/// A non-neuron class, imported as a passive graded (non-spiking) cell
+/// type. AARNN has no glia model (astrocyte Ca2+ dynamics,
+/// gliotransmission, K+ buffering, ensheathing roles); until it has one
+/// these cells integrate their inputs and never fire: a declared gap, not
+/// biology. Same treatment as the bio import's `Glia:passive`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PassiveClass {
+    /// Dynamics type name, e.g. `Glia:passive`.
+    pub name: String,
+    /// `super_class` values of the class's cells.
+    pub super_classes: Vec<String>,
+    pub tonic_current: f64,
+    pub tau_ms: f64,
+    pub release_max_hz: f64,
+    #[serde(default)]
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -148,9 +172,20 @@ pub struct Signs {
     /// (an assumption; switchable for an ensemble).
     pub glutamate: SignRule,
     pub glycine: SignRule,
-    /// Every other transmitter (dopamine, serotonin, octopamine, tyramine,
-    /// histamine) and unknown predictions. These cells are imported like
-    /// every other; this is the sign of their synapses.
+    /// Histamine: inhibitory in the fly, through the ort and HisCl1
+    /// chloride channels (including R1-6 photoreceptors onto LMCs).
+    pub histamine: SignRule,
+    /// Transmitters recorded as modulatory, not as fast synapses: the
+    /// monoamines (dopamine, serotonin, octopamine, tyramine) act through
+    /// metabotropic receptors and partly by volume transmission. Their
+    /// cells carry the transmitter tag, and their synapses are written as
+    /// `class = "modulatory"` edges without a sign
+    /// (docs/connectome-explorer/data-formats.md says what the runtime does
+    /// with them).
+    pub modulatory: Vec<String>,
+    /// Unknown, missing, below-score and unlisted transmitters. These cells
+    /// are imported like every other; this is the sign of their synapses,
+    /// and it is marked provisional in the document, ledger and report.
     pub other: SignRule,
     /// Predictions below this score count as unknown (`other`).
     pub min_nt_score: f64,
@@ -176,8 +211,46 @@ pub struct Dynamics {
     pub net_overrides: BTreeMap<String, Value>,
 }
 
+/// Keys only a schema-1 configuration has (the reduced circuit extract).
+const SCHEMA1_KEYS: &[&str] = &["selection", "edges"];
+
+fn schema_message(version: Option<i64>, v1_keys: &[&str]) -> String {
+    let found = match version {
+        Some(v) => format!("schema_version {v}"),
+        None => "no schema_version".to_string(),
+    };
+    let keys = if v1_keys.is_empty() {
+        String::new()
+    } else {
+        format!(" and schema-1 tables {v1_keys:?}")
+    };
+    format!(
+        "{found}{keys} (expected schema_version 2). Version 1 selected a circuit and dropped \
+         every other neuron, the weak edges and the excluded transmitters; version 2 imports \
+         the complete release and keeps the circuit as a view. To migrate: rename [selection] \
+         to [view] ([selection.hidden] and [selection.inputs] to [view.hidden] and \
+         [view.inputs]), drop motor_mode and [edges], give signs.other and signs.motor_outputs \
+         a sign, add signs.histamine and signs.modulatory, and declare the non-neuron classes \
+         in [[passive]] (configs/connectome/banc_v888_leg_t1.toml is a version-2 example)"
+    )
+}
+
 impl ExtractConfig {
+    /// Parse and validate. A schema-1 configuration (by `schema_version`,
+    /// or by a schema-1-only table such as `[selection]` or `[edges]`) is
+    /// recognised before the strict parse, so it gets the migration message
+    /// instead of an unknown-field error.
     pub fn parse(text: &str) -> Result<ExtractConfig> {
+        let raw: toml::Table = toml::from_str(text)?;
+        let version = raw.get("schema_version").and_then(|v| v.as_integer());
+        let v1_keys: Vec<&str> = SCHEMA1_KEYS
+            .iter()
+            .copied()
+            .filter(|k| raw.contains_key(*k))
+            .collect();
+        if version != Some(2) || !v1_keys.is_empty() {
+            bail!("{}", schema_message(version, &v1_keys));
+        }
         let c: ExtractConfig = toml::from_str(text)?;
         c.validate()?;
         Ok(c)
@@ -185,14 +258,7 @@ impl ExtractConfig {
 
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != 2 {
-            bail!(
-                "schema_version {} (expected 2). Version 1 selected a circuit and dropped every \
-                 other neuron, the weak edges and the excluded transmitters; version 2 imports \
-                 the complete release and keeps the circuit as a view: rename [selection] to \
-                 [view], drop motor_mode and [edges], and give signs.other and \
-                 signs.motor_outputs a sign",
-                self.schema_version
-            );
+            bail!("{}", schema_message(Some(self.schema_version as i64), &[]));
         }
         let s = &self.view;
         if s.legs.is_empty() || s.sides.is_empty() {
@@ -218,6 +284,7 @@ impl ExtractConfig {
             ("gaba", g.gaba),
             ("glutamate", g.glutamate),
             ("glycine", g.glycine),
+            ("histamine", g.histamine),
             ("other", g.other),
             ("motor_outputs", g.motor_outputs),
         ] {
@@ -228,6 +295,34 @@ impl ExtractConfig {
                 );
             }
         }
+        for m in &g.modulatory {
+            if m.trim().is_empty() || m.to_ascii_lowercase() != *m {
+                bail!("signs.modulatory: {m:?} must be a lower-case transmitter name");
+            }
+            if crate::extract::FAST.contains(&m.as_str()) {
+                bail!(
+                    "signs.modulatory: {m} is a fast transmitter with its own sign rule \
+                     (signs.{m})"
+                );
+            }
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for p in &self.passive {
+            if p.super_classes.is_empty() {
+                bail!("passive class {} names no super class", p.name);
+            }
+            if !names.insert(p.name.as_str()) {
+                bail!("passive class {} is declared twice", p.name);
+            }
+            for (k, x) in [("tau_ms", p.tau_ms), ("release_max_hz", p.release_max_hz)] {
+                if !(x.is_finite() && x > 0.0) {
+                    bail!("passive class {}: {k} must be finite and > 0", p.name);
+                }
+            }
+            if !p.tonic_current.is_finite() {
+                bail!("passive class {}: tonic_current must be finite", p.name);
+            }
+        }
         Ok(())
     }
 
@@ -235,15 +330,29 @@ impl ExtractConfig {
     /// plus every parameter that changes the compiled weights.
     pub fn assumption_version(&self) -> String {
         let g = &self.signs;
+        let mut modulatory: Vec<&str> = g.modulatory.iter().map(String::as_str).collect();
+        modulatory.sort_unstable();
+        let mut passive: Vec<&str> = self
+            .passive
+            .iter()
+            .flat_map(|p| p.super_classes.iter().map(String::as_str))
+            .collect();
+        passive.sort_unstable();
         format!(
-            "{}/{}:ach-{},gaba-{},glu-{},gly-{},other-{},mn-{},nt-{},score-{}/complete/scale-{}/relay-{}-{}",
+            "{}/{}:ach-{},gaba-{},glu-{},gly-{},his-{},other-{}(provisional),mod-{},mn-{},nt-{},score-{}/complete/scale-{}/relay-{}-{}/passive-{}",
             self.dynamics.assumption_base,
             g.rule_set,
             g.acetylcholine.label(),
             g.gaba.label(),
             g.glutamate.label(),
             g.glycine.label(),
+            g.histamine.label(),
             g.other.label(),
+            if modulatory.is_empty() {
+                "none".to_string()
+            } else {
+                modulatory.join("+")
+            },
             g.motor_outputs.label(),
             match g.nt_source {
                 NtSource::Predicted => "pred",
@@ -253,6 +362,11 @@ impl ExtractConfig {
             self.dynamics.scale,
             self.view.readout_weight,
             self.view.electrode_weight,
+            if passive.is_empty() {
+                "none".to_string()
+            } else {
+                passive.join("+")
+            },
         )
     }
 }
