@@ -29888,7 +29888,17 @@ impl Runner {
         for l in 0..layers {
             let r = &layout.hidden[l];
             if let Some(m) = self.w_hh_rec.get(l) {
-                w_rec.push(take(m, r)?);
+                if self.rec_is_sparse(l) {
+                    if r.end > m.nrows() {
+                        return Err(format!(
+                            "row range {r:?} exceeds a {}-row matrix",
+                            m.nrows()
+                        ));
+                    }
+                    w_rec.push(self.rec_shard_rows(l, r));
+                } else {
+                    w_rec.push(sparse::RecShardRows::Dense(take(m, r)?));
+                }
             }
             if l >= 1
                 && let Some(m) = self.w_hh_fwd.get(l - 1)
@@ -29902,7 +29912,7 @@ impl Runner {
             }
         }
         let w_out = take(&self.w_out, &layout.output)?;
-        self.install_shard_rows(layout.clone(), w_in, w_rec, w_fwd, w_bwd, w_out)?;
+        self.install_shard_rows_with(layout.clone(), w_in, w_rec, w_fwd, w_bwd, w_out)?;
         Ok(layout)
     }
 
@@ -29913,6 +29923,21 @@ impl Runner {
         layout: ShardRowLayout,
         w_in: Array2<f64>,
         w_rec: Vec<Array2<f64>>,
+        w_fwd: Vec<Array2<f64>>,
+        w_bwd: Vec<Array2<f64>>,
+        w_out: Array2<f64>,
+    ) -> Result<(), String> {
+        let w_rec = w_rec.into_iter().map(sparse::RecShardRows::Dense).collect();
+        self.install_shard_rows_with(layout, w_in, w_rec, w_fwd, w_bwd, w_out)
+    }
+
+    /// [`Self::install_shard_rows`] with each recurrent layer's rows in its
+    /// own storage (a sparse layer's shard holds only its rows' synapses).
+    pub fn install_shard_rows_with(
+        &mut self,
+        layout: ShardRowLayout,
+        w_in: Array2<f64>,
+        w_rec: Vec<sparse::RecShardRows>,
         w_fwd: Vec<Array2<f64>>,
         w_bwd: Vec<Array2<f64>>,
         w_out: Array2<f64>,
@@ -29930,12 +29955,14 @@ impl Runner {
             return Err("shard weight rows do not match the network".to_owned());
         }
         for (l, m) in w_rec.iter().enumerate() {
-            if m.nrows() != layout.hidden[l].len() || m.ncols() != self.layer_size(l) {
+            if m.dim() != (layout.hidden[l].len(), self.layer_size(l)) {
                 return Err(format!("recurrent rows of layer {l} have the wrong shape"));
             }
         }
         self.w_in = w_in;
-        self.w_hh_rec = w_rec;
+        for (l, rows) in w_rec.into_iter().enumerate() {
+            self.install_rec_shard_rows(l, rows);
+        }
         self.w_hh_fwd = w_fwd;
         self.w_hh_bwd = w_bwd;
         self.w_out = w_out;
@@ -42117,5 +42144,6 @@ mod axon_delay_model_tests {
 mod superdense_ambient_tests;
 
 mod sparse;
+pub use sparse::RecShardRows;
 #[cfg(test)]
 mod sparse_tests;

@@ -22,18 +22,20 @@
 //! from the same state. Frames are `[u32 len][u8 kind][payload]`, little
 //! endian, over `TCP_NODELAY` streams (star topology).
 
+use crate::aarnn::sparse::{SparseRow, SparseRows};
 use crate::config::{IzhikevichParams, LIFParams, NetworkConfig, STDPParams};
 use crate::runner::{
-    NeuronShard, NeuronShardExchange, Runner, ShardPopulation, ShardRowLayout, ShardStepHeader,
-    ShardTraffic, shard_cell_range,
+    NeuronShard, NeuronShardExchange, RecShardRows, Runner, ShardPopulation, ShardRowLayout,
+    ShardStepHeader, ShardTraffic, shard_cell_range,
 };
 use crate::sim::{Learning, NeuronModel};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// Protocol tag carried by `HELLO`.
-pub const PROTOCOL_MAGIC: u32 = 0x4e53_4831; // "NSH1"
+/// Protocol tag carried by `HELLO` ("NSH2": recurrent rows carry their
+/// storage, dense or sparse).
+pub const PROTOCOL_MAGIC: u32 = 0x4e53_4832; // "NSH2"
 const OUTPUT_POPULATION: u32 = u32::MAX;
 
 const HELLO: u8 = 1;
@@ -620,6 +622,19 @@ fn exported_cells(r: &Runner, count: usize, owner: usize, layer: usize) -> Vec<u
     let field_coupled = matches!(r.neuron_model, crate::sim::NeuronModel::Aarnn)
         && r.net.aarnn_gap_junction_strength > 0.0
         && n > 1;
+    // A sparse recurrent layer: presynaptic cells with a synapse onto
+    // another shard's rows, from one pass over those rows.
+    let sparse_foreign: Option<Vec<bool>> = r.rec_sparse(layer).map(|m| {
+        let mut foreign = vec![false; m.ncols()];
+        for s in (0..count).filter(|s| *s != owner) {
+            for row in shard_cell_range(s, count, n) {
+                for (i, _) in m.rows.get(row).into_iter().flat_map(SparseRow::iter) {
+                    foreign[i] = true;
+                }
+            }
+        }
+        foreign
+    });
     own.filter(|&i| {
         if field_coupled || gap.get(i).copied().unwrap_or(false) {
             return true;
@@ -627,7 +642,10 @@ fn exported_cells(r: &Runner, count: usize, owner: usize, layer: usize) -> Vec<u
         if graded.get(i).is_none_or(|g| g.is_none()) {
             return false;
         }
-        let rec = r.w_hh_rec.get(layer).is_some_and(|m| foreign_rows(m, i, n));
+        let rec = match &sparse_foreign {
+            Some(foreign) => foreign.get(i).copied().unwrap_or(false),
+            None => r.w_hh_rec.get(layer).is_some_and(|m| foreign_rows(m, i, n)),
+        };
         let fwd = layer + 1 < layers
             && r.w_hh_fwd
                 .get(layer)
@@ -670,6 +688,56 @@ fn decode_matrix(d: &mut Dec<'_>) -> io::Result<ndarray::Array2<f64>> {
         .map_err(|e| protocol_error(format!("matrix shape: {e}")))
 }
 
+/// Recurrent shard rows on the wire: a storage tag (0 dense, 1 sparse),
+/// then the dense matrix or, per row, its synapse count, presynaptic
+/// columns and weights.
+fn encode_rec_rows(enc: &mut Enc, rows: &RecShardRows) {
+    match rows {
+        RecShardRows::Dense(m) => {
+            enc.u8(0);
+            encode_matrix(enc, m);
+        }
+        RecShardRows::Sparse(m) => {
+            enc.u8(1).u32(m.nrows() as u32).u32(m.ncols() as u32);
+            for row in &m.rows {
+                enc.u32(row.idx.len() as u32);
+                for &c in &row.idx {
+                    enc.u32(c);
+                }
+                for &w in &row.w {
+                    enc.f64(w);
+                }
+            }
+        }
+    }
+}
+
+fn decode_rec_rows(d: &mut Dec<'_>) -> io::Result<RecShardRows> {
+    match d.u8()? {
+        0 => decode_matrix(d).map(RecShardRows::Dense),
+        1 => {
+            let rows = d.u32()? as usize;
+            let cols = d.u32()? as usize;
+            let mut m = SparseRows::zeros(rows, cols);
+            for row in &mut m.rows {
+                let nnz = d.u32()? as usize;
+                let idx = (0..nnz).map(|_| d.u32()).collect::<io::Result<Vec<_>>>()?;
+                let w = (0..nnz).map(|_| d.f64()).collect::<io::Result<Vec<_>>>()?;
+                if idx.windows(2).any(|p| p[0] >= p[1])
+                    || idx.last().is_some_and(|&c| c as usize >= cols)
+                {
+                    return Err(protocol_error("sparse rows: columns out of order or range"));
+                }
+                *row = SparseRow { idx, w };
+            }
+            Ok(RecShardRows::Sparse(m))
+        }
+        tag => Err(protocol_error(format!(
+            "unknown recurrent storage tag {tag}"
+        ))),
+    }
+}
+
 fn rows_of(m: &ndarray::Array2<f64>, r: &std::ops::Range<usize>) -> ndarray::Array2<f64> {
     m.slice(ndarray::s![
         r.start.min(m.nrows())..r.end.min(m.nrows()),
@@ -692,6 +760,10 @@ pub fn skeleton_snapshot_json(runner: &Runner) -> io::Result<String> {
         .chain(snap.w_hh_bwd.iter_mut())
     {
         m.data = Vec::new();
+        // A sparse layer stays sparse, without synapses.
+        if let Some(csr) = m.csr.as_mut() {
+            *csr = crate::aarnn::sparse::Csr::empty(m.rows);
+        }
     }
     snap.p_in = None;
     snap.p_fwd = None;
@@ -707,9 +779,10 @@ pub fn skeleton_snapshot_json(runner: &Runner) -> io::Result<String> {
 pub fn canonicalize_runner(runner: &mut Runner) -> io::Result<()> {
     let skeleton = skeleton_snapshot_json(runner)?;
     let params = RunnerParams::of(runner);
-    let (w_in, w_rec, w_fwd, w_bwd, w_out) = (
+    let (w_in, w_rec, sparse_rec, w_fwd, w_bwd, w_out) = (
         runner.w_in.clone(),
         runner.w_hh_rec.clone(),
+        runner.sparse_rec.clone(),
         runner.w_hh_fwd.clone(),
         runner.w_hh_bwd.clone(),
         runner.w_out.clone(),
@@ -719,6 +792,7 @@ pub fn canonicalize_runner(runner: &mut Runner) -> io::Result<()> {
         .map_err(|e| protocol_error(format!("import skeleton: {e}")))?;
     fresh.w_in = w_in;
     fresh.w_hh_rec = w_rec;
+    fresh.sparse_rec = sparse_rec;
     fresh.w_hh_fwd = w_fwd;
     fresh.w_hh_bwd = w_bwd;
     fresh.w_out = w_out;
@@ -863,8 +937,8 @@ impl ShardGroupListener {
                 }
                 let in_rows = rows.get(in_l).cloned().unwrap_or(0..runner.w_in.nrows());
                 encode_matrix(&mut enc, &rows_of(&runner.w_in, &in_rows));
-                for (l, m) in runner.w_hh_rec.iter().enumerate() {
-                    encode_matrix(&mut enc, &rows_of(m, &rows[l]));
+                for (l, r) in rows.iter().enumerate().take(runner.w_hh_rec.len()) {
+                    encode_rec_rows(&mut enc, &runner.rec_shard_rows(l, r));
                 }
                 for (l, m) in runner.w_hh_fwd.iter().enumerate() {
                     encode_matrix(&mut enc, &rows_of(m, &rows[l + 1]));
@@ -902,11 +976,8 @@ impl ShardGroupListener {
             Some((
                 layout,
                 rows_of(&runner.w_in, &in_rows),
-                runner
-                    .w_hh_rec
-                    .iter()
-                    .enumerate()
-                    .map(|(l, m)| rows_of(m, &rows[l]))
+                (0..runner.w_hh_rec.len())
+                    .map(|l| runner.rec_shard_rows(l, &rows[l]))
                     .collect::<Vec<_>>(),
                 runner
                     .w_hh_fwd
@@ -937,7 +1008,7 @@ impl ShardGroupListener {
         runner.layer_range = None;
         if let (Some((layout, w_in, w_rec, w_fwd, w_bwd)), Some(w_out)) = (own_rows, w_out_rows) {
             runner
-                .install_shard_rows(layout, w_in, w_rec, w_fwd, w_bwd, w_out)
+                .install_shard_rows_with(layout, w_in, w_rec, w_fwd, w_bwd, w_out)
                 .map_err(|e| protocol_error(format!("partition coordinator storage: {e}")))?;
         }
         runner.neuron_shard = Some(NeuronShard {
@@ -1145,7 +1216,7 @@ fn follower_runner(d: &mut Dec<'_>, stream: &TcpStream) -> io::Result<Runner> {
         let output = ranges.pop().unwrap_or(0..0);
         let w_in = decode_matrix(d)?;
         let w_rec = (0..r.w_hh_rec.len())
-            .map(|_| decode_matrix(d))
+            .map(|_| decode_rec_rows(d))
             .collect::<io::Result<Vec<_>>>()?;
         let w_fwd = (0..r.w_hh_fwd.len())
             .map(|_| decode_matrix(d))
@@ -1161,7 +1232,7 @@ fn follower_runner(d: &mut Dec<'_>, stream: &TcpStream) -> io::Result<Runner> {
         if Some(&layout) != r.shard_row_layout().as_ref() {
             return Err(protocol_error("coordinator and follower disagree on rows"));
         }
-        r.install_shard_rows(layout, w_in, w_rec, w_fwd, w_bwd, w_out)
+        r.install_shard_rows_with(layout, w_in, w_rec, w_fwd, w_bwd, w_out)
             .map_err(protocol_error)?;
     }
     let layers = d.u32()? as usize;
@@ -1728,6 +1799,93 @@ mod tests {
                 "{r:?} vs {:?}",
                 rows[0]
             );
+        }
+    }
+
+    /// `json` with every recurrent layer stored sparse.
+    fn sparse_json(json: &str) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+        v["net"]["weight_storage"] = "sparse".into();
+        v.to_string()
+    }
+
+    /// Sparse recurrent layers shard bit-identically: a sparse group
+    /// reproduces the sparse single node (which reproduces the dense one,
+    /// see `runner::sparse_tests`), and under partitioned storage every
+    /// shard holds only its own rows' synapses, the coordinator included
+    /// (it never holds the whole matrix after attaching).
+    #[test]
+    fn sparse_recurrent_layers_shard_bit_identically() {
+        for (name, f) in CASES {
+            if f.biological_io {
+                continue;
+            }
+            for layers in [1usize, 3] {
+                let json = sparse_json(&snapshot_with_layers(f, 3, layers));
+                let net = &serde_json::from_str::<serde_json::Value>(&json).unwrap()["net"];
+                if net["use_morphology"] == true {
+                    // Sparse storage refuses routed morphology at import.
+                    continue;
+                }
+                let single = runner_from(&json);
+                assert!(single.rec_is_sparse(0), "{name}: sparse import");
+                let total: Vec<usize> = (0..layers)
+                    .map(|l| single.rec_sparse(l).map_or(0, |m| m.nnz()))
+                    .collect();
+                for count in [2usize, 3] {
+                    let (_, partitioned, _) =
+                        assert_group_matches(name, &json, count, 120, |step, _| {
+                            sensory_frame(step)
+                        });
+                    assert_eq!(partitioned, !f.delays, "{name}");
+                    if !partitioned {
+                        continue;
+                    }
+                    let (coordinator, followers, _) =
+                        group(&json, count, ShardStorage::PartitionedWhenEligible);
+                    for (l, &all) in total.iter().enumerate() {
+                        let m = coordinator.rec_sparse(l).expect("sparse shard rows");
+                        let rows = shard_cell_range(0, count, coordinator.layer_size(l));
+                        assert_eq!(m.nrows(), rows.len(), "{name}: shard-0 rows");
+                        assert_eq!(coordinator.w_hh_rec[l].len(), 0, "{name}: no dense copy");
+                        let own: usize = single
+                            .rec_sparse(l)
+                            .unwrap()
+                            .rows
+                            .get(rows)
+                            .unwrap()
+                            .iter()
+                            .map(|r| r.len())
+                            .sum();
+                        assert_eq!(m.nnz(), own, "{name}: shard 0 holds exactly its rows");
+                        assert!(own < all || all == 0, "{name}: not the whole matrix");
+                    }
+                    drop(coordinator);
+                    for f in followers {
+                        f.join().unwrap().unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The scaling network (parallel kernels above the 96-cell threshold)
+    /// with a sparse recurrent layer shards bit-identically.
+    #[test]
+    fn sparse_scaling_network_shards_bit_identically() {
+        let mut r = scaling_network(240, 0.1, 7);
+        r.net.weight_storage = crate::config::WeightStorage::Sparse;
+        r.rec_to_sparse(0);
+        let json = r.export_network_json().unwrap();
+        for count in [2usize, 4] {
+            let (_, partitioned, own) =
+                assert_group_matches("scaling-sparse", &json, count, 40, |step, width| {
+                    (0..width)
+                        .map(|i| i8::from((step / 20 + i) % 4 == 0))
+                        .collect()
+                });
+            assert!(partitioned);
+            assert!(own * count <= r.resident_weight_bytes() + 64 * 1024);
         }
     }
 

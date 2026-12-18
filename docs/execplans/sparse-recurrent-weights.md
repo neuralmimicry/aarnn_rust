@@ -1,6 +1,6 @@
 # ExecPlan: sparse recurrent weights (complete connectomes on one node)
 
-Status: phases 1-2 implemented for `w_hh_rec`, 18 Dec 2026 (see "Progress and plan changes").
+Status: phases 1-3 implemented for `w_hh_rec`, 18 Dec 2026 (see "Progress and plan changes").
 Branch `feat/sparse-recurrent-weights` (off `origin/main` 5680885e).
 Owner of the runner storage and its interface: plasticity agent. Owner of the importers:
 complete-import agent (`fix/connectome-import-complete`).
@@ -289,6 +289,21 @@ has to persist per edge is what the two boutons themselves store, plus the conne
 - Known dense quirk mirrored on purpose: after a neuron removal the presence track's bits are
   not shifted, so they misalign when more than one step is pending; the sparse track keeps the
   same behaviour so the counters stay equal.
+
+### Phase 3 (neuron shards)
+
+- `install_shard_rows_with` takes each recurrent layer's rows in its own storage
+  (`RecShardRows`); `install_shard_rows` keeps its dense signature as a wrapper.
+  `compact_to_shard_rows`, `canonicalize_runner`, `skeleton_snapshot_json` (an empty CSR keeps a
+  sparse layer sparse without its synapses) and `exported_cells` (foreign presynaptic columns
+  from one pass over the other shards' rows) are storage-aware. The coordinator keeps only its
+  own rows' synapses and never builds the whole matrix.
+- Wire protocol `NSH2`: each recurrent matrix in `INIT` carries a storage tag (0 dense, 1
+  sparse rows).
+- Unchanged limitation: partitioned storage still needs a frozen network
+  (`partition_storage_blocker`: growth or plasticity on means every shard is a replica).
+  Complete imports have growth on, so today a shard group of a complete fly replicates; each
+  replica holds the whole sparse matrix (0.16-0.31 GB).
 
 ## Stacking
 
