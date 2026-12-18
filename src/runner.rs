@@ -166,6 +166,20 @@ pub struct Matrix2 {
     pub data: Vec<f64>,
 }
 
+/// Hidden layers wider than this save their electrical synapses as a
+/// junction list (`Snapshot::w_gap_sparse`) instead of a dense `w_gap`
+/// matrix, which would take 8 n^2 bytes (283 GB for 188,000 cells).
+pub const GAP_DENSE_MAX_CELLS: usize = 4096;
+
+/// Electrical synapses of one hidden layer as a junction list (see
+/// `Snapshot::w_gap_sparse`); `cells` 0 for a layer saved densely.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct SparseGapLayer {
+    pub cells: usize,
+    /// `(i, j, g)` with `i < j < cells`: each junction once, conductance `g`.
+    pub junctions: Vec<(u32, u32, f64)>,
+}
+
 fn mat_from_nd(a: &Array2<f64>) -> Matrix2 {
     Matrix2 {
         rows: a.nrows(),
@@ -603,6 +617,11 @@ pub struct Snapshot {
     /// without output junctions saves exactly as before they existed).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub w_gap_out: Vec<Matrix2>,
+    /// Electrical synapses of layers wider than [`GAP_DENSE_MAX_CELLS`], one
+    /// entry per `w_gap` matrix; such a layer's `w_gap` matrix is 0 x 0.
+    /// Empty (and not written) when every layer is saved densely.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub w_gap_sparse: Vec<SparseGapLayer>,
     // Presence tracking
     pub p_in: Option<Matrix2U32>,
     pub p_fwd: Option<Vec<Matrix2U32>>,
@@ -648,6 +667,7 @@ impl Default for Snapshot {
             w_hh_rec: vec![],
             w_gap: vec![],
             w_gap_out: vec![],
+            w_gap_sparse: vec![],
             w_out: Matrix2 {
                 rows: 0,
                 cols: 0,
@@ -855,7 +875,9 @@ pub struct SnapshotMetadata {
     /// Columns of the input (`w_in`) and output (`w_out`) projections.
     pub input_cols: usize,
     pub output_cols: usize,
-    /// Shapes of the electrical-synapse matrices (`w_gap`), if any.
+    /// Shapes of the electrical-synapse matrices (`w_gap` and `w_gap_out`),
+    /// if any. Junction lists (`w_gap_sparse`) are not counted: 16 bytes a
+    /// junction, against 8 n^2 for the dense form they replace.
     pub gap_weight_shapes: Vec<(usize, usize)>,
     /// Heap bytes the snapshot's connection-presence counters take once
     /// imported (`PresenceCounts`), counted from their non-zero entries
@@ -874,6 +896,7 @@ struct SnapshotMetadataRaw {
     w_hh_fwd: Vec<SnapshotMatrixMetadata>,
     w_out: SnapshotMatrixMetadata,
     w_gap: Vec<SnapshotMatrixMetadata>,
+    w_gap_out: Vec<SnapshotMatrixMetadata>,
     p_in: Option<SnapshotPresenceMetadata>,
     p_fwd: Option<Vec<SnapshotPresenceMetadata>>,
     p_bwd: Option<Vec<SnapshotPresenceMetadata>>,
@@ -1296,7 +1319,12 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         output_rows: raw.w_out.rows,
         input_cols: raw.w_in.cols,
         output_cols: raw.w_out.cols,
-        gap_weight_shapes: raw.w_gap.iter().map(|m| (m.rows, m.cols)).collect(),
+        gap_weight_shapes: raw
+            .w_gap
+            .iter()
+            .chain(&raw.w_gap_out)
+            .map(|m| (m.rows, m.cols))
+            .collect(),
         presence_bytes,
     })
 }
@@ -2478,6 +2506,9 @@ pub struct Runner {
     gap_routes: Vec<Vec<Vec<(usize, f64)>>>,
     /// Output-cell electrical synapses (see `Snapshot::w_gap_out`).
     pub w_gap_out: Vec<Array2<f64>>,
+    /// Electrical synapses imported as junction lists (see
+    /// `Snapshot::w_gap_sparse`); the routes are built from them.
+    pub w_gap_sparse: Vec<SparseGapLayer>,
     /// Joint electrical routes of the readout layer and the output cells:
     /// index `j < gap_out_hidden` is readout cell `j`, `gap_out_hidden + k`
     /// is output `k`. Empty without `w_gap_out`.
@@ -5189,9 +5220,46 @@ impl Runner {
                 sizes.len()
             );
         }
+        if self.w_gap_sparse.len() > self.w_gap.len() {
+            anyhow::bail!(
+                "w_gap_sparse holds {} layers, w_gap {}",
+                self.w_gap_sparse.len(),
+                self.w_gap.len()
+            );
+        }
         for (l, m) in self.w_gap.iter().enumerate() {
             if m.nrows() != m.ncols() {
                 anyhow::bail!("electrical synapse matrix {l} must be square");
+            }
+            if let Some(sparse) = self.w_gap_sparse.get(l).filter(|s| s.cells > 0) {
+                if m.nrows() > 0 {
+                    anyhow::bail!("electrical synapses of layer {l} are both dense and sparse");
+                }
+                if sparse.cells > sizes[l] {
+                    anyhow::bail!(
+                        "sparse electrical synapses of layer {l} span {} cells, the layer {}",
+                        sparse.cells,
+                        sizes[l]
+                    );
+                }
+                let mut routes = vec![Vec::new(); sizes[l]];
+                for &(i, j, g) in &sparse.junctions {
+                    let (i, j) = (i as usize, j as usize);
+                    if i >= j || j >= sparse.cells {
+                        anyhow::bail!(
+                            "sparse electrical synapse ({i},{j}) of layer {l} out of order"
+                        );
+                    }
+                    if !g.is_finite() || g < 0.0 {
+                        anyhow::bail!("electrical conductance ({i},{j}) must be finite and >= 0");
+                    }
+                    if g > 0.0 {
+                        routes[i].push((j, g));
+                        routes[j].push((i, g));
+                    }
+                }
+                self.gap_routes.push(routes);
+                continue;
             }
             if m.nrows() > sizes[l] {
                 anyhow::bail!(
@@ -5291,34 +5359,67 @@ impl Runner {
     /// Dense `w_gap` from the routes, so a snapshot keeps the junctions after
     /// growth has changed a layer or a shard has dropped the dense matrix.
     fn gap_matrices_for_snapshot(&self) -> Vec<Matrix2> {
+        self.gap_layers_for_snapshot(usize::MAX).0
+    }
+
+    /// The snapshot's `w_gap` and `w_gap_sparse` from the routes: layers up
+    /// to `dense_max` cells as dense matrices, wider ones as junction lists
+    /// (never a dense n x n allocation; [`GAP_DENSE_MAX_CELLS`] in a
+    /// snapshot). `w_gap_sparse` is empty when every layer is dense.
+    fn gap_layers_for_snapshot(&self, dense_max: usize) -> (Vec<Matrix2>, Vec<SparseGapLayer>) {
+        let empty = || Matrix2 {
+            rows: 0,
+            cols: 0,
+            data: Vec::new(),
+        };
         if self.gap_routes.len() != self.w_gap.len() && !self.w_gap.is_empty() {
             // routes not built yet (matrices set directly)
-            return self.w_gap.iter().map(mat_from_nd).collect();
+            return (self.w_gap.iter().map(mat_from_nd).collect(), Vec::new());
         }
-        self.gap_routes
-            .iter()
-            .enumerate()
-            .map(|(l, routes)| {
-                // Sized to the layer: growth pads the routes only when the
-                // layer is next solved (`gap_routes_fit_layer`).
-                let n = if routes.is_empty() {
-                    0
-                } else {
-                    routes.len().max(self.layer_size(l))
-                };
-                let mut data = vec![0.0; n * n];
-                for (post, r) in routes.iter().enumerate() {
-                    for &(pre, g) in r {
-                        data[post * n + pre] = g;
-                    }
+        let mut dense = Vec::with_capacity(self.gap_routes.len());
+        let mut sparse = Vec::new();
+        for (l, routes) in self.gap_routes.iter().enumerate() {
+            // Sized to the layer: growth pads the routes only when the
+            // layer is next solved (`gap_routes_fit_layer`).
+            let n = if routes.is_empty() {
+                0
+            } else {
+                routes.len().max(self.layer_size(l))
+            };
+            if n > dense_max {
+                sparse.resize(l, SparseGapLayer::default());
+                let junctions = routes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, r)| {
+                        r.iter()
+                            .filter(move |&&(j, _)| j > i)
+                            .map(move |&(j, g)| (i as u32, j as u32, g))
+                    })
+                    .collect();
+                sparse.push(SparseGapLayer {
+                    cells: n,
+                    junctions,
+                });
+                dense.push(empty());
+                continue;
+            }
+            let mut data = vec![0.0; n * n];
+            for (post, r) in routes.iter().enumerate() {
+                for &(pre, g) in r {
+                    data[post * n + pre] = g;
                 }
-                Matrix2 {
-                    rows: n,
-                    cols: n,
-                    data,
-                }
-            })
-            .collect()
+            }
+            dense.push(Matrix2 {
+                rows: n,
+                cols: n,
+                data,
+            });
+        }
+        if !sparse.is_empty() {
+            sparse.resize(dense.len(), SparseGapLayer::default());
+        }
+        (dense, sparse)
     }
 
     /// `w_gap_out` from the joint routes (see [`Self::gap_matrices_for_snapshot`]),
@@ -5431,7 +5532,14 @@ impl Runner {
     /// output cells are solved as one system on their pre-transition
     /// membranes; the output part is kept for the output stage of the same
     /// step. A worker that owns the readout layer but not the output stage
-    /// solves the readout layer's own junctions only.
+    /// is refused ([`Self::output_junction_split`]); reached anyway, it
+    /// reports that once and solves the readout layer's own junctions only.
+    ///
+    /// The summed input current of each cell, these currents included, is
+    /// then clamped to +/-250 (`sanitize_current_value`), so for very strong
+    /// coupling and large voltage differences the clamp, not the solve, sets
+    /// the current and exact conservation no longer holds. Kept as the
+    /// model's numerical envelope.
     fn apply_connectome_gap_currents(&mut self, layer: usize, curr: &mut Array1<f64>) {
         let n = curr.len();
         self.gap_routes_fit_layer(layer, n);
@@ -8828,6 +8936,7 @@ impl Runner {
             gap_routes_out: Vec::new(),
             gap_out_hidden: 0,
             gap_pending_o: Vec::new(),
+            w_gap_sparse: Vec::new(),
             output_junction_split_reported: false,
             graded_phase_o: Vec::new(),
             stp_rel_hist_h: Vec::new(),
@@ -9438,6 +9547,7 @@ impl Runner {
     pub fn snapshot(&self) -> Snapshot {
         // Presence counters as a per-step scan would have left them.
         let (p_in, p_fwd, p_bwd, p_rec, p_out) = self.effective_presence_counters();
+        let (w_gap, w_gap_sparse) = self.gap_layers_for_snapshot(GAP_DENSE_MAX_CELLS);
         Snapshot {
             net: self.net.clone(),
             t: self.t,
@@ -9460,8 +9570,9 @@ impl Runner {
             w_hh_bwd: self.w_hh_bwd.iter().map(mat_from_nd).collect(),
             w_hh_rec: self.w_hh_rec.iter().map(mat_from_nd).collect(),
             w_out: mat_from_nd(&self.w_out),
-            w_gap: self.gap_matrices_for_snapshot(),
+            w_gap,
             w_gap_out: self.gap_out_matrices_for_snapshot(),
+            w_gap_sparse,
             p_in: Some(mat_from_nd_u32_owned(p_in)),
             p_fwd: Some(p_fwd.into_iter().map(mat_from_nd_u32_owned).collect()),
             p_bwd: Some(p_bwd.into_iter().map(mat_from_nd_u32_owned).collect()),
@@ -10166,6 +10277,7 @@ impl Runner {
             .into_iter()
             .map(nd_from_mat_owned)
             .collect::<anyhow::Result<_>>()?;
+        self.w_gap_sparse = std::mem::take(&mut snap.w_gap_sparse);
         // Sync top-level sizes from matrix shapes
         self.net.num_sensory_neurons = self.w_in.ncols();
         self.net.num_output_neurons = self.w_out.nrows();
@@ -29392,6 +29504,7 @@ impl Runner {
         // The implicit electrical solve uses the sparse routes of the whole
         // layer; the dense conductance matrix is not needed after import.
         self.w_gap = Vec::new();
+        self.w_gap_sparse = Vec::new();
         self.conn_presence_in = PresenceCounts::default();
         self.conn_presence_out = PresenceCounts::default();
         self.conn_presence_fwd = Vec::new();
@@ -29438,6 +29551,11 @@ impl Runner {
             + self.w_hh_bwd.iter().map(f).sum::<usize>()
             + self.w_gap.iter().map(f).sum::<usize>()
             + self.w_gap_out.iter().map(f).sum::<usize>()
+            + self
+                .w_gap_sparse
+                .iter()
+                .map(|l| l.junctions.len() * 16)
+                .sum::<usize>()
             + self
                 .gap_routes_out
                 .iter()
@@ -38438,6 +38556,70 @@ mod tests {
             NeuronModel::Aarnn,
             Learning::Aarnn,
         )
+    }
+
+    #[test]
+    fn wide_layers_save_electrical_synapses_as_junction_lists() {
+        let gap_out = serde_json::json!([
+            {"rows": 2, "cols": 4, "data": [0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+        ]);
+        let json = gap_test_snapshot(4, gap_test_hidden_junction(4), gap_out);
+        let mut r = gap_test_runner();
+        r.import_network_json(&json).unwrap();
+        // Saved as if the layer were wider than the dense limit.
+        let (dense, sparse) = r.gap_layers_for_snapshot(2);
+        assert_eq!(
+            (dense[0].rows, dense[0].cols, dense[0].data.len()),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            sparse,
+            vec![SparseGapLayer {
+                cells: 4,
+                junctions: vec![(1, 2, 0.1)],
+            }]
+        );
+        let mut snap = r.snapshot();
+        (snap.w_gap, snap.w_gap_sparse) = (dense, sparse);
+        let mut back = gap_test_runner();
+        back.import_network_json(&serde_json::to_string(&snap).unwrap())
+            .unwrap();
+        assert_eq!(back.gap_routes, r.gap_routes);
+        assert_eq!(back.gap_routes_out, r.gap_routes_out);
+        // A real snapshot of this narrow layer stays dense and writes no list.
+        let saved: serde_json::Value =
+            serde_json::from_str(&r.export_network_json().unwrap()).unwrap();
+        assert!(saved.get("w_gap_sparse").is_none());
+        assert_eq!(saved["w_gap"][0]["rows"], 4);
+        // Both forms for one layer, or a junction out of order, are refused.
+        let mut both = r.snapshot();
+        both.w_gap_sparse = vec![SparseGapLayer {
+            cells: 4,
+            junctions: vec![(1, 2, 0.1)],
+        }];
+        assert!(
+            gap_test_runner()
+                .import_network_json(&serde_json::to_string(&both).unwrap())
+                .is_err()
+        );
+        let mut reversed = r.snapshot();
+        reversed.w_gap = vec![Matrix2 {
+            rows: 0,
+            cols: 0,
+            data: Vec::new(),
+        }];
+        reversed.w_gap_sparse = vec![SparseGapLayer {
+            cells: 4,
+            junctions: vec![(2, 1, 0.1)],
+        }];
+        assert!(
+            gap_test_runner()
+                .import_network_json(&serde_json::to_string(&reversed).unwrap())
+                .is_err()
+        );
+        // The memory estimate counts the output-cell junction matrices.
+        let meta = decode_snapshot_metadata_from_slice(json.as_bytes()).unwrap();
+        assert_eq!(meta.gap_weight_shapes, vec![(4, 4), (2, 4)]);
     }
 
     #[test]
