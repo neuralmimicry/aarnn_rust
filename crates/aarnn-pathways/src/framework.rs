@@ -95,6 +95,49 @@ pub struct CameraSpec {
     pub vfov_deg: f64,
 }
 
+/// What a microphone is for (the hearing modules pick their receivers by
+/// role).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MicRole {
+    /// Primate ear (left/right by the mount's +y).
+    Ear,
+    /// Rear receiver of a primate head (front/back cue).
+    RearEar,
+    /// Insect tympanum (cricket-like pressure-difference pair).
+    Tympanum,
+    /// Front / back microphone of an antenna's pressure-gradient pair
+    /// (Johnston's organ); names contain "left" or "right".
+    AntennaFront,
+    AntennaBack,
+}
+
+/// A microphone as mounted (head frame for the NAO, body frame for the
+/// hexapod; +x anterior, +y left, +z up).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicSpec {
+    pub name: String,
+    pub mount_m: [f64; 3],
+    pub role: MicRole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum OlfactoryOrgan {
+    /// Mammal nose: one sniff-sampled epithelium.
+    Nose,
+    /// Insect antennae: left and right, continuously sampled.
+    Antennae,
+}
+
+/// The body's odour sensors: device labels and mounts (same frame as mics).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OlfactorySpec {
+    pub organ: OlfactoryOrgan,
+    pub devices: Vec<String>,
+    pub mount_m: Vec<[f64; 3]>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodySpec {
     pub profile: String,
@@ -104,6 +147,24 @@ pub struct BodySpec {
     pub gaze_outputs: Vec<String>,
     /// Real brain scale this body is modelled on, for anatomy.
     pub brain_half_extent_mm: f64,
+    /// Microphones (audition).
+    #[serde(default)]
+    pub mics: Vec<MicSpec>,
+    /// Ultrasonic head (`aarnn_embodiment::sonar_echo::SonarHead` name:
+    /// "nao" or "hexapod"); echolocation.
+    #[serde(default)]
+    pub sonar: Option<String>,
+    /// Odour sensors (olfaction).
+    #[serde(default)]
+    pub olfactory: Option<OlfactorySpec>,
+}
+
+fn mic(name: &str, mount_m: [f64; 3], role: MicRole) -> MicSpec {
+    MicSpec {
+        name: name.into(),
+        mount_m,
+        role,
+    }
 }
 
 impl BodySpec {
@@ -135,6 +196,46 @@ impl BodySpec {
             ],
             gaze_outputs: vec!["HeadYaw".into(), "HeadPitch".into()],
             brain_half_extent_mm: 17.0,
+            // NAO V6 head microphones (Aldebaran V6 datasheet; NaoPlus.proto
+            // headSlot) and the two chest sonars.
+            mics: vec![
+                mic(
+                    "Microphone/FrontLeft",
+                    [0.0206, 0.0309, 0.04507],
+                    MicRole::Ear,
+                ),
+                mic(
+                    "Microphone/FrontRight",
+                    [0.0206, -0.0309, 0.04507],
+                    MicRole::Ear,
+                ),
+                mic(
+                    "Microphone/RearLeft",
+                    [-0.0215, 0.0558, 0.02387],
+                    MicRole::RearEar,
+                ),
+                mic(
+                    "Microphone/RearRight",
+                    [-0.0215, -0.0558, 0.02387],
+                    MicRole::RearEar,
+                ),
+            ],
+            sonar: Some("nao".into()),
+            olfactory: None,
+        }
+    }
+
+    /// NAO+ (sim-env `NaoPlus.proto`): the NAO V6 plus a simulated nose in
+    /// the face below the cameras, sniff-sampled. Simulation only: a real
+    /// NAO has no odour sensor.
+    pub fn nao_plus() -> Self {
+        Self {
+            olfactory: Some(OlfactorySpec {
+                organ: OlfactoryOrgan::Nose,
+                devices: vec!["Nose".into()],
+                mount_m: vec![[0.055, 0.0, 0.035]],
+            }),
+            ..Self::nao_v6()
         }
     }
 
@@ -156,7 +257,60 @@ impl BodySpec {
             }],
             gaze_outputs: Vec::new(),
             brain_half_extent_mm: 0.35,
+            mics: Vec::new(),
+            // HC-SR04 on the front plate, modelled as the simulated body's
+            // two sonar DistanceSensors (hex_s_27/28_ultrasonic_*)
+            sonar: Some("hexapod".into()),
+            olfactory: None,
         }
+    }
+
+    /// The simulated hexapod with hearing and smell added (opt-in proto
+    /// fields in sim-env): a tympanum microphone pair a quarter wavelength
+    /// of 4.7 kHz apart on the front plate, a pressure-gradient pair on each
+    /// antenna (10 mm along x) and an odour sensor at each antenna tip.
+    /// The real Freenove robot has none of these (hardware is an owner
+    /// decision).
+    pub fn hexapod_plus() -> Self {
+        let mut b = Self::freenove_hexapod();
+        b.mics = vec![
+            mic(
+                "hex_mic_tympanum_left",
+                [0.17, 0.009, 0.045],
+                MicRole::Tympanum,
+            ),
+            mic(
+                "hex_mic_tympanum_right",
+                [0.17, -0.009, 0.045],
+                MicRole::Tympanum,
+            ),
+            mic(
+                "hex_mic_antenna_left_front",
+                [0.205, 0.035, 0.07],
+                MicRole::AntennaFront,
+            ),
+            mic(
+                "hex_mic_antenna_left_back",
+                [0.195, 0.035, 0.07],
+                MicRole::AntennaBack,
+            ),
+            mic(
+                "hex_mic_antenna_right_front",
+                [0.205, -0.035, 0.07],
+                MicRole::AntennaFront,
+            ),
+            mic(
+                "hex_mic_antenna_right_back",
+                [0.195, -0.035, 0.07],
+                MicRole::AntennaBack,
+            ),
+        ];
+        b.olfactory = Some(OlfactorySpec {
+            organ: OlfactoryOrgan::Antennae,
+            devices: vec!["hex_antenna_l".into(), "hex_antenna_r".into()],
+            mount_m: vec![[0.21, 0.035, 0.07], [0.21, -0.035, 0.07]],
+        });
+        b
     }
 }
 

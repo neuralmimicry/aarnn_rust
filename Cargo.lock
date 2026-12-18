@@ -163,6 +163,7 @@ dependencies = [
 name = "aarnn-pathways"
 version = "0.1.0"
 dependencies = [
+ "aarnn-embodiment",
  "serde",
  "serde_json",
 ]

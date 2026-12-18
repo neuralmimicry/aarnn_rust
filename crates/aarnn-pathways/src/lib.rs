@@ -22,6 +22,15 @@
 //! * [`lattice`], [`transduction`] and [`vision`] are the eye-to-brain
 //!   pathways (mammal/primate retina to LGN, V1 and SC; insect compound eye to
 //!   lamina, medulla, lobula and lobula plate to descending neurons).
+//! * [`audition`], [`olfaction`] and [`sonar`] are the ear, nose and
+//!   ultrasound pathways (mammal cochlear nucleus/olive to IC, MGB, A1 and
+//!   SC; olfactory bulb to piriform, tubercle, amygdala and entorhinal
+//!   cortex; insect tympanal ears or Johnston's organ, antennal lobe to
+//!   mushroom body and lateral horn; bat-like echo delay, cross-species on
+//!   the insect). Their receptor organs run body-side in `aarnn_embodiment`;
+//!   [`periphery`] drives them and turns their spikes into sensor events.
+pub use aarnn_embodiment;
+
 pub mod fragment;
 pub mod framework;
 pub mod hubs;
