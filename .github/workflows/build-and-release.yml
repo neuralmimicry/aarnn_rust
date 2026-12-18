@@ -370,6 +370,15 @@ jobs:
         # both architectures (n1sdp is aarch64).
         run: cargo test --locked -p nm-gpu
 
+      - name: Run experiment crate tests
+        # crates/aarnn-experiment (the agentic experiment spec, schema,
+        # validation, estimate, stimulus compiler and job service) is a
+        # workspace crate outside the default members. Its tests use the
+        # mock executor: job lifecycle, tenancy, idempotency, cancellation,
+        # reproducible reruns, the schema snapshot and the non-blocking
+        # proof. Runs on both architectures.
+        run: cargo test --locked -p aarnn-experiment --features mock
+
       - name: Run AMES web service tests
         # crates/aarnn-ames-web is a workspace crate outside the default
         # members. Its tests drive the HTTP API against the contract (auth on
