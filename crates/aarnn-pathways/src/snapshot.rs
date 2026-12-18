@@ -374,6 +374,60 @@ pub fn write_snapshot(
     Ok((n, s, o, w_in.len() + w_rec.len() + w_out.len()))
 }
 
+/// Joint range (deg) of a NAO V6 head joint (Aldebaran documentation).
+pub fn joint_range_deg(joint: &str) -> [f64; 2] {
+    match joint {
+        "HeadYaw" => [-119.5, 119.5],
+        "HeadPitch" => [-38.5, 29.5],
+        _ => [-90.0, 90.0],
+    }
+}
+
+/// Declares the motor outputs a pathway fragment drives and returns them in
+/// snapshot order.
+/// * Gaze joints (primate): graded position-code cells (500 Hz pulse
+///   density) holding the joint's rest (0 deg) by tonic release, as the NAO
+///   designed circuits do; the gaze integrators move them.
+/// * Insect: the descending commands as pulse-density outputs for the leg
+///   network: `steer.left` / `steer.right` (DNa02), `escape` (DNp01),
+///   `backup` (MDN), `approach` (DNp09); 60 Hz of the DN = half density.
+pub fn body_outputs(body: &crate::framework::BodySpec, frag: &mut Fragment) -> Vec<OutputSpec> {
+    use crate::fragment::{exact, graded, release_tonic, w_drive_hz};
+    let mut out = Vec::new();
+    for joint in &body.gaze_outputs {
+        let [lo, hi] = joint_range_deg(joint);
+        let rest = (0.0 - lo) / (hi - lo);
+        let ty = format!("Motor:{joint}");
+        frag.ty(&ty, exact(graded(20.0, 500.0, release_tonic(rest))));
+        out.push(OutputSpec {
+            label: joint.clone(),
+            ty,
+        });
+    }
+    if frag.has_cell("loco.dn.DNa02.l") {
+        frag.ty("Motor:descending", exact(graded(20.0, 500.0, 0.0)));
+        let half = release_tonic(0.5);
+        let w = |n: f64| w_drive_hz(half / n, 1.0, 60.0);
+        let pairs: [(&str, &[&str]); 5] = [
+            ("steer.left", &["loco.dn.DNa02.l"]),
+            ("steer.right", &["loco.dn.DNa02.r"]),
+            ("escape", &["loco.dn.DNp01.l", "loco.dn.DNp01.r"]),
+            ("backup", &["loco.dn.MDN.l", "loco.dn.MDN.r"]),
+            ("approach", &["loco.dn.DNp09.l", "loco.dn.DNp09.r"]),
+        ];
+        for (label, cells) in pairs {
+            for c in cells {
+                frag.motor(c, label, w(cells.len() as f64));
+            }
+            out.push(OutputSpec {
+                label: label.into(),
+                ty: "Motor:descending".into(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -242,7 +242,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         exact(graded(8.0, 20.0, rt(0.5) + rest_from_lamina)),
     );
     f.ty(
-        "Medulla:Mi4",
+        "Medulla:Mi4_GABA",
         exact(graded(50.0, 20.0, rt(0.5) + rest_from_lamina)),
     );
     f.ty(
@@ -262,12 +262,12 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         exact(graded(40.0, 20.0, rt(0.5) - rest_from_lamina)),
     );
     f.ty(
-        "Lobula:CT1",
+        "Lobula:CT1_GABA",
         exact(graded(40.0, 20.0, rt(0.5) - rest_from_lamina)),
     );
     if t.feedback {
         f.ty(
-            "Medulla:C3",
+            "Medulla:C3_GABA",
             exact(graded(20.0, 20.0, rt(0.5) - rest_from_lamina)),
         );
     }
@@ -278,12 +278,12 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
     f.ty("LobulaPlate:T5", spiking("RS", T5_REST - t5_rest));
     f.ty("LobulaPlate:HS", exact(graded(20.0, 20.0, rt(0.3))));
     f.ty("LobulaPlate:VS", exact(graded(20.0, 20.0, rt(0.3))));
-    f.ty("LobulaPlate:LPi", exact(graded(20.0, 20.0, 0.0)));
+    f.ty("LobulaPlate:LPi_glutamate", exact(graded(20.0, 20.0, 0.0)));
     f.ty("Lobula:LPLC2", spiking("RS", 0.0));
     f.ty("Lobula:LC4", spiking("RS", 0.0));
     f.ty("Lobula:LC10a", spiking("RS", 0.0));
     f.ty("Lobula:LC11", spiking("RS", 0.0));
-    f.ty("Lobula:wide_field_inh", exact(graded(60.0, 20.0, 0.0)));
+    f.ty("Lobula:wide_field_GABA", exact(graded(60.0, 20.0, 0.0)));
 
     let mut counts = Map::new();
     let mut t4t5_all: Vec<Vec<(String, usize, char)>> = Vec::new();
@@ -350,9 +350,17 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
             |f: &mut Fragment, ty: &str, src: &[String], mv: f64, depth_: f64| -> Vec<String> {
                 (0..n)
                     .map(|i| {
+                        // Type names carry GABA where it is the transmitter
+                        // (the runtime's growth reads Dale's sign from them).
+                        let gaba = format!("Medulla:{ty}_GABA");
+                        let tyn = if f.types.contains_key(&gaba) {
+                            gaba
+                        } else {
+                            format!("Medulla:{ty}")
+                        };
                         let c = f.cell(
                             name("medulla", ty, i),
-                            &format!("Medulla:{ty}"),
+                            &tyn,
                             "medulla",
                             op_pos(sign, 0.8, cols[i].az, cols[i].el, depth_),
                             a(i),
@@ -395,7 +403,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
             for i in 0..n {
                 let c = f.cell(
                     name("lobula", "CT1", i),
-                    "Lobula:CT1",
+                    "Lobula:CT1_GABA",
                     "lobula",
                     op_pos(sign, 0.68, cols[i].az, cols[i].el, 0.0),
                     a(i),
@@ -475,7 +483,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         for &sub in t.subtypes {
             let c = f.cell(
                 format!("vis.lobula_plate.LPi_{sub}.{el_}0000"),
-                "LobulaPlate:LPi",
+                "LobulaPlate:LPi_glutamate",
                 "lobula_plate",
                 op_pos(sign, 0.6, 0.0, 0.0, 0.03),
                 attrs(&[("eye", json!(eye.side)), ("layer", json!(sub.to_string()))]),
@@ -639,7 +647,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         if t.lc10 {
             let wide = f.cell(
                 format!("vis.lobula.wide_field_inh.{el_}0000"),
-                "Lobula:wide_field_inh",
+                "Lobula:wide_field_GABA",
                 "lobula",
                 op_pos(sign, 0.7, 0.0, 0.0, 0.06),
                 attrs(&[("eye", json!(eye.side))]),
@@ -650,11 +658,16 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
             }
             let small =
                 |f: &mut Fragment, ty: &str, spacing: f64, sigma: f64, off_only: bool| -> usize {
+                    // Sites on a coarser hex sub-lattice: every step-th
+                    // column in both axial directions.
+                    let step = ((spacing / t.dphi_deg).round() as i32).max(1);
                     let mut k = 0;
-                    let mut i = 0;
-                    while i < n {
+                    for i in 0..n {
+                        let [q, r] = eye.ommatidia[i].hex;
+                        if q.rem_euclid(step) != 0 || r.rem_euclid(step) != 0 {
+                            continue;
+                        }
                         let (az, el) = (cols[i].az, cols[i].el);
-                        i += ((spacing / t.dphi_deg).round() as usize).max(1);
                         let c = f.cell(
                             format!("vis.lobula.{ty}.{el_}{k:04}"),
                             &format!("Lobula:{ty}"),

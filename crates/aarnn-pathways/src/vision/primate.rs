@@ -165,7 +165,7 @@ pub fn budget(depth: PathwayDepth) -> Budget {
         PathwayDepth::Core => Budget {
             cones: 400,
             v1_spacing: 1.6,
-            dsgc: false,
+            dsgc: true,
             amacrine: false,
             lgn: true,
             v1: true,
@@ -295,15 +295,15 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         ribbon(graded(15.0, 20.0, on_tonic), 0.5, 300.0),
     );
     f.ty(
-        "Retina:AC_narrow",
+        "Retina:AC_narrow_glycine",
         exact(graded(20.0, 20.0, rt(0.5) - 0.5 * AC_NARROW_MV)),
     );
     f.ty(
-        "Retina:AC_wide",
+        "Retina:AC_wide_GABA",
         exact(graded(60.0, 20.0, rt(0.5) - 0.5 * 2.0 * AC_WIDE_MV)),
     );
     f.ty(
-        "Retina:SAC",
+        "Retina:SAC_GABA",
         exact(graded(40.0, 20.0, rt(0.3) - 0.5 * 2.0 * SAC_BC_MV)),
     );
     f.ty("Retina:RGC_midget", spiking("RS", 0.0));
@@ -426,7 +426,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         {
             let n = f.cell(
                 format!("vis.retina.AC_wide.{i:04}"),
-                "Retina:AC_wide",
+                "Retina:AC_wide_GABA",
                 "retina",
                 retina_pos(az, el, 0.03),
                 attrs(&[("az_deg", json!(az)), ("el_deg", json!(el))]),
@@ -468,7 +468,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
             ] {
                 let n = f.cell(
                     format!("vis.retina.AC_narrow_{pol}.{i:04}"),
-                    "Retina:AC_narrow",
+                    "Retina:AC_narrow_glycine",
                     "retina",
                     retina_pos(az, el, 0.035),
                     attrs(&[("az_deg", json!(az)), ("el_deg", json!(el))]),
@@ -614,7 +614,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                 ]);
                 let sac = f.cell(
                     format!("vis.retina.SAC_{d}.{i:04}"),
-                    "Retina:SAC",
+                    "Retina:SAC_GABA",
                     "retina",
                     retina_pos(az, el, 0.033),
                     a.clone(),
@@ -680,7 +680,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
     let mut lgn_magno: Vec<(Pop, &'static str)> = Vec::new();
     if b.lgn {
         f.ty("LGN:relay", spiking("TC", 0.0));
-        f.ty("LGN:interneuron", spiking("LTS", 0.0));
+        f.ty("LGN:interneuron_GABA", spiking("LTS", 0.0));
         let mut relays: Vec<(String, f64, f64)> = Vec::new();
         for (stream, src_on, src_off, out) in [
             ("parvo", &mgc_on, &mgc_off, &mut lgn_parvo),
@@ -719,7 +719,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                 let (_, az, el) = relays[idx].clone();
                 let n = f.cell(
                     format!("vis.lgn.interneuron.{k:04}"),
-                    "LGN:interneuron",
+                    "LGN:interneuron_GABA",
                     "lgn",
                     lgn_pos(az, el, fovea, 0.05),
                     attrs(&[("az_deg", json!(az)), ("el_deg", json!(el))]),
@@ -741,7 +741,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         f.ty("V1:L4_simple", spiking("RS", 0.0));
         f.ty("V1:L23_complex", spiking("RS", 0.0));
         f.ty("V1:L5_corticotectal", spiking("IB", 0.0));
-        f.ty("V1:PV_basket", spiking("FS", 0.0));
+        f.ty("V1:PV_basket_GABA", spiking("FS", 0.0));
         for (stream, layer_name, lgn, mult) in [
             ("parvo", "L4Cb", &lgn_parvo, b.v1_spacing),
             ("magno", "L4Ca", &lgn_magno, b.v1_spacing * 3.5),
@@ -782,6 +782,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                             ("orientation_deg", json!(theta)),
                             ("phase", json!(ph_name)),
                             ("stream", json!(stream)),
+                            ("lambda_deg", json!(lambda)),
                         ]),
                     );
                     let mut ws: Vec<(String, f64)> = Vec::new();
@@ -815,7 +816,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                 let (_, az, el, _, sp) = simple[idx].clone();
                 let n = f.cell(
                     format!("vis.v1.{layer_name}_PV.{k:04}"),
-                    "V1:PV_basket",
+                    "V1:PV_basket_GABA",
                     "v1",
                     v1_pos(az, el, fovea, 0.05),
                     attrs(&[("az_deg", json!(az)), ("el_deg", json!(el))]),
@@ -872,7 +873,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         if b.feedback {
             // Layer-6 corticothalamic feedback and the reticular nucleus.
             f.ty("V1:L6_corticothalamic", spiking("RS", 0.0));
-            f.ty("TRN:reticular", spiking("LTS", 0.0));
+            f.ty("TRN:reticular_GABA", spiking("LTS", 0.0));
             let relays: Vec<(String, (f64, f64))> = lgn_parvo
                 .iter()
                 .chain(lgn_magno.iter())
@@ -897,7 +898,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                 );
                 let trn = f.cell(
                     format!("vis.trn.reticular.{k:04}"),
-                    "TRN:reticular",
+                    "TRN:reticular_GABA",
                     "trn",
                     lgn_pos(az, el, fovea, 0.08),
                     attrs(&[("az_deg", json!(az)), ("el_deg", json!(el))]),

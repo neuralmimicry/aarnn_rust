@@ -111,12 +111,12 @@ pub fn primate_sc(
     let gain = 1.0;
     frag.ty("SC:sup_vis", spiking("RS", 0.0));
     frag.ty("SC:deep_burst", spiking("CH", 0.0));
-    frag.ty("SC:deep_inh", spiking("FS", 0.0));
+    frag.ty("SC:deep_inh_GABA", spiking("FS", 0.0));
     frag.ty("SC:fix", spiking("RS", 4.0));
-    frag.ty("BS:opn", spiking("RS", 9.0));
+    frag.ty("BS:opn_glycine", spiking("RS", 9.0));
     frag.ty("BS:ebn", spiking("RS", 0.0));
-    frag.ty("BS:ibn", spiking("FS", 0.0));
-    frag.ty("BS:corollary", graded(15.0, 20.0, 0.0));
+    frag.ty("BS:ibn_glycine", spiking("FS", 0.0));
+    frag.ty("BS:corollary_GABA", graded(15.0, 20.0, 0.0));
 
     // Map sites: uniform on the SC's log-polar map (Ottes et al. 1986:
     // u = ln(1 + e / A), A = 3 deg), so the visual spacing is k (e + A) with
@@ -204,7 +204,7 @@ pub fn primate_sc(
         let (_, az, el, _) = &deep[(k * deep.len()) / pool];
         let n = frag.cell(
             format!("sc.sc_deep.inh.{k:04}"),
-            "SC:deep_inh",
+            "SC:deep_inh_GABA",
             "sc_deep",
             sc_pos(*az, *el, fovea, 0.06),
             attrs(&[("az_deg", json!(az)), ("el_deg", json!(el))]),
@@ -237,7 +237,7 @@ pub fn primate_sc(
         .map(|k| {
             frag.cell(
                 format!("sc.brainstem.opn.{k}"),
-                "BS:opn",
+                "BS:opn_glycine",
                 "brainstem",
                 [-0.45, 0.0, -0.2 - 0.02 * k as f64],
                 Map::new(),
@@ -263,7 +263,7 @@ pub fn primate_sc(
         .map(|(k, d)| {
             frag.cell(
                 format!("sc.brainstem.ibn_{d}.0"),
-                "BS:ibn",
+                "BS:ibn_glycine",
                 "brainstem",
                 [-0.43, side_y(k), -0.27],
                 Map::new(),
@@ -312,7 +312,7 @@ pub fn primate_sc(
     // Corollary discharge -> superficial suppression.
     let cd = frag.cell(
         "sc.brainstem.corollary.0",
-        "BS:corollary",
+        "BS:corollary_GABA",
         "brainstem",
         [-0.35, 0.0, 0.0],
         Map::new(),
