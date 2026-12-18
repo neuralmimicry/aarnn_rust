@@ -833,8 +833,12 @@ fn rest(sim: &mut Sim, frag: &Fragment) -> Value {
     let mut line = Vec::new();
     for st in stages {
         let cells = names(frag, &format!("{st}."));
-        let m = mean(&sim.rates(&cells));
+        let rs = sim.rates(&cells);
+        let m = mean(&rs);
+        let max = rs.iter().copied().fold(0.0f64, f64::max);
+        let active = rs.iter().filter(|&&r| r > 1.0).count() as f64 / rs.len().max(1) as f64;
         line.push(format!("{st} {m:.1}"));
+        out.insert(format!("{st}.max_active"), json!([max, active]));
         out.insert(st, json!(m));
     }
     let sens = mean(
@@ -846,6 +850,48 @@ fn rest(sim: &mut Sim, frag: &Fragment) -> Value {
         "  rest rates (Hz, graded: release): {}; sensor events {sens:.1}/s",
         line.join(", ")
     );
+    // measured synaptic drive per post stage (mV/ms, linear E/I summation at
+    // the runtime's step-sum), excitatory and inhibitory, from the measured
+    // presynaptic rates (graded: release x 20 Hz)
+    let k = aarnn_pathways::fragment::KERNEL_EXC;
+    let stage = |n: &str| {
+        n.rsplit_once('.')
+            .map(|x| x.0.to_string())
+            .unwrap_or_default()
+    };
+    let pre_hz = |sim: &Sim, n: &str| {
+        let j = sim.index[n];
+        if sim.graded[j] {
+            sim.rate(n) * aarnn_pathways::fragment::RELEASE_HZ
+        } else {
+            sim.rate(n)
+        }
+    };
+    let mut drive: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+    for (pre, post, w) in frag.syn_edges() {
+        let d = w * pre_hz(sim, pre) / 1000.0 * k;
+        let e = drive.entry(stage(post)).or_default();
+        if w >= 0.0 { e.0 += d } else { e.1 += d }
+    }
+    let idx: HashMap<&str, usize> = frag
+        .sensors
+        .iter()
+        .enumerate()
+        .map(|(i, x)| (x.label.as_str(), i))
+        .collect();
+    for (pre, post, w) in frag.sense_edges() {
+        let d = w * sim.sensor_rate(idx[pre]) / 1000.0 * k;
+        let e = drive.entry(stage(post)).or_default();
+        if w >= 0.0 { e.0 += d } else { e.1 += d }
+    }
+    let counts = frag.stage_counts();
+    let mut dl = Vec::new();
+    for (st, (e, i)) in &drive {
+        let n = counts.get(st).copied().unwrap_or(1).max(1) as f64;
+        dl.push(format!("{st} E {:.1} I {:.1}", e / n, i / n));
+        out.insert(format!("{st}.drive_mv_per_ms"), json!([e / n, i / n]));
+    }
+    println!("  mean drive per cell at rest (mV/ms): {}", dl.join(", "));
     out.insert("sensor_events_hz".into(), json!(sens));
     Value::Object(out)
 }
@@ -1177,6 +1223,7 @@ fn conditioning(
     b: &str,
     devices: usize,
     trials: usize,
+    explicitly_unpaired: bool,
 ) -> Value {
     let cells = names(frag, prefix);
     let test = |sim: &mut Sim, name: &str| {
@@ -1200,23 +1247,31 @@ fn conditioning(
             let mut air = empty_mix();
             air[odorant_index(name).unwrap()] = 0.1;
             sim.air = vec![air; devices];
+            // paired: reward in the second half of odour A; explicitly
+            // unpaired control: the same reward, in the odour-free interval
+            // 1 s after odour A (no odour-reward contingency)
             for i in 0..500 {
-                sim.rig.set_reward(reward && i >= 250);
+                sim.rig
+                    .set_reward(reward && !explicitly_unpaired && i >= 250);
                 sim.frame(false);
             }
             sim.rig.set_reward(false);
             sim.air = vec![empty_mix(); devices];
-            for _ in 0..750 {
+            for i in 0..750 {
+                sim.rig
+                    .set_reward(reward && explicitly_unpaired && (500..750).contains(&i));
                 sim.frame(false);
             }
+            sim.rig.set_reward(false);
         }
     }
     let post = (test(sim, a), test(sim, b));
     println!(
-        "  {prefix}: paired {a} {:.2} -> {:.2} Hz; unpaired {b} {:.2} -> {:.2} Hz",
+        "  {prefix}: CS+ {a} {:.2} -> {:.2} Hz; CS- {b} {:.2} -> {:.2} Hz",
         pre.0, post.0, pre.1, post.1
     );
-    json!({"paired": a, "unpaired": b, "pre": [pre.0, pre.1], "post": [post.0, post.1]})
+    json!({"cs_plus": a, "cs_minus": b, "explicitly_unpaired": explicitly_unpaired,
+           "pre": [pre.0, pre.1], "post": [post.0, post.1]})
 }
 
 // ------------------------------------------------------------------ hexapod tests
@@ -1477,6 +1532,8 @@ fn sonar_avoid(sim: &mut Sim, labels: &[String], seconds: f64, seed: u64) -> Val
     let mut min_clear = f64::INFINITY;
     let n = (seconds / FRAME_S) as usize;
     let mut track = Vec::new();
+    let mut act_sum = vec![0.0; labels.len()];
+    sim.reset();
     for i in 0..n {
         if i % ping_every == 0 {
             let hits = sonar_hits(&head, &rays, bot.pos, bot.yaw, &obs);
@@ -1489,6 +1546,9 @@ fn sonar_avoid(sim: &mut Sim, labels: &[String], seconds: f64, seed: u64) -> Val
         }
         bot.step(&outputs_map(labels, &acts), FRAME_S, &obs);
         acts = sim.frame(false);
+        for (s, a) in act_sum.iter_mut().zip(&acts) {
+            *s += a / n as f64;
+        }
         let nose = rot(bot.yaw, [0.2, 0.0, 0.0]);
         let c = clearance([bot.pos[0] + nose[0], bot.pos[1] + nose[1]], &obs)
             .min(clearance(bot.pos, &obs) - 0.1);
@@ -1510,12 +1570,159 @@ fn sonar_avoid(sim: &mut Sim, labels: &[String], seconds: f64, seed: u64) -> Val
         "    {seconds:.0} s: {contacts} contacts, {:.1} % of time touching",
         100.0 * frac
     );
-    json!({"seconds": seconds, "contacts": contacts, "touch_fraction": frac, "min_clearance_m": min_clear, "track": track})
+    // chain diagnostics: mean rates over the run and mean output activation
+    let stage = |p: &str| {
+        let cells: Vec<String> = sim
+            .index
+            .keys()
+            .filter(|k| k.starts_with(p))
+            .cloned()
+            .collect();
+        mean(&sim.rates(&cells))
+    };
+    let chain: serde_json::Map<String, Value> = [
+        "sonar.graft.range.",
+        "sonar.graft.lal_avoid.l",
+        "sonar.graft.lal_avoid.r",
+        "loco.dn.DNa02.l",
+        "loco.dn.DNa02.r",
+        "loco.dn.MDN.",
+        "loco.dn.DNp09.",
+    ]
+    .iter()
+    .map(|p| (p.to_string(), json!(stage(p))))
+    .collect();
+    let outs: serde_json::Map<String, Value> = labels
+        .iter()
+        .cloned()
+        .zip(act_sum.iter().map(|a| json!(a)))
+        .collect();
+    println!("    chain rates {chain:?}; mean outputs {outs:?}");
+    json!({"seconds": seconds, "contacts": contacts, "touch_fraction": frac, "min_clearance_m": min_clear,
+           "track": track, "chain_hz": chain, "mean_outputs": outs})
+}
+
+/// Diagnostic: one RS target cell, an excitatory and an inhibitory sensor
+/// (Bernoulli events), swept over inhibitory rate and strength; also pulsed
+/// inhibition alone (rebound). Reports the target's rate and its v / u range.
+fn diag_inhibition(
+    tpl: &Value,
+    out: &std::path::Path,
+    inh_reversal: Option<f64>,
+    layer_depth: Option<u8>,
+) -> Result<Value, String> {
+    use aarnn_pathways::fragment::{exact, spiking, w_drive_hz};
+    let mut rows = Vec::new();
+    for &(e_mv, i_mv, i_hz, pulsed) in &[
+        (6.0f64, 0.0f64, 0.0f64, false),
+        (6.0, 2.0, 100.0, false),
+        (6.0, 6.0, 100.0, false),
+        (6.0, 12.0, 100.0, false),
+        (6.0, 24.0, 100.0, false),
+        (6.0, 12.0, 300.0, false),
+        (0.0, 12.0, 100.0, false),
+        (0.0, 24.0, 100.0, false),
+        (0.0, 12.0, 300.0, true),
+        (0.0, 24.0, 300.0, true),
+        (3.0, 24.0, 300.0, true),
+    ] {
+        let mut f = Fragment::new();
+        let mut ty = exact(spiking("RS", 0.0));
+        if let Some(e) = inh_reversal {
+            ty.insert("inhibitory_reversal_mv".into(), json!(e));
+        }
+        f.ty("DIAG:target", ty);
+        let t = f.cell(
+            "diag.t.0",
+            "DIAG:target",
+            "diag",
+            [0.0, 0.0, 0.0],
+            serde_json::Map::new(),
+        );
+        let se = f.sensor("diag_e.0000", "other", "diag", json!({}));
+        let si = f.sensor("diag_i.0000", "other", "diag", json!({}));
+        // calibrated: e_mv mV/ms at 100 Hz excitatory input; i_mv at i_hz
+        f.sense(
+            &se,
+            &t,
+            w_drive_hz(e_mv.max(1e-6), 1.0, 100.0) * if e_mv > 0.0 { 1.0 } else { 0.0 },
+        );
+        f.sense(
+            &si,
+            &t,
+            w_drive_hz(-i_mv.max(1e-6), 1.0, i_hz.max(1.0)) * if i_mv > 0.0 { 1.0 } else { 0.0 },
+        );
+        let body = BodySpec::freenove_hexapod();
+        let outputs = snapshot::body_outputs(&body, &mut f);
+        let mut spec = SnapshotSpec::new(&body.profile, tpl.clone(), outputs);
+        if let Some(d) = layer_depth {
+            spec.depth = d;
+        }
+        let path = out.join("diag_inhibition.network.json");
+        snapshot::write_snapshot(&f, &spec, &path)?;
+        let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(&raw).map_err(|e| e.to_string())?;
+        fastrand::seed(3);
+        r.set_dt(1.0);
+        let j = f.cells.iter().position(|c| c.name == t).unwrap();
+        let mut rng = 0x1234_5678u64;
+        let mut rnd = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % 1_000_000) as f64 / 1e6
+        };
+        let (mut spikes, mut vmin, mut vmax, mut umin, mut after_release) =
+            (0u32, f64::MAX, f64::MIN, f64::MAX, 0u32);
+        let frames = 1500; // 3 s
+        let zeros = vec![0i8; f.sensors.len()];
+        for fr in 0..frames {
+            let tms = fr as f64 * 2.0;
+            let inh_on = !pulsed || (tms % 200.0) < 100.0;
+            let mut ev = vec![0i8; f.sensors.len()];
+            ev[0] = i8::from(e_mv > 0.0 && rnd() < 100.0 * 0.002);
+            ev[1] = i8::from(i_mv > 0.0 && inh_on && rnd() < i_hz * 0.002);
+            for (k, evs) in [ev.as_slice(), zeros.as_slice()].iter().enumerate() {
+                r.step_sync(1.0, Some(evs));
+                let sp = r.last_spk_h[0][j] != 0;
+                if tms >= 500.0 {
+                    spikes += u32::from(sp);
+                    if pulsed && !inh_on && sp {
+                        after_release += 1;
+                    }
+                    let v = r.v_h[0][j];
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                    if let Some(u) = r.u_h.as_ref() {
+                        umin = umin.min(u[0][j]);
+                    }
+                }
+                let _ = k;
+            }
+        }
+        let rate = spikes as f64 / 2.5;
+        println!(
+            "  E {e_mv:>4.1} mV/ms@100Hz  I {i_mv:>4.1} mV/ms@{i_hz:>3.0}Hz{}: target {rate:>6.1} Hz; v {vmin:>7.1}..{vmax:>6.1} mV; u_min {umin:>7.1}; spikes in the release half {after_release}",
+            if pulsed { " pulsed 100/100 ms" } else { "" }
+        );
+        rows.push(json!({"e_mv": e_mv, "i_mv": i_mv, "i_hz": i_hz, "pulsed": pulsed, "rate_hz": rate, "v_min": vmin, "v_max": vmax, "u_min": umin, "release_spikes": after_release}));
+    }
+    Ok(json!(rows))
 }
 
 // ------------------------------------------------------------------ main
 
 struct Built {
+    /// Inhibitory reversal (mV) written into every fragment type (runtime
+    /// `inhibitory_reversal_mv`); None leaves the types current-based.
+    inh_reversal: Option<f64>,
     frag: Fragment,
     sel: Selection,
     labels: Vec<String>,
@@ -1540,8 +1747,11 @@ fn build(
     let mut frag = framework::build(body, &sel)?;
     let outputs = snapshot::body_outputs(body, &mut frag);
     let labels: Vec<String> = outputs.iter().map(|o| o.label.clone()).collect();
-    let spec = SnapshotSpec::new(&body.profile, tpl.clone(), outputs);
+    let mut spec = SnapshotSpec::new(&body.profile, tpl.clone(), outputs);
+    // framework default per biomimicry; --layer-depth overrides
+    spec.depth = framework::runtime_depth(sel.biomimicry);
     Ok(Built {
+        inh_reversal: None,
         frag,
         sel,
         labels,
@@ -1582,7 +1792,7 @@ fn learning_net(
         "aarnn_modulatory_cells": {"enabled": true, "hidden": [m], "outputs": [], "newborns": false, "pre_hidden": [], "newborn_outputs": false},
         "aarnn_modulator_tau_ms": 1000.0, "aarnn_modulator_ref_hz": 10.0,
         "aarnn_rate_homeostasis_gain": 0.0,
-        "aarnn_plasticity_w_max": 0.4,
+        "aarnn_plasticity_w_max": 0.8,
     });
     v.as_object().cloned().unwrap()
 }
@@ -1594,6 +1804,21 @@ fn load(
 ) -> Result<(Runner, usize, usize, usize, usize), String> {
     let (n, s, o, syn) = snapshot::write_snapshot(&built.frag, &built.spec, path)?;
     let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let raw = match built.inh_reversal {
+        Some(e) => {
+            let mut v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            if let Some(types) = v["net"]["neuron_types"].as_array_mut() {
+                for t in types {
+                    let name = t["name"].as_str().unwrap_or("").to_string();
+                    if built.frag.types.contains_key(&name) || name.starts_with("Motor:") {
+                        t["bio_params"]["inhibitory_reversal_mv"] = json!(e);
+                    }
+                }
+            }
+            v.to_string()
+        }
+        None => raw,
+    };
     let mut runner = Runner::new(
         LIFParams::default(),
         STDPParams::default(),
@@ -1619,7 +1844,10 @@ fn main() -> Result<(), String> {
     let mut with_vision = false;
     let mut opts: Vec<(String, String)> = Vec::new();
     let mut trials = 12usize;
+    let mut inh_reversal: Option<f64> = None;
     let mut silent_input = false;
+    let mut layer_depth: Option<u8> = None;
+    let mut no_growth = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -1649,6 +1877,22 @@ fn main() -> Result<(), String> {
             "--trials" => trials = it.next().and_then(|x| x.parse().ok()).ok_or("--trials N")?,
             "--with-vision" => with_vision = true,
             "--silent-input" => silent_input = true,
+            // diagnostic only: growth stays on in every deployed network
+            "--no-growth" => no_growth = true,
+            "--inh-reversal" => {
+                inh_reversal = Some(
+                    it.next()
+                        .and_then(|x| x.parse().ok())
+                        .ok_or("--inh-reversal MV")?,
+                )
+            }
+            "--layer-depth" => {
+                layer_depth = Some(
+                    it.next()
+                        .and_then(|x| x.parse().ok())
+                        .ok_or("--layer-depth N")?,
+                )
+            }
             "--option" => {
                 let kv = it.next().ok_or("--option key=value")?;
                 let (k, v) = kv.split_once('=').ok_or("--option key=value")?;
@@ -1696,8 +1940,24 @@ fn main() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
+    if tests.iter().any(|t| t == "diag_inhibition") {
+        let v = diag_inhibition(&tpl, &out, inh_reversal, layer_depth)?;
+        std::fs::write(
+            out.join("diag_inhibition.json"),
+            serde_json::to_string_pretty(&v).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let t0 = Instant::now();
-    let built = build(&body, depth, with_vision, &opts, &tpl)?;
+    let mut built = build(&body, depth, with_vision, &opts, &tpl)?;
+    built.inh_reversal = inh_reversal;
+    if let Some(d) = layer_depth {
+        built.spec.depth = d;
+    }
+    if no_growth {
+        built.spec.growth = Some(false);
+    }
     let build_s = t0.elapsed().as_secs_f64();
     let counts = built.frag.stage_counts();
     println!(
@@ -1715,12 +1975,15 @@ fn main() -> Result<(), String> {
     let mut report = json!({"body": body_name, "depth": depth.name(), "pathways": built.sel.pathways, "options": built.sel.options,
                             "stage_counts": counts, "sensors": built.frag.sensors.len(), "hidden": built.frag.cells.len(),
                             "build_s": build_s, "meta": built.frag.meta});
+    report["layer_depth"] = json!(built.spec.depth);
+    report["inh_reversal_mv"] = json!(built.inh_reversal);
     let devices = body.olfactory.as_ref().map_or(0, |o| o.devices.len());
     let new_sim = |built: &Built,
                    extra: Option<serde_json::Map<String, Value>>,
                    tag: &str|
      -> Result<Sim, String> {
         let mut b = Built {
+            inh_reversal: built.inh_reversal,
             frag: built.frag.clone(),
             sel: built.sel.clone(),
             labels: built.labels.clone(),
@@ -1784,7 +2047,12 @@ fn main() -> Result<(), String> {
             }
             (true, "conditioning") => {
                 let mut res = serde_json::Map::new();
-                for (tag, on) in [("plastic", true), ("frozen", false)] {
+                for (tag, on, unpaired) in [
+                    ("plastic_paired", true, false),
+                    ("plastic_unpaired", true, true),
+                    ("frozen_paired", false, false),
+                ] {
+                    println!("  {tag}:");
                     let mut s = new_sim(
                         &built,
                         Some(learning_net(
@@ -1806,6 +2074,7 @@ fn main() -> Result<(), String> {
                             "2_heptanone",
                             devices,
                             trials,
+                            unpaired,
                         ),
                     );
                 }
