@@ -63,6 +63,11 @@ class CelegansImport(unittest.TestCase):
                   ('minimal', ['--b-proprioception', 'stretch', '--isolate', 'bbc-minimal']),
                   ('anterior', ['--b-proprioception', 'stretch', '--b-field', '0', '--b-field-anterior', '0.5']),
                   ('nogap', ['--gap-junctions', 'none']))
+        # The checks above this class were written against Busbice 2014
+        # (celegans.py); they pin that source. The Cook 2019 builds (the
+        # default) are checked against the edge list below.
+        builds = tuple((n, ['--chemical-source', 'busbice'] + e) for n, e in builds)
+        builds += (('cook', []), ('cook_source', ['--polarity', 'source']), ('cook24', ['--no-proprioception']))
         for name, extra in builds:
             subprocess.run([sys.executable, str(ROOT / 'scripts/build_celegans_network_json.py'), '--output', str(out / f'{name}.json'),
                             '--config-out', str(out / f'{name}.config.json')] + extra, cwd=ROOT, check=True, capture_output=True)
@@ -469,6 +474,113 @@ class CelegansImport(unittest.TestCase):
         finally:
             B.ISOLATE.clear()
             B.ISOLATE.update(saved)
+
+
+    def cook_rows(self):
+        import csv
+        norm = lambda x: re.sub(r'^([A-Z]+)0(\d)$', r'\1\2', x.strip())
+        with (ROOT / 'data/celegans/herm_full_edgelist.csv').open(newline='') as f:
+            return [(norm(r['Source']), norm(r['Target']), int(r['Weight']), r['Type'].strip()) for r in csv.DictReader(f)]
+
+    def cook_expected(self, hidden):
+        """Independent Cook 2019 chemical parse: body-wall muscles -> MDL/MDR/
+        MVL/MVR01-24, vm1/vm2 -> MVULVA, GABAergic NMJs negative."""
+        def target(b):
+            if b in hidden:
+                return b
+            m = re.match(r'^([dv])BWM([LR])(\d+)$', b)
+            if m:
+                return f'M{m.group(1).upper()}{m.group(2)}{int(m.group(3)):02d}'
+            return 'MVULVA' if b.startswith(('vm1', 'vm2')) else None
+        want, other, total = defaultdict(int), 0, 0
+        for a, b, w, kind in self.cook_rows():
+            if kind != 'chemical':
+                continue
+            total += w
+            t = target(b)
+            if a not in hidden or t is None:
+                other += w
+                continue
+            want[(a, t)] += -w if (t not in hidden and a in GABA) else w
+        return dict(want), other, total
+
+    def test_cook_is_the_default_and_every_chemical_synapse_is_imported(self):
+        if not (ROOT / 'data/celegans/herm_full_edgelist.csv').exists():
+            self.skipTest('data/celegans/herm_full_edgelist.csv not present')
+        got, L = self.signed_counts(self.snap['cook_source'])
+        want, other, total = self.cook_expected(set(L['hidden_nodes']))
+        self.assertEqual(set(got), set(want), 'missing or extra synapses')
+        for k, v in want.items():
+            self.assertAlmostEqual(got[k], v, places=9, msg=k)
+        meta = L['chemical_synapses']
+        self.assertEqual(meta['schema'], 'celegans-cook2019-chemical-v1')
+        self.assertEqual(self.snap['cook']['connectome_labels']['chemical_synapses']['schema'], meta['schema'])
+        led = meta['ledger']
+        kept = led['neuron->neuron']['synapses'] + led['neuron->muscle']['synapses']
+        accounted = sum(v['synapses'] for k, v in led.items() if k not in ('neuron->neuron', 'neuron->muscle'))
+        self.assertEqual(kept, sum(abs(v) for v in want.values()))
+        self.assertEqual(accounted, other)
+        self.assertEqual(kept + accounted, total, 'every Cook chemical synapse is accounted')
+
+    def test_cook_holds_busbice_gap_pairs_as_gap_junctions_only(self):
+        if not (ROOT / 'data/celegans/herm_full_edgelist.csv').exists():
+            self.skipTest('data/celegans/herm_full_edgelist.csv not present')
+        snap = self.snap['cook']
+        L = snap['connectome_labels']
+        H = L['hidden_nodes']
+        h = {n: i for i, n in enumerate(H)}
+        rec, gap = self.dense(snap['w_hh_rec'][0]), self.dense(snap['w_gap'][0])
+        want, _, _ = self.cook_expected(set(H))
+        gap_pairs = {tuple(sorted((a, b))) for a, b, _, k in self.cook_rows() if k == 'electrical' and a in h and b in h and a != b}
+        only_gap = [k for k in self.pairs if k[1] in h and k not in want and tuple(sorted(k)) in gap_pairs]
+        self.assertEqual(len(only_gap), L['chemical_synapses']['busbice_2014_comparison']['busbice_only_pairs_that_are_cook_gap_junctions'])
+        self.assertGreater(len(only_gap), 500)
+        for pre, post in only_gap:
+            self.assertEqual(rec[h[post]][h[pre]], 0.0, (pre, post))
+            self.assertGreater(gap[h[post]][h[pre]], 0.0, (pre, post))
+        # A pair Cook lists as both stays both.
+        both = [k for k in want if k[1] in h and tuple(sorted(k)) in gap_pairs]
+        self.assertTrue(both)
+        for pre, post in both:
+            self.assertNotEqual(rec[h[post]][h[pre]], 0.0)
+            self.assertGreater(gap[h[post]][h[pre]], 0.0)
+
+    def test_cook_keeps_the_body_contracts(self):
+        for name, sensory in (('cook', 48), ('cook24', 24)):
+            L = self.snap[name]['connectome_labels']
+            self.assertEqual(len(L['sensory_nodes']), sensory, name)
+            self.assertEqual(L['sensory_nodes'], self.snap['v2' if sensory == 48 else 'legacy24']['connectome_labels']['sensory_nodes'])
+            self.assertEqual(L['output_nodes'], self.snap['v2']['connectome_labels']['output_nodes'], name)
+            self.assertEqual(len(L['hidden_nodes']), 302)
+            self.assertEqual(self.snap[name]['w_in'], self.snap['v2' if sensory == 48 else 'legacy24']['w_in'], name)
+
+    def test_muscle_gap_junctions_are_output_coupling(self):
+        snap = self.snap['cook']
+        meta = snap['connectome_labels']['electrical_synapses']
+        if meta.get('source') is None:
+            self.skipTest('data/celegans/herm_full_edgelist.csv not present')
+        L = snap['connectome_labels']
+        H, O = L['hidden_nodes'], L['output_nodes']
+        ho, oo = (self.dense(m) for m in snap['w_gap_out'])
+        self.assertEqual((len(ho), len(ho[0]), len(oo), len(oo[0])), (96, 302, 96, 96))
+        for i in range(96):
+            self.assertEqual(oo[i][i], 0.0)
+            for j in range(i):
+                self.assertEqual(oo[i][j], oo[j][i])
+        led = meta['ledger']
+        self.assertEqual(sum(v['pairs'] for v in led.values()), meta['source_pairs'])
+        self.assertEqual(led['body_wall_muscle-body_wall_muscle']['pairs'], sum(1 for i in range(96) for j in range(i) if oo[i][j] > 0))
+        self.assertEqual(led['neuron-body_wall_muscle']['pairs'], sum(1 for r in ho for x in r if x > 0))
+        unit = meta['output_unit_per_contact']
+        want = {}
+        for a, b, w, k in self.cook_rows():
+            m = [re.match(r'^([dv])BWM([LR])(\d+)$', x) for x in (a, b)]
+            if k == 'electrical' and m[0] and m[1] and a != b:
+                key = tuple(sorted(f'M{x.group(1).upper()}{x.group(2)}{int(x.group(3)):02d}' for x in m))
+                want[key] = max(want.get(key, 0), w)
+        for (a, b), c in want.items():
+            self.assertAlmostEqual(oo[O.index(a)][O.index(b)], c * unit, places=12, msg=(a, b))
+        self.assertEqual(snap['w_gap_out'], self.snap['v2']['w_gap_out'], 'electrical synapses do not depend on the chemical source')
 
 
 if __name__ == '__main__':
