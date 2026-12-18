@@ -111,6 +111,7 @@ mod shadow_feed;
 mod shard_executor;
 mod shared_fs;
 mod sim;
+mod sim_executor;
 mod snapshot_transfer;
 #[allow(dead_code)]
 mod spike_io;
@@ -127,6 +128,7 @@ mod step_watch;
 mod stimuli;
 #[cfg(feature = "superdense_executor")]
 mod superdense;
+mod tokio_watch;
 #[cfg(feature = "growth3d")]
 mod topology;
 mod topology_model;

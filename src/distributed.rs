@@ -13772,6 +13772,46 @@ fn in_network_pool<R>(_pool: Option<&NoPool>, step: impl FnOnce() -> R) -> R {
     step()
 }
 
+/// Test-only knobs of the step loop, keyed by network id so that tests
+/// running side by side in one process never see each other's.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    fn holds() -> &'static Mutex<HashMap<String, Duration>> {
+        static HOLDS: OnceLock<Mutex<HashMap<String, Duration>>> = OnceLock::new();
+        HOLDS.get_or_init(Mutex::default)
+    }
+
+    /// Every step of `network_id` holds its thread for `hold` more, as a
+    /// long CPU-bound step would; `None` clears it.
+    pub(crate) fn set_step_hold(network_id: &str, hold: Option<Duration>) {
+        let mut holds = holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match hold {
+            Some(hold) => holds.insert(network_id.to_owned(), hold),
+            None => holds.remove(network_id),
+        };
+    }
+
+    pub(super) fn step_hold(network_id: &str) -> Option<Duration> {
+        holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(network_id)
+            .copied()
+    }
+}
+
+/// Non-blocking acceptance tests of the node's simulation and control
+/// plane (audit F01-F03).
+#[cfg(test)]
+#[path = "distributed_nonblocking_tests.rs"]
+mod nonblocking_tests;
+
 /// Opt-in fault injection for isolation tests: the named network's worker
 /// panics when it is about to compute a step. `NM_FAULT_PANIC_AT=network:step`
 /// fires at that step; `NM_FAULT_PANIC_FILE=path` fires once when that file
@@ -19742,6 +19782,7 @@ impl DistributedNode {
                     body.push_str(&network_step_watch_prometheus(&runtime_metrics));
                     body.push_str(&startup_pending_prometheus(&startup_pending));
                     body.push_str(&crate::cluster_lock::prometheus_text());
+                    body.push_str(&crate::tokio_watch::prometheus_text());
                     (
                         [(
                             axum::http::header::CONTENT_TYPE,
@@ -22852,7 +22893,19 @@ impl DistributedNode {
         Some(result)
     }
 
-    pub async fn run_simulation(&self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run_simulation(&self, shutdown: watch::Receiver<bool>) {
+        self.run_simulation_on(shutdown, crate::sim_executor::SimExecutor::from_env())
+            .await;
+    }
+
+    /// The simulation supervisor, with each network's step loop on
+    /// `executor` (`crate::sim_executor`): by default an OS thread of its
+    /// own, so no async runtime worker ever runs a step (F01).
+    pub async fn run_simulation_on(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        executor: crate::sim_executor::SimExecutor,
+    ) {
         let node_id = self.state.read().await.node_id.clone();
         let output_capacity =
             bounded_worker_queue_capacity("NM_NETWORK_OUTPUT_QUEUE_CAPACITY", 8, 1024);
@@ -22860,12 +22913,14 @@ impl DistributedNode {
             bounded_worker_queue_capacity("NM_WORKSPACE_AUTOSAVE_QUEUE_CAPACITY", 2, 64);
         let mut workers: HashMap<String, NetworkWorkerHandles> = HashMap::new();
         nm_log!(
-            "[info] Node {} simulation supervisor started (output_queue={}, autosave_queue={})",
+            "[info] Node {} simulation supervisor started (output_queue={}, autosave_queue={}, step_executor={})",
             node_id,
             output_capacity,
-            autosave_capacity
+            autosave_capacity,
+            executor.label()
         );
         crate::step_watch::spawn_roller(node_id.clone(), shutdown.clone());
+        crate::tokio_watch::ensure_started(&node_id, shutdown.clone());
 
         loop {
             if *shutdown.borrow() {
@@ -22988,18 +23043,19 @@ impl DistributedNode {
                 let worker_network = net_arc.clone();
                 let worker_sensory_ingress = sensory_ingress.clone();
                 let worker_shutdown = shutdown.clone();
-                let worker_task = tokio::spawn(async move {
-                    worker_node
-                        .run_network_worker(
-                            worker_network_id,
-                            worker_network,
-                            worker_sensory_ingress,
-                            autosave_tx,
-                            output_tx,
-                            worker_shutdown,
-                        )
-                        .await;
-                });
+                let worker_task =
+                    crate::sim_executor::spawn_network_loop(executor, network_id, async move {
+                        worker_node
+                            .run_network_worker(
+                                worker_network_id,
+                                worker_network,
+                                worker_sensory_ingress,
+                                autosave_tx,
+                                output_tx,
+                                worker_shutdown,
+                            )
+                            .await;
+                    });
                 workers.insert(
                     network_id.clone(),
                     NetworkWorkerHandles {
@@ -23346,6 +23402,12 @@ impl DistributedNode {
             // The depth controller measures the step's own work, not the
             // waits for the Runner lock above.
             let compute_start = std::time::Instant::now();
+            #[cfg(test)]
+            if let Some(hold) = test_hooks::step_hold(&net.id) {
+                // A long step holds its thread (and the network lock) for
+                // as long as it computes.
+                std::thread::sleep(hold);
+            }
 
             // The input queues are drained into the compatibility kernel
             // before the step. Keep an owned pre-step image so a failed
