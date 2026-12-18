@@ -82,6 +82,104 @@ pub struct BioConfig {
     pub growth: BioGrowth,
     #[serde(default)]
     pub pathways: Vec<Pathway>,
+    /// Where and how the imported synapses learn (the `[plasticity]` table).
+    /// Absent: no key is emitted and the network keeps the runner defaults.
+    #[serde(default)]
+    pub plasticity: Option<BioPlasticity>,
+}
+
+/// The runner's opt-in learning bound and dopamine-gated sites for an
+/// imported network. With `bound.mode = "per_edge"` each synapse learns in a
+/// window around its own imported efficacy (sign kept) instead of the
+/// global |w| <= 1, and growth splits keep the shares they inherit; this
+/// holds with `plasticity_enabled = false` too (no learning, no truncation).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BioPlasticity {
+    /// `aarnn_plasticity_bound`.
+    pub bound: BioPlasticityBound,
+    /// `aarnn_plasticity_sites_only`: only the sites learn (the generic
+    /// spike-timing rule is off elsewhere).
+    #[serde(default)]
+    pub sites_only: bool,
+    /// `aarnn_rate_homeostasis_gain`; absent keeps the runner default.
+    #[serde(default)]
+    pub rate_homeostasis_gain: Option<f64>,
+    /// `aarnn_dopamine_gated_sites`, matched by connectome type prefix in
+    /// the hidden-node labels when the network is loaded.
+    #[serde(default)]
+    pub sites: Vec<BioPlasticitySite>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BioPlasticityBound {
+    /// "per_edge"; anything else is the runner's global bound.
+    pub mode: String,
+    /// Window floor and ceiling as fractions of the imported magnitude.
+    #[serde(default = "bound_lo_default")]
+    pub lo: f64,
+    #[serde(default = "bound_hi_default")]
+    pub hi: f64,
+    /// Soft-bound exponent (1 = multiplicative).
+    #[serde(default = "bound_mu_default")]
+    pub mu: f64,
+}
+
+fn bound_lo_default() -> f64 {
+    0.2
+}
+fn bound_hi_default() -> f64 {
+    1.8
+}
+fn bound_mu_default() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BioPlasticitySite {
+    pub name: String,
+    pub pre_types: Vec<String>,
+    pub post_types: Vec<String>,
+    pub modulator_types: Vec<String>,
+    /// Trace time constants and rate factor; 0 = the runner default.
+    #[serde(default)]
+    pub pre_tau_ms: f64,
+    #[serde(default)]
+    pub dopamine_tau_ms: f64,
+    #[serde(default)]
+    pub eta_scale: f64,
+}
+
+impl BioPlasticity {
+    /// The network keys this table sets.
+    pub fn network_keys(&self) -> serde_json::Map<String, Value> {
+        let mut m = serde_json::Map::new();
+        let b = &self.bound;
+        m.insert(
+            "aarnn_plasticity_bound".into(),
+            json!({"mode": b.mode, "lo": b.lo, "hi": b.hi, "mu": b.mu}),
+        );
+        let sites: Vec<Value> = self
+            .sites
+            .iter()
+            .map(|s| {
+                json!({"name": s.name, "pre_types": s.pre_types, "post_types": s.post_types,
+                       "modulator_types": s.modulator_types, "pre_tau_ms": s.pre_tau_ms,
+                       "dopamine_tau_ms": s.dopamine_tau_ms, "eta_scale": s.eta_scale})
+            })
+            .collect();
+        m.insert("aarnn_dopamine_gated_sites".into(), Value::Array(sites));
+        m.insert(
+            "aarnn_plasticity_sites_only".into(),
+            Value::Bool(self.sites_only),
+        );
+        if let Some(g) = self.rate_homeostasis_gain {
+            m.insert("aarnn_rate_homeostasis_gain".into(), json!(g));
+        }
+        m
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,13 +313,13 @@ pub struct BioDynamics {
     pub izh_preset: String,
     /// Feed the runner's morphology (axon/dendrite delays from positions).
     pub use_morphology: bool,
-    /// Long-term plasticity of the imported synapses (D54). Off: the
-    /// runtime clamps learning synapses at |w| <= 1 (`STDPParams`, not set
-    /// by the snapshot), and a synapse above that bound can only be
-    /// depressed, so plasticity ratchets every edge of more than 20 synapses
-    /// (count x 0.05 > 1) down towards the bound and flattens the
-    /// connectome. Growth stays on: newborn cells and their synapses are how
-    /// these networks change by experience until the bound covers them.
+    /// Long-term plasticity of the imported synapses (D54). Under the
+    /// runtime's global bound (|w| <= 1, `STDPParams`) a synapse above the
+    /// bound can only be depressed, so plasticity ratchets every edge of more
+    /// than 20 synapses (count x 0.05 > 1) down towards the bound and
+    /// flattens the connectome: turn it on only with the `[plasticity]`
+    /// table's per-edge bound, which keeps each synapse in a window around
+    /// its own imported efficacy.
     pub plasticity_enabled: bool,
 }
 
@@ -1203,6 +1301,9 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
     if let (Some(net), Some(off)) = (net.as_object_mut(), no_artificial_drives().as_object()) {
         net.extend(off.clone());
     }
+    if let (Some(net), Some(p)) = (net.as_object_mut(), cfg.plasticity.as_ref()) {
+        net.extend(p.network_keys());
+    }
 
     let input_labels: Vec<String> = sel.channels.iter().map(|(l, _)| l.clone()).collect();
     let output_labels: Vec<String> = sel
@@ -1804,5 +1905,49 @@ mod tests {
         assert_eq!(off["aarnn_synaptic_energy_randomness"], json!(0.0));
         assert_eq!(off["aarnn_ambient_energy_level"], json!(0.0));
         assert_eq!(off.len(), 4);
+    }
+
+    /// The `[plasticity]` table maps onto the runner's keys; a config
+    /// without it emits none.
+    #[test]
+    fn plasticity_table_sets_the_runner_keys() {
+        let p: BioPlasticity = toml::from_str(
+            r#"
+            bound = { mode = "per_edge" }
+            sites_only = true
+            rate_homeostasis_gain = 0.0
+            [[sites]]
+            name = "MB KC->MBON"
+            pre_types = ["KC"]
+            post_types = ["MBON"]
+            modulator_types = ["PAM", "PPL1"]
+            "#,
+        )
+        .expect("table");
+        let m = p.network_keys();
+        assert_eq!(m["aarnn_plasticity_bound"]["mode"], json!("per_edge"));
+        assert_eq!(m["aarnn_plasticity_bound"]["lo"], json!(0.2));
+        assert_eq!(m["aarnn_plasticity_bound"]["hi"], json!(1.8));
+        assert_eq!(m["aarnn_plasticity_sites_only"], json!(true));
+        assert_eq!(m["aarnn_rate_homeostasis_gain"], json!(0.0));
+        assert_eq!(
+            m["aarnn_dopamine_gated_sites"][0]["pre_types"],
+            json!(["KC"])
+        );
+        let none: BioPlasticity = toml::from_str(r#"bound = { mode = "per_edge" }"#).unwrap();
+        assert!(
+            !none
+                .network_keys()
+                .contains_key("aarnn_rate_homeostasis_gain")
+        );
+        for f in ["drosophila_banc_bio.toml", "drosophila_malecns_bio.toml"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../configs/connectome")
+                .join(f);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            toml::from_str::<BioConfig>(&text).unwrap_or_else(|e| panic!("{f}: {e}"));
+        }
     }
 }
