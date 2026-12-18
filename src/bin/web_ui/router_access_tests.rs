@@ -1148,3 +1148,200 @@ async fn activity_scan_overlaps_reads_and_keeps_candidate_order() {
     assert!(candidates.is_empty());
     assert_eq!(last_error.as_deref(), Some("unreachable e"));
 }
+
+/// A request body of `total` bytes that counts how much of it the server
+/// has read: `first`, then `x` padding with no newline.
+fn counted_body(total: usize, first: &[u8], read: Arc<AtomicUsize>) -> axum::body::Body {
+    const CHUNK: usize = 64 * 1024;
+    let first = axum::body::Bytes::copy_from_slice(first);
+    let padding = axum::body::Bytes::from(vec![b'x'; CHUNK]);
+    let chunks = total.saturating_sub(first.len()).div_ceil(CHUNK);
+    let chunks = std::iter::once(first).chain(std::iter::repeat_n(padding, chunks));
+    axum::body::Body::from_stream(futures_util::stream::iter(chunks).map(move |chunk| {
+        read.fetch_add(chunk.len(), AtomicOrdering::SeqCst);
+        Ok::<_, std::io::Error>(chunk)
+    }))
+}
+
+/// Sends `request` through the production router in-process, so the body
+/// bytes the server read are exactly those it polled.
+async fn oneshot(
+    gateway: &TestGateway,
+    request: axum::http::Request<axum::body::Body>,
+) -> StatusCode {
+    use tower::ServiceExt;
+    build_app(gateway.state.clone())
+        .oneshot(request)
+        .await
+        .expect("router is infallible")
+        .status()
+}
+
+fn aer_stream_request(
+    query: &str,
+    session: Option<&str>,
+    body: axum::body::Body,
+) -> axum::http::Request<axum::body::Body> {
+    let mut request = axum::http::Request::post(format!("/api/aer/stream{query}"))
+        .header("content-type", "application/x-ndjson")
+        .header("x-aarnn-peripheral-session", "not-a-session");
+    if let Some(session) = session {
+        request = request.header("cookie", format!("nm_session={session}"));
+    }
+    request.body(body).expect("request")
+}
+
+const LARGE_BODY: usize = 100 * 1024 * 1024;
+
+async fn aer_gateway() -> TestGateway {
+    TestGateway::start(GatewayOptions {
+        // A closed loopback port: these requests must never dial it.
+        default_orchestrator: Some("http://127.0.0.1:9".to_string()),
+        peripheral_grants: vec![("alice".to_string(), "brain".to_string())],
+        ..GatewayOptions::default()
+    })
+    .await
+}
+
+/// F18: a caller without a session is refused before any of a large AER
+/// stream is read.
+#[tokio::test]
+async fn an_unauthenticated_aer_stream_is_refused_before_its_body_is_read() {
+    let gateway = aer_gateway().await;
+    let read = Arc::new(AtomicUsize::new(0));
+    let status = oneshot(
+        &gateway,
+        aer_stream_request(
+            "?network_id=brain",
+            None,
+            counted_body(LARGE_BODY, b"", read.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(read.load(AtomicOrdering::SeqCst) <= 64 * 1024);
+}
+
+/// F18: a signed-in caller with no input grant for the brain is refused
+/// before the body is read when the query names the brain, and after the
+/// first frame when only the frames name it. The handler used to read and
+/// decode the whole body (with no limit at all: `DefaultBodyLimit` does
+/// not apply to a streamed body) before it authorised the caller.
+#[tokio::test]
+async fn an_aer_stream_without_a_brain_grant_is_refused_before_its_body_is_read() {
+    let gateway = aer_gateway().await;
+    let bob = gateway.session("bob", Some(SERVICE_ACCESS_USE)).await;
+
+    let read = Arc::new(AtomicUsize::new(0));
+    let status = oneshot(
+        &gateway,
+        aer_stream_request(
+            "?network_id=brain",
+            Some(&bob),
+            counted_body(LARGE_BODY, b"", read.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(read.load(AtomicOrdering::SeqCst), 0, "no body was read");
+
+    let first = b"{\"network_id\":\"brain\",\"spike_indices\":[1]}\n";
+    let read = Arc::new(AtomicUsize::new(0));
+    let status = oneshot(
+        &gateway,
+        aer_stream_request(
+            "",
+            Some(&bob),
+            counted_body(LARGE_BODY, first, read.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        read.load(AtomicOrdering::SeqCst) <= first.len() + 64 * 1024,
+        "read {} bytes past the first frame",
+        read.load(AtomicOrdering::SeqCst)
+    );
+}
+
+/// F18: before the caller is authorised, the first frame is bounded; after
+/// it, the whole stream is bounded by the data limit.
+#[tokio::test]
+async fn an_aer_stream_is_bounded_before_and_after_authorisation() {
+    let gateway = aer_gateway().await;
+    let bob = gateway.session("bob", Some(SERVICE_ACCESS_USE)).await;
+    let read = Arc::new(AtomicUsize::new(0));
+    let status = oneshot(
+        &gateway,
+        aer_stream_request("", Some(&bob), counted_body(LARGE_BODY, b"", read.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(read.load(AtomicOrdering::SeqCst) <= AER_STREAM_PREAUTH_BYTES + 64 * 1024);
+
+    // Alice holds the input grant and a peripheral session for the brain.
+    let alice = gateway.session("alice", Some(SERVICE_ACCESS_USE)).await;
+    let (status, body) = gateway
+        .send(
+            &Method::POST,
+            "/api/peripheral/sessions",
+            Some(&alice),
+            Some(json!({ "brain_id": "brain", "local_consent": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let peripheral = body["session_id"].as_str().expect("session id").to_owned();
+    let read = Arc::new(AtomicUsize::new(0));
+    let request = axum::http::Request::post("/api/aer/stream?network_id=brain")
+        .header("content-type", "application/x-ndjson")
+        .header("x-aarnn-peripheral-session", peripheral)
+        .header("cookie", format!("nm_session={alice}"))
+        .body(counted_body(
+            data_body_limit() + 4 * 1024 * 1024,
+            b"",
+            read.clone(),
+        ))
+        .expect("request");
+    assert_eq!(
+        oneshot(&gateway, request).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert!(read.load(AtomicOrdering::SeqCst) <= data_body_limit() + 64 * 1024);
+}
+
+/// F18: `/api` routes take the 2 MiB default; AER routes the data limit;
+/// only network and snapshot uploads keep the gRPC message bound.
+#[tokio::test]
+async fn api_routes_take_their_class_body_limit() {
+    let gateway = aer_gateway().await;
+    let admin = gateway.session("admin", Some(SERVICE_ACCESS_CONTROL)).await;
+    let padding = "x".repeat(3 * 1024 * 1024);
+    let (status, _) = gateway
+        .send(
+            &Method::POST,
+            "/api/control_network",
+            Some(&admin),
+            Some(json!({ "network_id": "brain", "action": "start", "pad": padding })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "default limit");
+    for (path, body) in [
+        (
+            "/api/runtime/workspaces/w1/import",
+            json!({ "payload_json": padding }),
+        ),
+        (
+            "/api/aer/inject",
+            json!({ "network_id": "brain", "pad": padding }),
+        ),
+    ] {
+        let (status, body) = gateway
+            .send(&Method::POST, path, Some(&admin), Some(body))
+            .await;
+        assert_ne!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{path} keeps a larger limit: {body}"
+        );
+    }
+}
