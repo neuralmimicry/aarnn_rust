@@ -164,6 +164,11 @@ pub struct Matrix2 {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<f64>,
+    /// The matrix as compressed sparse rows (rows = postsynaptic cells);
+    /// `data` is then empty. Written for sparse-stored matrices and by
+    /// connectome importers (see `crate::aarnn::sparse::Csr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr: Option<crate::aarnn::sparse::Csr<f64>>,
 }
 
 fn mat_from_nd(a: &Array2<f64>) -> Matrix2 {
@@ -171,6 +176,7 @@ fn mat_from_nd(a: &Array2<f64>) -> Matrix2 {
         rows: a.nrows(),
         cols: a.ncols(),
         data: a.iter().copied().collect(),
+        csr: None,
     }
 }
 
@@ -187,6 +193,10 @@ pub fn nd_from_mat(m: &Matrix2) -> Array2<f64> {
 }
 
 fn nd_from_mat_owned(mut matrix: Matrix2) -> anyhow::Result<Array2<f64>> {
+    if matrix.csr.is_some() {
+        // A matrix without sparse storage given as CSR (budget-checked).
+        return sparse::dense_from_snapshot_matrix(matrix);
+    }
     let expected = matrix
         .rows
         .checked_mul(matrix.cols)
@@ -213,6 +223,9 @@ pub struct Matrix2U32 {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<u32>,
+    /// Compressed sparse rows (the presence counters of a sparse matrix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr: Option<crate::aarnn::sparse::Csr<u32>>,
 }
 
 /// Row-major snapshot matrix from an owned array, reusing its buffer when
@@ -231,7 +244,12 @@ fn mat_from_nd_u32_owned(a: Array2<u32>) -> Matrix2U32 {
     } else {
         a.iter().copied().collect()
     };
-    Matrix2U32 { rows, cols, data }
+    Matrix2U32 {
+        rows,
+        cols,
+        data,
+        csr: None,
+    }
 }
 
 #[allow(dead_code)]
@@ -634,6 +652,7 @@ impl Default for Snapshot {
                 rows: 0,
                 cols: 0,
                 data: vec![],
+                csr: None,
             },
             w_hh_fwd: vec![],
             w_hh_bwd: vec![],
@@ -643,6 +662,7 @@ impl Default for Snapshot {
                 rows: 0,
                 cols: 0,
                 data: vec![],
+                csr: None,
             },
             p_in: None,
             p_fwd: None,
@@ -1535,6 +1555,7 @@ mod snapshot_payload_tests {
             rows: 2,
             cols: 2,
             data: vec![1.0, 2.0, 3.0, 4.0],
+            csr: None,
         };
         let input_buffer = matrix.data.as_ptr();
         let imported = nd_from_mat_owned(matrix).expect("matrix import");
@@ -2766,6 +2787,9 @@ pub struct Runner {
     pub w_hh_bwd: Vec<Array2<f64>>, // len L-1
     pub w_hh_rec: Vec<Array2<f64>>, // len L
     pub w_out: Array2<f64>,         // (O x H)
+    /// Row-sparse storage of recurrent layers (`Some` = layer `l` is sparse
+    /// and `w_hh_rec[l]` is an `(H, 0)` placeholder); see `runner/sparse.rs`.
+    pub sparse_rec: Vec<Option<crate::aarnn::sparse::SparseRows>>,
 
     // State
     /// Current simulation step counter (incremented each call to `step`).
@@ -3850,6 +3874,10 @@ impl Runner {
     fn device_blocker(&self) -> Option<&'static str> {
         if self.shard_rows.is_some() {
             Some("partition_stored_rows")
+        } else if self.any_sparse_weights() {
+            // No device kernels for sparse storage yet (the OpenCL sparse
+            // buffers can later be built from `SparseRows` directly).
+            Some("sparse_weights")
         } else if !self.device_shapes_ok() {
             Some("matrix_shapes")
         } else {
@@ -5688,7 +5716,15 @@ impl Runner {
         }
         let mut raw = Array1::<f64>::zeros(self.v_h.get(l)?.len());
         let mut any = false;
-        if let Some(w) = self.w_hh_rec.get(l) {
+        if let Some(m) = self.rec_sparse(l) {
+            any |= sparse::add_graded_drive_sparse(
+                m,
+                self.shard_rows_stored_from(l),
+                &self.graded_events_h(l),
+                &mut raw,
+                None,
+            );
+        } else if let Some(w) = self.w_hh_rec.get(l) {
             any |= Self::add_graded_drive_rows(
                 w,
                 self.shard_rows_stored_from(l),
@@ -6321,6 +6357,14 @@ impl Runner {
         let mut ledger = std::mem::take(&mut self.slow_maintenance.presence);
         for m in self.weight_matrix_ids() {
             let own = owned.contains(m);
+            if let WeightMatrix::Rec(l) = m
+                && let (Some(Some(w)), Some(c)) =
+                    (self.sparse_rec.get(l), self.conn_presence_rec.get_mut(l))
+            {
+                let parallel = crate::aarnn::maintenance::sparse_parallel(par, w);
+                Self::flush_sparse_presence(&mut ledger, l, w, c, None, own, parallel);
+                continue;
+            }
             if let Some((w, c)) = self.presence_pair_mut(m) {
                 let parallel = par.for_matrix(w);
                 ledger.flush(m, w, c, None, own, parallel);
@@ -6349,6 +6393,13 @@ impl Runner {
                 .map(|(_, r)| *r)
                 .collect();
             i += rows.len();
+            if let WeightMatrix::Rec(l) = m
+                && let (Some(Some(w)), Some(c)) =
+                    (self.sparse_rec.get(l), self.conn_presence_rec.get_mut(l))
+            {
+                Self::flush_sparse_presence(&mut ledger, l, w, c, Some(&rows), true, false);
+                continue;
+            }
             if let Some((w, c)) = self.presence_pair_mut(m) {
                 ledger.flush(m, w, c, Some(&rows), true, false);
             }
@@ -6368,7 +6419,12 @@ impl Runner {
             w_in: track(&self.w_in),
             fwd: self.w_hh_fwd.iter().map(track).collect(),
             bwd: self.w_hh_bwd.iter().map(track).collect(),
-            rec: self.w_hh_rec.iter().map(track).collect(),
+            rec: (0..self.w_hh_rec.len())
+                .map(|l| match self.rec_sparse(l) {
+                    Some(m) => Some(PresenceTrack::from_sparse(m, clock)),
+                    None => track(&self.w_hh_rec[l]),
+                })
+                .collect(),
             out: track(&self.w_out),
         };
         self.slow_maintenance.written_rows.clear();
@@ -6423,14 +6479,26 @@ impl Runner {
         j: usize,
         i: usize,
     ) -> Option<u32> {
+        let now = weights
+            .get((j, i))
+            .is_some_and(|w| w.abs() > PRESENCE_EPSILON);
+        self.presence_count_now(counters, now, m, j, i)
+    }
+
+    /// [`Self::presence_count`] given the synapse's current presence.
+    fn presence_count_now(
+        &self,
+        counters: Option<&PresenceCounts>,
+        now: bool,
+        m: WeightMatrix,
+        j: usize,
+        i: usize,
+    ) -> Option<u32> {
         let stored = counters?.get(j, i)?;
         let ledger = &self.slow_maintenance.presence;
         let Some(track) = ledger.track(m) else {
             return Some(stored);
         };
-        let now = weights
-            .get((j, i))
-            .is_some_and(|w| w.abs() > PRESENCE_EPSILON);
         Some(track.effective(stored, j, i, now, ledger.clock))
     }
 
@@ -6471,6 +6539,8 @@ impl Runner {
             .iter()
             .enumerate()
             .map(|(l, c)| match self.w_hh_rec.get(l) {
+                // A sparse layer's counters are taken as CSR by the snapshot.
+                _ if self.rec_is_sparse(l) => Array2::zeros((0, 0)),
                 Some(w) => self.effective_presence_matrix(c, w, WeightMatrix::Rec(l)),
                 None => c.to_dense(),
             })
@@ -8813,6 +8883,7 @@ impl Runner {
             w_hh_bwd: built.w_hh_bwd,
             w_hh_rec: built.w_hh_rec,
             w_out: built.w_out,
+            sparse_rec: Vec::new(),
             t: 0,
             t_ms: 0.0,
             v_h,
@@ -9281,6 +9352,7 @@ impl Runner {
             }
         }
         this.settle_izh_resting_state();
+        this.apply_built_weight_storage();
 
         this
     }
@@ -9474,13 +9546,27 @@ impl Runner {
             w_in: mat_from_nd(&self.w_in),
             w_hh_fwd: self.w_hh_fwd.iter().map(mat_from_nd).collect(),
             w_hh_bwd: self.w_hh_bwd.iter().map(mat_from_nd).collect(),
-            w_hh_rec: self.w_hh_rec.iter().map(mat_from_nd).collect(),
+            w_hh_rec: (0..self.w_hh_rec.len())
+                .map(|l| match self.rec_sparse(l) {
+                    Some(m) => sparse::snapshot_matrix_of_sparse(m),
+                    None => mat_from_nd(&self.w_hh_rec[l]),
+                })
+                .collect(),
             w_out: mat_from_nd(&self.w_out),
             w_gap: self.w_gap.iter().map(mat_from_nd).collect(),
             p_in: Some(mat_from_nd_u32_owned(p_in)),
             p_fwd: Some(p_fwd.into_iter().map(mat_from_nd_u32_owned).collect()),
             p_bwd: Some(p_bwd.into_iter().map(mat_from_nd_u32_owned).collect()),
-            p_rec: Some(p_rec.into_iter().map(mat_from_nd_u32_owned).collect()),
+            p_rec: Some(
+                p_rec
+                    .into_iter()
+                    .enumerate()
+                    .map(|(l, p)| {
+                        self.sparse_presence_snapshot(l)
+                            .unwrap_or_else(|| mat_from_nd_u32_owned(p))
+                    })
+                    .collect(),
+            ),
             p_out: Some(mat_from_nd_u32_owned(p_out)),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
@@ -10060,6 +10146,12 @@ impl Runner {
             let Some(layer_nodes) = hidden_layers.get(l) else {
                 continue;
             };
+            if self.rec_is_sparse(l) {
+                // Rewiring drops synapses; a sparse (connectome) layer keeps
+                // every one.
+                nm_log!("[import-rewire] sparse recurrent layer {} kept whole", l);
+                continue;
+            }
             let presence = self.conn_presence_rec.get_mut(l);
             let (kept, total) = Self::apply_import_topology_sparse_rewiring_matrix(
                 &mut self.w_hh_rec[l],
@@ -10315,10 +10407,12 @@ impl Runner {
             .into_iter()
             .map(nd_from_mat_owned)
             .collect::<anyhow::Result<_>>()?;
-        self.w_hh_rec = std::mem::take(&mut snap.w_hh_rec)
-            .into_iter()
-            .map(nd_from_mat_owned)
-            .collect::<anyhow::Result<_>>()?;
+        (self.w_hh_rec, self.sparse_rec) = sparse::load_recurrent_matrices(
+            std::mem::take(&mut snap.w_hh_rec),
+            self.net.weight_storage,
+            self.net.weight_storage_dense_max_bytes,
+        )?;
+        self.check_sparse_import()?;
         self.w_out = nd_from_mat_owned(std::mem::take(&mut snap.w_out))?;
         self.w_gap = std::mem::take(&mut snap.w_gap)
             .into_iter()
@@ -10632,7 +10726,7 @@ impl Runner {
         // after the final topology/state dimensions exist; restoring before
         // reset made an additional import lose counters and broke replay
         // idempotence.
-        let counts = |m: Matrix2U32| nd_from_mat_u32_owned(m).map(PresenceCounts::from_dense);
+        let counts = sparse::presence_from_snapshot_matrix;
         if let Some(presence) = snapshot_presence_in {
             self.conn_presence_in = counts(presence)?;
         }
@@ -12410,9 +12504,10 @@ impl Runner {
                     }
                 }
             }
-            for (layer, matrix) in self.w_hh_rec.iter().enumerate() {
-                for ((target, source), weight) in matrix.indexed_iter() {
-                    if *weight != 0.0 {
+            for layer in 0..self.w_hh_rec.len() {
+                let entries = self.rec_rows(layer).into_iter().flat_map(|m| m.entries());
+                for (target, source, weight) in entries {
+                    if weight != 0.0 {
                         if !weight.is_finite() {
                             return Err(
                                 crate::morphology_contract::MorphologyError::InvalidConnectome,
@@ -16820,7 +16915,15 @@ impl Runner {
                                             }
                                         }
                                     } else {
-                                        for i in 0..num_hidden_0_neurons {
+                                        // A sparse layer walks its row; the dense loop then reads nothing.
+                                        let dense_pre = match self.sparse_rec_drive(0, jw, acc, use_stp, &stp_release_h) {
+                                            Some(a) => {
+                                                acc = a;
+                                                0
+                                            }
+                                            None => num_hidden_0_neurons,
+                                        };
+                                        for i in 0..dense_pre {
                                             if self.last_spk_h.get(0).and_then(|v| v.get(i)).copied().unwrap_or(0) != 0 {
                                                 let stp_scale = if use_stp { stp_release_h.get(0).and_then(|v| v.get(i)).copied().unwrap_or(0.0) } else { 1.0 };
                                                 acc += self.w_hh_rec.get(0).and_then(|m| m.get((jw, i))).copied().unwrap_or(0.0) * stp_scale;
@@ -16900,7 +17003,21 @@ impl Runner {
                                 // morphology features, the serial branch has none
                                 // while morphology is requested.
                                 if use_aarnn && !self.net.use_morphology {
-                                    for &i in &rec_pre_h0 {
+                                    // A sparse layer walks its row; the dense loop then reads nothing.
+                                    let dense_pre = match self.sparse_rec_drive(
+                                        0,
+                                        jw,
+                                        acc,
+                                        use_stp,
+                                        &stp_release_h,
+                                    ) {
+                                        Some(a) => {
+                                            acc = a;
+                                            &[][..]
+                                        }
+                                        None => &rec_pre_h0[..],
+                                    };
+                                    for &i in dense_pre {
                                         let stp_scale = if use_stp {
                                             stp_release_h
                                                 .get(0)
@@ -17091,7 +17208,21 @@ impl Runner {
                                     }
                                 }
                             } else {
-                                for i in 0..num_hidden_0_neurons {
+                                // A sparse layer walks its row; the dense loop then reads nothing.
+                                let dense_pre = match self.sparse_rec_drive(
+                                    0,
+                                    jw,
+                                    acc,
+                                    use_stp,
+                                    &stp_release_h,
+                                ) {
+                                    Some(a) => {
+                                        acc = a;
+                                        0
+                                    }
+                                    None => num_hidden_0_neurons,
+                                };
+                                for i in 0..dense_pre {
                                     let spiked = self
                                         .last_spk_h
                                         .get(0)
@@ -18899,7 +19030,21 @@ impl Runner {
                                                 }
                                             }
                                         } else {
-                                            for &pre_id in &rec_pre {
+                                            // A sparse layer walks its row; the dense loop then reads nothing.
+                                            let dense_pre = match self.sparse_rec_drive(
+                                                l,
+                                                jw,
+                                                acc_r,
+                                                use_stp,
+                                                &stp_release_h,
+                                            ) {
+                                                Some(a) => {
+                                                    acc_r = a;
+                                                    &[][..]
+                                                }
+                                                None => &rec_pre[..],
+                                            };
+                                            for &pre_id in dense_pre {
                                                 let stp_scale = if use_stp {
                                                     stp_release_h
                                                         .get(l)
@@ -19036,7 +19181,21 @@ impl Runner {
                                     }
                                     let mut acc_r = 0.0;
                                     if use_aarnn {
-                                        for pre_id in 0..num_current_hidden_neurons {
+                                        // A sparse layer walks its row; the dense loop then reads nothing.
+                                        let dense_pre = match self.sparse_rec_drive(
+                                            l,
+                                            jw,
+                                            acc_r,
+                                            use_stp,
+                                            &stp_release_h,
+                                        ) {
+                                            Some(a) => {
+                                                acc_r = a;
+                                                0
+                                            }
+                                            None => num_current_hidden_neurons,
+                                        };
+                                        for pre_id in 0..dense_pre {
                                             if self
                                                 .last_spk_h
                                                 .get(l)
@@ -19444,7 +19603,21 @@ impl Runner {
                                         }
                                     }
                                 } else {
-                                    for pre_id in 0..num_current_hidden_neurons {
+                                    // A sparse layer walks its row; the dense loop then reads nothing.
+                                    let dense_pre = match self.sparse_rec_drive(
+                                        l,
+                                        jw,
+                                        acc_r,
+                                        use_stp,
+                                        &stp_release_h,
+                                    ) {
+                                        Some(a) => {
+                                            acc_r = a;
+                                            0
+                                        }
+                                        None => num_current_hidden_neurons,
+                                    };
+                                    for pre_id in 0..dense_pre {
                                         if self.last_spk_h[l][pre_id] != 0 {
                                             let stp_scale = if use_stp {
                                                 stp_release_h
@@ -19461,7 +19634,21 @@ impl Runner {
                                 }
                                 #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
                                 {
-                                    for pre_id in 0..num_current_hidden_neurons {
+                                    // A sparse layer walks its row; the dense loop then reads nothing.
+                                    let dense_pre = match self.sparse_rec_drive(
+                                        l,
+                                        jw,
+                                        acc_r,
+                                        use_stp,
+                                        &stp_release_h,
+                                    ) {
+                                        Some(a) => {
+                                            acc_r = a;
+                                            0
+                                        }
+                                        None => num_current_hidden_neurons,
+                                    };
+                                    for pre_id in 0..dense_pre {
                                         if self.last_spk_h[l][pre_id] != 0 {
                                             let stp_scale = if use_stp {
                                                 stp_release_h
@@ -22963,14 +23150,18 @@ impl Runner {
     /// Rebuild the morphology snapshot and routing caches from current weights
     /// and topology. Also recalculates history length bounds for delays.
     fn rebuild_morphology(&mut self) {
-        self.morph = Morphology::from_weights(
+        // Recurrent layers in either storage (a sparse connectome layer).
+        let rec: Vec<_> = (0..self.w_hh_rec.len())
+            .filter_map(|l| self.rec_rows(l))
+            .collect();
+        self.morph = Morphology::from_weights_rows(
             &self.topo.layers,
             &self.topo.sensory_nodes,
             &self.topo.output_nodes,
             &self.w_in,
             &self.w_hh_fwd,
             &self.w_hh_bwd,
-            &self.w_hh_rec,
+            &rec,
             &self.w_out,
             &self.net,
             matches!(self.neuron_model, NeuronModel::Aarnn),
@@ -25099,9 +25290,9 @@ impl Runner {
         }
 
         // 4. Hidden Recurrent: H(l) -> H(l)
-        for (l, m) in self.w_hh_rec.iter().enumerate() {
+        for l in 0..self.w_hh_rec.len() {
             if l < counts.len() {
-                counts[l] += Self::count_nonzero_matrix(m);
+                counts[l] += self.rec_nonzero_count(l);
             }
         }
 
@@ -25147,6 +25338,9 @@ impl Runner {
             count(m, self.conn_presence_bwd.get(l), WeightMatrix::Bwd(l));
         }
         for (l, m) in self.w_hh_rec.iter().enumerate() {
+            if self.rec_is_sparse(l) {
+                continue;
+            }
             count(m, self.conn_presence_rec.get(l), WeightMatrix::Rec(l));
         }
         count(
@@ -25154,6 +25348,20 @@ impl Runner {
             Some(&self.conn_presence_out),
             WeightMatrix::Out,
         );
+        for l in self.sparse_rec_layers() {
+            let counters = self.conn_presence_rec.get(l);
+            for (j, i, w) in self.rec_sparse(l).into_iter().flat_map(|m| m.iter()) {
+                if w.abs() > 1e-8 {
+                    total += 1;
+                    if self
+                        .presence_count_now(counters, true, WeightMatrix::Rec(l), j, i)
+                        .is_some_and(|p| p >= min_steps)
+                    {
+                        longterm += 1;
+                    }
+                }
+            }
+        }
 
         (longterm, total)
     }
@@ -25213,6 +25421,20 @@ impl Runner {
         if self.t == 0 {
             return true;
         }
+        if self.rec_is_sparse(l) {
+            let now = self
+                .rec_weight(l, j, i)
+                .is_some_and(|w| w.abs() > PRESENCE_EPSILON);
+            return self
+                .presence_count_now(
+                    self.conn_presence_rec.get(l),
+                    now,
+                    WeightMatrix::Rec(l),
+                    j,
+                    i,
+                )
+                .is_some_and(|p| p >= self.min_steps_for_longterm());
+        }
         self.w_hh_rec.get(l).is_some_and(|w| {
             self.presence_count(self.conn_presence_rec.get(l), w, WeightMatrix::Rec(l), j, i)
                 .is_some_and(|p| p >= self.min_steps_for_longterm())
@@ -25241,19 +25463,22 @@ impl Runner {
         }
         // Every counter keeps its overlapping rows and columns; new cells
         // start at zero.
-        fn sync(counters: &mut Vec<PresenceCounts>, weights: &[Array2<f64>]) {
-            for (l, w) in weights.iter().enumerate() {
+        fn sync(counters: &mut Vec<PresenceCounts>, dims: &[(usize, usize)]) {
+            for (l, &dim) in dims.iter().enumerate() {
                 match counters.get_mut(l) {
-                    Some(c) => c.resize(w.dim()),
-                    None => counters.push(PresenceCounts::zeros(w.dim())),
+                    Some(c) => c.resize(dim),
+                    None => counters.push(PresenceCounts::zeros(dim)),
                 }
             }
-            counters.truncate(weights.len());
+            counters.truncate(dims.len());
         }
+        let dims = |m: &[Array2<f64>]| m.iter().map(|w| w.dim()).collect::<Vec<_>>();
+        // A sparse layer's counters follow its sparse shape, not the placeholder.
+        let rec_dims: Vec<_> = (0..self.w_hh_rec.len()).map(|l| self.rec_dim(l)).collect();
         self.conn_presence_in.resize(self.w_in.dim());
-        sync(&mut self.conn_presence_fwd, &self.w_hh_fwd);
-        sync(&mut self.conn_presence_bwd, &self.w_hh_bwd);
-        sync(&mut self.conn_presence_rec, &self.w_hh_rec);
+        sync(&mut self.conn_presence_fwd, &dims(&self.w_hh_fwd));
+        sync(&mut self.conn_presence_bwd, &dims(&self.w_hh_bwd));
+        sync(&mut self.conn_presence_rec, &rec_dims);
         self.conn_presence_out.resize(self.w_out.dim());
     }
 
@@ -25351,6 +25576,15 @@ impl Runner {
         }
         for l in 0..num_layers {
             let n = self.layer_size(l);
+            if let Some(m) = self.rec_sparse_mut(l) {
+                // A sparse layer resizes its rows; the placeholder follows.
+                if m.dim() != (n, n) {
+                    m.resize(n, n);
+                    self.w_hh_rec[l] = sparse::sparse_placeholder(n);
+                    changed = true;
+                }
+                continue;
+            }
             if self.w_hh_rec[l].dim() != (n, n) {
                 let mut next = Array2::<f64>::zeros((n, n));
                 let rs = n.min(self.w_hh_rec[l].nrows());
@@ -25479,6 +25713,7 @@ impl Runner {
         if let Some(izh_ref) = self.izh_refr_h.as_mut() {
             resize_layer_vec!(izh_ref, i32, 0);
         }
+        self.sparse_rec.truncate(self.w_hh_rec.len());
 
         if self.x_pre_in.len() != s_count {
             let mut next = Array1::<f64>::zeros(s_count);
@@ -29625,6 +29860,7 @@ impl Runner {
         f(&self.w_in)
             + f(&self.w_out)
             + self.w_hh_rec.iter().map(f).sum::<usize>()
+            + self.sparse_weight_bytes()
             + self.w_hh_fwd.iter().map(f).sum::<usize>()
             + self.w_hh_bwd.iter().map(f).sum::<usize>()
             + self.w_gap.iter().map(f).sum::<usize>()
@@ -29656,7 +29892,7 @@ impl Runner {
             ("w_in", f(&self.w_in)),
             ("w_hh_fwd", fs(&self.w_hh_fwd)),
             ("w_hh_bwd", fs(&self.w_hh_bwd)),
-            ("w_hh_rec", fs(&self.w_hh_rec)),
+            ("w_hh_rec", fs(&self.w_hh_rec) + self.sparse_weight_bytes()),
             ("w_out", f(&self.w_out)),
             ("w_gap", fs(&self.w_gap)),
             ("conn_presence_in", self.conn_presence_in.heap_bytes()),
@@ -41767,3 +42003,7 @@ mod axon_delay_model_tests {
 /// executor path.
 #[cfg(all(test, feature = "growth3d", feature = "morpho"))]
 mod superdense_ambient_tests;
+
+mod sparse;
+#[cfg(test)]
+mod sparse_tests;

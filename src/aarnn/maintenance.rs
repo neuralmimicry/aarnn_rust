@@ -33,6 +33,7 @@
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, Axis, Zip, s};
 
 use super::plasticity::{PlasticityRule, SILENT_SYNAPSE_FLOOR, apply_weight_delta, weight_delta};
+use super::sparse::{Csr, SparseRow, SparseRows};
 
 /// Magnitude above which a stored weight counts as a present synapse
 /// (the connection-presence and synapse-count convention).
@@ -428,79 +429,103 @@ pub fn slow_maintenance_rows(
     if mat.is_empty() || (scaling.is_none() && dale.is_none()) {
         return Vec::new();
     }
-    let changed = map_rows_mut(mat, parallel, |j, mut row| {
-        let mut factor = 1.0;
-        let mut stepwise: Option<(f64, Vec<f64>)> = None;
-        if let Some(sc) = scaling {
-            let sum_abs = row.iter().map(|w| w.abs()).sum::<f64>();
-            if sum_abs > 1.0e-9 {
-                let budget = sc
-                    .budgets
-                    .and_then(|b| b.get(j))
-                    .copied()
-                    .filter(|b| b.is_finite() && *b > 0.0)
-                    .unwrap_or(1.0);
-                let desired = sc.target * budget;
-                factor = row_scaling_factor_over(sum_abs, desired, sc.strength, steps);
-                let reaches_cap = steps > 1
-                    && factor > 1.0
-                    && sc.w_max.is_some_and(|cap| {
-                        let cap = cap.abs();
-                        // A synapse at or above the cap stops growing at
-                        // once; one below it stops on reaching it.
-                        row.iter().any(|w| {
-                            let m = w.abs();
-                            m > 0.0 && (m >= cap || m * factor > cap)
-                        })
-                    });
-                if reaches_cap {
-                    stepwise = Some((desired, row.to_vec()));
-                }
-            }
-        }
-        let mut row_changed = false;
-        if let (Some((desired, before)), Some(sc)) = (stepwise, scaling) {
-            for _ in 0..steps.max(1) {
-                scale_row_once(&mut row, desired, sc.strength, sc.w_max);
-            }
-            for (i, w) in row.iter_mut().enumerate() {
-                if let Some(d) = dale {
-                    *w = dale_blend_one(*w, d.inhibitory_mask.get(i).copied().unwrap_or(false), d);
-                }
-                row_changed |= (before[i].abs() > PRESENCE_EPSILON) != (w.abs() > PRESENCE_EPSILON);
-            }
-            return row_changed;
-        }
-        let cap = scaling.and_then(|sc| sc.w_max).filter(|_| factor > 1.0);
-        for (i, w) in row.iter_mut().enumerate() {
-            let v0 = *w;
-            let mut v = v0;
-            if factor != 1.0 {
-                v = match cap {
-                    Some(cap) => {
-                        let magnitude = v.abs();
-                        (magnitude * factor)
-                            .min(cap.abs().max(magnitude))
-                            .copysign(v)
-                    }
-                    None => v * factor,
-                };
-            }
-            if let Some(d) = dale {
-                v = dale_blend_one(v, d.inhibitory_mask.get(i).copied().unwrap_or(false), d);
-            }
-            if v.to_bits() != v0.to_bits() {
-                *w = v;
-                row_changed |= (v0.abs() > PRESENCE_EPSILON) != (v.abs() > PRESENCE_EPSILON);
-            }
-        }
-        row_changed
+    let changed = map_rows_mut(mat, parallel, |j, row| {
+        slow_maintenance_row(j, row, None, scaling, dale, steps)
     });
     changed
         .into_iter()
         .enumerate()
         .filter_map(|(j, c)| c.then_some(j))
         .collect()
+}
+
+/// One row of [`slow_maintenance_rows`]: `cols[k]` is the column of the
+/// row's `k`-th value (`None`: a dense row, value `k` is column `k`).
+/// Returns whether a synapse appeared or vanished.
+#[inline]
+fn slow_maintenance_row(
+    j: usize,
+    mut row: ArrayViewMut1<'_, f64>,
+    cols: Option<&[u32]>,
+    scaling: Option<RowScaling<'_>>,
+    dale: Option<RowDale<'_>>,
+    steps: u32,
+) -> bool {
+    let col = |i: usize| cols.map_or(i, |c| c[i] as usize);
+    let mut factor = 1.0;
+    let mut stepwise: Option<(f64, Vec<f64>)> = None;
+    if let Some(sc) = scaling {
+        let sum_abs = row.iter().map(|w| w.abs()).sum::<f64>();
+        if sum_abs > 1.0e-9 {
+            let budget = sc
+                .budgets
+                .and_then(|b| b.get(j))
+                .copied()
+                .filter(|b| b.is_finite() && *b > 0.0)
+                .unwrap_or(1.0);
+            let desired = sc.target * budget;
+            factor = row_scaling_factor_over(sum_abs, desired, sc.strength, steps);
+            let reaches_cap = steps > 1
+                && factor > 1.0
+                && sc.w_max.is_some_and(|cap| {
+                    let cap = cap.abs();
+                    // A synapse at or above the cap stops growing at
+                    // once; one below it stops on reaching it.
+                    row.iter().any(|w| {
+                        let m = w.abs();
+                        m > 0.0 && (m >= cap || m * factor > cap)
+                    })
+                });
+            if reaches_cap {
+                stepwise = Some((desired, row.to_vec()));
+            }
+        }
+    }
+    let mut row_changed = false;
+    if let (Some((desired, before)), Some(sc)) = (stepwise, scaling) {
+        for _ in 0..steps.max(1) {
+            scale_row_once(&mut row, desired, sc.strength, sc.w_max);
+        }
+        for (i, w) in row.iter_mut().enumerate() {
+            if let Some(d) = dale {
+                *w = dale_blend_one(
+                    *w,
+                    d.inhibitory_mask.get(col(i)).copied().unwrap_or(false),
+                    d,
+                );
+            }
+            row_changed |= (before[i].abs() > PRESENCE_EPSILON) != (w.abs() > PRESENCE_EPSILON);
+        }
+        return row_changed;
+    }
+    let cap = scaling.and_then(|sc| sc.w_max).filter(|_| factor > 1.0);
+    for (i, w) in row.iter_mut().enumerate() {
+        let v0 = *w;
+        let mut v = v0;
+        if factor != 1.0 {
+            v = match cap {
+                Some(cap) => {
+                    let magnitude = v.abs();
+                    (magnitude * factor)
+                        .min(cap.abs().max(magnitude))
+                        .copysign(v)
+                }
+                None => v * factor,
+            };
+        }
+        if let Some(d) = dale {
+            v = dale_blend_one(
+                v,
+                d.inhibitory_mask.get(col(i)).copied().unwrap_or(false),
+                d,
+            );
+        }
+        if v.to_bits() != v0.to_bits() {
+            *w = v;
+            row_changed |= (v0.abs() > PRESENCE_EPSILON) != (v.abs() > PRESENCE_EPSILON);
+        }
+    }
+    row_changed
 }
 
 #[inline]
@@ -586,6 +611,9 @@ pub struct PresenceTrack {
     cols: usize,
     words: Array2<u64>,
     credited: Array1<u64>,
+    /// Track of a sparse matrix ([`SparseRows`]): per row, the columns
+    /// present at its last flush, ascending (`words` is then empty).
+    sparse: Option<Vec<Vec<u32>>>,
 }
 
 impl Default for PresenceTrack {
@@ -594,6 +622,7 @@ impl Default for PresenceTrack {
             cols: 0,
             words: Array2::zeros((0, 0)),
             credited: Array1::zeros(0),
+            sparse: None,
         }
     }
 }
@@ -610,21 +639,61 @@ impl PresenceTrack {
             cols,
             words,
             credited: Array1::from_elem(weights.nrows(), clock),
+            sparse: None,
+        }
+    }
+
+    /// A track of a sparse matrix credited up to `clock` with its current
+    /// presence.
+    pub fn from_sparse(weights: &SparseRows, clock: u64) -> Self {
+        let was = weights
+            .rows
+            .iter()
+            .map(|row| {
+                row.idx
+                    .iter()
+                    .zip(&row.w)
+                    .filter(|(_, w)| w.abs() > PRESENCE_EPSILON)
+                    .map(|(&c, _)| c)
+                    .collect()
+            })
+            .collect();
+        Self {
+            cols: weights.ncols(),
+            words: Array2::zeros((0, 0)),
+            credited: Array1::from_elem(weights.nrows(), clock),
+            sparse: Some(was),
         }
     }
 
     pub fn dim(&self) -> (usize, usize) {
-        (self.words.nrows(), self.cols)
+        match &self.sparse {
+            Some(was) => (was.len(), self.cols),
+            None => (self.words.nrows(), self.cols),
+        }
     }
 
-    /// Heap bytes held (one bit per synapse slot plus a clock per row).
+    /// Heap bytes held (one bit per synapse slot plus a clock per row; a
+    /// sparse track holds four bytes per present synapse instead).
     pub fn heap_bytes(&self) -> usize {
         (self.words.len() + self.credited.len()) * std::mem::size_of::<u64>()
+            + self.sparse.as_ref().map_or(0, |was| {
+                was.capacity() * std::mem::size_of::<Vec<u32>>()
+                    + was
+                        .iter()
+                        .map(|r| r.capacity() * std::mem::size_of::<u32>())
+                        .sum::<usize>()
+            })
     }
 
     /// Presence of a synapse at its row's last flush.
     #[inline]
     pub fn was_present(&self, row: usize, col: usize) -> bool {
+        if let Some(was) = &self.sparse {
+            return col < self.cols
+                && u32::try_from(col)
+                    .is_ok_and(|c| was.get(row).is_some_and(|r| r.binary_search(&c).is_ok()));
+        }
         row < self.words.nrows()
             && col < self.cols
             && (self.words[(row, col / 64)] >> (col % 64)) & 1 == 1
@@ -659,6 +728,29 @@ impl PresenceTrack {
             return;
         }
         let (rows, cols) = dim;
+        if let Some(was) = self.sparse.as_mut() {
+            // As the dense bits: the overlapping index region is kept.
+            let keep_rows = rows.min(was.len());
+            was.truncate(rows);
+            was.resize_with(rows, Vec::new);
+            if cols < self.cols {
+                for r in was.iter_mut() {
+                    let k = r.partition_point(|&c| (c as usize) < cols);
+                    r.truncate(k);
+                }
+            }
+            let born = clock.saturating_sub(1);
+            let credited = Array1::from_shape_fn(rows, |j| {
+                if j < keep_rows {
+                    self.credited[j]
+                } else {
+                    born
+                }
+            });
+            self.cols = cols;
+            self.credited = credited;
+            return;
+        }
         let mut next = Array2::<u64>::zeros((rows, cols.div_ceil(64)));
         let keep_rows = rows.min(self.words.nrows());
         let keep_cols = cols.min(self.cols);
@@ -693,6 +785,7 @@ impl PresenceTrack {
         rows: Option<&[usize]>,
         parallel: bool,
     ) {
+        debug_assert!(self.sparse.is_none(), "dense flush of a sparse track");
         self.resize(weights.dim(), clock);
         let n_rows = weights.nrows().min(counters.nrows());
         let n_cols = weights.ncols().min(counters.ncols());
@@ -785,6 +878,200 @@ impl PresenceTrack {
                 zip.for_each(|c, b, w, cr| credit(c, b, w, cr));
             }
         }
+    }
+}
+
+impl PresenceTrack {
+    /// [`Self::flush`] of a sparse matrix: every column that was or is
+    /// present gains `(pending - 1) * was + is`, exactly as the dense walk
+    /// credits it (every other column gains nothing there either).
+    pub fn flush_sparse(
+        &mut self,
+        weights: &SparseRows,
+        counters: &mut PresenceCounts,
+        clock: u64,
+        rows: Option<&[usize]>,
+        parallel: bool,
+    ) {
+        if self.sparse.is_none() {
+            // A new (default) track, or one taken while the matrix was dense.
+            let was = (0..self.words.nrows())
+                .map(|j| {
+                    (0..self.cols)
+                        .filter(|&i| (self.words[(j, i / 64)] >> (i % 64)) & 1 == 1)
+                        .map(|i| i as u32)
+                        .collect()
+                })
+                .collect();
+            self.sparse = Some(was);
+            self.words = Array2::zeros((0, 0));
+        }
+        self.resize(weights.dim(), clock);
+        let n_rows = weights.nrows().min(counters.nrows());
+        let n_cols = weights.ncols().min(counters.ncols());
+        let cols = counters.ncols();
+        let Self {
+            sparse, credited, ..
+        } = self;
+        let was = sparse.as_mut().expect("sparse presence track");
+        let credit =
+            |counts: &mut PresenceRow, was: &mut Vec<u32>, row: &SparseRow, credited: &mut u64| {
+                let pending = u32::try_from(clock.saturating_sub(*credited)).unwrap_or(u32::MAX);
+                if pending == 0 {
+                    return;
+                }
+                let (adds, next) = sparse_presence_adds(was, row, n_cols, pending - 1);
+                *was = next;
+                if !adds.is_empty() {
+                    match counts {
+                        PresenceRow::Dense(values) => {
+                            for &(c, add) in &adds {
+                                let v = &mut values[c as usize];
+                                *v = v.saturating_add(add);
+                            }
+                        }
+                        PresenceRow::Sparse(entries) => add_sorted(entries, &adds),
+                    }
+                }
+                counts.densify_if_smaller(cols);
+                *credited = clock;
+            };
+        let credited = credited
+            .as_slice_mut()
+            .expect("presence clocks are contiguous");
+        match rows {
+            Some(rows) => {
+                for &j in rows {
+                    if j >= n_rows {
+                        continue;
+                    }
+                    credit(
+                        &mut counters.data[j],
+                        &mut was[j],
+                        &weights.rows[j],
+                        &mut credited[j],
+                    );
+                }
+            }
+            None => {
+                let c = &mut counters.data[..n_rows];
+                let w = &mut was[..n_rows];
+                let cr = &mut credited[..n_rows];
+                let r = &weights.rows[..n_rows];
+                #[cfg(feature = "parallel")]
+                if parallel {
+                    use rayon::prelude::*;
+                    c.par_iter_mut()
+                        .zip(w.par_iter_mut())
+                        .zip(cr.par_iter_mut())
+                        .zip(r.par_iter())
+                        .for_each(|(((c, w), cr), r)| credit(c, w, r, cr));
+                    return;
+                }
+                let _ = parallel;
+                for (((c, w), cr), r) in c.iter_mut().zip(w.iter_mut()).zip(cr).zip(r) {
+                    credit(c, w, r, cr);
+                }
+            }
+        }
+    }
+
+    /// The counters of a sparse matrix as a flush at `clock` would leave
+    /// them (the snapshot's view), as CSR; the track is not changed.
+    pub fn effective_sparse_csr(
+        &self,
+        weights: &SparseRows,
+        counters: &PresenceCounts,
+        clock: u64,
+    ) -> Csr<u32> {
+        let empty = Vec::new();
+        let was = self.sparse.as_ref();
+        let n_cols = weights.ncols().min(counters.ncols());
+        let mut csr = Csr {
+            indptr: Vec::with_capacity(counters.nrows() + 1),
+            indices: Vec::new(),
+            values: Vec::new(),
+        };
+        csr.indptr.push(0);
+        for (j, counts) in counters.data.iter().enumerate() {
+            let mut entries = counts.entries();
+            let pending = self.pending(j, clock);
+            if pending > 0
+                && let Some(row) = weights.rows.get(j)
+            {
+                let was_j = was.and_then(|w| w.get(j)).unwrap_or(&empty);
+                let (adds, _) = sparse_presence_adds(was_j, row, n_cols, pending - 1);
+                add_sorted(&mut entries, &adds);
+            }
+            for (c, v) in entries {
+                csr.indices.push(c);
+                csr.values.push(v);
+            }
+            csr.indptr.push(csr.indices.len() as u64);
+        }
+        csr
+    }
+}
+
+/// The credit of one sparse row's flush: `(column, add)` for every column
+/// below `n_cols` that was or is present, and the row's next presence
+/// (columns at or above `n_cols` keep theirs, as the dense bits do).
+fn sparse_presence_adds(
+    was: &[u32],
+    row: &SparseRow,
+    n_cols: usize,
+    earlier: u32,
+) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let was_end = was.partition_point(|&c| (c as usize) < n_cols);
+    let row_end = row.idx.partition_point(|&c| (c as usize) < n_cols);
+    let mut adds = Vec::with_capacity(row_end.max(was_end));
+    let mut next = Vec::with_capacity(row_end + (was.len() - was_end));
+    let (mut a, mut b) = (0usize, 0usize);
+    while a < was_end || b < row_end {
+        let ca = (a < was_end).then(|| was[a]);
+        let cb = (b < row_end).then(|| row.idx[b]);
+        let c = match (ca, cb) {
+            (Some(x), Some(y)) => x.min(y),
+            (Some(x), None) => x,
+            (None, Some(y)) => y,
+            (None, None) => break,
+        };
+        let was_bit = ca == Some(c);
+        if was_bit {
+            a += 1;
+        }
+        let mut is = false;
+        if cb == Some(c) {
+            is = row.w[b].abs() > PRESENCE_EPSILON;
+            b += 1;
+        }
+        let add = (if was_bit { earlier } else { 0 }) + u32::from(is);
+        if add != 0 {
+            adds.push((c, add));
+        }
+        if is {
+            next.push(c);
+        }
+    }
+    next.extend_from_slice(&was[was_end..]);
+    (adds, next)
+}
+
+/// Add `adds` (columns ascending) to the column-sorted counters `entries`.
+fn add_sorted(entries: &mut Vec<(u32, u32)>, adds: &[(u32, u32)]) {
+    let mut at = 0usize;
+    let mut inserts: Vec<(u32, u32)> = Vec::new();
+    for &(c, add) in adds {
+        while at < entries.len() && entries[at].0 < c {
+            at += 1;
+        }
+        match entries.get_mut(at) {
+            Some(entry) if entry.0 == c => entry.1 = entry.1.saturating_add(add),
+            _ => inserts.push((c, add)),
+        }
+    }
+    if !inserts.is_empty() {
+        merge_sorted(entries, inserts);
     }
 }
 
@@ -906,6 +1193,19 @@ impl PresenceRow {
         }
     }
 
+    /// The non-zero counters as `(column, count)`, columns ascending.
+    fn entries(&self) -> Vec<(u32, u32)> {
+        match self {
+            Self::Sparse(entries) => entries.clone(),
+            Self::Dense(values) => values
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v != 0)
+                .map(|(i, &v)| (i as u32, v))
+                .collect(),
+        }
+    }
+
     fn values(&self, cols: usize) -> Vec<u32> {
         let mut out = vec![0; cols];
         self.write_values(&mut out);
@@ -950,6 +1250,39 @@ impl PresenceCounts {
                 .map(|row| PresenceRow::from_values(row.to_vec())),
         );
         Self { rows, cols, data }
+    }
+
+    /// Counters from validated CSR (a snapshot of a sparse matrix).
+    pub fn from_csr(rows: usize, cols: usize, csr: Csr<u32>) -> Result<Self, String> {
+        csr.validate(rows, cols)?;
+        let data = (0..rows)
+            .map(|r| {
+                let (idx, values) = csr.row(r);
+                let mut row =
+                    PresenceRow::Sparse(idx.iter().copied().zip(values.iter().copied()).collect());
+                row.densify_if_smaller(cols);
+                row
+            })
+            .collect();
+        Ok(Self { rows, cols, data })
+    }
+
+    /// The non-zero counters as CSR.
+    pub fn to_csr(&self) -> Csr<u32> {
+        let mut csr = Csr {
+            indptr: Vec::with_capacity(self.rows + 1),
+            indices: Vec::new(),
+            values: Vec::new(),
+        };
+        csr.indptr.push(0);
+        for row in &self.data {
+            for (c, v) in row.entries() {
+                csr.indices.push(c);
+                csr.values.push(v);
+            }
+            csr.indptr.push(csr.indices.len() as u64);
+        }
+        csr
     }
 
     /// The counters as a dense matrix.
@@ -1017,6 +1350,14 @@ impl PresenceCounts {
         self.data.truncate(rows);
         if cols != old_cols {
             for row in &mut self.data {
+                if let PresenceRow::Sparse(entries) = row {
+                    // The form `from_values` would choose, without
+                    // expanding the row (a connectome row has 200k columns).
+                    let k = entries.partition_point(|&(c, _)| (c as usize) < cols);
+                    entries.truncate(k);
+                    row.densify_if_smaller(cols);
+                    continue;
+                }
                 let mut values = row.values(old_cols);
                 values.resize(cols, 0);
                 *row = PresenceRow::from_values(values);
@@ -1113,6 +1454,177 @@ pub fn effective_presence(stored: u32, bit_was: bool, present_now: bool, pending
     }
     let add = if bit_was { pending - 1 } else { 0 } + u32::from(present_now);
     stored.saturating_add(add)
+}
+
+// ------------------------------------------------------------------
+// Sparse-row twins of the dense passes above. Each visits a row's stored
+// synapses in ascending column order and runs the dense pass's arithmetic
+// on them; the dense passes add nothing for a zero weight, so the results
+// are bit-identical to the dense form of the same matrix.
+
+/// Run `f(row_index, row)` over every row of a sparse matrix, on the
+/// Rayon pool when `parallel`, returning one value per row in order.
+pub fn map_sparse_rows_mut<F, T>(mat: &mut SparseRows, parallel: bool, f: F) -> Vec<T>
+where
+    F: Fn(usize, &mut SparseRow) -> T + Sync + Send,
+    T: Send,
+{
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use rayon::prelude::*;
+        return mat
+            .rows
+            .par_iter_mut()
+            .enumerate()
+            .map(|(j, row)| f(j, row))
+            .collect();
+    }
+    let _ = parallel;
+    mat.rows
+        .iter_mut()
+        .enumerate()
+        .map(|(j, row)| f(j, row))
+        .collect()
+}
+
+/// Whether a sparse pass over `mat` is worth the Rayon pool (the dense
+/// threshold applied to the stored synapses).
+pub fn sparse_parallel(par: RowParallelism, mat: &SparseRows) -> bool {
+    par.enabled && mat.nrows() > 1 && mat.nnz() >= par.min_cells
+}
+
+/// [`apply_matrix_plasticity`] on a sparse matrix.
+pub fn apply_sparse_plasticity(
+    mat: &mut SparseRows,
+    terms: &PlasticityTerms,
+    rule: PlasticityRule,
+    eta: f64,
+    w_min: f64,
+    w_max: f64,
+    parallel: bool,
+) -> usize {
+    let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+    let col_learns = terms.col_learns.as_deref();
+    let visited = map_sparse_rows_mut(mat, parallel, |row, weights| {
+        if terms
+            .row_learns
+            .as_deref()
+            .is_some_and(|learns| !learns.get(row).copied().unwrap_or(false))
+        {
+            return 0usize;
+        }
+        let post = at(&terms.post, row);
+        let post_trace = at(&terms.post_trace, row);
+        let mut visited = 0usize;
+        for (&c, w) in weights.idx.iter().zip(weights.w.iter_mut()) {
+            let col = c as usize;
+            let current = *w;
+            if current == 0.0
+                || col_learns.is_some_and(|learns| !learns.get(col).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            visited += 1;
+            let delta = weight_delta(
+                rule,
+                eta,
+                at(&terms.pre, col),
+                post,
+                at(&terms.pre_trace, col),
+                post_trace,
+                current,
+            );
+            if current.is_finite() && delta.is_finite() {
+                *w = apply_weight_delta(current, delta, w_min, w_max);
+            }
+        }
+        visited
+    });
+    visited.into_iter().sum()
+}
+
+/// [`homeostatic_scale_rows_tracked_par`] on a sparse matrix.
+pub fn homeostatic_scale_sparse_rows_tracked_par(
+    mat: &mut SparseRows,
+    rate_error: &[f64],
+    k: f64,
+    w_max: f64,
+    totals: Option<&mut [(f64, f64)]>,
+    parallel: bool,
+) {
+    if k <= 0.0 || mat.nrows() == 0 || mat.ncols() == 0 {
+        return;
+    }
+    let sums = map_sparse_rows_mut(mat, parallel, |j, row| match rate_error.get(j) {
+        Some(e) if e.is_finite() && *e != 0.0 => Some(homeostatic_scale_row(
+            ArrayViewMut1::from(row.w.as_mut_slice()),
+            *e,
+            k,
+            w_max,
+        )),
+        _ => None,
+    });
+    if let Some(t) = totals {
+        for (j, s) in sums.into_iter().enumerate() {
+            if let (Some((before, after)), Some(t)) = (s, t.get_mut(j)) {
+                t.0 += before;
+                t.1 += after;
+            }
+        }
+    }
+}
+
+/// [`slow_maintenance_rows`] on a sparse matrix.
+pub fn slow_maintenance_sparse_rows(
+    mat: &mut SparseRows,
+    scaling: Option<RowScaling<'_>>,
+    dale: Option<RowDale<'_>>,
+    steps: u32,
+    parallel: bool,
+) -> Vec<usize> {
+    let scaling = scaling.filter(|s| s.strength > 0.0 && s.target > 0.0);
+    let dale = dale.filter(|d| d.strictness > 0.0);
+    if mat.nrows() == 0 || mat.ncols() == 0 || (scaling.is_none() && dale.is_none()) {
+        return Vec::new();
+    }
+    let changed = map_sparse_rows_mut(mat, parallel, |j, row| {
+        let SparseRow { idx, w } = row;
+        slow_maintenance_row(
+            j,
+            ArrayViewMut1::from(w.as_mut_slice()),
+            Some(idx),
+            scaling,
+            dale,
+            steps,
+        )
+    });
+    changed
+        .into_iter()
+        .enumerate()
+        .filter_map(|(j, c)| c.then_some(j))
+        .collect()
+}
+
+/// [`enforce_dale_cols_with_mask_par`] on a sparse matrix.
+pub fn enforce_dale_sparse_with_mask_par(
+    mat: &mut SparseRows,
+    inhibitory_mask: &[bool],
+    strictness: f64,
+    max_abs_w: f64,
+    parallel: bool,
+) {
+    if strictness <= 0.0 || mat.nrows() == 0 || mat.ncols() == 0 {
+        return;
+    }
+    let _ = map_sparse_rows_mut(mat, parallel, |_, row| {
+        for (&c, w) in row.idx.iter().zip(row.w.iter_mut()) {
+            let v = *w;
+            let inhibitory = inhibitory_mask.get(c as usize).copied().unwrap_or(false);
+            let target = if inhibitory { -v.abs() } else { v.abs() };
+            let blended = v + strictness * (target - v);
+            *w = blended.clamp(-max_abs_w, max_abs_w);
+        }
+    });
 }
 
 #[cfg(test)]

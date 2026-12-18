@@ -244,13 +244,24 @@ impl Fnv {
 }
 
 fn matrix_summary(name: &str, m: &Array2<f64>) -> serde_json::Value {
+    matrix_summary_of(name, m.nrows(), m.ncols(), m.iter().copied())
+}
+
+/// [`matrix_summary`] of a matrix given by its weights (a sparse matrix
+/// gives only its stored synapses; absent zeros change no statistic).
+fn matrix_summary_of(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    weights: impl Iterator<Item = f64>,
+) -> serde_json::Value {
     let mut nnz = 0u64;
     let mut neg = 0u64;
     let mut sum = 0.0f64;
     let mut sum_abs = 0.0f64;
     let mut sum_sq = 0.0f64;
     let mut max_abs = 0.0f64;
-    for &w in m.iter() {
+    for w in weights {
         if w.abs() > 1e-8 {
             nnz += 1;
         }
@@ -265,8 +276,8 @@ fn matrix_summary(name: &str, m: &Array2<f64>) -> serde_json::Value {
     let n = nnz.max(1) as f64;
     serde_json::json!({
         "name": name,
-        "rows": m.nrows(),
-        "cols": m.ncols(),
+        "rows": rows,
+        "cols": cols,
         "nnz": nnz,
         "negative": neg,
         "sum": sum,
@@ -457,10 +468,29 @@ fn state_summary(
             .push(serde_json::json!({"name": format!("w_hh_bwd[{l}]"), "sum": presence_sum(m)}));
     }
     for (l, m) in r.w_hh_rec.iter().enumerate() {
-        matrices.push(matrix_summary(&format!("w_hh_rec[{l}]"), m));
+        let name = format!("w_hh_rec[{l}]");
+        if let Some(sp) = r.rec_sparse(l) {
+            // Sparse storage: the stored synapses (the digest then covers
+            // `(row, column, weight)` and differs from the dense one).
+            let (rows, cols) = sp.dim();
+            matrices.push(matrix_summary_of(&name, rows, cols, sp.iter().map(|e| e.2)));
+            for (j, i, w) in sp.iter() {
+                fnv.u32s([j as u32, i as u32].iter());
+                fnv.f64s(std::iter::once(&w));
+            }
+            continue;
+        }
+        matrices.push(matrix_summary(&name, m));
         fnv.f64s(m.iter());
     }
     for (l, m) in r.conn_presence_rec.iter().enumerate() {
+        if r.rec_is_sparse(l) {
+            let csr = m.to_csr();
+            fnv.u32s(csr.values.iter());
+            let sum: u64 = csr.values.iter().map(|&p| p as u64).sum();
+            presence.push(serde_json::json!({"name": format!("w_hh_rec[{l}]"), "sum": sum}));
+            continue;
+        }
         let m = &m.to_dense();
         fnv.u32s(m.iter());
         presence
@@ -549,6 +579,10 @@ fn main() {
         return;
     }
     let bound = r.stdp.w_max.abs().max(r.stdp.w_min.abs());
+    if args.sign_check && r.any_sparse_weights() {
+        eprintln!("--sign-check reads dense weight matrices; this network stores sparse ones");
+        std::process::exit(2);
+    }
     let sign_base = args.sign_check.then(|| sign_base(&r, bound));
     let channels = r.net.num_sensory_neurons;
     let layer_sizes: Vec<usize> = (0..r.net.num_hidden_layers)
@@ -561,6 +595,23 @@ fn main() {
         r.layer_range,
         rayon_threads(),
     );
+    let sparse_layers: Vec<(usize, usize)> = (0..r.w_hh_rec.len())
+        .filter_map(|l| r.rec_sparse(l).map(|m| (l, m.nnz())))
+        .collect();
+    eprintln!(
+        "[bench] after load: {} resident_weight_bytes={} sparse_rec_layers(layer,nnz)={sparse_layers:?}",
+        proc_memory(),
+        r.resident_weight_bytes(),
+    );
+    // Where the load went (the phases timed during import).
+    let mut load_phases = aarnn_rust::obs::Metrics::global().drain();
+    load_phases.sort_by(|a, b| b.2.cmp(&a.2));
+    for (name, hits, total) in load_phases.iter().take(15) {
+        eprintln!(
+            "[bench] load phase {name:<45} total_ms={:>10.1} hits={hits}",
+            total.as_secs_f64() * 1000.0
+        );
+    }
     let mut rng = SplitMix(args.seed ^ 0xC0FFEE);
     let mut step_ms = Vec::with_capacity(args.steps);
     let mut spikes_h = vec![0u64; r.net.num_hidden_layers];
@@ -613,6 +664,7 @@ fn main() {
             );
         }
     }
+    eprintln!("[bench] after run: {}", proc_memory());
     let measured = step_ms.len();
     let mut sorted = step_ms.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
@@ -661,6 +713,17 @@ fn main() {
             .expect("write state summary");
         println!("digest={}", summary["digest"].as_str().unwrap_or(""));
     }
+}
+
+/// `VmRSS` and `VmHWM` (peak) of this process, from `/proc/self/status`.
+fn proc_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM"))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(feature = "parallel")]
