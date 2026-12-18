@@ -9,8 +9,9 @@
 //!
 //! A scale multiplies every imported chemical synapse (`w_in`, `w_hh_*`, `w_out`) and
 //! every electrical one (`w_gap`): the same as importing with `[dynamics] scale` times
-//! that factor. Nothing is removed; the neuron, synapse and neuromodulator kernels run as
-//! the network sets them.
+//! that factor. `--input-scale K` multiplies the sensory afferent synapses (`w_in`) by a
+//! further K, to test how strong first-order sensory synapses must be. Nothing is removed;
+//! the neuron, synapse and neuromodulator kernels run as the network sets them.
 //!
 //! ```text
 //! cargo run --release --features growth3d,morpho --example fly_rate_probe -- \
@@ -31,6 +32,8 @@ struct Args {
     network: PathBuf,
     sensors: Option<PathBuf>,
     scales: Vec<f64>,
+    /// Extra factor on the sensory afferent synapses (`w_in`) only, on top of each scale.
+    input_scale: f64,
     seconds: f64,
     skip_seconds: f64,
     seed: u64,
@@ -51,6 +54,7 @@ fn parse() -> Result<Args, String> {
         network: PathBuf::new(),
         sensors: None,
         scales: vec![1.0],
+        input_scale: 1.0,
         seconds: 0.5,
         skip_seconds: 0.0,
         seed: 7,
@@ -73,6 +77,7 @@ fn parse() -> Result<Args, String> {
                     .map(|s| s.trim().parse::<f64>().map_err(|_| format!("scale {s}")))
                     .collect::<Result<_, _>>()?
             }
+            "--input-scale" => a.input_scale = v()?.parse().map_err(|_| "input-scale")?,
             "--seconds" => a.seconds = v()?.parse().map_err(|_| "seconds")?,
             "--skip-seconds" => a.skip_seconds = v()?.parse().map_err(|_| "skip-seconds")?,
             "--seed" => a.seed = v()?.parse().map_err(|_| "seed")?,
@@ -355,7 +360,7 @@ fn main() -> Result<(), String> {
     for &scale in &a.scales {
         let t1 = Instant::now();
         let mut snap = base.clone();
-        scale_matrix(&mut snap.w_in, scale);
+        scale_matrix(&mut snap.w_in, scale * a.input_scale);
         scale_matrix(&mut snap.w_out, scale);
         for m in snap
             .w_hh_rec
@@ -552,6 +557,7 @@ fn main() -> Result<(), String> {
             "mn_types_top": mn_types,
             "mn_types_proboscis": mn_types_proboscis,
             "scale": scale,
+            "input_scale": a.input_scale,
             "effective_import_scale_if_0_05": 0.05 * scale,
             "sim_s": sim_s,
             "import_s": import_s,

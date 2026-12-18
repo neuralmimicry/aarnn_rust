@@ -58,6 +58,9 @@ for k, name in (('f', 'female'), ('m', 'male')):
     touchdowns = int(((bits[1:] == 1) & (bits[:-1] == 0)).sum()) if len(bits) > 1 else 0
     span = (t[-1] - t[0]) if len(t) > 1 else 1.0
     step = np.linalg.norm(np.diff(ps[:, :2], axis=0), axis=1)
+    # path at 100 ms resolution: contact micro-motion at the 2 ms trace rate inflates the raw path
+    k100 = max(1, int(round(0.1 / dt)))
+    step100 = np.linalg.norm(np.diff(ps[::k100, :2], axis=0), axis=1)
     out[name] = {
         'thorax_height_real_mm': {'mean': float(ps[:, 2].mean() * 1e3 / S), 'min': float(ps[:, 2].min() * 1e3 / S), 'max': float(ps[:, 2].max() * 1e3 / S)},
         'up_z': {'mean': float(ups.mean()), 'min': float(ups.min()), 'final': float(ups[-1])},
@@ -66,6 +69,7 @@ for k, name in (('f', 'female'), ('m', 'male')):
         'all_six_down_fraction': float((bits.sum(1) == 6).mean()) if len(bits) else None,
         'touchdowns_per_leg_per_s': float(touchdowns / 6.0 / span),
         'path_real_mm': float(step.sum() * 1e3 / S),
+        'path_100ms_real_mm': float(step100.sum() * 1e3 / S),
         'net_displacement_real_mm': float(np.linalg.norm(ps[-1, :2] - ps[0, :2]) * 1e3 / S),
         'mean_speed_real_mm_s': float(step.sum() * 1e3 / S / span),
         'takeoffs': int(((fly[1:] == 1) & (fly[:-1] == 0)).sum()) + int(fly[0] == 1 if len(fly) else 0),
