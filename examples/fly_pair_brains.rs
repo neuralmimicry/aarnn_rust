@@ -1,0 +1,345 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Two AARNN connectome brains (female BANC v888, male CNS v1.0) closed-loop with two
+//! biomimetic fly bodies in one MuJoCo world (tools/fly-pair-mujoco/fly_pair_world), in
+//! lock-step.
+//!
+//! Every 2 ms frame the world sends each fly's drosophila_senses_v1 afferent spikes
+//! (1 = fired since the previous frame); each brain encodes them as the embodiment client
+//! and the UI replay do (phase accumulator, the profile encoder's 1 % floor, 8 % when the
+//! frame is silent, unless the network passes AER spikes through), takes two
+//! `step_sync(1.0)` substeps with the frame on the first, and returns its MN spikes (OR of
+//! both substeps) for the world's drosophila_mn_muscles_v1 decoder. Growth stays as the
+//! network sets it (on), neuromodulation as the runner sets it (transmission on at depth
+//! >= 1). Writes, per fly, the sensory trace that `NM_UI_REPLAY_INPUT` replays, the MN
+//! spikes, and neuromodulator samples.
+//!
+//! ```text
+//! cargo run --release --features ui_screenshot,growth3d,morpho --example fly_pair_brains -- \
+//!   --female network_drosophila_banc_bio.json --male network_drosophila_malecns_bio.json \
+//!   --world fly_pair_world --model fly_pair_arena.xml --female-labels f.json \
+//!   --male-labels m.json --out DIR --seconds 60
+//! ```
+use std::io::{BufWriter, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use aarnn_rust::config::{LIFParams, NetworkConfig, STDPParams};
+use aarnn_rust::runner::Runner;
+use aarnn_rust::sim::{Learning, NeuronModel};
+
+struct Args {
+    female: PathBuf,
+    male: PathBuf,
+    world: PathBuf,
+    model: PathBuf,
+    female_labels: PathBuf,
+    male_labels: PathBuf,
+    out: PathBuf,
+    seconds: f64,
+    seed: u64,
+    placement: Vec<String>,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut a = Args {
+        female: PathBuf::new(),
+        male: PathBuf::new(),
+        world: PathBuf::new(),
+        model: PathBuf::new(),
+        female_labels: PathBuf::new(),
+        male_labels: PathBuf::new(),
+        out: PathBuf::from("fly_pair_out"),
+        seconds: 60.0,
+        seed: 7,
+        placement: Vec::new(),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        let mut v = || it.next().ok_or(format!("{k} needs a value"));
+        match k.as_str() {
+            "--female" => a.female = v()?.into(),
+            "--male" => a.male = v()?.into(),
+            "--world" => a.world = v()?.into(),
+            "--model" => a.model = v()?.into(),
+            "--female-labels" => a.female_labels = v()?.into(),
+            "--male-labels" => a.male_labels = v()?.into(),
+            "--out" => a.out = v()?.into(),
+            "--seconds" => a.seconds = v()?.parse().map_err(|_| "seconds")?,
+            "--seed" => a.seed = v()?.parse().map_err(|_| "seed")?,
+            "--placement" => {
+                for _ in 0..6 {
+                    a.placement.push(v()?);
+                }
+            }
+            o => return Err(format!("unknown argument {o}")),
+        }
+    }
+    Ok(a)
+}
+
+struct Brain {
+    runner: Runner,
+    n_s: usize,
+    n_o: usize,
+    phase: Vec<f64>,
+    pass_through: bool,
+    rng: fastrand::Rng,
+    trace: BufWriter<std::fs::File>,
+    spikes: BufWriter<std::fs::File>,
+    neuromod: BufWriter<std::fs::File>,
+    out_total: u64,
+    in_total: u64,
+    hidden_total: u64,
+}
+
+impl Brain {
+    fn load(name: &'static str, path: &PathBuf, out: &PathBuf, seed: u64) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        runner
+            .import_network_json(&raw)
+            .map_err(|e| e.to_string())?;
+        drop(raw);
+        runner.set_dt(1.0);
+        runner.neuromod_trace_label = Some(format!("fly_pair_{name}"));
+        let n_s = runner.net.num_sensory_neurons;
+        let n_o = runner.last_spk_o.len().max(runner.net.num_output_neurons);
+        let pass_through = matches!(
+            runner.net.spike_io.input_strategy,
+            aarnn_rust::spike_io::profiles::SpikeInputEncodingStrategy::Threshold
+        );
+        let hidden: usize = runner.v_h.iter().map(|v| v.len()).sum();
+        let info = serde_json::json!({
+            "brain": name,
+            "network": path,
+            "load_s": t0.elapsed().as_secs_f64(),
+            "sensory": n_s,
+            "hidden": hidden,
+            "outputs": n_o,
+            "depth": runner.net.aarnn_layer_depth,
+            "growth_enabled": runner.net.growth_enabled,
+            "neuromod_transmission_enabled": runner.net.aarnn_neuromod_transmission_enabled,
+            "neuromod_env_enabled": runner.net.aarnn_neuromod_env_enabled,
+            "plasticity_enabled": runner.net.aarnn_plasticity_enabled,
+            "input_strategy": format!("{:?}", runner.net.spike_io.input_strategy),
+            "pass_through": pass_through,
+            "neuromod_levels": runner.neuromod_levels(),
+        });
+        eprintln!("[brains] {info}");
+        std::fs::write(
+            out.join(format!("{name}_brain_info.json")),
+            info.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+        let open = |f: String| -> Result<BufWriter<std::fs::File>, String> {
+            Ok(BufWriter::new(
+                std::fs::File::create(out.join(f)).map_err(|e| e.to_string())?,
+            ))
+        };
+        let mut trace = open(format!("{name}_sensors.jsonl"))?;
+        writeln!(
+            trace,
+            "{}",
+            serde_json::json!({
+                "schema": "fly-pair-sensors-v1",
+                "brain": name,
+                "network": path,
+                "frame_ms": 2.0,
+                "encoding": "1 = the drosophila_senses_v1 afferent fired since the previous frame",
+            })
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            runner,
+            n_s,
+            n_o,
+            phase: vec![0.0; n_s],
+            pass_through,
+            rng: fastrand::Rng::with_seed(seed),
+            trace,
+            spikes: open(format!("{name}_mn_spikes.jsonl"))?,
+            neuromod: open(format!("{name}_neuromod.jsonl"))?,
+            out_total: 0,
+            in_total: 0,
+            hidden_total: 0,
+        })
+    }
+
+    /// One 2 ms frame: record and encode the senses, two 1 ms substeps, MN spikes out.
+    fn frame(&mut self, k: u64, senses: &[u8]) -> Vec<u8> {
+        let t_s = k as f64 * 0.002;
+        let mut row = String::with_capacity(self.n_s * 2 + 40);
+        row.push_str(&format!("{{\"time_s\":{t_s:.3},\"sensors\":["));
+        for (i, v) in senses.iter().enumerate() {
+            if i > 0 {
+                row.push(',');
+            }
+            row.push(if *v != 0 { '1' } else { '0' });
+        }
+        row.push_str("]}\n");
+        let _ = self.trace.write_all(row.as_bytes());
+        // embodiment client encoder: deterministic phase accumulator
+        let mut input = vec![0i8; self.n_s];
+        for i in 0..self.n_s {
+            let v = if senses.get(i).copied().unwrap_or(0) != 0 {
+                1.0
+            } else {
+                0.0
+            };
+            self.phase[i] += v;
+            if self.phase[i] >= 1.0 {
+                self.phase[i] -= 1.0;
+                input[i] = 1;
+            }
+        }
+        // profile encoder floor on binary inputs (as the UI replay)
+        if !self.pass_through {
+            let silent = input.iter().all(|x| *x == 0);
+            let floor = if silent { 0.08 } else { 0.01 };
+            for x in input.iter_mut() {
+                if *x == 0 && self.rng.f64() < floor {
+                    *x = 1;
+                }
+            }
+        }
+        self.in_total += input.iter().filter(|x| **x != 0).count() as u64;
+        let zero = vec![0i8; self.n_s];
+        let mut out = vec![0u8; self.n_o];
+        for sub in 0..2 {
+            let s = self
+                .runner
+                .step_sync(1.0, Some(if sub == 0 { &input } else { &zero }));
+            for (o, x) in s.spk_o.iter().enumerate() {
+                if *x != 0 && o < out.len() {
+                    out[o] = 1;
+                }
+            }
+            for layer in &s.spk_h {
+                self.hidden_total += layer.iter().filter(|x| **x != 0).count() as u64;
+            }
+        }
+        let fired: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| **x != 0)
+            .map(|(i, _)| i)
+            .collect();
+        self.out_total += fired.len() as u64;
+        if !fired.is_empty() {
+            let _ = writeln!(self.spikes, "{{\"time_s\":{t_s:.3},\"mn\":{fired:?}}}");
+        }
+        if k % 25 == 0 {
+            let s = &self.runner.neuromod_sample;
+            let hidden: usize = self.runner.v_h.iter().map(|v| v.len()).sum();
+            let _ = writeln!(
+                self.neuromod,
+                "{}",
+                serde_json::json!({
+                    "time_s": t_s,
+                    "levels": self.runner.neuromod_levels(),
+                    "sample": s,
+                    "hidden_cells": hidden,
+                })
+            );
+        }
+        out
+    }
+
+    fn flush(&mut self) {
+        let _ = self.trace.flush();
+        let _ = self.spikes.flush();
+        let _ = self.neuromod.flush();
+    }
+}
+
+fn main() -> Result<(), String> {
+    let a = parse()?;
+    std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
+    let frames = (a.seconds * 500.0).round() as u64;
+    let mut female = Brain::load("female", &a.female, &a.out, a.seed)?;
+    let mut male = Brain::load("male", &a.male, &a.out, a.seed.wrapping_add(1))?;
+    let world_log = std::fs::File::create(a.out.join("world.log")).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(&a.world);
+    cmd.arg(&a.model)
+        .arg(&a.female_labels)
+        .arg(&a.male_labels)
+        .arg(&a.out)
+        .arg(frames.to_string());
+    if !a.placement.is_empty() {
+        cmd.arg("--placement").args(&a.placement);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(world_log))
+        .spawn()
+        .map_err(|e| format!("world: {e}"))?;
+    let mut to_world = child.stdin.take().ok_or("world stdin")?;
+    let mut from_world = child.stdout.take().ok_or("world stdout")?;
+    let (nsf, nsm) = (female.n_s, male.n_s);
+    let mut senses = vec![0u8; nsf + nsm];
+    let t0 = Instant::now();
+    let mut done = 0u64;
+    for k in 0..frames {
+        from_world
+            .read_exact(&mut senses)
+            .map_err(|e| format!("world closed at frame {k}: {e} (see world.log)"))?;
+        let (sf, sm) = senses.split_at(nsf);
+        let (of, om) = std::thread::scope(|s| {
+            let h = s.spawn(|| female.frame(k, sf));
+            let om = male.frame(k, sm);
+            (h.join().expect("female brain"), om)
+        });
+        to_world
+            .write_all(&of)
+            .and_then(|_| to_world.write_all(&om))
+            .and_then(|_| to_world.flush())
+            .map_err(|e| format!("world write at frame {k}: {e}"))?;
+        done = k + 1;
+        if done % 250 == 0 {
+            let el = t0.elapsed().as_secs_f64();
+            let per = el / done as f64;
+            eprintln!(
+                "[brains] frame {done}/{frames} sim {:.2} s wall {:.0} s ({:.0} ms/frame, eta {:.0} min) | female in {} hid {} out {} | male in {} hid {} out {}",
+                done as f64 * 0.002,
+                el,
+                per * 1e3,
+                per * (frames - done) as f64 / 60.0,
+                female.in_total,
+                female.hidden_total,
+                female.out_total,
+                male.in_total,
+                male.hidden_total,
+                male.out_total
+            );
+            female.flush();
+            male.flush();
+        }
+    }
+    female.flush();
+    male.flush();
+    drop(to_world);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let summary = serde_json::json!({
+        "frames": done,
+        "sim_s": done as f64 * 0.002,
+        "wall_s": t0.elapsed().as_secs_f64(),
+        "world_exit": status.code(),
+        "female": {"sensory_spikes_in": female.in_total, "hidden_spikes": female.hidden_total, "mn_spikes": female.out_total, "neuromod_levels": female.runner.neuromod_levels()},
+        "male": {"sensory_spikes_in": male.in_total, "hidden_spikes": male.hidden_total, "mn_spikes": male.out_total, "neuromod_levels": male.runner.neuromod_levels()},
+    });
+    eprintln!("[brains] {summary}");
+    std::fs::write(a.out.join("summary.json"), summary.to_string()).map_err(|e| e.to_string())?;
+    Ok(())
+}
