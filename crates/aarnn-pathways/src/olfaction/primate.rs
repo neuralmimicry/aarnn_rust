@@ -235,9 +235,14 @@ pub fn build_into(f: &mut Fragment, body: &BodySpec, depth: PathwayDepth) -> Res
             }
         }
     }
-    // granule cells: reciprocal with random mitral/tufted partners
+    // granule cells: reciprocal with random mitral/tufted partners. Unitary
+    // M/T -> granule EPSPs are small (Schoppa et al. 1998; raw weight 1.0,
+    // ~3 mV at rest, runtime layer depth 1), so a granule cell needs several
+    // co-active partners and is near silent at rest (Cazakoff et al. 2014).
+    // (6 partners at 5 mV/ms each was a suprathreshold unitary EPSP: every
+    // M/T spike fired its granule cells, 18 Hz at rest.)
     let mt: Vec<String> = mitral.iter().chain(&tufted).cloned().collect();
-    let partners = 6.min(mt.len());
+    let partners = 12.min(mt.len());
     for k in 0..s.granule {
         let u = tono(k, s.granule);
         let gc = f.cell(
@@ -249,8 +254,8 @@ pub fn build_into(f: &mut Fragment, body: &BodySpec, depth: PathwayDepth) -> Res
         );
         for j in 0..partners {
             let m = mt[pick(0x6C, (k * 31 + j) as u64, mt.len())].clone();
-            f.connect(&m, &gc, w_drive_hz(5.0, 1.0, RATE));
-            f.connect(&gc, &m, w_drive_hz(-3.0, 1.0, RATE));
+            f.connect(&m, &gc, w_drive_hz(0.22, 1.0, RATE));
+            f.connect(&gc, &m, w_drive_hz(-1.5, 1.0, RATE));
         }
     }
     // piriform: each pyramidal samples ~5 % of mitral cells, no topography
@@ -314,13 +319,16 @@ pub fn build_into(f: &mut Fragment, body: &BodySpec, depth: PathwayDepth) -> Res
             [0.45, 0.25, -0.55],
             attrs(&[("receptor_class", json!(if d1 { "D1" } else { "D2" }))]),
         );
+        // sub-threshold unitary inputs (raw 4.8 and 3.2, ~5-7 mV): MSNs sit
+        // in a hyperpolarised down state and fire only with convergent input
+        // (Wesson & Wilson 2010: OT units near silent at rest)
         for j in 0..4 {
             let t = tufted[pick(0x07, (k * 5 + j) as u64, tufted.len())].clone();
-            f.connect(&t, &c, w_drive_hz(3.0, 1.0, RATE));
+            f.connect(&t, &c, w_drive_hz(1.05, 1.0, RATE));
         }
         for j in 0..4 {
             let p = pir[pick(0x08, (k * 5 + j) as u64, pir.len())].clone();
-            f.connect(&p, &c, w_drive_hz(2.0, 1.0, RATE));
+            f.connect(&p, &c, w_drive_hz(0.7, 1.0, RATE));
         }
         ot.push(c);
     }

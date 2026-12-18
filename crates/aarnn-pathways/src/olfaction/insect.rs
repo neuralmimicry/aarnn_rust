@@ -47,6 +47,16 @@ pub const MODULE: &str = "aarnn_embodiment::olfaction::Epithelium";
 const RATE: f64 = 40.0;
 /// Initial KC -> MBON drive: too weak to fire an MBON from odour alone.
 pub const KC_MBON_MV: f64 = 0.6;
+/// PN -> KC claw drive at the 40 Hz design rate (raw weight 3.0, a ~4 mV
+/// unitary EPSP at rest, runtime layer depth 1). One PN spike never fires a
+/// KC; a KC needs several co-active claws (Gruntman & Turner 2013), which
+/// with APL feedback keeps the code sparse and KCs near silent at rest
+/// (Turner et al. 2008). (5 mV/ms per claw was a 27 mV unitary EPSP: every
+/// PN spike fired its KCs, 16 Hz at rest.)
+pub const KC_CLAW_MV: f64 = 0.66;
+/// PN -> LHN drive at the design rate (raw 4.5, a ~7 mV unitary EPSP;
+/// PN -> LHN connections are stronger than PN -> KC, Jeanne & Wilson 2015).
+pub const LHN_PN_MV: f64 = 1.0;
 /// Initial MBON -> DN drive.
 pub const MBON_DN_MV: f64 = 4.0;
 
@@ -257,7 +267,7 @@ pub fn build_into(f: &mut Fragment, body: &BodySpec, depth: PathwayDepth) -> Res
             for j in 0..s.kc_claws {
                 let p = pns[side][pick(0xC0 + side as u64, (k * 13 + j) as u64, pns[side].len())]
                     .clone();
-                f.connect(&p, &kc, w_drive_hz(5.0, 1.0, RATE));
+                f.connect(&p, &kc, w_drive_hz(KC_CLAW_MV, 1.0, RATE));
             }
             f.connect(&kc, &apl, w_drive_hz(40.0 / s.kcs as f64, 1.0, RATE));
             f.connect(&apl, &kc, crate::fragment::w_drive(-6.0, 1.0));
@@ -274,7 +284,7 @@ pub fn build_into(f: &mut Fragment, body: &BodySpec, depth: PathwayDepth) -> Res
             for j in 0..8 {
                 let p = pns[side][pick(0x1A + side as u64, (k * 11 + j) as u64, pns[side].len())]
                     .clone();
-                f.connect(&p, &lh, w_drive_hz(3.0, 1.0, RATE));
+                f.connect(&p, &lh, w_drive_hz(LHN_PN_MV, 1.0, RATE));
             }
         }
         let mut mbons = Vec::new();
