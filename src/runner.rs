@@ -566,8 +566,6 @@ pub struct SnapshotRuntimeState {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub syn_ax_steps: Vec<usize>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    pub syn_den_steps: Vec<usize>,
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub bouton_latency_steps: usize,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub bouton_jitter_steps: usize,
@@ -2394,6 +2392,96 @@ pub trait LayerFieldSource: Send + Sync {
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 pub const MORPH_SNAPSHOT_FORMAT: u32 = 1;
 
+/// Per-synapse quantised route delays (steps), 2 bytes each.
+///
+/// A delivery reads the spike history, which holds at most 256 frames, so
+/// any real route fits a `u16` by far. Routes of `u16::MAX` steps or more
+/// (a tiny `dt` with very slow conduction) are kept exactly in `long`, so
+/// every value reads back as computed and the legacy myelin divide still
+/// sees the true count.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RouteSteps {
+    steps: Vec<u16>,
+    long: BTreeMap<u32, usize>,
+}
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl RouteSteps {
+    pub(crate) fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub(crate) fn get(&self, si: usize) -> Option<usize> {
+        let code = *self.steps.get(si)?;
+        if code == u16::MAX {
+            Some(
+                self.long
+                    .get(&(si as u32))
+                    .copied()
+                    .unwrap_or(usize::from(u16::MAX)),
+            )
+        } else {
+            Some(usize::from(code))
+        }
+    }
+
+    /// Synapse `si`'s steps (panics past the end, like indexing).
+    pub(crate) fn at(&self, si: usize) -> usize {
+        self.get(si).expect("route steps index in range")
+    }
+
+    pub(crate) fn set(&mut self, si: usize, steps: usize) {
+        match u16::try_from(steps) {
+            Ok(code) if code != u16::MAX => {
+                self.steps[si] = code;
+                if !self.long.is_empty() {
+                    self.long.remove(&(si as u32));
+                }
+            }
+            _ => {
+                self.steps[si] = u16::MAX;
+                self.long.insert(si as u32, steps);
+            }
+        }
+    }
+
+    pub(crate) fn resize(&mut self, len: usize) {
+        self.steps.resize(len, 0);
+        if !self.long.is_empty() {
+            self.long.retain(|&si, _| (si as usize) < len);
+        }
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<usize> {
+        (0..self.len()).map(|si| self.at(si)).collect()
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.steps.capacity() * std::mem::size_of::<u16>()
+            + self.long.len() * (std::mem::size_of::<(u32, usize)>() + 16)
+    }
+}
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl From<&[usize]> for RouteSteps {
+    fn from(steps: &[usize]) -> Self {
+        let mut out = RouteSteps::default();
+        out.resize(steps.len());
+        for (si, &v) in steps.iter().enumerate() {
+            out.set(si, v);
+        }
+        out
+    }
+}
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl From<Vec<usize>> for RouteSteps {
+    fn from(steps: Vec<usize>) -> Self {
+        RouteSteps::from(steps.as_slice())
+    }
+}
+
 /// Myelin-dependent conduction gains of a network, clamped as the
 /// transmission kernel clamps them
 /// (`aarnn::transmission::compute_delay_and_attenuation`): myelin level
@@ -2800,10 +2888,10 @@ pub struct Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub recv_out: Vec<Vec<(usize, usize)>>, // [O] -> Vec<(j, syn_idx)>
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    // Cached per‑synapse delays (recomputed when params change)
-    syn_ax_steps: Vec<usize>,
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    syn_den_steps: Vec<usize>,
+    // Cached per-synapse route delays (recomputed when params change). The
+    // whole route (axon, dendrite, bouton latency) is quantised once, so
+    // there is no separate dendritic step count.
+    syn_ax_steps: RouteSteps,
     /// Largest quantised route delay (steps) after the last route rebuild.
     route_delay_steps_max: usize,
     /// Depth the route delays were quantised for.
@@ -5156,7 +5244,7 @@ impl Runner {
                         .morph
                         .synapses
                         .get(syn_idx)
-                        .map(|syn| syn.post_layer)
+                        .map(|syn| syn.post_layer())
                         .unwrap_or(0);
                     push(ReleasedEvent {
                         kind: ReleasedKind::In,
@@ -6449,11 +6537,19 @@ impl Runner {
     #[cfg(feature = "growth3d")]
     fn effective_max_layers(&self) -> usize {
         let cfg_max = self.net.max_layers.max(1);
-        if matches!(self.neuron_model, NeuronModel::Aarnn) {
+        let cap = if matches!(self.neuron_model, NeuronModel::Aarnn) {
             cfg_max.min(6)
         } else {
             cfg_max
-        }
+        };
+        // A morphology synapse names its layers in a byte.
+        #[cfg(feature = "morpho")]
+        let cap = if self.net.use_morphology {
+            cap.min(crate::morphology::MAX_HIDDEN_LAYERS)
+        } else {
+            cap
+        };
+        cap
     }
 
     /// Whether growth from hidden layer `l` may place a newborn in `l + 1`.
@@ -8814,9 +8910,7 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             recv_out: Vec::new(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            syn_ax_steps: Vec::new(),
-            #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            syn_den_steps: Vec::new(),
+            syn_ax_steps: RouteSteps::default(),
             route_delay_steps_max: 0,
             route_steps_depth: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -9285,9 +9379,7 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             myelin_onset_done: self.myelin_onset_done,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            syn_ax_steps: self.syn_ax_steps.clone(),
-            #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            syn_den_steps: self.syn_den_steps.clone(),
+            syn_ax_steps: self.syn_ax_steps.to_vec(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             bouton_latency_steps: self.bouton_latency_steps,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -9495,8 +9587,7 @@ impl Runner {
                 self.syn_ax_len = state.syn_ax_len;
                 self.syn_den_len = state.syn_den_len;
                 self.syn_path_len_scale = state.syn_path_len_scale;
-                self.syn_ax_steps = state.syn_ax_steps;
-                self.syn_den_steps = state.syn_den_steps;
+                self.syn_ax_steps = RouteSteps::from(state.syn_ax_steps);
                 self.bouton_latency_steps = state.bouton_latency_steps;
                 self.bouton_jitter_steps = state.bouton_jitter_steps;
             }
@@ -10552,7 +10643,7 @@ impl Runner {
             self.rebuild_syn_maps_from_morph();
         }
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        let (before_len, before_steps) = (self.syn_ax_len.clone(), self.syn_ax_steps.clone());
+        let (before_len, before_steps) = (self.syn_ax_len.clone(), self.syn_ax_steps.to_vec());
         self.net.axon_delay_model = Some(model);
         #[allow(unused_mut)]
         let mut change = AxonDelayModelChange {
@@ -10573,7 +10664,7 @@ impl Runner {
                 &before_len,
                 &self.syn_ax_len,
                 &before_steps,
-                &self.syn_ax_steps,
+                &self.syn_ax_steps.to_vec(),
                 f64::from(v_ax),
             );
         }
@@ -11379,19 +11470,13 @@ impl Runner {
             }
         }
         for synapse in &mut morph.synapses {
-            let pre = delta(synapse.pre_layer, synapse.pre_id);
-            let post = delta(synapse.post_layer, synapse.post_id);
+            let pre = delta(synapse.pre_layer(), synapse.pre_id());
+            let post = delta(synapse.post_layer(), synapse.post_id());
             if let Some(d) = pre {
                 shift(&mut synapse.pre_site, d);
             }
             if let Some(d) = post {
                 shift(&mut synapse.post_site, d);
-            }
-            if let Some(bend) = synapse.bend.as_mut()
-                && (pre.is_some() || post.is_some())
-            {
-                let zero = Point3::default();
-                shift(bend, pre.unwrap_or(zero).add(post.unwrap_or(zero)).mul(0.5));
             }
         }
         if moved > 0 {
@@ -21455,12 +21540,12 @@ impl Runner {
                             (self.morph.synapses[idx].stimuli + boost).min(1.0);
 
                         // Also boost the physical segments (Activity-regulated growth/maintenance)
-                        let axon_seg_idx = self.morph.synapses[idx].axon_seg_idx;
-                        let dend_seg_idx = self.morph.synapses[idx].dend_seg_idx;
-                        let pre_l = self.morph.synapses[idx].pre_layer;
-                        let pre_id = self.morph.synapses[idx].pre_id;
-                        let post_l = self.morph.synapses[idx].post_layer;
-                        let post_id = self.morph.synapses[idx].post_id;
+                        let axon_seg_idx = self.morph.synapses[idx].axon_seg_idx();
+                        let dend_seg_idx = self.morph.synapses[idx].dend_seg_idx();
+                        let pre_l = self.morph.synapses[idx].pre_layer();
+                        let pre_id = self.morph.synapses[idx].pre_id();
+                        let post_l = self.morph.synapses[idx].post_layer();
+                        let post_id = self.morph.synapses[idx].post_id();
 
                         let sites = ReleasedSynapseSites {
                             pre_layer: pre_l,
@@ -21566,16 +21651,16 @@ impl Runner {
 
                 // 1. Count synapses as functional boutons
                 for syn in &self.morph.synapses {
-                    if syn.pre_layer >= 0 && (syn.pre_layer as usize) < num_h_layers {
-                        let pl = syn.pre_layer as usize;
-                        if syn.pre_id < bouton_counts[pl].len() {
-                            bouton_counts[pl][syn.pre_id] += 1;
+                    if syn.pre_layer() >= 0 && (syn.pre_layer() as usize) < num_h_layers {
+                        let pl = syn.pre_layer() as usize;
+                        if syn.pre_id() < bouton_counts[pl].len() {
+                            bouton_counts[pl][syn.pre_id()] += 1;
                         }
                     }
-                    if syn.post_layer >= 0 && (syn.post_layer as usize) < num_h_layers {
-                        let pl = syn.post_layer as usize;
-                        if syn.post_id < bouton_counts[pl].len() {
-                            bouton_counts[pl][syn.post_id] += 1;
+                    if syn.post_layer() >= 0 && (syn.post_layer() as usize) < num_h_layers {
+                        let pl = syn.post_layer() as usize;
+                        if syn.post_id() < bouton_counts[pl].len() {
+                            bouton_counts[pl][syn.post_id()] += 1;
                         }
                     }
                 }
@@ -22778,12 +22863,12 @@ impl Runner {
             // Map indices
             match syn.kind {
                 SynKind::In => {
-                    if syn.post_layer == h_in_layer as isize
-                        && (syn.post_id as usize) < h_in_size
-                        && syn.pre_layer < 0
+                    if syn.post_layer() == h_in_layer as isize
+                        && (syn.post_id() as usize) < h_in_size
+                        && syn.pre_layer() < 0
                     {
-                        let j = syn.post_id as usize;
-                        let i = syn.pre_id as usize;
+                        let j = syn.post_id() as usize;
+                        let i = syn.pre_id() as usize;
                         in_records.push((j, i, si));
                         if j < self.recv_in.len() {
                             self.recv_in[j].push((i, si));
@@ -22791,11 +22876,11 @@ impl Runner {
                     }
                 }
                 SynKind::HiddenFwd => {
-                    if syn.pre_layer >= 0 {
-                        let l = syn.pre_layer as usize; // pre: l, post: l+1
-                        if syn.post_layer == (l + 1) as isize {
-                            let i = syn.pre_id as usize;
-                            let j = syn.post_id as usize;
+                    if syn.pre_layer() >= 0 {
+                        let l = syn.pre_layer() as usize; // pre: l, post: l+1
+                        if syn.post_layer() == (l + 1) as isize {
+                            let i = syn.pre_id() as usize;
+                            let j = syn.post_id() as usize;
                             if let Some(records) = fwd_records.get_mut(l) {
                                 records.push((j, i, si));
                             }
@@ -22809,11 +22894,11 @@ impl Runner {
                     }
                 }
                 SynKind::HiddenBwd => {
-                    if syn.post_layer >= 0 {
-                        let l = syn.post_layer as usize; // post: l, pre: l+1
-                        if syn.pre_layer == (l + 1) as isize {
-                            let i = syn.post_id as usize;
-                            let j = syn.pre_id as usize;
+                    if syn.post_layer() >= 0 {
+                        let l = syn.post_layer() as usize; // post: l, pre: l+1
+                        if syn.pre_layer() == (l + 1) as isize {
+                            let i = syn.post_id() as usize;
+                            let j = syn.pre_id() as usize;
                             if let Some(records) = bwd_records.get_mut(l) {
                                 records.push((i, j, si));
                             }
@@ -22827,9 +22912,9 @@ impl Runner {
                     }
                 }
                 SynKind::HiddenRec => {
-                    let l = syn.pre_layer as usize;
-                    let i = syn.pre_id as usize;
-                    let j = syn.post_id as usize;
+                    let l = syn.pre_layer() as usize;
+                    let i = syn.pre_id() as usize;
+                    let j = syn.post_id() as usize;
                     if let Some(records) = rec_records.get_mut(l) {
                         records.push((j, i, si));
                     }
@@ -22841,11 +22926,11 @@ impl Runner {
                     }
                 }
                 SynKind::Out => {
-                    if (syn.pre_layer as usize) == h_out_layer
-                        && syn.post_layer == l_count_hidden as isize
+                    if (syn.pre_layer() as usize) == h_out_layer
+                        && syn.post_layer() == l_count_hidden as isize
                     {
-                        let j = syn.pre_id as usize;
-                        let k = syn.post_id as usize;
+                        let j = syn.pre_id() as usize;
+                        let k = syn.post_id() as usize;
                         out_records.push((k, j, si));
                         if k < self.recv_out.len() {
                             self.recv_out[k].push((j, si));
@@ -22855,14 +22940,14 @@ impl Runner {
             }
             // Axon and dendrite conduction lengths.
             // Axon length
-            let ax_len = if syn.pre_layer >= 0 {
+            let ax_len = if syn.pre_layer() >= 0 {
                 // Hidden pre. Path model: soma to bouton along the axon tree
                 // (`aarnn::axon_path`); a bouton on no axon segment (a
                 // dendrite that reached the presynaptic soma) is the straight
                 // soma->site line. Straight model: soma->hillock segment plus
                 // hillock->pre_site straight.
-                let l = syn.pre_layer as usize;
-                let j = syn.pre_id as usize;
+                let l = syn.pre_layer() as usize;
+                let j = syn.pre_id() as usize;
                 let soma = self
                     .morph
                     .somas
@@ -22892,7 +22977,7 @@ impl Runner {
             } else {
                 // sensory pre: straight from sensory soma to pre_site (no modeled axon)
                 // Sensory soma positions from topology (or virtual fallback)
-                let i = syn.pre_id as usize;
+                let i = syn.pre_id() as usize;
                 let (sx, sy, sz) = self
                     .topo
                     .sensory_nodes
@@ -22907,9 +22992,9 @@ impl Runner {
             self.syn_ax_len[si] = ax_len;
 
             // Dend length
-            let den_len = if syn.post_layer >= 0 && (syn.post_layer as usize) < l_count_hidden {
-                let l = syn.post_layer as usize;
-                let j = syn.post_id as usize;
+            let den_len = if syn.post_layer() >= 0 && (syn.post_layer() as usize) < l_count_hidden {
+                let l = syn.post_layer() as usize;
+                let j = syn.post_id() as usize;
                 let soma = self
                     .morph
                     .somas
@@ -22918,7 +23003,9 @@ impl Runner {
                     .map(|s| s.pos);
                 let dend = self.morph.dendrites.get(l).and_then(|v| v.get(j));
                 if let (Some(soma), Some(dend)) = (soma, dend) {
-                    if let Some(seg) = syn.dend_seg_idx.and_then(|dsi| dend.tree.branches.get(dsi))
+                    if let Some(seg) = syn
+                        .dend_seg_idx()
+                        .and_then(|dsi| dend.tree.branches.get(dsi))
                     {
                         let trunk = seg.trunk_len_from_soma.max(0.0);
                         if seg.is_trunk {
@@ -22948,9 +23035,9 @@ impl Runner {
                 } else {
                     0.0
                 }
-            } else if syn.post_layer == l_count_hidden as isize {
+            } else if syn.post_layer() == l_count_hidden as isize {
                 // output postsynaptic: use output dendrite trunk metadata when available.
-                let k = syn.post_id as usize;
+                let k = syn.post_id() as usize;
                 let soma = self.morph.output_somas.get(k).map(|s| s.pos).unwrap_or(
                     crate::morphology::Point3 {
                         x: 1.0,
@@ -22962,7 +23049,7 @@ impl Runner {
                     .morph
                     .output_dendrites
                     .get(k)
-                    .and_then(|d| syn.dend_seg_idx.and_then(|dsi| d.tree.branches.get(dsi)))
+                    .and_then(|d| syn.dend_seg_idx().and_then(|dsi| d.tree.branches.get(dsi)))
                 {
                     let trunk = seg.trunk_len_from_soma.max(0.0);
                     if seg.is_trunk {
@@ -23080,16 +23167,14 @@ impl Runner {
     fn recompute_route_steps(&mut self) {
         let depth = self.net.aarnn_layer_depth;
         let (ax_v, den_v, latency_ms, dt_ms) = self.route_quantisation();
-        self.syn_ax_steps.resize(self.morph.synapses.len(), 0);
-        self.syn_den_steps.resize(self.morph.synapses.len(), 0);
+        self.syn_ax_steps.resize(self.morph.synapses.len());
         let mut route_max = 0usize;
         for si in 0..self.morph.synapses.len() {
             let ax_ms = self.syn_ax_len.get(si).copied().unwrap_or(0.0) / ax_v;
             let den_ms = self.syn_den_len.get(si).copied().unwrap_or(0.0) / den_v;
             let total = (ax_ms + den_ms + latency_ms) / dt_ms;
             let steps = (total - 1.0e-6).ceil().max(0.0) as usize;
-            self.syn_ax_steps[si] = steps;
-            self.syn_den_steps[si] = 0;
+            self.syn_ax_steps.set(si, steps);
             route_max = route_max.max(steps);
         }
         self.bouton_latency_steps = 0;
@@ -23441,22 +23526,22 @@ impl Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     #[inline]
     fn syn_trace_activity_proxy(&self, syn: &crate::morphology::Synapse) -> f32 {
-        let pre = if syn.pre_layer < 0 {
-            self.x_pre_in.get(syn.pre_id).copied().unwrap_or(0.0)
+        let pre = if syn.pre_layer() < 0 {
+            self.x_pre_in.get(syn.pre_id()).copied().unwrap_or(0.0)
         } else {
             self.x_pre_h
-                .get(syn.pre_layer as usize)
-                .and_then(|v| v.get(syn.pre_id))
+                .get(syn.pre_layer() as usize)
+                .and_then(|v| v.get(syn.pre_id()))
                 .copied()
                 .unwrap_or(0.0)
         };
-        let post = if syn.post_layer >= 0 && (syn.post_layer as usize) < self.x_post_h.len() {
-            self.x_post_h[syn.post_layer as usize]
-                .get(syn.post_id)
+        let post = if syn.post_layer() >= 0 && (syn.post_layer() as usize) < self.x_post_h.len() {
+            self.x_post_h[syn.post_layer() as usize]
+                .get(syn.post_id())
                 .copied()
                 .unwrap_or(0.0)
         } else {
-            self.x_post_o.get(syn.post_id).copied().unwrap_or(0.0)
+            self.x_post_o.get(syn.post_id()).copied().unwrap_or(0.0)
         };
         (pre * post).max(0.0) as f32
     }
@@ -23464,15 +23549,15 @@ impl Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     #[inline]
     fn syn_pre_axon_atp(&self, syn: &crate::morphology::Synapse) -> f32 {
-        match syn.pre_layer {
+        match syn.pre_layer() {
             -1 => self
                 .morph
                 .sensory_axons
-                .get(syn.pre_id)
+                .get(syn.pre_id())
                 .map(|a| a.atp)
                 .unwrap_or(1.0),
             l if l >= 0 && (l as usize) < self.morph.axons.len() => self.morph.axons[l as usize]
-                .get(syn.pre_id)
+                .get(syn.pre_id())
                 .map(|a| a.atp)
                 .unwrap_or(1.0),
             _ => 1.0,
@@ -23587,9 +23672,9 @@ impl Runner {
         caches: Option<&mut Vec<crate::aarnn::axon_path::AxonTreeConduction>>,
     ) -> (f32, f32) {
         let straight = |len: f32, w: f32| (len, len * w);
-        if syn.pre_layer >= 0 {
-            let l = syn.pre_layer as usize;
-            let j = syn.pre_id;
+        if syn.pre_layer() >= 0 {
+            let l = syn.pre_layer() as usize;
+            let j = syn.pre_id();
             let soma = self
                 .morph
                 .somas
@@ -23600,7 +23685,7 @@ impl Runner {
             let (Some(soma), Some(axon)) = (soma, axon) else {
                 return (0.0, 0.0);
             };
-            let bouton_seg = syn.axon_seg_idx.filter(|&asi| asi < axon.segments.len());
+            let bouton_seg = syn.axon_seg_idx().filter(|&asi| asi < axon.segments.len());
             if self.axon_delay_model() == crate::config::AxonDelayModel::Path {
                 let Some(asi) = bouton_seg else {
                     return straight(soma.dist(syn.pre_site), bare);
@@ -23628,11 +23713,11 @@ impl Runner {
             let hill = seg0.to.dist(syn.pre_site);
             return (seg0.length + hill, seg0.length * w0 + hill * w_bouton);
         }
-        if syn.pre_layer == -1 {
+        if syn.pre_layer() == -1 {
             let soma = self
                 .topo
                 .sensory_nodes
-                .get(syn.pre_id)
+                .get(syn.pre_id())
                 .map(|n| crate::morphology::Point3 {
                     x: n.x,
                     y: n.y,
@@ -23644,11 +23729,11 @@ impl Runner {
                     z: 0.0,
                 });
             let w = syn
-                .axon_seg_idx
+                .axon_seg_idx()
                 .and_then(|asi| {
                     self.morph
                         .sensory_axons
-                        .get(syn.pre_id)
+                        .get(syn.pre_id())
                         .and_then(|a| a.segments.get(asi))
                 })
                 .map_or(bare, weight);
@@ -23702,10 +23787,11 @@ impl Runner {
     }
 
     /// Recompute every synapse's axonal time scale (per-segment myelin), or
-    /// drop the cache when the per-segment model is not in effect.
+    /// drop the cache when per-segment myelin does not act on conduction
+    /// (another model, a taxon without myelin, or before its stage).
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     fn refresh_segment_myelin_cache(&mut self) {
-        if !self.segment_myelin_active() {
+        if !self.segment_myelin_active() || !myelination_effect_enabled(&self.net, self.t_ms) {
             self.syn_ax_time_scale = Vec::new();
             self.syn_ax_time_scale_gains = None;
             return;
@@ -23739,10 +23825,14 @@ impl Runner {
     /// changed. Cheap when there is nothing to do; called every step.
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     fn ensure_segment_myelin_state(&mut self) {
-        if !self.segment_myelin_active() {
+        if !self.segment_myelin_active() || !myelination_effect_enabled(&self.net, self.t_ms) {
+            if self.syn_ax_time_scale_gains.is_some() {
+                self.syn_ax_time_scale = Vec::new();
+                self.syn_ax_time_scale_gains = None;
+            }
             return;
         }
-        if !self.myelin_onset_done && myelination_effect_enabled(&self.net, self.t_ms) {
+        if !self.myelin_onset_done {
             let init = self.net.aarnn_myelin_initial.clamp(0.0, 1.0);
             let m = &mut self.morph;
             for axon in m
@@ -23900,17 +23990,17 @@ impl Runner {
         parts: &mut Vec<(Option<usize>, f32)>,
     ) -> Option<(isize, usize)> {
         parts.clear();
-        if syn.pre_layer >= 0 {
-            let l = syn.pre_layer as usize;
-            let j = syn.pre_id;
+        if syn.pre_layer() >= 0 {
+            let l = syn.pre_layer() as usize;
+            let j = syn.pre_id();
             let soma = self.morph.somas.get(l)?.get(j)?.pos;
             let axon = self.morph.axons.get(l)?.get(j)?;
             let segs = &axon.segments;
-            let bouton_seg = syn.axon_seg_idx.filter(|&asi| asi < segs.len());
+            let bouton_seg = syn.axon_seg_idx().filter(|&asi| asi < segs.len());
             if self.axon_delay_model() == crate::config::AxonDelayModel::Path {
                 let Some(asi) = bouton_seg else {
                     parts.push((None, soma.dist(syn.pre_site)));
-                    return Some((syn.pre_layer, j));
+                    return Some((syn.pre_layer(), j));
                 };
                 let (on, gap) = crate::aarnn::axon_path::split_along_segment(
                     segs[asi].from,
@@ -23935,21 +24025,21 @@ impl Runner {
                     }
                 }
                 parts.push((None, soma.dist(segs[cur].from)));
-                return Some((syn.pre_layer, j));
+                return Some((syn.pre_layer(), j));
             }
             let Some(seg0) = segs.first() else {
                 parts.push((None, soma.dist(syn.pre_site)));
-                return Some((syn.pre_layer, j));
+                return Some((syn.pre_layer(), j));
             };
             parts.push((Some(0), seg0.length));
             parts.push((Some(bouton_seg.unwrap_or(0)), seg0.to.dist(syn.pre_site)));
-            return Some((syn.pre_layer, j));
+            return Some((syn.pre_layer(), j));
         }
-        if syn.pre_layer == -1 {
+        if syn.pre_layer() == -1 {
             let soma = self
                 .topo
                 .sensory_nodes
-                .get(syn.pre_id)
+                .get(syn.pre_id())
                 .map(|n| crate::morphology::Point3 {
                     x: n.x,
                     y: n.y,
@@ -23960,14 +24050,14 @@ impl Runner {
                     y: 0.0,
                     z: 0.0,
                 });
-            let seg = syn.axon_seg_idx.filter(|&asi| {
+            let seg = syn.axon_seg_idx().filter(|&asi| {
                 self.morph
                     .sensory_axons
-                    .get(syn.pre_id)
+                    .get(syn.pre_id())
                     .is_some_and(|a| asi < a.segments.len())
             });
             parts.push((seg, soma.dist(syn.pre_site)));
-            return Some((-1, syn.pre_id));
+            return Some((-1, syn.pre_id()));
         }
         None
     }
@@ -24367,17 +24457,17 @@ impl Runner {
     ) -> (crate::morphology::DendriteType, f32) {
         let mut dend_type = crate::morphology::DendriteType::Generic;
         let mut trunk_len = 0.0f32;
-        let Some(dsi) = syn.dend_seg_idx else {
+        let Some(dsi) = syn.dend_seg_idx() else {
             return (dend_type, trunk_len);
         };
 
-        match syn.post_layer {
+        match syn.post_layer() {
             l if l >= 0 && (l as usize) < self.morph.dendrites.len() => {
                 if let Some(seg) = self
                     .morph
                     .dendrites
                     .get(l as usize)
-                    .and_then(|layer| layer.get(syn.post_id))
+                    .and_then(|layer| layer.get(syn.post_id()))
                     .and_then(|d| d.tree.branches.get(dsi))
                 {
                     dend_type = seg.dendrite_type;
@@ -24388,7 +24478,7 @@ impl Runner {
                 if let Some(seg) = self
                     .morph
                     .output_dendrites
-                    .get(syn.post_id)
+                    .get(syn.post_id())
                     .and_then(|d| d.tree.branches.get(dsi))
                 {
                     dend_type = seg.dendrite_type;
@@ -24480,7 +24570,7 @@ impl Runner {
             is_backward_path: matches!(syn.kind, crate::morphology::SynKind::HiddenBwd),
         });
 
-        let mut axon_steps = self.syn_ax_steps.get(syn_idx).copied().unwrap_or(0);
+        let mut axon_steps = self.syn_ax_steps.get(syn_idx).unwrap_or(0);
         let mut segment_level = None;
         let myelination = match view {
             MyelinDelayView::Off => None,
@@ -24504,29 +24594,29 @@ impl Runner {
         };
 
         let fatigue = if self.net.aarnn_layer_depth >= 3 {
-            let ax_atp = match syn.pre_layer {
+            let ax_atp = match syn.pre_layer() {
                 -1 => self
                     .morph
                     .sensory_axons
-                    .get(syn.pre_id)
+                    .get(syn.pre_id())
                     .map(|a| a.atp)
                     .unwrap_or(1.0),
                 l if (l as usize) < self.morph.axons.len() => self.morph.axons[l as usize]
-                    .get(syn.pre_id)
+                    .get(syn.pre_id())
                     .map(|a| a.atp)
                     .unwrap_or(1.0),
                 _ => 1.0,
             };
-            let den_atp = match syn.post_layer {
+            let den_atp = match syn.post_layer() {
                 l if l >= 0 && (l as usize) < self.morph.dendrites.len() => self.morph.dendrites
                     [l as usize]
-                    .get(syn.post_id)
+                    .get(syn.post_id())
                     .map(|d| d.atp)
                     .unwrap_or(1.0),
                 l if l == self.net.num_hidden_layers as isize => self
                     .morph
                     .output_dendrites
-                    .get(syn.post_id)
+                    .get(syn.post_id())
                     .map(|d| d.atp)
                     .unwrap_or(1.0),
                 _ => 1.0,
@@ -24545,7 +24635,9 @@ impl Runner {
             time_seed: self.t as u64,
             synapse_index: syn_idx,
             axon_steps,
-            dendrite_steps: self.syn_den_steps.get(syn_idx).copied().unwrap_or(0),
+            // The route quantisation folds the dendritic time into the one
+            // route count (`recompute_route_steps`).
+            dendrite_steps: 0,
             bouton_latency_steps: self.bouton_latency_steps,
             jitter_ms: self.net.bouton_jitter_ms as f64,
             attenuation_per_unit: self.net.aarnn_distance_attenuation_per_unit as f64,
@@ -24590,12 +24682,13 @@ impl Runner {
         for si in 0..self.morph.synapses.len() {
             let syn = self.morph.synapses[si];
             let learns = match syn.kind {
-                crate::morphology::SynKind::Out => mask.output_learns(syn.post_id),
+                crate::morphology::SynKind::Out => mask.output_learns(syn.post_id()),
                 _ => {
-                    syn.post_layer >= 0 && mask.hidden_learns(syn.post_layer as usize, syn.post_id)
+                    syn.post_layer() >= 0
+                        && mask.hidden_learns(syn.post_layer() as usize, syn.post_id())
                 }
-            } && (syn.pre_layer < 0
-                || mask.hidden_pre_learns(syn.pre_layer as usize, syn.pre_id));
+            } && (syn.pre_layer() < 0
+                || mask.hidden_pre_learns(syn.pre_layer() as usize, syn.pre_id()));
             if !learns {
                 continue;
             }
@@ -24635,12 +24728,12 @@ impl Runner {
 
             match syn.kind {
                 crate::morphology::SynKind::In => {
-                    if syn.post_layer < 0 {
+                    if syn.post_layer() < 0 {
                         continue;
                     }
-                    let l = syn.post_layer as usize;
-                    let j = syn.post_id;
-                    let i = syn.pre_id;
+                    let l = syn.post_layer() as usize;
+                    let j = syn.post_id();
+                    let i = syn.pre_id();
                     if j < self.w_in.nrows() && i < self.w_in.ncols() {
                         let pre_spk = if s_t.get(i).copied().unwrap_or(0) != 0 {
                             1.0
@@ -24661,12 +24754,12 @@ impl Runner {
                     }
                 }
                 crate::morphology::SynKind::HiddenFwd => {
-                    if syn.pre_layer < 0 || syn.post_layer < 0 {
+                    if syn.pre_layer() < 0 || syn.post_layer() < 0 {
                         continue;
                     }
-                    let l = syn.pre_layer as usize;
-                    let i = syn.pre_id;
-                    let j = syn.post_id;
+                    let l = syn.pre_layer() as usize;
+                    let i = syn.pre_id();
+                    let j = syn.post_id();
                     if let Some(mat) = self.w_hh_fwd.get_mut(l) {
                         if j < mat.nrows() && i < mat.ncols() {
                             let pre_spk =
@@ -24695,12 +24788,12 @@ impl Runner {
                     }
                 }
                 crate::morphology::SynKind::HiddenBwd => {
-                    if syn.pre_layer < 0 || syn.post_layer < 0 {
+                    if syn.pre_layer() < 0 || syn.post_layer() < 0 {
                         continue;
                     }
-                    let l = syn.post_layer as usize;
-                    let i = syn.post_id;
-                    let j = syn.pre_id;
+                    let l = syn.post_layer() as usize;
+                    let i = syn.post_id();
+                    let j = syn.pre_id();
                     if let Some(mat) = self.w_hh_bwd.get_mut(l) {
                         if i < mat.nrows() && j < mat.ncols() {
                             let pre_spk = act_h
@@ -24729,12 +24822,12 @@ impl Runner {
                     }
                 }
                 crate::morphology::SynKind::HiddenRec => {
-                    if syn.pre_layer < 0 {
+                    if syn.pre_layer() < 0 {
                         continue;
                     }
-                    let l = syn.pre_layer as usize;
-                    let i = syn.pre_id;
-                    let j = syn.post_id;
+                    let l = syn.pre_layer() as usize;
+                    let i = syn.pre_id();
+                    let j = syn.post_id();
                     if let Some(mat) = self.w_hh_rec.get_mut(l) {
                         if j < mat.nrows() && i < mat.ncols() {
                             let pre_spk =
@@ -24760,12 +24853,12 @@ impl Runner {
                     }
                 }
                 crate::morphology::SynKind::Out => {
-                    if syn.pre_layer < 0 {
+                    if syn.pre_layer() < 0 {
                         continue;
                     }
-                    let l = syn.pre_layer as usize;
-                    let j = syn.pre_id;
-                    let k = syn.post_id;
+                    let l = syn.pre_layer() as usize;
+                    let j = syn.pre_id();
+                    let k = syn.post_id();
                     if k < self.w_out.nrows() && j < self.w_out.ncols() {
                         let pre_spk = act_h.get(l).and_then(|v| v.get(j)).copied().unwrap_or(0.0);
                         let post_spk = act_o.get(k).copied().unwrap_or(0.0);
@@ -28636,14 +28729,18 @@ impl Runner {
 
         for syn in &self.morph.synapses {
             // Check if neuron (l, j) is the receiver (dendrite side)
-            if syn.post_layer == l as isize && syn.post_id == j {
+            if syn.post_layer() == l as isize && syn.post_id() == j {
                 let is_lt = match syn.kind {
-                    crate::morphology::SynKind::In => self.is_longterm_in(j, syn.pre_id),
+                    crate::morphology::SynKind::In => self.is_longterm_in(j, syn.pre_id()),
                     crate::morphology::SynKind::HiddenFwd => {
-                        self.is_longterm_fwd(syn.pre_layer as usize, j, syn.pre_id)
+                        self.is_longterm_fwd(syn.pre_layer() as usize, j, syn.pre_id())
                     }
-                    crate::morphology::SynKind::HiddenBwd => self.is_longterm_bwd(l, j, syn.pre_id),
-                    crate::morphology::SynKind::HiddenRec => self.is_longterm_rec(l, j, syn.pre_id),
+                    crate::morphology::SynKind::HiddenBwd => {
+                        self.is_longterm_bwd(l, j, syn.pre_id())
+                    }
+                    crate::morphology::SynKind::HiddenRec => {
+                        self.is_longterm_rec(l, j, syn.pre_id())
+                    }
                     _ => false,
                 };
                 if is_lt {
@@ -28652,9 +28749,10 @@ impl Runner {
             }
 
             // Check if neuron (l, j) is the sender (axon side)
-            if syn.pre_layer == l as isize && syn.pre_id == j {
+            if syn.pre_layer() == l as isize && syn.pre_id() == j {
                 // Criteria: none of its axon boutons are part of any backpropagation connections to an earlier hidden layer.
-                if syn.kind == crate::morphology::SynKind::HiddenBwd && syn.post_layer < l as isize
+                if syn.kind == crate::morphology::SynKind::HiddenBwd
+                    && syn.post_layer() < l as isize
                 {
                     has_backprop_axon = true;
                 }
@@ -28708,6 +28806,15 @@ impl Runner {
         if !self.growth_may_enter_next_layer(l) {
             return;
         }
+        // Every synapse keeps the weight it has now: the matrices are
+        // rebuilt from the synapses after the move (synapses carry no weight
+        // of their own).
+        let live_weights: Vec<f64> = self
+            .morph
+            .synapses
+            .iter()
+            .map(|syn| self.synapse_weight(syn))
+            .collect();
         self.ensure_layer_exists(target_l);
         let new_j = self.layer_size(target_l);
 
@@ -28861,31 +28968,73 @@ impl Runner {
         // 4. Update Synapses and Weight Matrices
         // We will perform a full matrix sync after all movements, but we must update the synapse metadata now
         for syn in &mut self.morph.synapses {
-            if syn.pre_layer == l as isize {
-                if syn.pre_id == j {
-                    syn.pre_layer = target_l as isize;
-                    syn.pre_id = new_j;
-                } else if syn.pre_id > j {
-                    syn.pre_id -= 1;
+            if syn.pre_layer() == l as isize {
+                if syn.pre_id() == j {
+                    syn.set_pre_layer(target_l as isize);
+                    syn.set_pre_id(new_j);
+                } else if syn.pre_id() > j {
+                    syn.set_pre_id(syn.pre_id() - 1);
                 }
             }
 
-            if syn.post_layer == l as isize {
-                if syn.post_id == j {
-                    syn.post_layer = target_l as isize;
-                    syn.post_id = new_j;
-                } else if syn.post_id > j {
-                    syn.post_id -= 1;
+            if syn.post_layer() == l as isize {
+                if syn.post_id() == j {
+                    syn.set_post_layer(target_l as isize);
+                    syn.set_post_id(new_j);
+                } else if syn.post_id() > j {
+                    syn.set_post_id(syn.post_id() - 1);
                 }
             }
         }
 
         // Rebuild matrices and sync presence tracking
-        self.repopulate_matrices_from_synapses();
+        self.repopulate_matrices_from_synapses(&live_weights);
     }
 
+    /// The weight synapse `syn` has in the runner's weight matrices (0 when
+    /// its pair is outside them). The matrices are the only copy.
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn repopulate_matrices_from_synapses(&mut self) {
+    pub fn synapse_weight(&self, syn: &crate::morphology::Synapse) -> f64 {
+        let (in_l, out_l) = self.get_io_layers();
+        let num_layers = self.net.num_hidden_layers as isize;
+        let (pre_l, post_l) = (syn.pre_layer(), syn.post_layer());
+        let (i, j) = (syn.pre_id(), syn.post_id());
+        let at = |m: &Array2<f64>| m.get((j, i)).copied().unwrap_or(0.0);
+        if pre_l == -1 {
+            if post_l == in_l as isize {
+                return at(&self.w_in);
+            }
+        } else if post_l == num_layers {
+            if pre_l == out_l as isize {
+                return at(&self.w_out);
+            }
+        } else if post_l == pre_l + 1 {
+            if let Some(m) = self.w_hh_fwd.get(pre_l as usize) {
+                return at(m);
+            }
+        } else if pre_l == post_l + 1 {
+            if let Some(m) = self.w_hh_bwd.get(post_l as usize) {
+                return at(m);
+            }
+        } else if pre_l == post_l
+            && let Some(m) = self.w_hh_rec.get(pre_l as usize)
+        {
+            return at(m);
+        }
+        0.0
+    }
+
+    /// Synapse `si`'s current route delay in ms (the quantised steps of
+    /// [`Self::syn_delay_and_atten`] times `dt`).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    pub fn synapse_delay_ms(&self, si: usize) -> f64 {
+        self.syn_delay_and_atten(si).0 as f64 * self.lif.dt
+    }
+
+    /// Rebuild every weight matrix from the morphology's synapses, synapse
+    /// `si` getting `weights[si]` (0 past the end).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn repopulate_matrices_from_synapses(&mut self, weights: &[f64]) {
         let (in_l, out_l) = self.get_io_layers();
         let num_layers = self.net.num_hidden_layers;
         let num_sensory = self.net.num_sensory_neurons;
@@ -28941,12 +29090,12 @@ impl Runner {
         }
 
         // 2. Populate from current morphology synapses
-        for syn in &self.morph.synapses {
-            let pre_l = syn.pre_layer;
-            let post_l = syn.post_layer;
-            let i = syn.pre_id;
-            let j = syn.post_id;
-            let w = syn.weight;
+        for (si, syn) in self.morph.synapses.iter().enumerate() {
+            let pre_l = syn.pre_layer();
+            let post_l = syn.post_layer();
+            let i = syn.pre_id();
+            let j = syn.post_id();
+            let w = weights.get(si).copied().unwrap_or(0.0);
 
             if pre_l == -1 {
                 if post_l == in_l as isize && j < self.w_in.nrows() && i < self.w_in.ncols() {
@@ -29139,20 +29288,20 @@ impl Runner {
                 let mut new_synapses = Vec::new();
                 for (si, syn) in self.morph.synapses.iter().enumerate() {
                     let mut keep = true;
-                    if syn.pre_layer == l as isize && syn.pre_id == j {
+                    if syn.pre_layer() == l as isize && syn.pre_id() == j {
                         keep = false;
                     }
-                    if syn.post_layer == l as isize && syn.post_id == j {
+                    if syn.post_layer() == l as isize && syn.post_id() == j {
                         keep = false;
                     }
 
                     if keep {
                         let mut syn_new = syn.clone();
-                        if syn_new.pre_layer == l as isize && syn_new.pre_id > j {
-                            syn_new.pre_id -= 1;
+                        if syn_new.pre_layer() == l as isize && syn_new.pre_id() > j {
+                            syn_new.set_pre_id(syn_new.pre_id() - 1);
                         }
-                        if syn_new.post_layer == l as isize && syn_new.post_id > j {
-                            syn_new.post_id -= 1;
+                        if syn_new.post_layer() == l as isize && syn_new.post_id() > j {
+                            syn_new.set_post_id(syn_new.post_id() - 1);
                         }
                         old_syn_to_new.insert(si, Some(new_synapses.len()));
                         new_synapses.push(syn_new);
@@ -30197,8 +30346,7 @@ impl Runner {
                 + self.syn_myelin.capacity()
                 + self.syn_ax_time_scale.capacity())
                 * std::mem::size_of::<f32>()
-                + (self.syn_ax_steps.capacity() + self.syn_den_steps.capacity())
-                    * std::mem::size_of::<usize>();
+                + self.syn_ax_steps.heap_bytes();
             out.push(("synapse index maps", maps));
             out.push(("synapse receive lists", recv));
             out.push(("synapse path caches", paths));
@@ -30561,7 +30709,7 @@ mod tests {
                 .morph
                 .synapses
                 .iter()
-                .all(|synapse| synapse.axon_seg_idx.is_some() && synapse.dend_seg_idx.is_some())
+                .all(|synapse| synapse.axon_seg_idx().is_some() && synapse.dend_seg_idx().is_some())
         );
     }
 
@@ -30600,19 +30748,22 @@ mod tests {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     fn assert_anatomy_contacts(morph: &Morphology) {
         for (si, syn) in morph.synapses.iter().enumerate() {
-            let axon = if syn.pre_layer < 0 {
-                &morph.sensory_axons[syn.pre_id]
+            let axon = if syn.pre_layer() < 0 {
+                &morph.sensory_axons[syn.pre_id()]
             } else {
-                &morph.axons[syn.pre_layer as usize][syn.pre_id]
+                &morph.axons[syn.pre_layer() as usize][syn.pre_id()]
             };
             let dendrite = if syn.kind == crate::morphology::SynKind::Out {
-                &morph.output_dendrites[syn.post_id]
+                &morph.output_dendrites[syn.post_id()]
             } else {
-                &morph.dendrites[syn.post_layer as usize][syn.post_id]
+                &morph.dendrites[syn.post_layer() as usize][syn.post_id()]
             };
-            assert_eq!(axon.segments[syn.axon_seg_idx.unwrap()].syn_index, Some(si));
             assert_eq!(
-                dendrite.tree.branches[syn.dend_seg_idx.unwrap()].syn_index,
+                axon.segments[syn.axon_seg_idx().unwrap()].syn_index,
+                Some(si)
+            );
+            assert_eq!(
+                dendrite.tree.branches[syn.dend_seg_idx().unwrap()].syn_index,
                 Some(si)
             );
         }
@@ -30735,8 +30886,8 @@ mod tests {
             runner.resize_sensory(1);
             runner.resize_output(1);
             assert!(runner.morph.synapses.iter().all(|s| match s.kind {
-                crate::morphology::SynKind::In => s.pre_id == 0,
-                crate::morphology::SynKind::Out => s.post_id == 0,
+                crate::morphology::SynKind::In => s.pre_id() == 0,
+                crate::morphology::SynKind::Out => s.post_id() == 0,
                 _ => true,
             }));
             assert_anatomy_contacts(&runner.morph);
@@ -33113,22 +33264,21 @@ mod tests {
         runner.rebuild_morphology();
         // Every route a morphology synapse (the default layout grows them;
         // growth is off here so both runners keep the same topology).
-        use crate::morphology::{Point3, SynKind, Synapse};
-        let synapse = |kind, pre_layer: isize, pre_id, post_layer: isize, post_id| Synapse {
-            kind,
-            pre_layer,
-            pre_id,
-            post_layer,
-            post_id,
-            pre_site: Point3::default(),
-            post_site: Point3::default(),
-            axon_seg_idx: None,
-            dend_seg_idx: None,
-            bend: None,
-            weight: 0.9,
-            p_release: 1.0,
-            delay_ms: 1.0,
-            stimuli: 1.0,
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
+        let synapse = |kind, pre_layer: isize, pre_id, post_layer: isize, post_id| {
+            Synapse::from(SynapseSpec {
+                kind,
+                pre_layer,
+                pre_id,
+                post_layer,
+                post_id,
+                pre_site: Point3::default(),
+                post_site: Point3::default(),
+                axon_seg_idx: None,
+                dend_seg_idx: None,
+                bent: false,
+                stimuli: 1.0,
+            })
         };
         let (in_l, out_l) = runner.get_io_layers();
         let layers = runner.net.num_hidden_layers;
@@ -33356,22 +33506,21 @@ mod tests {
         gpu.resize_output(net.num_output_neurons);
         gpu.rebuild_morphology();
         {
-            use crate::morphology::{Point3, SynKind, Synapse};
-            let synapse = |kind, pre_layer, pre_id, post_layer, post_id| Synapse {
-                kind,
-                pre_layer,
-                pre_id,
-                post_layer,
-                post_id,
-                pre_site: Point3::default(),
-                post_site: Point3::default(),
-                axon_seg_idx: None,
-                dend_seg_idx: None,
-                bend: None,
-                weight: 0.5,
-                p_release: 1.0,
-                delay_ms: 1.0,
-                stimuli: 1.0,
+            use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
+            let synapse = |kind, pre_layer, pre_id, post_layer, post_id| {
+                Synapse::from(SynapseSpec {
+                    kind,
+                    pre_layer,
+                    pre_id,
+                    post_layer,
+                    post_id,
+                    pre_site: Point3::default(),
+                    post_site: Point3::default(),
+                    axon_seg_idx: None,
+                    dend_seg_idx: None,
+                    bent: false,
+                    stimuli: 1.0,
+                })
             };
             gpu.morph.synapses = vec![
                 synapse(SynKind::In, -1, 0, 0, 0),
@@ -36915,7 +37064,7 @@ mod tests {
     #[test]
     #[cfg(all(feature = "growth3d", feature = "morpho"))]
     fn test_sensory_migration() {
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let mut net = NetworkConfig::default();
         net.clumping_design = crate::config::ClumpingDesign::None;
@@ -37034,7 +37183,7 @@ mod tests {
             r.morph.synapses.clear();
 
             // Manually create synapse Sensory 0 -> Hidden 0
-            r.morph.synapses.push(Synapse {
+            r.morph.synapses.push(Synapse::from(SynapseSpec {
                 kind: SynKind::In,
                 pre_layer: -1,
                 pre_id: 0,
@@ -37052,12 +37201,9 @@ mod tests {
                 },
                 axon_seg_idx: Some(0),
                 dend_seg_idx: Some(0),
-                bend: None,
-                weight: 0.5,
-                p_release: 1.0,
-                delay_ms: 1.0,
+                bent: false,
                 stimuli: 1.0,
-            });
+            }));
             r.morph.sensory_axons[0].segments[0].syn_index = Some(0);
             r.morph.dendrites[0][0].tree.branches[0].syn_index = Some(0);
 
@@ -37066,7 +37212,7 @@ mod tests {
 
         // Verify initial connection
         assert_eq!(r.morph.synapses.len(), 1);
-        assert_eq!(r.morph.synapses[0].post_id, 0);
+        assert_eq!(r.morph.synapses[0].post_id(), 0);
 
         // Now move Neuron 1 to be EVEN CLOSER than Neuron 0
         // And move Neuron 0 further away.
@@ -37151,8 +37297,8 @@ mod tests {
                 y: 0.0,
                 z: 0.0,
             };
-            r.morph.synapses[0].axon_seg_idx = Some(0);
-            r.morph.synapses[0].dend_seg_idx = Some(0);
+            r.morph.synapses[0].set_axon_seg_idx(Some(0));
+            r.morph.synapses[0].set_dend_seg_idx(Some(0));
 
             println!(
                 "DEBUG: Sensory Axon Tip: {:?}",
@@ -37180,7 +37326,8 @@ mod tests {
 
         // Check if synapse 0 now points to Neuron 1
         assert_eq!(
-            r.morph.synapses[0].post_id, 1,
+            r.morph.synapses[0].post_id(),
+            1,
             "Sensory connection should have migrated to the closer neuron (Neuron 1)"
         );
     }
@@ -37188,7 +37335,7 @@ mod tests {
     #[test]
     #[cfg(all(feature = "growth3d", feature = "morpho"))]
     fn test_output_migration() {
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let mut net = NetworkConfig::default();
         net.clumping_design = crate::config::ClumpingDesign::None;
@@ -37282,7 +37429,7 @@ mod tests {
 
             // Clear all synapses and force one from Hidden 0 -> Output 0
             r.morph.synapses.clear();
-            r.morph.synapses.push(Synapse {
+            r.morph.synapses.push(Synapse::from(SynapseSpec {
                 kind: SynKind::Out,
                 pre_layer: 0,
                 pre_id: 0,
@@ -37300,12 +37447,9 @@ mod tests {
                 },
                 axon_seg_idx: Some(0),
                 dend_seg_idx: Some(0),
-                bend: None,
-                weight: 0.5,
-                p_release: 1.0,
-                delay_ms: 1.0,
+                bent: false,
                 stimuli: 1.0,
-            });
+            }));
             r.morph.axons[0][0].segments[0].syn_index = Some(0);
             r.morph.output_dendrites[0].tree.branches[0].syn_index = Some(0);
 
@@ -37314,7 +37458,7 @@ mod tests {
 
         // Verify initial connection
         assert_eq!(r.morph.synapses.len(), 1);
-        assert_eq!(r.morph.synapses[0].pre_id, 0);
+        assert_eq!(r.morph.synapses[0].pre_id(), 0);
 
         // Now move Hidden 1 axon tip to be EVEN CLOSER than Hidden 0
         // And move Hidden 0 further away.
@@ -37383,8 +37527,8 @@ mod tests {
                 y: 0.0,
                 z: 0.0,
             };
-            r.morph.synapses[0].axon_seg_idx = Some(0);
-            r.morph.synapses[0].dend_seg_idx = Some(0);
+            r.morph.synapses[0].set_axon_seg_idx(Some(0));
+            r.morph.synapses[0].set_dend_seg_idx(Some(0));
 
             println!(
                 "DEBUG: Output Dendrite Tip: {:?}",
@@ -37412,7 +37556,8 @@ mod tests {
 
         // Check if synapse 0 now points to Hidden 1
         assert_eq!(
-            r.morph.synapses[0].pre_id, 1,
+            r.morph.synapses[0].pre_id(),
+            1,
             "Output connection should have migrated to the closer neuron (Hidden 1)"
         );
     }
@@ -37602,7 +37747,7 @@ mod tests {
     #[cfg(feature = "morpho")]
     #[test]
     fn test_myelin_level_modulates_delay() {
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let mut net = NetworkConfig::default();
         net.growth_enabled = true;
@@ -37623,7 +37768,7 @@ mod tests {
             Learning::Aarnn,
         );
 
-        r.morph.synapses = vec![Synapse {
+        r.morph.synapses = vec![Synapse::from(SynapseSpec {
             kind: SynKind::HiddenRec,
             pre_layer: 0,
             pre_id: 0,
@@ -37633,14 +37778,10 @@ mod tests {
             post_site: Point3::default(),
             axon_seg_idx: None,
             dend_seg_idx: None,
-            bend: None,
-            weight: 0.0,
-            p_release: 0.0,
-            delay_ms: 0.0,
+            bent: false,
             stimuli: 0.0,
-        }];
-        r.syn_ax_steps = vec![12];
-        r.syn_den_steps = vec![0];
+        })];
+        r.syn_ax_steps = vec![12].into();
         r.syn_ax_len = vec![0.0];
         r.syn_den_len = vec![0.0];
         r.syn_myelin = vec![0.0];
@@ -37654,7 +37795,7 @@ mod tests {
     #[cfg(feature = "morpho")]
     #[test]
     fn test_myelin_level_does_not_modulate_delay_before_stage_13() {
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let mut net = NetworkConfig::default();
         net.growth_enabled = true;
@@ -37675,7 +37816,7 @@ mod tests {
             Learning::Aarnn,
         );
 
-        r.morph.synapses = vec![Synapse {
+        r.morph.synapses = vec![Synapse::from(SynapseSpec {
             kind: SynKind::HiddenRec,
             pre_layer: 0,
             pre_id: 0,
@@ -37685,14 +37826,10 @@ mod tests {
             post_site: Point3::default(),
             axon_seg_idx: None,
             dend_seg_idx: None,
-            bend: None,
-            weight: 0.0,
-            p_release: 0.0,
-            delay_ms: 0.0,
+            bent: false,
             stimuli: 0.0,
-        }];
-        r.syn_ax_steps = vec![12];
-        r.syn_den_steps = vec![0];
+        })];
+        r.syn_ax_steps = vec![12].into();
         r.syn_ax_len = vec![0.0];
         r.syn_den_len = vec![0.0];
         r.syn_myelin = vec![0.0];
@@ -37710,7 +37847,7 @@ mod tests {
     #[test]
     fn test_myelination_waxes_with_activity_and_wanes_when_idle() {
         use crate::config::{DevelopmentStage, DevelopmentStageMode};
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let mut net = NetworkConfig::default();
         net.growth_enabled = true;
@@ -37732,7 +37869,7 @@ mod tests {
             Learning::Aarnn,
         );
 
-        r.morph.synapses = vec![Synapse {
+        r.morph.synapses = vec![Synapse::from(SynapseSpec {
             kind: SynKind::In,
             pre_layer: -1,
             pre_id: 0,
@@ -37742,12 +37879,9 @@ mod tests {
             post_site: Point3::default(),
             axon_seg_idx: None,
             dend_seg_idx: None,
-            bend: None,
-            weight: 0.0,
-            p_release: 0.0,
-            delay_ms: 0.0,
+            bent: false,
             stimuli: 0.0,
-        }];
+        })];
 
         r.syn_myelin = vec![0.2];
 
@@ -37779,7 +37913,7 @@ mod tests {
     #[cfg(feature = "morpho")]
     #[test]
     fn test_myelination_requires_stage_13_for_human_profile() {
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let mut net = NetworkConfig::default();
         net.growth_enabled = true;
@@ -37800,7 +37934,7 @@ mod tests {
             Learning::Aarnn,
         );
 
-        r.morph.synapses = vec![Synapse {
+        r.morph.synapses = vec![Synapse::from(SynapseSpec {
             kind: SynKind::In,
             pre_layer: -1,
             pre_id: 0,
@@ -37810,12 +37944,9 @@ mod tests {
             post_site: Point3::default(),
             axon_seg_idx: None,
             dend_seg_idx: None,
-            bend: None,
-            weight: 0.0,
-            p_release: 0.0,
-            delay_ms: 0.0,
+            bent: false,
             stimuli: 0.0,
-        }];
+        })];
         r.syn_myelin = vec![0.2];
         if r.x_pre_in.is_empty() {
             r.x_pre_in = Array1::from_vec(vec![0.0]);
@@ -37842,7 +37973,7 @@ mod tests {
     #[cfg(feature = "morpho")]
     #[test]
     fn test_celegans_profile_stays_unmyelinated_even_in_stage_13() {
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let mut net = NetworkConfig::default();
         crate::config::apply_aarnn_celegans_biomimicry_defaults(&mut net);
@@ -37865,7 +37996,7 @@ mod tests {
             NeuronModel::Aarnn,
             Learning::Aarnn,
         );
-        r.morph.synapses = vec![Synapse {
+        r.morph.synapses = vec![Synapse::from(SynapseSpec {
             kind: SynKind::In,
             pre_layer: -1,
             pre_id: 0,
@@ -37875,12 +38006,9 @@ mod tests {
             post_site: Point3::default(),
             axon_seg_idx: None,
             dend_seg_idx: None,
-            bend: None,
-            weight: 0.0,
-            p_release: 0.0,
-            delay_ms: 0.0,
+            bent: false,
             stimuli: 0.0,
-        }];
+        })];
         r.syn_myelin = vec![0.2];
         if r.x_pre_in.is_empty() {
             r.x_pre_in = Array1::from_vec(vec![0.0]);
@@ -37903,10 +38031,10 @@ mod tests {
     #[cfg(feature = "morpho")]
     #[test]
     fn chunk3_workflow_alignment_sections_12_to_13_observed_runtime() {
-        use crate::morphology::{Point3, SynKind, Synapse};
+        use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec};
 
         let configure_single_synapse = |runner: &mut Runner| {
-            runner.morph.synapses = vec![Synapse {
+            runner.morph.synapses = vec![Synapse::from(SynapseSpec {
                 kind: SynKind::HiddenRec,
                 pre_layer: 0,
                 pre_id: 0,
@@ -37916,14 +38044,10 @@ mod tests {
                 post_site: Point3::default(),
                 axon_seg_idx: None,
                 dend_seg_idx: None,
-                bend: None,
-                weight: 0.0,
-                p_release: 0.0,
-                delay_ms: 0.0,
+                bent: false,
                 stimuli: 0.0,
-            }];
-            runner.syn_ax_steps = vec![12];
-            runner.syn_den_steps = vec![0];
+            })];
+            runner.syn_ax_steps = vec![12].into();
             runner.syn_ax_len = vec![0.0];
             runner.syn_den_len = vec![0.0];
         };
@@ -38009,7 +38133,7 @@ mod tests {
     #[test]
     fn test_apical_bap_gain_changes_delay_and_attenuation() {
         use crate::morphology::{
-            DendSeg, Dendrite, DendriteType, DendriticTree, Point3, SynKind, Synapse,
+            DendSeg, Dendrite, DendriteType, DendriticTree, Point3, SynKind, Synapse, SynapseSpec,
         };
 
         let mut net = NetworkConfig::default();
@@ -38058,7 +38182,7 @@ mod tests {
             syn_index: None,
             is_trunk: true,
         }];
-        r.morph.synapses = vec![Synapse {
+        r.morph.synapses = vec![Synapse::from(SynapseSpec {
             kind: SynKind::HiddenBwd,
             pre_layer: 1,
             pre_id: 0,
@@ -38072,14 +38196,12 @@ mod tests {
             },
             axon_seg_idx: None,
             dend_seg_idx: Some(0),
-            bend: None,
-            weight: 0.0,
-            p_release: 0.0,
-            delay_ms: 0.0,
+            bent: false,
             stimuli: 0.0,
-        }];
-        r.syn_ax_steps = vec![12];
-        r.syn_den_steps = vec![6];
+        })];
+        // 12 axonal + 6 dendritic steps: one route count since the route
+        // quantisation sums them.
+        r.syn_ax_steps = vec![18].into();
         r.syn_ax_len = vec![0.0];
         r.syn_den_len = vec![0.0];
 
@@ -38101,7 +38223,7 @@ mod tests {
     #[test]
     fn test_bouton_overlay_supports_non_hebbian_updates() {
         use crate::morphology::{
-            DendSeg, Dendrite, DendriteType, DendriticTree, Point3, SynKind, Synapse,
+            DendSeg, Dendrite, DendriteType, DendriticTree, Point3, SynKind, Synapse, SynapseSpec,
         };
 
         let mut net = NetworkConfig::default();
@@ -38124,7 +38246,7 @@ mod tests {
         );
 
         r.w_in = Array2::from_shape_vec((1, 1), vec![0.2]).unwrap();
-        r.morph.synapses = vec![Synapse {
+        r.morph.synapses = vec![Synapse::from(SynapseSpec {
             kind: SynKind::In,
             pre_layer: -1,
             pre_id: 0,
@@ -38134,12 +38256,9 @@ mod tests {
             post_site: Point3::default(),
             axon_seg_idx: None,
             dend_seg_idx: Some(0),
-            bend: None,
-            weight: 0.2,
-            p_release: 1.0,
-            delay_ms: 0.0,
+            bent: false,
             stimuli: 1.0,
-        }];
+        })];
         r.morph.dendrites = vec![vec![Dendrite {
             neuron_layer: 0,
             neuron_id: 0,
@@ -39556,7 +39675,8 @@ mod tests {
                 wire_dense(r);
                 retain_synapses(r, |syn| {
                     !(matches!(syn.kind, SynKind::In)
-                        && ((syn.post_id == sub_cut && syn.pre_id != 0) || syn.post_id == unrouted))
+                        && ((syn.post_id() == sub_cut && syn.pre_id() != 0)
+                            || syn.post_id() == unrouted))
                 });
                 r.w_in[(sub_cut, 0)] = 1.0e-13;
             });
@@ -40627,8 +40747,8 @@ pub(crate) mod ownership_tests {
                     dendrite.tree.branches.clear();
                 }
                 r.morph.synapses.retain(|syn| {
-                    !((syn.pre_layer == l as isize && syn.pre_id == j)
-                        || (syn.post_layer == l as isize && syn.post_id == j))
+                    !((syn.pre_layer() == l as isize && syn.pre_id() == j)
+                        || (syn.post_layer() == l as isize && syn.post_id() == j))
                 });
                 r.rng = fastrand::Rng::with_seed(0x5eed);
                 serde_json::to_string(&r.snapshot()).expect("snapshot")
@@ -40902,7 +41022,7 @@ mod axon_delay_model_tests {
     /// Soma->hillock segment plus the straight hillock->bouton line.
     fn straight_length(r: &Runner, si: usize) -> f32 {
         let syn = r.morph.synapses[si];
-        let seg0 = &r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments[0];
+        let seg0 = &r.morph.axons[syn.pre_layer() as usize][syn.pre_id()].segments[0];
         seg0.length + seg0.to.dist(syn.pre_site)
     }
 
@@ -40910,9 +41030,9 @@ mod axon_delay_model_tests {
     /// hillock (a fifth of the way to the bouton), then hillock -> bouton.
     fn hillock_arbor(r: &mut Runner, si: usize) {
         let syn = r.morph.synapses[si];
-        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let soma = r.morph.somas[syn.pre_layer() as usize][syn.pre_id()].pos;
         let hillock = soma.lerp(syn.pre_site, 0.2);
-        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        let segments = &mut r.morph.axons[syn.pre_layer() as usize][syn.pre_id()].segments;
         *segments = vec![
             AxonSeg {
                 from: soma,
@@ -40935,7 +41055,7 @@ mod axon_delay_model_tests {
                 myelin: 0.0,
             },
         ];
-        r.morph.synapses[si].axon_seg_idx = Some(1);
+        r.morph.synapses[si].set_axon_seg_idx(Some(1));
     }
 
     /// Bend the bouton's branch `h` off its chord at the midpoint: the branch
@@ -40943,8 +41063,8 @@ mod axon_delay_model_tests {
     /// length this adds along the axon.
     fn bend_branch(r: &mut Runner, si: usize, h: f32) -> f32 {
         let syn = r.morph.synapses[si];
-        let asi = syn.axon_seg_idx.expect("bouton segment");
-        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        let asi = syn.axon_seg_idx().expect("bouton segment");
+        let segments = &mut r.morph.axons[syn.pre_layer() as usize][syn.pre_id()].segments;
         let from = segments[asi].from;
         let d = syn.pre_site.sub(from).normalize();
         let perp = Point3 {
@@ -40968,7 +41088,7 @@ mod axon_delay_model_tests {
             is_trunk: false,
             myelin: 0.0,
         });
-        r.morph.synapses[si].axon_seg_idx = Some(tip);
+        r.morph.synapses[si].set_axon_seg_idx(Some(tip));
         from.dist(bend) + bend.dist(syn.pre_site) - from.dist(syn.pre_site)
     }
 
@@ -41029,7 +41149,7 @@ mod axon_delay_model_tests {
         assert!(extra > 0.05, "{extra}");
         r.set_axon_delay_model(AxonDelayModel::Straight);
         assert_eq!(r.syn_ax_len[si], straight);
-        let straight_steps = r.syn_ax_steps[si];
+        let straight_steps = r.syn_ax_steps.at(si);
         let change = r.set_axon_delay_model(AxonDelayModel::Path);
         assert!(
             (r.syn_ax_len[si] - (straight + extra)).abs() < 1.0e-4,
@@ -41038,7 +41158,7 @@ mod axon_delay_model_tests {
             straight,
             extra
         );
-        assert!(r.syn_ax_steps[si] >= straight_steps);
+        assert!(r.syn_ax_steps.at(si) >= straight_steps);
         assert!(change.lengths_changed >= 1);
         assert!(change.max_length_ratio > 1.0);
         assert!(change.max_axon_delay_shift_ms > 0.0);
@@ -41056,13 +41176,13 @@ mod axon_delay_model_tests {
         let mut r = load(&chain(Some(AxonDelayModel::Straight)));
         let si = rec_synapse(&r);
         let syn = r.morph.synapses[si];
-        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let soma = r.morph.somas[syn.pre_layer() as usize][syn.pre_id()].pos;
         let other = soma.add(Point3 {
             x: 0.0,
             y: 0.2,
             z: 0.0,
         });
-        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        let segments = &mut r.morph.axons[syn.pre_layer() as usize][syn.pre_id()].segments;
         *segments = vec![
             AxonSeg {
                 from: soma,
@@ -41085,7 +41205,7 @@ mod axon_delay_model_tests {
                 myelin: 0.0,
             },
         ];
-        r.morph.synapses[si].axon_seg_idx = Some(1);
+        r.morph.synapses[si].set_axon_seg_idx(Some(1));
         r.set_axon_delay_model(AxonDelayModel::Straight);
         let legacy = r.syn_ax_len[si];
         assert!((legacy - (0.2 + other.dist(syn.pre_site))).abs() < 1.0e-5);
@@ -41633,7 +41753,7 @@ mod axon_delay_model_tests {
             }
         }
         let hidden_pre: Vec<usize> = (0..r.morph.synapses.len())
-            .filter(|&si| r.morph.synapses[si].pre_layer >= 0)
+            .filter(|&si| r.morph.synapses[si].pre_layer() >= 0)
             .collect();
         let mut depth_of = vec![0usize; r.morph.synapses.len()];
         for &si in &hidden_pre {
@@ -41641,13 +41761,13 @@ mod axon_delay_model_tests {
             let Some(segs) = r
                 .morph
                 .axons
-                .get(syn.pre_layer as usize)
-                .and_then(|v| v.get(syn.pre_id))
+                .get(syn.pre_layer() as usize)
+                .and_then(|v| v.get(syn.pre_id()))
                 .map(|a| &a.segments)
             else {
                 continue;
             };
-            let (mut d, mut cur) = (0usize, syn.axon_seg_idx);
+            let (mut d, mut cur) = (0usize, syn.axon_seg_idx());
             while let Some(i) = cur.filter(|&i| i < segs.len() && d < 4096) {
                 d += 1;
                 cur = segs[i].parent_idx;
@@ -41698,18 +41818,18 @@ mod axon_delay_model_tests {
         // sensory-soma -> bouton line in both models).
         let mut sensory_ratio = Vec::new();
         for (si, syn) in r.morph.synapses.iter().enumerate() {
-            if syn.pre_layer >= 0 {
+            if syn.pre_layer() >= 0 {
                 continue;
             }
             let (Some(ax), Some(soma)) = (
-                r.morph.sensory_axons.get(syn.pre_id),
-                r.morph.sensory_somas.get(syn.pre_id).map(|s| s.pos),
+                r.morph.sensory_axons.get(syn.pre_id()),
+                r.morph.sensory_somas.get(syn.pre_id()).map(|s| s.pos),
             ) else {
                 continue;
             };
             let mut starts = vec![0.0; ax.segments.len()];
             crate::aarnn::axon_path::segment_start_distances(&ax.segments, soma, &mut starts);
-            if let (Some(asi), true) = (syn.axon_seg_idx, straight_len[si] > 1.0e-6)
+            if let (Some(asi), true) = (syn.axon_seg_idx(), straight_len[si] > 1.0e-6)
                 && let Some(p) = crate::aarnn::axon_path::bouton_path_length(
                     &ax.segments,
                     &starts,
@@ -41754,7 +41874,7 @@ mod axon_delay_model_tests {
             let mut sum = 0.0f32;
             for &si in &hidden_pre {
                 let syn = &r.morph.synapses[si];
-                let (l, j) = (syn.pre_layer as usize, syn.pre_id);
+                let (l, j) = (syn.pre_layer() as usize, syn.pre_id());
                 let soma = r.morph.somas[l][j].pos;
                 sum += r.morph.axons[l][j]
                     .segments
@@ -42069,7 +42189,7 @@ mod myelin_model_tests {
     /// on the recurrent synapse's presynaptic axon.
     fn three_segment_arbor(r: &mut Runner, si: usize) {
         let syn = r.morph.synapses[si];
-        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let soma = r.morph.somas[syn.pre_layer() as usize][syn.pre_id()].pos;
         let hillock = soma.lerp(syn.pre_site, 0.1);
         let mid = soma.lerp(syn.pre_site, 0.5).add(Point3 {
             x: 0.0,
@@ -42086,18 +42206,18 @@ mod myelin_model_tests {
             is_trunk,
             myelin: 0.0,
         };
-        r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments = vec![
+        r.morph.axons[syn.pre_layer() as usize][syn.pre_id()].segments = vec![
             seg(soma, hillock, None, None, true),
             seg(hillock, mid, Some(0), None, false),
             seg(mid, syn.pre_site, Some(1), Some(si), false),
         ];
-        r.morph.synapses[si].axon_seg_idx = Some(2);
+        r.morph.synapses[si].set_axon_seg_idx(Some(2));
         r.rebuild_syn_maps_from_morph();
     }
 
     fn set_segment_myelin(r: &mut Runner, si: usize, levels: [f32; 3]) {
         let syn = r.morph.synapses[si];
-        for (seg, level) in r.morph.axons[syn.pre_layer as usize][syn.pre_id]
+        for (seg, level) in r.morph.axons[syn.pre_layer() as usize][syn.pre_id()]
             .segments
             .iter_mut()
             .zip(levels)
@@ -42117,7 +42237,7 @@ mod myelin_model_tests {
         assert!(r.syn_myelin.is_empty(), "no per-synapse myelin is kept");
         // Onset: the initial segment bare, the rest at the initial level.
         let syn = r.morph.synapses[si];
-        let levels: Vec<f32> = r.morph.axons[0][syn.pre_id]
+        let levels: Vec<f32> = r.morph.axons[0][syn.pre_id()]
             .segments
             .iter()
             .map(|s| s.myelin)
@@ -42137,7 +42257,7 @@ mod myelin_model_tests {
         // soma, the bouton's offset) at 1/min, the rest at 1/max; the
         // dendritic part and the bouton latency unscaled.
         let gains = MyelinGains::from_net(&r.net);
-        let segs = &r.morph.axons[0][syn.pre_id].segments;
+        let segs = &r.morph.axons[0][syn.pre_id()].segments;
         let bare_len = segs[0].length;
         let wrapped = r.syn_ax_len[si] - bare_len;
         let scale =
@@ -42171,7 +42291,7 @@ mod myelin_model_tests {
         let si = rec_synapse(&r);
         three_segment_arbor(&mut r, si);
         r.ensure_segment_myelin_state();
-        let pre = r.morph.synapses[si].pre_id;
+        let pre = r.morph.synapses[si].pre_id();
         // Busy presynaptic cell, silent postsynaptic one: the legacy
         // coincidence proxy would see no activity; the axon does.
         r.x_pre_h[0][pre] = 1.0;
@@ -42237,7 +42357,10 @@ mod myelin_model_tests {
         assert!(fast < slow);
         // The legacy formula: the whole quantised route divided by the gain.
         let gain = 2.4f64;
-        assert_eq!(fast, ((r.syn_ax_steps[si] as f64) / gain).round() as usize);
+        assert_eq!(
+            fast,
+            ((r.syn_ax_steps.at(si) as f64) / gain).round() as usize
+        );
         // Segment myelin has no say in the legacy model.
         set_segment_myelin(&mut r, si, [0.0, 0.0, 0.0]);
         assert_eq!(r.syn_delay_and_atten(si).0, fast);
@@ -42260,7 +42383,7 @@ mod myelin_model_tests {
         assert!(state.get("syn_myelin").is_none(), "no per-synapse myelin");
         let back = load(&json);
         assert!(back.myelin_onset_done);
-        let pre = back.morph.synapses[si].pre_id;
+        let pre = back.morph.synapses[si].pre_id();
         let levels: Vec<f32> = back.morph.axons[0][pre]
             .segments
             .iter()
@@ -42308,7 +42431,7 @@ mod myelin_model_tests {
         migrated.net.myelin_model = None;
         assert!(migrated.myelin_onset_done);
         assert!(migrated.syn_myelin.is_empty());
-        let pre = migrated.morph.synapses[si].pre_id;
+        let pre = migrated.morph.synapses[si].pre_id();
         let segs = &migrated.morph.axons[0][pre].segments;
         assert_eq!(segs[0].myelin, 0.0, "the initial segment stays bare");
         assert!(segs[1].myelin > 0.0 && segs[2].myelin > 0.0, "{segs:?}");
@@ -42350,5 +42473,363 @@ mod myelin_model_tests {
         r.set_myelin_model(MyelinModel::PerSynapseLegacy);
         assert_eq!(r.syn_myelin.len(), r.morph.synapses.len());
         assert!(r.syn_ax_time_scale.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+mod morphology_slimming_tests {
+    use super::*;
+    use crate::morphology::{Point3, SynKind, Synapse, SynapseSpec, site_codec};
+
+    #[test]
+    fn synapse_record_is_48_bytes() {
+        assert_eq!(std::mem::size_of::<Synapse>(), 48);
+        assert_eq!(std::mem::size_of::<crate::morphology::AxonSeg>(), 72);
+    }
+
+    fn bits(p: Point3) -> [u32; 3] {
+        [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+    }
+
+    #[test]
+    fn synapse_record_reads_legacy_files_and_saves_slim() {
+        let legacy = r#"{"kind":"HiddenRec","pre_layer":-1,"pre_id":7,"post_layer":254,
+            "post_id":4294967295,"pre_site":{"x":0.1,"y":-0.2,"z":0.3},
+            "post_site":{"x":1e-40,"y":0.5,"z":-1.0},"axon_seg_idx":5,"dend_seg_idx":null,
+            "bend":{"x":0.0,"y":0.0,"z":0.0},"weight":0.75,"p_release":1.0,"delay_ms":2.5,
+            "stimuli":0.25}"#;
+        let syn: Synapse = serde_json::from_str(legacy).expect("legacy record");
+        let s = syn.spec();
+        assert_eq!(
+            (s.pre_layer, s.pre_id, s.post_layer, s.post_id),
+            (-1, 7, 254, u32::MAX as usize)
+        );
+        assert_eq!((s.axon_seg_idx, s.dend_seg_idx), (Some(5), None));
+        assert!(s.bent, "a stored bend point is a bent synapse");
+        assert_eq!(s.kind, SynKind::HiddenRec);
+        assert_eq!(s.stimuli, 0.25);
+        let json = serde_json::to_value(syn).expect("save");
+        for gone in ["weight", "p_release", "delay_ms", "bend"] {
+            assert!(json.get(gone).is_none(), "{gone} is not saved");
+        }
+        assert_eq!(json["bent"], true);
+        let back: Synapse = serde_json::from_value(json).expect("reload");
+        assert_eq!(bits(back.pre_site), bits(syn.pre_site));
+        assert_eq!(bits(back.post_site), bits(syn.post_site));
+        assert_eq!(format!("{:?}", back.spec()), format!("{:?}", s));
+
+        let straight = legacy.replace(r#""bend":{"x":0.0,"y":0.0,"z":0.0}"#, r#""bend":null"#);
+        let syn: Synapse = serde_json::from_str(&straight).expect("unbent record");
+        assert!(!syn.bent());
+        assert!(serde_json::to_value(syn).unwrap().get("bent").is_none());
+
+        for bad in [
+            legacy.replace(r#""post_layer":254"#, r#""post_layer":255"#),
+            legacy.replace(r#""pre_layer":-1"#, r#""pre_layer":-2"#),
+            legacy.replace(r#""post_id":4294967295"#, r#""post_id":4294967296"#),
+            legacy.replace(r#""axon_seg_idx":5"#, r#""axon_seg_idx":4294967295"#),
+        ] {
+            assert!(serde_json::from_str::<Synapse>(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn synapse_setters_round_trip_the_wide_values() {
+        let mut syn = Synapse::from(SynapseSpec {
+            kind: SynKind::Out,
+            pre_layer: 3,
+            pre_id: 12,
+            post_layer: 4,
+            post_id: 0,
+            pre_site: Point3::default(),
+            post_site: Point3::default(),
+            axon_seg_idx: None,
+            dend_seg_idx: Some(0),
+            bent: false,
+            stimuli: 0.0,
+        });
+        syn.set_pre_layer(-1);
+        syn.set_pre_id(u32::MAX as usize);
+        syn.set_axon_seg_idx(Some(u32::MAX as usize - 1));
+        syn.set_dend_seg_idx(None);
+        syn.set_bent(true);
+        assert_eq!(syn.pre_layer(), -1);
+        assert_eq!(syn.pre_id(), u32::MAX as usize);
+        assert_eq!(syn.axon_seg_idx(), Some(u32::MAX as usize - 1));
+        assert_eq!(syn.dend_seg_idx(), None);
+        assert!(syn.bent());
+        let wide = std::panic::catch_unwind(move || {
+            let mut s = syn;
+            s.set_post_id(u32::MAX as usize + 1);
+        });
+        assert!(wide.is_err(), "an index past u32 is refused, not truncated");
+    }
+
+    #[test]
+    fn route_steps_keep_long_routes_exactly() {
+        let routes = vec![0, 7, 65_534, 65_535, 70_000, 1 << 40];
+        let mut steps = RouteSteps::from(routes.clone());
+        assert_eq!(steps.to_vec(), routes);
+        assert_eq!(steps.heap_bytes() >= routes.len() * 2, true);
+        steps.set(4, 3);
+        steps.set(1, 1 << 33);
+        assert_eq!(steps.to_vec(), vec![0, 1 << 33, 65_534, 65_535, 3, 1 << 40]);
+        steps.resize(4);
+        assert_eq!(steps.to_vec(), vec![0, 1 << 33, 65_534, 65_535]);
+        steps.resize(5);
+        assert_eq!(steps.get(4), Some(0));
+        assert_eq!(steps.get(5), None);
+    }
+
+    #[test]
+    fn site_codec_is_bit_exact_on_and_off_the_segment() {
+        let mut rng = fastrand::Rng::with_seed(0x517e);
+        let mut on = 0;
+        for _ in 0..20_000 {
+            let p = |rng: &mut fastrand::Rng| Point3 {
+                x: rng.f32() * 2.0 - 1.0,
+                y: rng.f32() * 2.0 - 1.0,
+                z: rng.f32() * 2.0 - 1.0,
+            };
+            let (from, to) = (p(&mut rng), p(&mut rng));
+            let t = rng.f32();
+            for site in [from, to, from.lerp(to, t), p(&mut rng)] {
+                if let Some(t) = site_codec::encode(from, to, site) {
+                    assert_eq!(bits(site_codec::decode(from, to, t)), bits(site));
+                    on += 1;
+                }
+            }
+        }
+        // Endpoints and lerped points always encode; random points never.
+        assert_eq!(on, 60_000);
+    }
+
+    /// Every site of a grown morphology either encodes as a fraction that
+    /// decodes to the same bits, or keeps its exact xyz in the side table:
+    /// the round trip loses nothing.
+    #[test]
+    fn site_codec_round_trips_grown_morphologies() {
+        let json = ownership_tests::growth_heavy_snapshot();
+        let mut r = ownership_tests::runner_from_snapshot(&json, None);
+        for step in 0..300 {
+            let input = ownership_tests::drive(step, r.net.num_sensory_neurons);
+            r.step(Some(&input));
+        }
+        assert!(r.morph.synapses.len() > 50, "{}", r.morph.synapses.len());
+        let hidden = r.net.num_hidden_layers;
+        let census = r.morph.site_census(hidden);
+        let mut side_table: Vec<(usize, bool, Point3)> = Vec::new();
+        let mut fractions: Vec<(usize, bool, f32)> = Vec::new();
+        for (si, syn) in r.morph.synapses.iter().enumerate() {
+            let pre = r.morph.bouton_segment(syn).map(|g| (g.from, g.to));
+            let post = r.morph.contact_segment(syn, hidden).map(|g| (g.from, g.to));
+            for (is_pre, seg, site) in [(true, pre, syn.pre_site), (false, post, syn.post_site)] {
+                match seg.and_then(|(a, b)| site_codec::encode(a, b, site)) {
+                    Some(t) => fractions.push((si, is_pre, t)),
+                    None => side_table.push((si, is_pre, site)),
+                }
+            }
+        }
+        for &(si, is_pre, t) in &fractions {
+            let syn = &r.morph.synapses[si];
+            let (from, to, site) = if is_pre {
+                let g = r.morph.bouton_segment(syn).unwrap();
+                (g.from, g.to, syn.pre_site)
+            } else {
+                let g = r.morph.contact_segment(syn, hidden).unwrap();
+                (g.from, g.to, syn.post_site)
+            };
+            assert_eq!(bits(site_codec::decode(from, to, t)), bits(site));
+        }
+        assert_eq!(
+            fractions.len() + side_table.len(),
+            2 * r.morph.synapses.len()
+        );
+        assert_eq!(
+            fractions.len(),
+            census.pre_on_segment + census.post_on_segment,
+            "{census:?}"
+        );
+        eprintln!(
+            "site census over {} synapses: {census:?}, on-segment share {:.3}",
+            r.morph.synapses.len(),
+            census.on_segment_share()
+        );
+    }
+
+    /// The delay error of moving a grown network's per-synapse myelin onto
+    /// its axon segments, by both rules (printed for the ExecPlan).
+    #[test]
+    fn myelin_migration_error_on_a_grown_network() {
+        use crate::config::{DevelopmentStage, MyelinModel};
+        let json = ownership_tests::growth_heavy_snapshot();
+        let mut legacy = ownership_tests::runner_from_snapshot(&json, None);
+        legacy.net.myelin_model = Some(MyelinModel::PerSynapseLegacy);
+        legacy.net.development_stage = DevelopmentStage::MyelinationStabilization;
+        legacy.net.aarnn_myelination_enabled = true;
+        legacy.net.aarnn_myelination_rate = 0.05;
+        legacy.net.aarnn_demyelination_rate = 0.02;
+        for step in 0..600 {
+            let input = ownership_tests::drive(step, legacy.net.num_sensory_neurons);
+            legacy.step(Some(&input));
+        }
+        let syn_myelin = legacy.syn_myelin.clone();
+        assert_eq!(syn_myelin.len(), legacy.morph.synapses.len());
+        let spread = syn_myelin
+            .iter()
+            .fold((1.0f32, 0.0f32), |(lo, hi), &m| (lo.min(m), hi.max(m)));
+        assert!(spread.1 > spread.0, "levels diverged: {spread:?}");
+        let snapshot = legacy.export_network_json().expect("export");
+        let mut reports = Vec::new();
+        for rule in [
+            MyelinMigrationRule::SegmentMean,
+            MyelinMigrationRule::LeastSquares,
+        ] {
+            let mut r = ownership_tests::runner_from_snapshot(&snapshot, None);
+            assert_eq!(
+                r.syn_myelin, syn_myelin,
+                "the legacy model reloads as it was"
+            );
+            r.net.myelin_model = Some(MyelinModel::PerSegment);
+            let report = r.migrate_synapse_myelin_to_segments(&syn_myelin, rule);
+            eprintln!(
+                "{rule:?}: {} synapses, {} segments, |err| ms mean/p50/p90/p99/max {:?}, \
+                 relative {:?}, step histogram {:?}",
+                report.synapses,
+                report.segments_set,
+                report.abs_err_ms,
+                report.rel_err,
+                report.step_error_histogram
+            );
+            reports.push(report);
+        }
+        assert!(reports[1].abs_err_ms[0] <= reports[0].abs_err_ms[0] + 1.0e-9);
+    }
+
+    /// A snapshot the pre-slimming build (06bb6590) exported: a small grown
+    /// human network in the myelination stage, per-synapse myelin and the
+    /// wide synapse records (`weight`, `p_release`, `delay_ms`, `bend`,
+    /// `syn_den_steps`, no `morph_format`).
+    fn format0_fixture() -> String {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/morph_format0_snapshot.json"
+        );
+        std::fs::read_to_string(path).expect("format-0 fixture")
+    }
+
+    #[test]
+    fn format0_snapshot_loads_through_migration() {
+        use crate::config::MyelinModel;
+        let json = format0_fixture();
+        let file: serde_json::Value = serde_json::from_str(&json).expect("fixture json");
+        let state = &file["runtime_state"];
+        assert!(state.get("morph_format").is_none(), "a format-0 file");
+        let file_syns = state["morph"]["synapses"]
+            .as_array()
+            .expect("synapses in the fixture");
+        assert!(file_syns[0].get("weight").is_some() && file_syns[0].get("bend").is_some());
+        let legacy_myelin: Vec<f32> = serde_json::from_value(state["syn_myelin"].clone())
+            .expect("per-synapse myelin in the fixture");
+
+        for model in [MyelinModel::PerSegment, MyelinModel::PerSynapseLegacy] {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            let mut patched = file.clone();
+            patched["net"]["myelin_model"] = serde_json::json!(model);
+            r.import_network_json(&patched.to_string())
+                .expect("format-0 load");
+            r.set_morpho_async(false);
+            assert_eq!(r.morph.synapses.len(), file_syns.len());
+            for (syn, rec) in r.morph.synapses.iter().zip(file_syns) {
+                let f = |v: &serde_json::Value| v.as_f64().unwrap() as f32;
+                for (got, want) in [
+                    (syn.pre_site, &rec["pre_site"]),
+                    (syn.post_site, &rec["post_site"]),
+                ] {
+                    assert_eq!(
+                        bits(got),
+                        [
+                            f(&want["x"]).to_bits(),
+                            f(&want["y"]).to_bits(),
+                            f(&want["z"]).to_bits()
+                        ]
+                    );
+                }
+                assert_eq!(syn.pre_layer() as i64, rec["pre_layer"].as_i64().unwrap());
+                assert_eq!(syn.pre_id() as u64, rec["pre_id"].as_u64().unwrap());
+                assert_eq!(syn.post_layer() as i64, rec["post_layer"].as_i64().unwrap());
+                assert_eq!(syn.post_id() as u64, rec["post_id"].as_u64().unwrap());
+                assert_eq!(
+                    syn.axon_seg_idx().map(|v| v as u64),
+                    rec["axon_seg_idx"].as_u64()
+                );
+                assert_eq!(
+                    syn.dend_seg_idx().map(|v| v as u64),
+                    rec["dend_seg_idx"].as_u64()
+                );
+                assert_eq!(syn.bent(), !rec["bend"].is_null());
+            }
+            match model {
+                MyelinModel::PerSynapseLegacy => assert_eq!(r.syn_myelin, legacy_myelin),
+                MyelinModel::PerSegment => {
+                    assert!(r.syn_myelin.is_empty());
+                    assert!(r.myelin_onset_done, "the file's myelin moved onto segments");
+                    let myelinated = r
+                        .morph
+                        .axons
+                        .iter()
+                        .flatten()
+                        .flat_map(|a| &a.segments)
+                        .filter(|g| g.myelin > 0.0)
+                        .count();
+                    assert!(myelinated > 0);
+                }
+            }
+            let saved: serde_json::Value =
+                serde_json::from_str(&r.export_network_json().unwrap()).unwrap();
+            let saved = &saved["runtime_state"];
+            assert_eq!(saved["morph_format"], MORPH_SNAPSHOT_FORMAT);
+            assert!(saved.get("syn_den_steps").is_none());
+            let syns = saved["morph"]["synapses"].as_array().unwrap();
+            assert!(
+                syns.iter()
+                    .all(|s| s.get("weight").is_none() && s.get("bend").is_none())
+            );
+            for step in 0..20 {
+                let input = ownership_tests::drive(step, r.net.num_sensory_neurons);
+                r.step(Some(&input));
+            }
+        }
+    }
+
+    #[test]
+    fn synapse_weight_reads_the_matrices() {
+        let json = ownership_tests::growth_heavy_snapshot();
+        let r = ownership_tests::runner_from_snapshot(&json, None);
+        let mut nonzero = 0;
+        for syn in &r.morph.synapses {
+            let (pre, post) = (syn.pre_layer(), syn.post_layer());
+            let (i, j) = (syn.pre_id(), syn.post_id());
+            let expected = if pre == -1 {
+                r.w_in[(j, i)]
+            } else if post == r.net.num_hidden_layers as isize {
+                r.w_out[(j, i)]
+            } else if post == pre + 1 {
+                r.w_hh_fwd[pre as usize][(j, i)]
+            } else if pre == post + 1 {
+                r.w_hh_bwd[post as usize][(j, i)]
+            } else {
+                r.w_hh_rec[pre as usize][(j, i)]
+            };
+            assert_eq!(r.synapse_weight(syn).to_bits(), expected.to_bits());
+            nonzero += usize::from(expected != 0.0);
+        }
+        assert!(nonzero > 0);
     }
 }

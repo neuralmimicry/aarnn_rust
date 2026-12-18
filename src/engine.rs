@@ -1411,37 +1411,37 @@ fn live_morphology_display_snapshot(
         };
         let (source, target, axon_segments, dendrite_segments) = match synapse.kind {
             crate::morphology::SynKind::In => (
-                node_for(DisplayRole::Sensory, 0, synapse.pre_id),
+                node_for(DisplayRole::Sensory, 0, synapse.pre_id()),
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.post_layer.max(0) as usize + 1,
-                    synapse.post_id,
+                    synapse.post_layer().max(0) as usize + 1,
+                    synapse.post_id(),
                 ),
                 morphology
                     .sensory_axons
-                    .get(synapse.pre_id)
+                    .get(synapse.pre_id())
                     .map(|axon| axon.segments.as_slice()),
                 morphology
                     .dendrites
-                    .get(synapse.post_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.post_id))
+                    .get(synapse.post_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.post_id()))
                     .map(|dendrite| dendrite.tree.branches.as_slice()),
             ),
             crate::morphology::SynKind::Out => (
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.pre_layer.max(0) as usize + 1,
-                    synapse.pre_id,
+                    synapse.pre_layer().max(0) as usize + 1,
+                    synapse.pre_id(),
                 ),
-                node_for(DisplayRole::Output, hidden_layers + 1, synapse.post_id),
+                node_for(DisplayRole::Output, hidden_layers + 1, synapse.post_id()),
                 morphology
                     .axons
-                    .get(synapse.pre_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.pre_id))
+                    .get(synapse.pre_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.pre_id()))
                     .map(|axon| axon.segments.as_slice()),
                 morphology
                     .output_dendrites
-                    .get(synapse.post_id)
+                    .get(synapse.post_id())
                     .map(|dendrite| dendrite.tree.branches.as_slice()),
             ),
             crate::morphology::SynKind::HiddenFwd
@@ -1449,23 +1449,23 @@ fn live_morphology_display_snapshot(
             | crate::morphology::SynKind::HiddenRec => (
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.pre_layer.max(0) as usize + 1,
-                    synapse.pre_id,
+                    synapse.pre_layer().max(0) as usize + 1,
+                    synapse.pre_id(),
                 ),
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.post_layer.max(0) as usize + 1,
-                    synapse.post_id,
+                    synapse.post_layer().max(0) as usize + 1,
+                    synapse.post_id(),
                 ),
                 morphology
                     .axons
-                    .get(synapse.pre_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.pre_id))
+                    .get(synapse.pre_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.pre_id()))
                     .map(|axon| axon.segments.as_slice()),
                 morphology
                     .dendrites
-                    .get(synapse.post_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.post_id))
+                    .get(synapse.post_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.post_id()))
                     .map(|dendrite| dendrite.tree.branches.as_slice()),
             ),
         };
@@ -1515,10 +1515,10 @@ fn live_morphology_display_snapshot(
             });
         }
         let mut route = axon_segments
-            .map(|segments| axon_branch_points(segments, synapse.axon_seg_idx))
+            .map(|segments| axon_branch_points(segments, synapse.axon_seg_idx()))
             .unwrap_or_default();
         let dendrite = dendrite_segments
-            .map(|segments| dendrite_branch_points(segments, synapse.dend_seg_idx))
+            .map(|segments| dendrite_branch_points(segments, synapse.dend_seg_idx()))
             .unwrap_or_default();
         let mut points = route.drain(..).map(point).collect::<Vec<_>>();
         if points.is_empty() {

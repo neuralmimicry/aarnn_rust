@@ -379,8 +379,8 @@ fn hidden_presynaptic<'a>(
     morph: &'a Morphology,
     syn: &Synapse,
 ) -> Option<(usize, usize, Point3, &'a Axon)> {
-    let l = usize::try_from(syn.pre_layer).ok()?;
-    let j = syn.pre_id;
+    let l = usize::try_from(syn.pre_layer()).ok()?;
+    let j = syn.pre_id();
     let soma = morph.somas.get(l)?.get(j)?.pos;
     let axon = morph.axons.get(l)?.get(j)?;
     Some((l, j, soma, axon))
@@ -416,7 +416,7 @@ pub fn hidden_bouton_path_lengths_on_demand(morph: &Morphology) -> Vec<f32> {
             let Some((l, j, soma, axon)) = hidden_presynaptic(morph, syn) else {
                 return f32::NAN;
             };
-            syn.axon_seg_idx
+            syn.axon_seg_idx()
                 .and_then(|asi| {
                     caches[l].bouton_path_length(j, &axon.segments, soma, asi, syn.pre_site)
                 })
@@ -442,7 +442,7 @@ fn axon_bouton_lengths(
     for (&si, len) in order.iter().zip(out.iter_mut()) {
         let syn = &morph.synapses[si as usize];
         *len = syn
-            .axon_seg_idx
+            .axon_seg_idx()
             .and_then(|asi| {
                 let start = resolve_segment_start(&axon.segments, soma, starts, asi, chain)?;
                 let seg = &axon.segments[asi];
@@ -535,6 +535,7 @@ pub fn hidden_bouton_path_lengths_by_axon(morph: &Morphology) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::morphology::SynapseSpec;
 
     fn p(x: f32, y: f32, z: f32) -> Point3 {
         Point3 { x, y, z }
@@ -762,7 +763,7 @@ mod tests {
                 }
                 _ => (None, p(unit(), unit(), unit())),
             };
-            morph.synapses.push(Synapse {
+            morph.synapses.push(Synapse::from(SynapseSpec {
                 kind: crate::morphology::SynKind::HiddenFwd,
                 pre_layer,
                 pre_id,
@@ -772,12 +773,9 @@ mod tests {
                 post_site: p(0.0, 0.0, 0.0),
                 axon_seg_idx,
                 dend_seg_idx: None,
-                bend: None,
-                weight: 0.1,
-                p_release: 1.0,
-                delay_ms: 1.0,
+                bent: false,
                 stimuli: 0.0,
-            });
+            }));
         }
         morph
     }
@@ -796,7 +794,7 @@ mod tests {
                 assert_eq!(len.is_nan(), !hidden, "{syn:?}: {len}");
                 if hidden {
                     // Never shorter than the straight soma -> bouton line.
-                    let soma = morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+                    let soma = morph.somas[syn.pre_layer() as usize][syn.pre_id()].pos;
                     assert!(*len + 1.0e-5 >= soma.dist(syn.pre_site), "{len}");
                 }
             }

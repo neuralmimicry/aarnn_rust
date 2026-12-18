@@ -361,6 +361,7 @@ fn memory_summary(r: &Runner) -> serde_json::Value {
         },
         "heap_bytes": heap.iter().cloned().collect::<serde_json::Map<String, serde_json::Value>>(),
         "heap_bytes_per_synapse": per_synapse,
+        "site_census": m.site_census(r.net.num_hidden_layers),
     })
 }
 
