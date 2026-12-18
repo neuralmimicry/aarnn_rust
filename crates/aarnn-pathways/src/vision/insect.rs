@@ -77,6 +77,9 @@ pub const LAM_R_MV: f64 = 60.0;
 pub const MED_LAM_MV: f64 = 16.0;
 /// Spike rate at which projection weights are calibrated.
 pub const PN_RATE_HZ: f64 = 60.0;
+/// Preferred-direction T4/T5 rate the lobula projection neurons' inputs are
+/// calibrated at (T4/T5 fire sparsely: ~5-20 Hz to gratings and edges).
+pub const T4T5_RATE_HZ: f64 = 20.0;
 
 // T4/T5 drive (mV/ms at full release) and resting drive. T4 and T5 sit
 // below threshold at rest (T4 2 mV/ms under, T5 4 under; Izhikevich RS
@@ -589,7 +592,9 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
         };
         let side = e; // 0 left, 1 right
         for h in &hs {
-            f.connect(h, &dn.steer[side], w_drive(8.0, gain));
+            // Optomotor yaw: strong enough to steer against the bilateral
+            // LC drive of wide-field motion (closed loop +15 deg with it).
+            f.connect(h, &dn.steer[side], w_drive(24.0, gain));
         }
 
         // ------------------------------------------------ lobula
@@ -609,9 +614,12 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                 .collect();
             let w = 14.0 / t5s.len().max(1) as f64 * 6.0;
             for m in t5s {
-                f.connect(m, &lc4, w_drive_hz(w, gain, PN_RATE_HZ));
+                f.connect(m, &lc4, w_drive_hz(w, gain, T4T5_RATE_HZ));
             }
             f.connect(&lc4, &dn.escape[side], w_drive_hz(10.0, gain, PN_RATE_HZ));
+            // Looming on one side turns the animal away (LC4 -> giant fibre
+            // and contralateral steering; von Reyn et al. 2017).
+            f.connect(&lc4, &dn.steer[1 - side], w_drive_hz(8.0, gain, PN_RATE_HZ));
         }
         let mut lplc2 = Vec::new();
         if t.lplc2 {
@@ -661,15 +669,16 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                         f.connect(
                             &pre,
                             &c,
-                            w_drive_hz(40.0 * g / sum.max(1e-9), gain, PN_RATE_HZ),
+                            w_drive_hz(40.0 * g / sum.max(1e-9), gain, T4T5_RATE_HZ),
                         );
                     }
                     // Wide-field motion of any direction suppresses it.
+                    // (Mauss et al. 2015: LPi motion-opponent inhibition.)
                     for inh in lpi.values() {
-                        f.connect(inh, &c, w_drive(-4.0, gain));
+                        f.connect(inh, &c, w_drive(-36.0, gain));
                     }
                     f.connect(&c, &dn.escape[side], w_drive_hz(10.0, gain, PN_RATE_HZ));
-                    f.connect(&c, &dn.steer[1 - side], w_drive_hz(6.0, gain, PN_RATE_HZ));
+                    f.connect(&c, &dn.steer[1 - side], w_drive_hz(10.0, gain, PN_RATE_HZ));
                     lplc2.push(c);
                     k += 1;
                     az += 16.0;
@@ -687,7 +696,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
             );
             let w = 14.0 / t4t5.len().max(1) as f64 * 4.0;
             for m in &t4t5 {
-                f.connect(&m.0, &wide, w_drive_hz(w, gain, PN_RATE_HZ));
+                f.connect(&m.0, &wide, w_drive_hz(w, gain, T4T5_RATE_HZ));
             }
             let small =
                 |f: &mut Fragment, ty: &str, spacing: f64, sigma: f64, off_only: bool| -> usize {
@@ -722,10 +731,10 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
                             f.connect(
                                 &t4t5[*j].0,
                                 &c,
-                                w_drive_hz(30.0 * g / sum.max(1e-9), gain, PN_RATE_HZ),
+                                w_drive_hz(30.0 * g / sum.max(1e-9), gain, T4T5_RATE_HZ),
                             );
                         }
-                        f.connect(&wide, &c, w_drive(-14.0, gain));
+                        f.connect(&wide, &c, w_drive(-42.0, gain));
                         if ty == "LC10a" {
                             f.connect(&c, &dn.steer[side], w_drive_hz(8.0, gain, PN_RATE_HZ));
                         }

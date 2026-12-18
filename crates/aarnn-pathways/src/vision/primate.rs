@@ -139,6 +139,21 @@ fn orientation_map(u: f64, v: f64, seed: u64) -> f64 {
     (0.5 * im.atan2(re).to_degrees()).rem_euclid(180.0)
 }
 
+/// Tonic-current corrections (mV/ms) measured in the runtime so the outer
+/// retina rests near its design point on a uniform adapted background
+/// (`visual_pathway_probe --calibrate-rest`, Core tier with 120 cones; after
+/// three coupled iterations HC rests at 0.46, bipolars 0.33-0.43, SAC 0.58).
+/// The pulse-coded cone input and the conductance-like graded membrane
+/// shift the resting point from the analytic `release_tonic` value.
+const REST_OFFSETS: &[(&str, f64)] = &[
+    ("Retina:HC", 3.122),
+    ("Retina:midget_BC_OFF", 7.065),
+    ("Retina:midget_BC_ON", 5.011),
+    ("Retina:diffuse_BC_OFF", 7.008),
+    ("Retina:diffuse_BC_ON", 3.065),
+    ("Retina:SAC_GABA", 4.477),
+];
+
 pub struct Budget {
     pub cones: usize,
     pub v1_spacing: f64,
@@ -318,6 +333,15 @@ pub fn build_with_budget(
     f.ty("Retina:RGC_midget", spiking("RS", 0.0));
     f.ty("Retina:RGC_parasol", spiking("RS", 0.0));
     f.ty("Retina:RGC_DS", spiking("RS", 0.0));
+    for (ty, off) in REST_OFFSETS {
+        if let Some(bio) = f.types.get_mut(*ty) {
+            let v = bio
+                .get("tonic_current")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            bio.insert("tonic_current".into(), json!(v + off));
+        }
+    }
 
     // ---------------------------------------------------------- cones
     let mut cones = Pop::new();

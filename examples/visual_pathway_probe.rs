@@ -22,7 +22,11 @@
 //! as the MuJoCo/Webots frame contract does. Nothing here touches the
 //! production path.
 //!
-//! cargo run --release --example visual_pathway_probe -- \
+//! Needs `growth3d`: without it the runtime ignores per-type biology
+//! (presets, graded cells, tonic currents, kernel taus) and every cell runs
+//! the template's global parameters.
+//!
+//! cargo run --release --features growth3d,morpho --example visual_pathway_probe -- \
 //!   --template ../aarnn_rust/network.json --body nao --depth core \
 //!   --tests retina,ds,orientation,sc --out target/pathway-probe
 use std::collections::HashMap;

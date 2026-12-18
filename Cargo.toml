@@ -71,6 +71,11 @@ mpi = { version = ">=0.8.1", optional = true }
 [dev-dependencies]
 aarnn-pathways = { path = "crates/aarnn-pathways" }
 
+# Per-type biology (presets, graded cells, kernels) needs growth3d.
+[[example]]
+name = "visual_pathway_probe"
+required-features = ["growth3d"]
+
 [build-dependencies]
 tonic-build = "0.14"
 tonic-prost-build = "0.14"
