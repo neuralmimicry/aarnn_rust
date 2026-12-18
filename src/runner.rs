@@ -5517,9 +5517,15 @@ impl Runner {
 
     /// Current through connectome electrical synapses for one step.
     ///
-    /// Backward Euler on the linear coupling: solve `(I + dt L) v_c = v`,
-    /// where `L` is the conductance graph Laplacian, and inject
-    /// `I_j = (v_c,j - v_j) / dt`. For weak coupling this equals the ohmic
+    /// Backward Euler on the linear coupling: solve `(C + dt L) v_c = C v`,
+    /// where `L` is the conductance graph Laplacian and `C` the cells'
+    /// capacitances in the kernel's current unit (`tau / R` for a graded
+    /// cell, 1 for a spiking one; see [`gap_capacitance`]), and inject
+    /// `I_j = C_j (v_c,j - v_j) / dt`. The capacitances come from the cells'
+    /// current parameters on every call, so a change of R or tau applies at
+    /// the next step. A large cell (the hypodermis, thousands of neurons'
+    /// membrane) therefore stays near its voltage and sinks its partners'
+    /// current instead of following them. For weak coupling this equals the ohmic
     /// `sum_i g_ji (v_i - v_j)`; unlike the explicit form it is stable for
     /// any conductance (explicit coupling diverges once a cell's summed
     /// conductance times dt exceeds 2, e.g. AVA with 231 contacts), never
@@ -5573,7 +5579,15 @@ impl Runner {
             && self.is_output_stage_assigned(layer)
         {
             let joint: Vec<f64> = v.iter().chain(self.v_o.iter()).copied().collect();
-            let currents = implicit_gap_currents(&self.gap_routes_out, &joint, dt);
+            let c: Vec<f64> = if self.graded_configured() {
+                (0..n)
+                    .map(|j| gap_capacitance(self.graded_params_h(layer, j)))
+                    .chain((0..o).map(|k| gap_capacitance(self.graded_params_o(k))))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let currents = implicit_gap_currents_c(&self.gap_routes_out, &joint, &c, dt);
             for (c, i) in curr.iter_mut().zip(&currents[..n]) {
                 *c += i;
             }
@@ -5587,7 +5601,14 @@ impl Runner {
             return;
         }
         let v: Vec<f64> = v.iter().copied().collect();
-        let currents = implicit_gap_currents(routes, &v, dt);
+        let c: Vec<f64> = if self.graded_configured() {
+            (0..n)
+                .map(|j| gap_capacitance(self.graded_params_h(layer, j)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let currents = implicit_gap_currents_c(routes, &v, &c, dt);
         for (c, i) in curr.iter_mut().zip(currents) {
             *c += i;
         }
@@ -28753,6 +28774,120 @@ pub(crate) fn implicit_gap_currents(routes: &[Vec<(usize, f64)>], v: &[f64], dt:
     (0..n).map(|j| (x[j] - v[j]) / dt).collect()
 }
 
+/// Smallest and largest cell capacitance the electrical solve accepts.
+const GAP_CAPACITANCE_RANGE: (f64, f64) = (1.0e-9, 1.0e12);
+
+/// Capacitance of a cell in the electrical solve, in the kernel's current
+/// unit: a graded membrane moves `R I / tau` per ms near rest, so `C = tau /
+/// R`; an Izhikevich (or LIF) cell takes the current as `dV/dt` (`C = 1`).
+/// A graded cell with zero input resistance ignores its input (an
+/// infinitely large capacitance) and is held at the largest accepted value.
+#[inline]
+pub(crate) fn gap_capacitance(p: Option<GradedParams>) -> f64 {
+    let (lo, hi) = GAP_CAPACITANCE_RANGE;
+    match p {
+        None => 1.0,
+        Some(p) if p.input_resistance > 0.0 => (p.tau_ms / p.input_resistance).clamp(lo, hi),
+        Some(_) => hi,
+    }
+}
+
+/// Backward-Euler electrical-synapse currents for cells of capacitance `c`:
+/// `(diag(c) + dt L) v_c = diag(c) v`, solved by Jacobi-preconditioned
+/// conjugate gradients and finished with one Jacobi sweep, and
+/// `I_j = c_j (v_c,j - v_j) / dt`, so the kernel's response `I dt / c` puts
+/// every cell at its solved voltage. The currents sum to zero to the
+/// solve's residual (each row is converged to a negligible voltage, and to
+/// a residual small against its capacitance). A large-capacitance cell (the
+/// hypodermis) stays near its voltage and acts as a sink; a small one takes
+/// its partners' weighted mean within the step. The system is an M-matrix,
+/// so no solved voltage leaves the range of the inputs. With every `c` equal
+/// to 1 this is [`implicit_gap_currents`], which is used then, so
+/// unit-capacitance networks are unchanged bit for bit. A missing `c`
+/// counts as 1.
+pub(crate) fn implicit_gap_currents_c(
+    routes: &[Vec<(usize, f64)>],
+    v: &[f64],
+    c: &[f64],
+    dt: f64,
+) -> Vec<f64> {
+    let n = v.len().min(routes.len());
+    let cap = |j: usize| c.get(j).copied().unwrap_or(1.0);
+    if (0..n).all(|j| cap(j) == 1.0) {
+        return implicit_gap_currents(routes, v, dt);
+    }
+    if routes.iter().take(n).all(|r| r.is_empty()) {
+        return vec![0.0; n];
+    }
+    let (lo, hi) = GAP_CAPACITANCE_RANGE;
+    let cap: Vec<f64> = (0..n)
+        .map(|j| {
+            let x = cap(j);
+            if x.is_finite() { x.clamp(lo, hi) } else { hi }
+        })
+        .collect();
+    let diag: Vec<f64> = (0..n)
+        .map(|j| cap[j] + dt * routes[j].iter().map(|&(_, g)| g).sum::<f64>())
+        .collect();
+    let apply = |x: &[f64], out: &mut [f64]| {
+        for j in 0..n {
+            let mut lap = 0.0;
+            for &(i, g) in &routes[j] {
+                lap += g * (x[j] - x[i]);
+            }
+            out[j] = cap[j] * x[j] + dt * lap;
+        }
+    };
+    let mut x: Vec<f64> = v[..n].to_vec();
+    let mut ax = vec![0.0; n];
+    apply(&x, &mut ax);
+    let mut r: Vec<f64> = (0..n).map(|j| cap[j] * v[j] - ax[j]).collect();
+    let mut z: Vec<f64> = (0..n).map(|j| r[j] / diag[j]).collect();
+    let mut p = z.clone();
+    let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+    // Row j is converged when its residual is below 1e-13 of the voltage
+    // scale times its capacitance (bounding the current error) or, for a
+    // cell much smaller than its junctions, times 1e-4 of its diagonal.
+    let scale = v[..n].iter().fold(1.0f64, |m, a| m.max(a.abs()));
+    let limit: Vec<f64> = (0..n)
+        .map(|j| 1.0e-13 * scale * cap[j].max(1.0e-4 * diag[j]))
+        .collect();
+    let mut ap = vec![0.0; n];
+    for _ in 0..(4 * n).max(50) {
+        if (0..n).all(|j| r[j].abs() <= limit[j]) {
+            break;
+        }
+        apply(&p, &mut ap);
+        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
+        if pap <= 0.0 || !pap.is_finite() {
+            break;
+        }
+        let alpha = rz / pap;
+        for j in 0..n {
+            x[j] += alpha * p[j];
+            r[j] -= alpha * ap[j];
+        }
+        for j in 0..n {
+            z[j] = r[j] / diag[j];
+        }
+        let rz_new: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+        let beta = rz_new / rz;
+        rz = rz_new;
+        for j in 0..n {
+            p[j] = z[j] + beta * p[j];
+        }
+    }
+    // One Jacobi sweep: each row's equation holds exactly for the solved
+    // neighbours, so a tiny cell sits at its partners' weighted mean.
+    let swept: Vec<f64> = (0..n)
+        .map(|j| {
+            let pull: f64 = routes[j].iter().map(|&(i, g)| g * x[i]).sum();
+            (cap[j] * v[j] + dt * pull) / diag[j]
+        })
+        .collect();
+    (0..n).map(|j| cap[j] * (swept[j] - v[j]) / dt).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Layer-shard boundary exchange
 //
@@ -38683,6 +38818,284 @@ mod tests {
         let m = &diag.gap_matrices_for_snapshot()[0];
         assert_eq!((m.rows, m.cols), (3, 3));
         assert!(m.data.iter().all(|g| *g == 0.0));
+    }
+
+    /// Random symmetric junction routes over `n` cells (seeded).
+    fn gap_test_routes(n: usize, edges: usize, gmax: f64, seed: u64) -> Vec<Vec<(usize, f64)>> {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut routes = vec![Vec::new(); n];
+        let mut seen = std::collections::HashSet::new();
+        while seen.len() < edges {
+            let (a, b) = (rng.usize(..n), rng.usize(..n));
+            if a == b || !seen.insert((a.min(b), a.max(b))) {
+                continue;
+            }
+            let g = gmax * (0.05 + 0.95 * rng.f64());
+            routes[a].push((b, g));
+            routes[b].push((a, g));
+        }
+        routes
+    }
+
+    fn gap_test_voltages(n: usize, seed: u64) -> Vec<f64> {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        (0..n).map(|_| -75.0 + 35.0 * rng.f64()).collect()
+    }
+
+    fn bits(x: &[f64]) -> Vec<u64> {
+        x.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn capacitance_aware_gap_solve_with_unit_capacitance_is_the_unit_solve_bit_for_bit() {
+        let routes = gap_test_routes(30, 60, 2.0, 11);
+        let v = gap_test_voltages(30, 5);
+        let unit = implicit_gap_currents(&routes, &v, 1.0);
+        assert_eq!(
+            bits(&implicit_gap_currents_c(&routes, &v, &[1.0; 30], 1.0)),
+            bits(&unit)
+        );
+        assert_eq!(
+            bits(&implicit_gap_currents_c(&routes, &v, &[], 1.0)),
+            bits(&unit)
+        );
+        // An all-Izhikevich runner (no graded cell): the hidden-layer and the
+        // joint readout + output solves are the unit solve, bit for bit.
+        let gap_out = serde_json::json!([
+            {"rows": 2, "cols": 4, "data": [0.3, 0.0, 0.0, 0.7, 0.0, 0.0, 0.0, 0.0]},
+            {"rows": 2, "cols": 2, "data": [0.0, 0.2, 0.2, 0.0]},
+        ]);
+        let mut r = gap_test_runner();
+        r.import_network_json(&gap_test_snapshot(4, gap_test_hidden_junction(4), gap_out))
+            .unwrap();
+        r.set_dt(1.0);
+        assert!(!r.graded_configured());
+        let out_l = r.get_io_layers().1;
+        r.v_h[out_l] = Array1::from_vec(gap_test_voltages(4, 8));
+        r.v_o = Array1::from_vec(gap_test_voltages(2, 9));
+        let joint: Vec<f64> = r.v_h[out_l].iter().chain(r.v_o.iter()).copied().collect();
+        let want = implicit_gap_currents(&r.gap_routes_out, &joint, 1.0);
+        let mut i = Array1::<f64>::zeros(4);
+        r.apply_connectome_gap_currents(out_l, &mut i);
+        assert_eq!(bits(i.as_slice().unwrap()), bits(&want[..4]));
+        assert_eq!(bits(&r.gap_pending_o), bits(&want[4..]));
+        // Hidden-layer path (no output junctions).
+        let mut h = gap_test_runner();
+        h.import_network_json(&gap_test_snapshot(
+            4,
+            gap_test_hidden_junction(4),
+            serde_json::Value::Null,
+        ))
+        .unwrap();
+        h.set_dt(1.0);
+        h.v_h[0] = Array1::from_vec(gap_test_voltages(4, 10));
+        let want = implicit_gap_currents(&h.gap_routes[0], h.v_h[0].as_slice().unwrap(), 1.0);
+        let mut i = Array1::<f64>::zeros(4);
+        h.apply_connectome_gap_currents(0, &mut i);
+        assert_eq!(bits(i.as_slice().unwrap()), bits(&want));
+    }
+
+    #[test]
+    fn capacitance_aware_gap_solve_conserves_current_and_uses_graded_capacitance() {
+        let n = 40;
+        let routes = gap_test_routes(n, 120, 3.0, 21);
+        let v = gap_test_voltages(n, 22);
+        let mut rng = fastrand::Rng::with_seed(23);
+        // Mixed capacitances over twelve decades, a hypodermis-like cell and
+        // a near-zero one included.
+        let mut c: Vec<f64> = (0..n)
+            .map(|_| 10f64.powf(-6.0 + 10.0 * rng.f64()))
+            .collect();
+        c[0] = 6834.0;
+        c[1] = 1.0e-9;
+        for dt in [1.0, 0.25] {
+            let cur = implicit_gap_currents_c(&routes, &v, &c, dt);
+            let sum: f64 = cur.iter().sum();
+            assert!(sum.abs() < 1e-9, "dt {dt}: currents sum to {sum}");
+            // The currents are C (v_c - v) / dt for the solved v_c.
+            let vc: Vec<f64> = (0..n).map(|j| v[j] + cur[j] * dt / c[j]).collect();
+            for j in 0..n {
+                let lap: f64 = routes[j].iter().map(|&(i, g)| g * (vc[i] - vc[j])).sum();
+                assert!(
+                    (lap - cur[j]).abs() < 1e-6 * (1.0 + cur[j].abs()),
+                    "row {j}"
+                );
+            }
+        }
+        // The runner takes C = tau / R from each graded cell's parameters.
+        let mut r = gap_test_runner();
+        r.import_network_json(&gap_test_snapshot(
+            4,
+            gap_test_hidden_junction(4),
+            serde_json::Value::Null,
+        ))
+        .unwrap();
+        r.set_dt(1.0);
+        r.net.aarnn_bio.graded_enabled = true;
+        r.net.aarnn_bio.graded_tau_ms = 30.0;
+        r.net.aarnn_bio.graded_input_resistance = 0.002;
+        r.sync_bio_from_topo();
+        assert!(r.graded_configured());
+        r.v_h[0] = Array1::from_vec(vec![-70.0, -50.0, -70.0, -70.0]);
+        let p = r.graded_params_h(0, 1).unwrap();
+        assert_eq!(gap_capacitance(Some(p)), 30.0 / 0.002);
+        let want = implicit_gap_currents_c(
+            &r.gap_routes[0],
+            r.v_h[0].as_slice().unwrap(),
+            &[15000.0; 4],
+            1.0,
+        );
+        let mut i = Array1::<f64>::zeros(4);
+        r.apply_connectome_gap_currents(0, &mut i);
+        assert_eq!(bits(i.as_slice().unwrap()), bits(&want));
+        // Equal large cells: almost the ohmic current, g (v1 - v2).
+        assert!((i[2] - 0.1 * 20.0).abs() < 2e-3, "{}", i[2]);
+        assert_eq!(gap_capacitance(None), 1.0);
+    }
+
+    /// Gap-only membrane dynamics `C dv/dt = -L v` over `t_end` ms, by
+    /// explicit Euler with step `h`.
+    fn gap_explicit(
+        routes: &[Vec<(usize, f64)>],
+        c: &[f64],
+        v0: &[f64],
+        t_end: f64,
+        h: f64,
+    ) -> Vec<f64> {
+        let mut v = v0.to_vec();
+        let steps = (t_end / h).round() as usize;
+        for _ in 0..steps {
+            let d: Vec<f64> = (0..v.len())
+                .map(|j| {
+                    routes[j]
+                        .iter()
+                        .map(|&(i, g)| g * (v[i] - v[j]))
+                        .sum::<f64>()
+                        / c[j]
+                })
+                .collect();
+            for (x, dx) in v.iter_mut().zip(d) {
+                *x += h * dx;
+            }
+        }
+        v
+    }
+
+    /// The runner's two solves stepped over `t_end` ms: each step applies
+    /// the solve's currents as `dv = I dt / C` (the kernel's response).
+    fn gap_stepped(
+        routes: &[Vec<(usize, f64)>],
+        c: &[f64],
+        v0: &[f64],
+        t_end: f64,
+        dt: f64,
+        aware: bool,
+    ) -> Vec<f64> {
+        let mut v = v0.to_vec();
+        for _ in 0..(t_end / dt).round() as usize {
+            let cur = if aware {
+                implicit_gap_currents_c(routes, &v, c, dt)
+            } else {
+                implicit_gap_currents(routes, &v, dt)
+            };
+            for j in 0..v.len() {
+                v[j] += cur[j] * dt / c[j];
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn capacitance_aware_gap_solve_converges_to_the_explicit_reference() {
+        // Hypodermis-like sink (6,834 neuron capacitances), spiking neurons
+        // (C 1), a pharyngeal-muscle-like cell (C 6.5) and a sixth cell that
+        // is either a neuron or a small cell (C 0.05).
+        let mut routes = vec![Vec::new(); 6];
+        let mut link = |a: usize, b: usize, g: f64| {
+            routes[a].push((b, g));
+            routes[b].push((a, g));
+        };
+        link(0, 1, 1.2);
+        link(0, 2, 0.9);
+        link(0, 3, 0.8);
+        link(1, 2, 2.0);
+        link(2, 4, 0.6);
+        link(3, 5, 0.3);
+        link(1, 3, 1.5);
+        let v0 = [-70.0, -40.0, -55.0, -62.0, -70.0, -30.0];
+        let t_end = 4.0;
+        for (small, margin) in [(1.0, 3.0), (0.05, 100.0)] {
+            let c = [6834.0, 1.0, 1.0, 1.0, 6.5, small];
+            let reference = gap_explicit(&routes, &c, &v0, t_end, 1.0e-4);
+            let err = |v: &[f64]| {
+                v.iter()
+                    .zip(&reference)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max)
+            };
+            let mut last = f64::INFINITY;
+            let mut report = Vec::new();
+            for dt in [1.0, 0.5, 0.25, 0.125] {
+                let aware = err(&gap_stepped(&routes, &c, &v0, t_end, dt, true));
+                let unit = err(&gap_stepped(&routes, &c, &v0, t_end, dt, false));
+                report.push((dt, aware, unit));
+                assert!(aware < last, "the error shrinks with dt: {report:?}");
+                last = aware;
+            }
+            eprintln!(
+                "gap solve, C {c:?}: max |v - explicit| (mV) after {t_end} ms, \
+                 (dt, C-aware, unit-C): {report:?}"
+            );
+            let (_, aware_1, unit_1) = report[0];
+            assert!(aware_1 * margin < unit_1, "at dt = 1 ms: {report:?}");
+        }
+    }
+
+    #[test]
+    fn capacitance_aware_gap_solve_never_overshoots_with_extreme_capacitance_ratios() {
+        // A star around a hypodermis-like hub (6,834 neuron capacitances)
+        // with strong junctions, a near-zero-capacitance cell and neurons.
+        let n = 8;
+        let mut routes = vec![Vec::new(); n];
+        for k in 1..n {
+            routes[0].push((k, 50.0));
+            routes[k].push((0, 50.0));
+        }
+        routes[1].push((2, 80.0));
+        routes[2].push((1, 80.0));
+        let mut c = vec![1.0; n];
+        c[0] = 6834.0;
+        c[1] = 1.0e-9;
+        let v: Vec<f64> = vec![-70.0, -10.0, -30.0, -45.0, -80.0, -65.0, -55.0, -20.0];
+        let (lo, hi) = (-80.0, -10.0);
+        for dt in [1.0, 0.1, 10.0] {
+            let cur = implicit_gap_currents_c(&routes, &v, &c, dt);
+            assert!(cur.iter().sum::<f64>().abs() < 1e-9);
+            let vc: Vec<f64> = (0..n).map(|j| v[j] + cur[j] * dt / c[j]).collect();
+            assert!(
+                vc.iter()
+                    .all(|x| x.is_finite() && *x >= lo - 1e-9 && *x <= hi + 1e-9),
+                "dt {dt}: {vc:?}"
+            );
+            // The hub moves at most its junctions' share of the range.
+            let pull = dt * 350.0;
+            assert!(
+                (vc[0] - v[0]).abs() <= pull / (c[0] + pull) * (hi - lo),
+                "dt {dt}: the sink moved {}",
+                vc[0] - v[0]
+            );
+            // The tiny cell takes its partners' weighted mean within the step.
+            let mean = (50.0 * vc[0] + 80.0 * vc[2]) / 130.0;
+            assert!((vc[1] - mean).abs() < 1e-6, "{} vs {mean}", vc[1]);
+        }
+        // A zero-resistance graded cell ignores its input: held fixed.
+        let mut p = GradedParams::from_bio(&crate::config::AarnnBioParams {
+            graded_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        p.input_resistance = 0.0;
+        assert_eq!(gap_capacitance(Some(p)), GAP_CAPACITANCE_RANGE.1);
     }
 
     #[test]
