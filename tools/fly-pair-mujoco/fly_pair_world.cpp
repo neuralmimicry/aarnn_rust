@@ -46,6 +46,7 @@
 #include "fly_senses.hpp"
 #include "fly_wings.hpp"
 #include "fly_mn_rate_drive.hpp"
+#include "fly_compound_eye.hpp"
 
 using namespace nm_webots::fly;
 
@@ -110,6 +111,8 @@ struct Fly {
   FlySenses senses;
   FlySpikeDrive drive;      // fleet decoder (--mn-decoder legacy)
   MnRateDrive rate_drive;   // per-spike decoder for the 2 ms loop (default)
+  nm_fly_eye::FlyCompoundEye eye;  // both compound eyes (off when the network has no eye channel)
+  double next_eye_ms = 0.0;
   SubstanceTable cuticle;
   const SubstanceTable *cuticle_ptr = nullptr;  // own cuticle entry in body_surface
   // physics steps with any contact on the other fly, and with its cuticle on a tarsus or lobe
@@ -156,6 +159,13 @@ class World {
   double ambient_rh = 0.5;
   double now_ms = 0.0;
   bool legacy_decoder = false;  // --mn-decoder legacy: the fleet's 600 ms spike trace
+  nm_fly_eye::EyeScene scene;
+  double eye_ms = 2.0;  // compound-eye frame period (model ms); 0 = eyes off
+  // --puppet-male (verification only): the male's root is moved along a line as a visual
+  // stimulus for the female; its legs, wings and brain run as usual
+  bool puppet = false;
+  double puppet_from[2] = {0, 0}, puppet_to[2] = {0, 0}, puppet_t_ms[2] = {0, 0};
+  double puppet_yaw = 0.0, puppet_z = 0.0;
 
   int body(const std::string &name) const { return mj_name2id(m, mjOBJ_BODY, name.c_str()); }
 
@@ -169,6 +179,7 @@ class World {
     if (err[0])
       std::cerr << "MuJoCo warning: " << err << std::endl;
     d = mj_makeData(m);
+    scene.configure(m);
     // surface chemistry and odour sources: <custom><text name="nm:<body>" data="..."/>
     tables.reserve(static_cast<std::size_t>(m->ntext) + 2);
     for (int t = 0; t < m->ntext; ++t) {
@@ -228,6 +239,10 @@ class World {
     f.qdot_real.assign(kDofCount, 0.0);
     f.exc.assign(f.out_labels.size(), 0.0);
     f.frame.assign(f.sens_labels.size(), 0);
+    if (eye_ms > 0.0 && f.eye.configure(m, prefix, prefix == "f_" ? "m_" : "f_", f.sens_labels))
+      std::cerr << "[world] " << prefix << " compound eyes: " << f.eye.kept()[0].size() << " + "
+                << f.eye.kept()[1].size() << " kept ommatidia of 721 per eye, frame every " << eye_ms
+                << " ms" << std::endl;
     f.root = body(prefix + "thorax");
     f.head = body(prefix + "head");
     f.rostrum = body(prefix + "rostrum");
@@ -323,10 +338,46 @@ class World {
     const double dt_ms = m->opt.timestep * 1e3;
     for (auto &f : fly)
       pre_step(f, dt_ms);
+    drive_puppet();
     mj_step(m, d);
     now_ms += dt_ms;
     for (int k = 0; k < 2; ++k)
       gather(fly[k], fly[1 - k], dt_ms);
+  }
+
+  // Verification stimulus: hold the male's root on a line (constant velocity between the
+  // two times), keeping its placement height and yaw.
+  void drive_puppet() {
+    if (!puppet)
+      return;
+    const Fly &f = fly[1];
+    const double t0 = puppet_t_ms[0], t1 = puppet_t_ms[1];
+    const double a = t1 > t0 ? std::clamp((now_ms - t0) / (t1 - t0), 0.0, 1.0) : 1.0;
+    const bool moving = now_ms > t0 && now_ms < t1;
+    mjtNum *q = d->qpos + f.free_qpos;
+    mjtNum *v = d->qvel + f.free_qvel;
+    for (int i = 0; i < 2; ++i) {
+      q[i] = puppet_from[i] + a * (puppet_to[i] - puppet_from[i]);
+      v[i] = moving ? (puppet_to[i] - puppet_from[i]) / ((t1 - t0) * 1e-3) : 0.0;
+    }
+    q[2] = puppet_z;
+    q[3] = std::cos(0.5 * puppet_yaw);
+    q[4] = 0.0;
+    q[5] = 0.0;
+    q[6] = std::sin(0.5 * puppet_yaw);
+    for (int i = 2; i < 6; ++i)
+      v[i] = 0.0;
+  }
+
+  // One compound-eye frame per eye_ms: both eyes sample the scene (fly_compound_eye.hpp)
+  // and the photoreceptors read it this step.
+  void vision(Fly &f) {
+    if (!f.eye.active() || now_ms + 1e-9 < f.next_eye_ms)
+      return;
+    f.eye.sample(m, d, scene);
+    f.in.eye_rgb = {f.eye.rgb(0), f.eye.rgb(1)};
+    f.in.eye_frame = true;
+    f.next_eye_ms += eye_ms;
   }
 
   void pre_step(Fly &f, double dt_ms) {
@@ -448,6 +499,7 @@ class World {
     motion(f, dt_ms);
     flight(f);
     chemistry_fields(f);
+    vision(f);
     in.pump = pump(f);
     f.started = true;
     f.senses.update(in);
@@ -636,13 +688,134 @@ class World {
   }
 };
 
+// The eye lattice in the shared "aarnn-ommatidia-lattice-v1" format: ommatidium axes in
+// the head frame (+x anterior, +y left, +z dorsal) from the compiled NeuroMechFly table and
+// the MJCF eye cameras, with axial hex coordinates when the table's column order is the
+// radius-15 hexagon (column lengths 16..31..16).
+bool dump_eye_lattice(const mjModel *m, const std::string &path) {
+  using nm_fly_eye::axis_in_camera;
+  const int n = kOmmatidiumCount;
+  auto angle = [](const double *a, const double *b) {
+    return std::acos(std::clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1.0, 1.0));
+  };
+  // interommatidial angle: median nearest-neighbour angle
+  std::vector<double> nn(static_cast<std::size_t>(n), 10.0);
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < n; ++j)
+      if (i != j)
+        nn[static_cast<std::size_t>(i)] =
+            std::min(nn[static_cast<std::size_t>(i)], angle(kOmmatidia[i].dir, kOmmatidia[j].dir));
+  std::vector<double> sorted = nn;
+  std::sort(sorted.begin(), sorted.end());
+  const double dphi = sorted[sorted.size() / 2];
+  // hex: columns of the radius-15 hexagon in table order (axial q = column, r along it;
+  // neighbours (+-1, 0), (+1, -1), (-1, +1), (0, +-1)), checked against the axes: every
+  // neighbour pair within 1.75 dphi (the table's equatorial seam reaches 1.6 dphi)
+  const int N = 15;
+  std::vector<std::array<int, 2>> hex(static_cast<std::size_t>(n));
+  bool hex_ok = n == 3 * N * (N + 1) + 1;
+  if (hex_ok) {
+    int i = 0;
+    for (int q = -N; q <= N; ++q)
+      for (int k = 0; k < 2 * N + 1 - std::abs(q); ++k, ++i)
+        hex[static_cast<std::size_t>(i)] = {q, std::max(-N, -q - N) + k};
+    std::map<std::pair<int, int>, int> at;
+    for (int k = 0; k < n; ++k)
+      at[{hex[static_cast<std::size_t>(k)][0], hex[static_cast<std::size_t>(k)][1]}] = k;
+    const int dq[6] = {1, 1, 0, 0, -1, -1}, dr[6] = {0, -1, 1, -1, 0, 1};
+    int bad = 0, pairs = 0;
+    double worst = 0.0;
+    for (int k = 0; k < n; ++k)
+      for (int e = 0; e < 6; ++e) {
+        const auto it = at.find({hex[static_cast<std::size_t>(k)][0] + dq[e], hex[static_cast<std::size_t>(k)][1] + dr[e]});
+        if (it == at.end())
+          continue;
+        ++pairs;
+        const double a = angle(kOmmatidia[k].dir, kOmmatidia[it->second].dir);
+        worst = std::max(worst, a);
+        if (a > 1.75 * dphi)
+          ++bad;
+      }
+    std::cerr << "[lattice] hex: " << pairs << " neighbour pairs, widest " << worst * 180.0 / M_PI
+              << " deg, " << bad << " beyond 1.75 dphi" << std::endl;
+    hex_ok = bad == 0;
+  }
+  std::ofstream o(path);
+  if (!o)
+    return false;
+  o.precision(9);
+  o << "{\"schema\":\"aarnn-ommatidia-lattice-v1\",\"species\":\"drosophila_melanogaster\","
+    << "\"source\":\"NeuroMechFly v2 eye model (flygym a63dc91a7ce432452e6521c2f3dcc1a7c2c7c6bc, "
+       "Apache-2.0, Lobato-Rios et al. 2022; Wang-Chen et al. 2024), as compiled in sim-env "
+       "fly_sense_tables.hpp; mounts from the MJCF eye cameras (8 x real scale)\","
+    << "\"frame\":\"head: +x anterior, +y left, +z dorsal; az_rad = atan2(y, x), el_rad = asin(z)\","
+    << "\"acceptance_fwhm_rad\":" << 4.5 * M_PI / 180.0 << ",\"interommatidial_rad\":" << dphi
+    << ",\"label_pattern\":\"dros_s_eye_{l|r}_{id:03}_{r16|r7|r8}\",\"eyes\":[";
+  double max_sex_diff = 0.0;
+  for (int s = 0; s < 2; ++s) {
+    o << (s ? "," : "") << "{\"side\":\"" << (s == 0 ? "left" : "right") << "\",\"mounts\":{";
+    std::array<std::vector<double>, 2> dirs;
+    for (int sex = 0; sex < 2; ++sex) {
+      const std::string cn = std::string(sex == 0 ? "f_" : "m_") + (s == 0 ? "l_eye_cam" : "r_eye_cam");
+      const int c = mj_name2id(m, mjOBJ_CAMERA, cn.c_str());
+      if (c < 0)
+        return false;
+      mjtNum R[9];
+      mju_quat2Mat(R, m->cam_quat + 4 * c);
+      auto to_head = [&](const double *v, double *out) {
+        for (int r = 0; r < 3; ++r)
+          out[r] = R[3 * r] * v[0] + R[3 * r + 1] * v[1] + R[3 * r + 2] * v[2];
+      };
+      const double fwd[3] = {0, 0, -1};
+      double ax[3];
+      to_head(fwd, ax);
+      const mjtNum *p = m->cam_pos + 3 * c;
+      o << (sex ? "," : "") << "\"" << (sex == 0 ? "female" : "male") << "\":{\"camera\":\"" << cn
+        << "\",\"pos_head_m\":[" << p[0] << "," << p[1] << "," << p[2]
+        << "],\"axis_az_rad\":" << std::atan2(ax[1], ax[0]) << ",\"axis_el_rad\":"
+        << std::asin(std::clamp(ax[2], -1.0, 1.0)) << "}";
+      dirs[static_cast<std::size_t>(sex)].resize(3 * static_cast<std::size_t>(n));
+      for (int i = 0; i < n; ++i) {
+        double cam[3];
+        axis_in_camera(s, i, cam);
+        to_head(cam, &dirs[static_cast<std::size_t>(sex)][3 * static_cast<std::size_t>(i)]);
+      }
+    }
+    for (int i = 0; i < n; ++i)
+      max_sex_diff = std::max(max_sex_diff, angle(&dirs[0][3 * static_cast<std::size_t>(i)],
+                                                   &dirs[1][3 * static_cast<std::size_t>(i)]));
+    o << "},\"ommatidia\":[";
+    for (int i = 0; i < n; ++i) {
+      const double *v = &dirs[0][3 * static_cast<std::size_t>(i)];
+      o << (i ? "," : "") << "{\"id\":" << i;
+      if (hex_ok) {
+        // the right eye mirrors the left (same id, same hex; q runs the other way round the head)
+        o << ",\"hex\":[" << hex[static_cast<std::size_t>(i)][0] << ","
+          << hex[static_cast<std::size_t>(i)][1] << "]";
+      }
+      o << ",\"az_rad\":" << std::atan2(v[1], v[0]) << ",\"el_rad\":"
+        << std::asin(std::clamp(v[2], -1.0, 1.0)) << ",\"pale\":" << (kOmmatidia[i].pale ? "true" : "false")
+        << ",\"channels\":[\"R1-6\",\"R7\",\"R8\"]}";
+    }
+    o << "]}";
+  }
+  o << "]}\n";
+  std::cerr << "[lattice] wrote " << path << ": " << n << " ommatidia per eye, dphi "
+            << dphi * 180.0 / M_PI << " deg, hex " << (hex_ok ? "yes" : "no")
+            << ", female vs male axes differ by at most " << max_sex_diff * 180.0 / M_PI << " deg"
+            << std::endl;
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   if (argc < 6) {
     std::cerr << "usage: fly_pair_world MODEL.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR FRAMES "
                  "[--frame-ms 2] [--trace-every 10] [--mn-decoder rate|legacy] "
-                 "[--placement xf yf yawf xm ym yawm]"
+                 "[--placement xf yf yawf xm ym yawm] [--eye-ms 2 (0 = eyes off)] "
+                 "[--eye-trace] [--puppet-male x0 y0 x1 y1 t0_ms t1_ms] "
+                 "[--dump-eye-lattice PATH]"
               << std::endl;
     return 2;
   }
@@ -652,6 +825,11 @@ int main(int argc, char **argv) {
   int trace_every = 10;
   double place[6] = {0.0, 0.0, 0.0, -0.03, 0.0, 0.0};
   bool legacy = false;
+  double eye_ms = -1.0;  // default: one eye frame per brain frame
+  bool eye_trace = false;
+  bool puppet = false;
+  double puppet_args[6] = {0, 0, 0, 0, 0, 0};
+  std::string lattice_out;
   for (int i = 6; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--frame-ms" && i + 1 < argc)
@@ -663,14 +841,46 @@ int main(int argc, char **argv) {
     else if (a == "--placement" && i + 6 < argc)
       for (double &p : place)
         p = std::atof(argv[++i]);
+    else if (a == "--eye-ms" && i + 1 < argc)
+      eye_ms = std::atof(argv[++i]);
+    else if (a == "--eye-trace")
+      eye_trace = true;
+    else if (a == "--puppet-male" && i + 6 < argc) {
+      puppet = true;
+      for (double &p : puppet_args)
+        p = std::atof(argv[++i]);
+    } else if (a == "--dump-eye-lattice" && i + 1 < argc)
+      lattice_out = argv[++i];
+    else {
+      std::cerr << "unknown or incomplete option " << a << std::endl;
+      return 2;
+    }
   }
   World w;
   w.legacy_decoder = legacy;
+  w.eye_ms = eye_ms < 0.0 ? frame_ms : eye_ms;
   w.load(model);
+  if (!lattice_out.empty())
+    return dump_eye_lattice(w.m, lattice_out) ? 0 : 2;
   w.setup_fly(w.fly[0], "f_", false, argv[2]);
   w.setup_fly(w.fly[1], "m_", true, argv[3]);
   w.place(w.fly[0], place[0], place[1], place[2]);
   w.place(w.fly[1], place[3], place[4], place[5]);
+  if (puppet) {
+    w.puppet = true;
+    w.puppet_from[0] = puppet_args[0];
+    w.puppet_from[1] = puppet_args[1];
+    w.puppet_to[0] = puppet_args[2];
+    w.puppet_to[1] = puppet_args[3];
+    w.puppet_t_ms[0] = puppet_args[4];
+    w.puppet_t_ms[1] = puppet_args[5];
+    w.puppet_yaw = place[5];
+    w.puppet_z = w.d->qpos[w.fly[1].free_qpos + 2];
+    std::cerr << "[world] VERIFICATION STIMULUS: male root moved from (" << puppet_args[0] << ", "
+              << puppet_args[1] << ") to (" << puppet_args[2] << ", " << puppet_args[3] << ") between "
+              << puppet_args[4] << " and " << puppet_args[5] << " ms" << std::endl;
+    w.drive_puppet();
+  }
   mj_forward(w.m, w.d);
   const int sub = std::max(1, static_cast<int>(std::lround(frame_ms / (w.m->opt.timestep * 1e3))));
   std::cerr << "[world] MN decoder: "
@@ -695,7 +905,8 @@ int main(int argc, char **argv) {
   }
   trace << "{\"schema\":\"fly-pair-physics-v2\",\"model\":\"" << model << "\",\"nq\":" << w.m->nq
         << ",\"timestep_ms\":" << w.m->opt.timestep * 1e3 << ",\"frame_ms\":" << frame_ms
-        << ",\"trace_every_frames\":" << trace_every << ",\"wing_qpos_index\":[";
+        << ",\"trace_every_frames\":" << trace_every << ",\"eye_ms\":" << w.eye_ms
+        << ",\"puppet_male\":" << (puppet ? "true" : "false") << ",\"wing_qpos_index\":[";
   for (int f = 0; f < 2; ++f) {
     trace << (f ? ",[" : "[");
     for (int i = 0; i < 6; ++i)
@@ -705,6 +916,47 @@ int main(int argc, char **argv) {
   trace << "]}\n";
   trace.precision(9);
   std::array<std::vector<double>, 2> wing_steps;
+  // --eye-trace: per frame, each fly's ommatidia (of 721 per eye) whose axis meets the other
+  // fly, and the pooled R1-6 luminance (0.5 (G + B), linear) of every kept ommatidium
+  std::ofstream eyes;
+  if (eye_trace) {
+    eyes.open(out_dir + "/eye_trace.jsonl");
+    eyes << "{\"schema\":\"fly-pair-eyes-v1\",\"eye_ms\":" << w.eye_ms << ",\"kept\":[";
+    for (int f = 0; f < 2; ++f) {
+      eyes << (f ? ",[" : "[");
+      for (int s = 0; s < 2; ++s) {
+        eyes << (s ? ",[" : "[");
+        const auto &k = w.fly[f].eye.kept()[static_cast<std::size_t>(s)];
+        for (std::size_t j = 0; j < k.size(); ++j)
+          eyes << (j ? "," : "") << k[j];
+        eyes << "]";
+      }
+      eyes << "]";
+    }
+    eyes << "]}\n";
+    eyes.precision(5);
+  }
+  auto write_eyes = [&](long k) {
+    if (!eye_trace)
+      return;
+    eyes << "{\"frame\":" << k << ",\"time_s\":" << w.now_ms * 1e-3 << ",\"other\":[";
+    for (int f = 0; f < 2; ++f)
+      eyes << (f ? "," : "") << "[" << w.fly[f].eye.last_other(0) << "," << w.fly[f].eye.last_other(1) << "]";
+    eyes << "],\"r16\":[";
+    for (int f = 0; f < 2; ++f) {
+      eyes << (f ? ",[" : "[");
+      for (int s = 0; s < 2; ++s) {
+        eyes << (s ? ",[" : "[");
+        const auto &kk = w.fly[f].eye.kept()[static_cast<std::size_t>(s)];
+        const float *rgb = w.fly[f].eye.active() ? w.fly[f].eye.rgb(s) : nullptr;
+        for (std::size_t j = 0; j < kk.size() && rgb; ++j)
+          eyes << (j ? "," : "") << 0.5f * (rgb[3 * kk[j] + 1] + rgb[3 * kk[j] + 2]);
+        eyes << "]";
+      }
+      eyes << "]";
+    }
+    eyes << "]}\n";
+  };
   auto write_trace = [&](long k) {
     trace << "{\"frame\":" << k << ",\"time_s\":" << w.now_ms * 1e-3 << ",\"qpos\":[";
     for (int i = 0; i < w.m->nq; ++i)
@@ -742,6 +994,7 @@ int main(int argc, char **argv) {
   for (int k = 0; k < 2; ++k)
     w.gather(w.fly[k], w.fly[1 - k], w.m->opt.timestep * 1e3);
   write_trace(0);
+  write_eyes(0);
   for (long k = 0; k < frames; ++k) {
     for (int f = 0; f < 2; ++f) {
       w.fly[f].senses.take(w.fly[f].frame);
@@ -774,6 +1027,7 @@ int main(int argc, char **argv) {
     }
     if ((k + 1) % trace_every == 0)
       write_trace(k + 1);
+    write_eyes(k + 1);
     if ((k + 1) % 250 == 0) {
       diag << "{\"frame\":" << k + 1 << ",\"time_s\":" << w.now_ms * 1e-3 << ",\"ncon\":" << w.d->ncon;
       for (int f = 0; f < 2; ++f) {
@@ -796,7 +1050,15 @@ int main(int argc, char **argv) {
              << ",\"flying\":" << fl.wings.flying() << ",\"pump\":" << fl.in.pump
              << ",\"touch_other_steps\":" << fl.touch_other_steps
              << ",\"tarsal_taste_other_steps\":" << fl.tarsal_taste_other_steps
-             << ",\"lobe_taste_other_steps\":" << fl.lobe_taste_other_steps << "}";
+             << ",\"lobe_taste_other_steps\":" << fl.lobe_taste_other_steps
+             << ",\"eye\":{\"frames\":" << fl.eye.frames() << ",\"ms_per_frame\":"
+             << (fl.eye.frames() ? fl.eye.ms() / static_cast<double>(fl.eye.frames()) : 0.0)
+             << ",\"rays_per_frame\":"
+             << (fl.eye.frames() ? static_cast<double>(fl.eye.rays()) / static_cast<double>(fl.eye.frames()) : 0.0)
+             << ",\"frames_seeing_other\":[" << fl.eye.frames_seeing_other(0) << ","
+             << fl.eye.frames_seeing_other(1) << "],\"other_ommatidia_mean\":[" << fl.eye.other_mean(0)
+             << "," << fl.eye.other_mean(1) << "],\"other_ommatidia_max\":[" << fl.eye.other_max(0) << ","
+             << fl.eye.other_max(1) << "]}}";
       }
       diag << "}\n";
       diag.flush();
@@ -813,6 +1075,16 @@ int main(int argc, char **argv) {
       }
   }
   std::cerr << "[world] done at " << w.now_ms * 1e-3 << " s" << std::endl;
+  for (const Fly &fl : w.fly)
+    if (fl.eye.active())
+      std::cerr << "[world] " << fl.prefix << " eyes: " << fl.eye.frames() << " frames, "
+                << (fl.eye.frames() ? fl.eye.ms() / static_cast<double>(fl.eye.frames()) : 0.0)
+                << " ms and "
+                << (fl.eye.frames() ? static_cast<double>(fl.eye.rays()) / static_cast<double>(fl.eye.frames()) : 0.0)
+                << " rays per frame; frames seeing the other fly L " << fl.eye.frames_seeing_other(0)
+                << " R " << fl.eye.frames_seeing_other(1) << "; its ommatidia mean L "
+                << fl.eye.other_mean(0) << " R " << fl.eye.other_mean(1) << ", max L " << fl.eye.other_max(0)
+                << " R " << fl.eye.other_max(1) << std::endl;
   mj_deleteData(w.d);
   mj_deleteModel(w.m);
   return 0;
