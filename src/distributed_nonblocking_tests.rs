@@ -448,6 +448,145 @@ fn large_checkpoint_json() -> String {
     .expect("large checkpoint")
 }
 
+/// Keeps the timing comparisons from running side by side: each one's load
+/// would skew the other's phases.
+static TIMING_COMPARISONS: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Runs a timing comparison (one phase measured after another) up to
+/// `attempts` times, each from scratch, and passes on the first that meets
+/// its bounds. A loaded test machine can slow one phase and not the other;
+/// a real regression misses the bounds on every attempt.
+async fn passes_within<F, Fut>(attempts: usize, mut attempt: F)
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let _alone = TIMING_COMPARISONS.lock().await;
+    let mut misses = Vec::new();
+    for index in 1..=attempts {
+        match attempt(index).await {
+            Ok(()) => return,
+            Err(miss) => {
+                eprintln!("[timing] attempt {index} of {attempts} missed its bounds: {miss}");
+                misses.push(format!("attempt {index}: {miss}"));
+            }
+        }
+    }
+    panic!("every attempt missed its bounds:\n{}", misses.join("\n"));
+}
+
+/// What the stepping networks did while some work ran ([`watch_steps`]).
+#[derive(Debug)]
+struct StepWindow {
+    elapsed: Duration,
+    /// Steps per second of each network.
+    rates: Vec<f64>,
+    /// The longest time each network's step count stood still.
+    longest_stall: Vec<Duration>,
+}
+
+impl StepWindow {
+    fn report(&self, label: &str) -> String {
+        format!(
+            "{label} ({:.2} s): steps/s {:?}, longest stall (ms) {:?}",
+            self.elapsed.as_secs_f64(),
+            self.rates
+                .iter()
+                .map(|rate| (rate * 10.0).round() / 10.0)
+                .collect::<Vec<_>>(),
+            self.longest_stall
+                .iter()
+                .map(|stall| ms(*stall).round())
+                .collect::<Vec<_>>()
+        )
+    }
+}
+
+/// Awaits `work` while sampling the networks' step counts every 5 ms. A
+/// network held up by the work (a lock it holds, a thread it occupies)
+/// stands still for as long as that part of the work lasts; one that only
+/// shares the CPU with it keeps stepping, more slowly. A network whose lock
+/// is taken is skipped for that sample, so the sampler never waits on it.
+async fn watch_steps<T>(
+    worker: &DistributedNode,
+    ids: &[String],
+    work: tokio::task::JoinHandle<T>,
+) -> (T, StepWindow) {
+    let networks = {
+        let state = worker.state.read().await;
+        ids.iter()
+            .map(|id| state.networks.get(id).cloned().expect("hosted"))
+            .collect::<Vec<_>>()
+    };
+    tokio::pin!(work);
+    let started = Instant::now();
+    let first = steps_of(worker, ids).await;
+    let mut last = first.clone();
+    let mut changed_at = vec![started; ids.len()];
+    let mut longest_stall = vec![Duration::ZERO; ids.len()];
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    let out = loop {
+        tokio::select! {
+            out = &mut work => break out.expect("watched work"),
+            _ = tick.tick() => {
+                let now = Instant::now();
+                for (index, network) in networks.iter().enumerate() {
+                    let Ok(network) = network.try_read() else {
+                        continue;
+                    };
+                    let count = network.runner.t as u64;
+                    if count != last[index] {
+                        longest_stall[index] = longest_stall[index].max(now - changed_at[index]);
+                        changed_at[index] = now;
+                        last[index] = count;
+                    }
+                }
+            }
+        }
+    };
+    let counts = steps_of(worker, ids).await;
+    let now = Instant::now();
+    let elapsed = now - started;
+    for (index, at) in changed_at.iter().enumerate() {
+        longest_stall[index] = longest_stall[index].max(now - *at);
+    }
+    let rates = counts
+        .iter()
+        .zip(&first)
+        .map(|(after, before)| (after - before) as f64 / elapsed.as_secs_f64())
+        .collect();
+    (
+        out,
+        StepWindow {
+            elapsed,
+            rates,
+            longest_stall,
+        },
+    )
+}
+
+/// The work of a `LoadNetwork` of `payload`, done outside the node: decode,
+/// build and import on the import pool, as the load does them.
+fn import_off_the_node(payload: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        crate::node_loads::run_background(move || {
+            let snapshot =
+                crate::runner::decode_snapshot_with_profile_backfill(&payload).expect("decode");
+            let mut runner = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                snapshot.net.clone(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            runner.import_snapshot(snapshot).expect("import");
+        })
+        .await
+        .expect("import task");
+    })
+}
+
 /// Loading a network never slows the ones already stepping (owner rule,
 /// 15 Dec) and never delays the heartbeat loop: three networks step while a
 /// large checkpoint goes through the real `LoadNetwork` path (decode and
@@ -457,16 +596,39 @@ fn large_checkpoint_json() -> String {
 /// Each step also holds its thread for 15 ms, as a longer step does, so the
 /// step rate shows waiting (a lock, a starved runtime) rather than the CPU
 /// share the niced import pool takes on a busy test machine.
+///
+/// Each attempt measures, on the same stepping networks:
+/// - the same import work done outside the node (decode, build, import on
+///   the import pool): what the import's CPU use alone does to their rates;
+/// - the `LoadNetwork`: no network may stand still for longer than a
+///   bound, and none may step more than 10 % slower than in the slower of
+///   the two windows without it (before it, and beside the import done
+///   outside the node);
+/// - the same import work while it holds one network's lock, as an import
+///   inside the step lock or on a step's thread would: that network must
+///   stand still for longer than the bound, so the bound would catch it.
+///
+/// On a shared machine with few cores (the CI runner) the import's CPU use
+/// alone slowed the networks by 10 % at times, so the rates are judged
+/// against that, and each comparison may run three times from scratch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_import_never_slows_the_networks_already_stepping() {
+    let payload = large_checkpoint_json();
+    passes_within(3, |attempt| {
+        long_import_comparison(attempt, payload.clone())
+    })
+    .await;
+}
+
+async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Result<()> {
     use proto::network_command::CommandType;
 
-    let payload = large_checkpoint_json();
     let payload_mb = payload.len() as f64 / 1e6;
-    let worker = DistributedNode::new("nb-import-worker".to_owned(), false);
+    let worker = DistributedNode::new(format!("nb-import-worker-{attempt}"), false);
     let ids = (0..3)
-        .map(|index| format!("nb-import-{index}"))
+        .map(|index| format!("nb-import-{attempt}-{index}"))
         .collect::<Vec<_>>();
+    let large_id = format!("nb-import-{attempt}-large");
     {
         let mut state = worker.state.write().await;
         for id in &ids {
@@ -508,43 +670,37 @@ async fn a_long_import_never_slows_the_networks_already_stepping() {
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let baseline_window = Duration::from_secs(2);
-    let before = steps_of(&worker, &ids).await;
-    let baseline_started = Instant::now();
-    tokio::time::sleep(baseline_window).await;
-    let after = steps_of(&worker, &ids).await;
-    let baseline_elapsed = baseline_started.elapsed().as_secs_f64();
-    let baseline_rates = after
-        .iter()
-        .zip(&before)
-        .map(|(after, before)| (after - before) as f64 / baseline_elapsed)
-        .collect::<Vec<_>>();
+    let ((), baseline) = watch_steps(
+        &worker,
+        &ids,
+        tokio::spawn(tokio::time::sleep(Duration::from_secs(2))),
+    )
+    .await;
+    let ((), off_node) = watch_steps(&worker, &ids, import_off_the_node(payload.clone())).await;
 
     let import_started = Instant::now();
-    let before = steps_of(&worker, &ids).await;
-    let load = {
-        let worker = worker.clone();
-        tokio::spawn(async move {
-            worker
-                .handle_command(NetworkCommand {
-                    r#type: CommandType::LoadNetwork as i32,
-                    network_id: "nb-import-large".to_owned(),
-                    config_json: payload.into_bytes(),
-                    neuron_model: "aarnn".to_owned(),
-                    learning_rule: "aarnn".to_owned(),
-                    ..Default::default()
-                })
-                .await
-        })
+    let ((), load) = {
+        let worker_for_load = worker.clone();
+        let payload = payload.clone();
+        let large_id = large_id.clone();
+        watch_steps(
+            &worker,
+            &ids,
+            tokio::spawn(async move {
+                worker_for_load
+                    .handle_command(NetworkCommand {
+                        r#type: CommandType::LoadNetwork as i32,
+                        network_id: large_id,
+                        config_json: payload.into_bytes(),
+                        neuron_model: "aarnn".to_owned(),
+                        learning_rule: "aarnn".to_owned(),
+                        ..Default::default()
+                    })
+                    .await;
+            }),
+        )
+        .await
     };
-    load.await.expect("load task");
-    let import_elapsed = import_started.elapsed();
-    let after = steps_of(&worker, &ids).await;
-    let import_rates = after
-        .iter()
-        .zip(&before)
-        .map(|(after, before)| (after - before) as f64 / import_elapsed.as_secs_f64())
-        .collect::<Vec<_>>();
     let import_lateness = lateness
         .lock()
         .expect("lateness")
@@ -553,24 +709,41 @@ async fn a_long_import_never_slows_the_networks_already_stepping() {
         .map(|(_, late)| *late)
         .collect::<Vec<_>>();
     assert!(
-        worker
+        worker.state.read().await.networks.contains_key(&large_id),
+        "the large network was not loaded"
+    );
+
+    // The same import work holding the first network's lock throughout.
+    let ((), in_lock) = {
+        let held = worker
             .state
             .read()
             .await
             .networks
-            .contains_key("nb-import-large"),
-        "the large network was not loaded"
-    );
+            .get(&ids[0])
+            .cloned()
+            .expect("hosted");
+        let payload = payload.clone();
+        watch_steps(
+            &worker,
+            &ids,
+            tokio::spawn(async move {
+                let _held = held.write().await;
+                import_off_the_node(payload).await.expect("import");
+            }),
+        )
+        .await
+    };
 
     // The new network steps beside the others.
     worker
         .handle_command(NetworkCommand {
             r#type: CommandType::Start as i32,
-            network_id: "nb-import-large".to_owned(),
+            network_id: large_id.clone(),
             ..Default::default()
         })
         .await;
-    let large = vec!["nb-import-large".to_owned()];
+    let large = vec![large_id.clone()];
     let first_step_deadline = Instant::now() + Duration::from_secs(120);
     while steps_of(&worker, &large).await[0] == 0 {
         assert!(
@@ -598,44 +771,79 @@ async fn a_long_import_never_slows_the_networks_already_stepping() {
         test_hooks::set_step_hold(id, None);
     }
 
+    // Longer than any step on a loaded machine (the import done outside
+    // the node shows how long those get), far shorter than the import.
+    let stall_bound = Duration::from_millis(250).max(
+        off_node
+            .longest_stall
+            .iter()
+            .max()
+            .copied()
+            .unwrap_or_default()
+            * 4,
+    );
     eprintln!(
-        "[nonblocking] import of a {:.1} MB checkpoint took {:.2} s; step rates (steps/s) before {:?}, during {:?}; heartbeat lateness during import p99 {:.1} ms max {:.1} ms (n={}); beside the large network p99 {:.1} ms",
+        "[nonblocking] {:.1} MB checkpoint; stall bound {:.0} ms\n  {}\n  {}\n  {}\n  {}\n  heartbeat lateness during the load p99 {:.1} ms max {:.1} ms (n={}); beside the large network p99 {:.1} ms",
         payload_mb,
-        import_elapsed.as_secs_f64(),
-        baseline_rates
-            .iter()
-            .map(|r| (r * 10.0).round() / 10.0)
-            .collect::<Vec<_>>(),
-        import_rates
-            .iter()
-            .map(|r| (r * 10.0).round() / 10.0)
-            .collect::<Vec<_>>(),
+        ms(stall_bound),
+        baseline.report("baseline"),
+        off_node.report("import outside the node"),
+        load.report("LoadNetwork"),
+        in_lock.report("import holding network 0's lock (a regression)"),
         ms(percentile(&import_lateness, 0.99)),
         ms(percentile(&import_lateness, 1.0)),
         import_lateness.len(),
         ms(percentile(&late_while_large_steps, 0.99)),
     );
-    assert!(
-        import_elapsed >= Duration::from_millis(500),
-        "the import was too short ({import_elapsed:?}) to show anything"
+    anyhow::ensure!(
+        load.elapsed >= Duration::from_millis(500),
+        "the import was too short ({:?}) to show anything",
+        load.elapsed
     );
-    for (during, baseline) in import_rates.iter().zip(&baseline_rates) {
-        assert!(
-            *during >= baseline * 0.9,
-            "a network slowed from {baseline:.1} to {during:.1} steps/s during the import"
+    // The bound would catch an import that holds a network up.
+    anyhow::ensure!(
+        in_lock.longest_stall[0] > stall_bound,
+        "an import holding a network's lock stalled it only {:.0} ms (bound {:.0} ms): the measurement lost its sensitivity",
+        ms(in_lock.longest_stall[0]),
+        ms(stall_bound)
+    );
+    for (index, stall) in load.longest_stall.iter().enumerate() {
+        anyhow::ensure!(
+            *stall <= stall_bound,
+            "network {index} stood still for {:.0} ms during the LoadNetwork (bound {:.0} ms): the load held it up",
+            ms(*stall),
+            ms(stall_bound)
         );
     }
-    assert!(!import_lateness.is_empty());
-    assert!(
+    for (index, (during, beside)) in load.rates.iter().zip(&off_node.rates).enumerate() {
+        // Against the slower of the two windows without the load: the
+        // machine's own load moves both.
+        let reference = beside.min(baseline.rates[index]);
+        anyhow::ensure!(
+            *during >= reference * 0.9,
+            "network {index} stepped {during:.1}/s during the LoadNetwork, {beside:.1}/s beside the same import outside the node, {:.1}/s before",
+            baseline.rates[index]
+        );
+        // The import pool's share of the CPU (half the threads, niced)
+        // cannot take most of a step's time, which is mostly its hold.
+        anyhow::ensure!(
+            *during >= baseline.rates[index] * 0.5,
+            "network {index} stepped {during:.1}/s during the LoadNetwork, {:.1}/s before it: the import took the CPU from the steps",
+            baseline.rates[index]
+        );
+    }
+    anyhow::ensure!(!import_lateness.is_empty(), "no heartbeat during the load");
+    anyhow::ensure!(
         percentile(&import_lateness, 0.99) < Duration::from_millis(100),
         "heartbeat timer up to {:.1} ms late during the import",
         ms(percentile(&import_lateness, 0.99))
     );
-    assert!(
+    anyhow::ensure!(
         percentile(&late_while_large_steps, 0.99) < Duration::from_millis(100),
         "heartbeat timer up to {:.1} ms late beside the large network's steps",
         ms(percentile(&late_while_large_steps, 0.99))
     );
+    Ok(())
 }
 
 /// A runner rebuilt from `checkpoint` exactly as every copy in this test is.
