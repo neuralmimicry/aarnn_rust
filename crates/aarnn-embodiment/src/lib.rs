@@ -12,6 +12,7 @@ pub mod celegans;
 pub mod cochlea;
 pub mod flight;
 pub mod force;
+pub mod insect_hearing;
 pub mod motor;
 pub mod npc;
 pub mod olfaction;
