@@ -41,8 +41,15 @@ fn bin(state_dir: &Path) -> Command {
 }
 
 fn state_dir(name: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("freenove-proc-{name}-{}", std::process::id()));
+    // The bridge binds its control socket in this directory, and a Unix
+    // socket path must fit in sun_path (108 bytes on Linux).
+    // CARGO_TARGET_TMPDIR on a CI runner is already ~95 bytes, so use the
+    // system temp dir, or /tmp if even that leaves too little room.
+    let leaf = format!("freenove-proc-{name}-{}", std::process::id());
+    let mut d = std::env::temp_dir().join(&leaf);
+    if d.join(control::SOCKET_NAME).as_os_str().len() >= 100 {
+        d = PathBuf::from("/tmp").join(&leaf);
+    }
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let ok = bin(&d)
