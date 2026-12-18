@@ -68,6 +68,9 @@ nokhwa = { version = "0.10", optional = true, default-features = false, features
 ibverbs = { version = "0.9", optional = true }
 mpi = { version = ">=0.8.1", optional = true }
 
+[dev-dependencies]
+aarnn-pathways = { path = "crates/aarnn-pathways" }
+
 [build-dependencies]
 tonic-build = "0.14"
 tonic-prost-build = "0.14"
