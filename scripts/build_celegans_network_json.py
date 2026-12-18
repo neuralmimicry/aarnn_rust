@@ -968,6 +968,110 @@ def parse_connectome_edges(celegans_path: Path) -> Tuple[List[str], List[str], C
     return hidden_nodes, output_nodes, edges, added_hidden_nodes
 
 
+def cook_chemical_target(name: str, neurons: set) -> Optional[str]:
+    """A Cook et al. (2019) chemical target -> the network's cell: a neuron,
+    a body-wall muscle (``dBWML1`` -> ``MDL01``) or the vulval muscle unit
+    (``vm1*``/``vm2*`` -> ``MVULVA``, the Busbice output); None for a cell
+    the network does not hold."""
+    if name in neurons:
+        return name
+    m = cook_body_wall_muscle(name)
+    if m:
+        return m
+    if name.startswith(("vm1", "vm2")):
+        return "MVULVA"
+    return None
+
+
+def parse_cook_chemical(edgelist: Path, celegans_path: Path, hidden_nodes: List[str]):
+    """Chemical synapses of Cook et al. (2019), adult hermaphrodite, from the
+    OpenWorm c302 edge list: the same rules as the ``celegans-gnat`` branch
+    (``celegans_gnat.rs cook-connectome``). The neuron set is the 302 of
+    ``celegans.py``; neuromuscular synapses of GABAergic neurons are
+    negative (McIntire et al. 1993), neuron-to-neuron signs follow
+    ``--polarity``. Every chemical record is ledgered: kept, or accounted
+    (not simulated) when its target is a cell the network does not hold.
+    Also compares the Busbice 2014 pairs of ``celegans.py``.
+    """
+    import csv
+
+    neurons = set(hidden_nodes)
+    edges: Counter = Counter()
+    accounted: Dict[str, List[int]] = {}
+    rows = 0
+    synapses = 0
+    gap_pairs = set()
+    with edgelist.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            a, b = (re.sub(r"^([A-Z]+)0(\d)$", r"\1\2", row[k].strip()) for k in ("Source", "Target"))
+            kind, w = row["Type"].strip(), int(row["Weight"])
+            if kind == "electrical":
+                if a in neurons and b in neurons and a != b:
+                    gap_pairs.add(tuple(sorted((a, b))))
+                continue
+            if kind != "chemical":
+                raise SystemExit(f"{edgelist}: synapse type {kind!r}")
+            rows += 1
+            synapses += w
+            src = a if a in neurons else None
+            dst = cook_chemical_target(b, neurons)
+            if src is None or dst is None:
+                fam = "-".join(("neuron" if x in neurons else cook_cell_family(x)) for x in (a, b))
+                e = accounted.setdefault(fam, [0, 0])
+                e[0] += 1
+                e[1] += w
+                continue
+            if dst not in neurons and anatomy.is_gabaergic(src):
+                w = -w
+            edges[(src, dst)] += w
+    nn = {k: v for k, v in edges.items() if k[1] in neurons}
+    nmj = {k: v for k, v in edges.items() if k[1] not in neurons}
+    ledger = {
+        "neuron->neuron": {"pairs": len(nn), "synapses": int(sum(abs(v) for v in nn.values())),
+                           "status": "simulated (w_hh_rec)"},
+        "neuron->muscle": {"pairs": len(nmj), "synapses": int(sum(abs(v) for v in nmj.values())),
+                           "status": "simulated (w_out; body-wall muscles and MVULVA)"},
+    }
+    for fam, (n, c) in sorted(accounted.items()):
+        ledger[fam] = {"records": n, "synapses": c,
+                       "status": "accounted, not simulated: a cell this network does not hold"}
+    kept_syn = ledger["neuron->neuron"]["synapses"] + ledger["neuron->muscle"]["synapses"]
+    acc_syn = sum(c for _, c in accounted.values())
+    if kept_syn + acc_syn != synapses:
+        raise SystemExit(f"Cook chemical ledger: {kept_syn + acc_syn} of {synapses} synapses accounted")
+    # Busbice 2014 against Cook 2019 (pairs, by the network's cell names).
+    _, _, busbice, _ = parse_connectome_edges(celegans_path)
+    b_pairs, c_pairs = set(busbice), set(edges)
+    b_only = b_pairs - c_pairs
+    b_only_gap = {k for k in b_only if k[1] in neurons and tuple(sorted(k)) in gap_pairs}
+    outputs = sorted(t for t in {k[1] for k in nmj})
+    meta = {
+        "schema": "celegans-cook2019-chemical-v1",
+        "dataset": "Cook et al. 2019 adult hermaphrodite connectome (chemical), doi:10.1038/s41586-019-1352-7, via OpenWorm c302",
+        "source": str(edgelist),
+        "url": GAP_EDGELIST_URL,
+        "sha256": hashlib.sha256(edgelist.read_bytes()).hexdigest(),
+        "licence": "none stated: research use only",
+        "rules": "same as celegans-gnat cook-connectome: names DA01 -> DA1; body-wall muscles -> MDL/MDR/MVL/MVR01-24; vm1/vm2 -> MVULVA; GABAergic neuromuscular synapses negative",
+        "chemical_records": rows,
+        "chemical_synapses": synapses,
+        "ledger": ledger,
+        "busbice_2014_comparison": {
+            "source": str(celegans_path),
+            "busbice_pairs": len(b_pairs),
+            "cook_pairs": len(c_pairs),
+            "shared_pairs": len(b_pairs & c_pairs),
+            "cook_only_pairs": len(c_pairs - b_pairs),
+            "busbice_only_pairs": len(b_only),
+            "busbice_only_pairs_that_are_cook_gap_junctions": len(b_only_gap),
+            "busbice_only_cell_pairs_that_are_cook_gap_junctions": len({tuple(sorted(k)) for k in b_only_gap}),
+            "busbice_only_pairs_absent_from_cook": len(b_only) - len(b_only_gap),
+            "note": "Busbice-only neuron pairs that Cook lists as gap junctions are held once here, as gap junctions only (w_gap); in the Busbice build they were also chemical synapses",
+        },
+    }
+    return edges, outputs, meta
+
+
 def apply_polarity(edges: Counter, hidden_nodes: List[str], mode: str) -> Tuple[Dict[Tuple[str, str], int], List[list]]:
     """Signed synapse counts used for the matrices.
 
@@ -1652,6 +1756,11 @@ def main() -> None:
                         help="Neuromuscular junction efficacy relative to neuron-neuron synapses")
     parser.add_argument("--muscle-preset", default=MUSCLE_PRESET_DEFAULT,
                         help="Izhikevich preset of the muscle readout cells")
+    parser.add_argument("--chemical-source", choices=("busbice", "cook"), default="busbice",
+                        help="Chemical synapses: Busbice 2014 celegans.py (deployed) or Cook 2019 (the --cook-edgelist, "
+                             "default the --gap-junctions file); the neuron set is celegans.py's 302 either way")
+    parser.add_argument("--cook-edgelist", default=None,
+                        help="Cook 2019 edge list for --chemical-source cook (default: --gap-junctions)")
     parser.add_argument("--gap-junctions", default=GAP_EDGELIST_DEFAULT,
                         help="Electrical synapse edge list (Cook 2019 CSV); 'none' to omit")
     parser.add_argument("--gap-unit", type=float, default=None,
@@ -1764,6 +1873,15 @@ def main() -> None:
         raise SystemExit(f"Missing template JSON: {template_path}")
 
     hidden_nodes, output_nodes, edges, added_hidden_nodes = parse_connectome_edges(connectome_path)
+    chemical_meta: dict = {"source": str(connectome_path), "dataset": "Busbice 2014 celegans.py"}
+    chemical_path = connectome_path
+    if args.chemical_source == "cook":
+        chemical_path = Path(args.cook_edgelist or args.gap_junctions)
+        if not chemical_path.exists():
+            raise SystemExit(f"Missing Cook 2019 edge list {chemical_path}; fetch {GAP_EDGELIST_URL}")
+        edges, cook_outputs, chemical_meta = parse_cook_chemical(chemical_path, connectome_path, hidden_nodes)
+        if cook_outputs != output_nodes:
+            raise SystemExit(f"Cook outputs differ from the body contract: {sorted(set(cook_outputs) ^ set(output_nodes))}")
     if not hidden_nodes:
         raise SystemExit("No connectome neuron functions detected.")
     anatomy.validate(hidden_nodes)
@@ -2092,8 +2210,9 @@ def main() -> None:
                 "sensory_layer_name": "L4" if sensory_target_layer == 1 else "fallback",
                 "output_layer_name": "L5" if output_source_layer == 4 else "fallback",
             },
-            "source_file": str(connectome_path),
-            "source_sha256": hashlib.sha256(connectome_path.read_bytes()).hexdigest(),
+            "source_file": str(chemical_path),
+            "source_sha256": hashlib.sha256(chemical_path.read_bytes()).hexdigest(),
+            "chemical_synapses": chemical_meta,
             "edge_count": len(signed),
             "total_weight": int(sum(abs(w) for w in signed.values())),
             "signed_total_weight": int(sum(signed.values())),

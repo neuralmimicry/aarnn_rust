@@ -90,3 +90,60 @@ measurement exists for muscle junctions.
 The deployed `network_celegans.json` is unchanged. A network built from this
 branch differs from one built from `main` only in `w_gap_out` and
 `connectome_labels.electrical_synapses`.
+
+## Cook 2019 whole-animal build (`--chemical-source cook`)
+
+`scripts/build_celegans_network_json.py --chemical-source cook` takes the
+chemical synapses from the same Cook edge list. It uses the same rules as
+the `celegans-gnat` branch:
+
+- names are normalised (`DA01` → `DA1`);
+- body-wall muscles map to `MDL/MDR/MVL/MVR01-24`, and `vm1`/`vm2` to `MVULVA`;
+- neuromuscular synapses of the 26 GABAergic neurons are negative;
+- neuron-to-neuron signs follow `--polarity`.
+
+The neuron set is still the 302 of `celegans.py`, and the outputs are the
+body's 96 muscles. The build fails if Cook's targets differ from those 96.
+Electrical synapses are unchanged (above). The default stays
+`--chemical-source busbice`, which builds the deployed network; that build's
+matrices are bit-identical to before.
+
+The chemical ledger is in `connectome_labels.chemical_synapses.ledger`.
+There are 4,681 records and 27,019 synapses. The build fails unless the
+ledger accounts for every synapse.
+
+| Category | Pairs or records | Synapses | In the network |
+|---|---|---|---|
+| neuron → neuron | 3,638 pairs | 20,589 | `w_hh_rec` |
+| neuron → muscle | 928 pairs (924 body-wall, plus MVULVA) | 5,443 | `w_out` |
+| neuron → pharyngeal muscle | 68 records | 584 | accounted, not simulated |
+| neuron → hypodermis | 25 records | 347 | accounted, not simulated |
+| neuron → pharyngeal marginal cell | 5 records | 41 | accounted, not simulated |
+| neuron → intestine | 5 records | 15 | accounted, not simulated |
+
+Compared with the Busbice pairs (`busbice_2014_comparison`, directed pairs
+including neuromuscular junctions):
+
+- Busbice has 3,689 pairs and Cook 4,566; 2,442 are shared.
+- 2,124 pairs are in Cook only.
+- 1,247 pairs are in Busbice only:
+  - 593 directed pairs (380 cell pairs) are Cook gap junctions. In this
+    build they exist once, as gap junctions only. In the Busbice build they
+    were chemical synapses and gap junctions at the same time.
+  - The other 654 are not in Cook at all.
+
+The unit per synapse is 1/71 (Cook's largest pair count), against 1/37 for
+Busbice. Cook counts synapses in serial sections, so its weights run about
+twice Busbice's.
+
+An open-loop check of 300 steps (`runner_step_bench`, seed 7) shows the
+network loads and runs:
+
+| Build | Hidden layer | Muscles |
+|---|---|---|
+| Cook | 8.1 Hz | 90.8 Hz |
+| Busbice, with muscle gaps | 6.8 Hz | 37.0 Hz |
+
+The muscles receive 2.5 times the neuromuscular synapses, so the gains
+need recalibrating before any behaviour comparison. The `celegans-gnat`
+study's closed-loop crawl used its own build.
