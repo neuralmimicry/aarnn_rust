@@ -111,7 +111,12 @@ mod shadow_feed;
 mod shard_executor;
 mod shared_fs;
 mod sim;
+mod sim_executor;
 mod snapshot_transfer;
+// The library API (re-exports, runner entry point) is wider than the
+// binary uses.
+#[allow(dead_code, unused_imports)]
+mod sonata;
 #[allow(dead_code)]
 mod spike_io;
 mod stable_executor_authority;
@@ -127,6 +132,7 @@ mod step_watch;
 mod stimuli;
 #[cfg(feature = "superdense_executor")]
 mod superdense;
+mod tokio_watch;
 #[cfg(feature = "growth3d")]
 mod topology;
 mod topology_model;
@@ -234,6 +240,9 @@ enum RuntimePayloadKindArg {
     Auto,
     Config,
     Snapshot,
+    /// A SONATA import request (`{"config_path": ...}`, a circuit under the
+    /// server's AARNN_SONATA_ROOT).
+    Sonata,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, ValueEnum)]
@@ -247,6 +256,7 @@ impl RuntimePayloadKindArg {
             Self::Auto => crate::engine::EnginePayloadKind::Auto,
             Self::Config => crate::engine::EnginePayloadKind::Config,
             Self::Snapshot => crate::engine::EnginePayloadKind::Snapshot,
+            Self::Sonata => crate::engine::EnginePayloadKind::Sonata,
         }
     }
 }
@@ -354,6 +364,32 @@ enum CliCommand {
         #[command(subcommand)]
         command: FpvCommand,
     },
+    /// Offline maintenance of a saved network snapshot.
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum NetworkCommand {
+    /// Switch a saved network's axonal delay model and recompute its
+    /// morphological delays: `path` measures soma to bouton along the axon
+    /// tree, `straight` is the model before 17 Dec 2026 (soma->hillock plus a
+    /// straight hillock->bouton line). Prints what changed as JSON.
+    AxonDelayModel(AxonDelayModelCommand),
+}
+
+#[derive(Debug, Clone, Args)]
+struct AxonDelayModelCommand {
+    /// Network snapshot JSON to read.
+    input: String,
+    /// Where to write the switched snapshot (written atomically; may be the input).
+    #[arg(long)]
+    output: String,
+    /// Model to switch to: `path` or `straight`.
+    #[arg(long, default_value = "path")]
+    model: String,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -3652,7 +3688,65 @@ fn apply_nested_command(args: &mut Cli, command: CliCommand) -> anyhow::Result<(
             }
         },
         CliCommand::Fpv { command } => handle_fpv_command(args, command),
+        CliCommand::Network { command } => match command {
+            NetworkCommand::AxonDelayModel(command) => {
+                handle_axon_delay_model_command(args, command)
+            }
+        },
     }
+}
+
+/// `network axon-delay-model`: load a snapshot, switch its axonal delay
+/// model (recomputing every morphological delay), and write it back.
+fn handle_axon_delay_model_command(
+    args: &Cli,
+    command: AxonDelayModelCommand,
+) -> anyhow::Result<()> {
+    let model = crate::config::AxonDelayModel::parse(&command.model).ok_or_else(|| {
+        anyhow::anyhow!(
+            "--model must be `path` or `straight`, not {:?}",
+            command.model
+        )
+    })?;
+    let file =
+        std::fs::File::open(&command.input).with_context(|| format!("open {}", command.input))?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let snapshot = crate::runner::decode_snapshot_from_reader_with_profile_backfill(&mut reader)
+        .with_context(|| format!("decode {}", command.input))?;
+    drop(reader);
+    let neuron_model = match args.neuron_model {
+        NeuronModel::Lif => sim::NeuronModel::Lif,
+        NeuronModel::Izh => {
+            sim::NeuronModel::Izh(IzhikevichParams::from_preset(&args.izh_type, 1.0))
+        }
+        NeuronModel::Aarnn => sim::NeuronModel::Aarnn,
+    };
+    let learning = match args.learning {
+        LearningRule::Stdp => sim::Learning::Stdp,
+        LearningRule::Hebb => sim::Learning::Hebb,
+        LearningRule::Oja => sim::Learning::Oja,
+        LearningRule::Aarnn => sim::Learning::Aarnn,
+    };
+    let mut runner = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        snapshot.net.clone(),
+        neuron_model,
+        learning,
+    );
+    runner.import_snapshot(snapshot)?;
+    let change = runner.set_axon_delay_model(model);
+    let json = runner.export_network_json()?;
+    drop(runner);
+    let output = std::path::Path::new(&command.output);
+    let tmp = output.with_extension("axon-delay-model.tmp");
+    std::fs::write(&tmp, json.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, output).with_context(|| format!("rename to {}", output.display()))?;
+    print_json_pretty(&serde_json::json!({
+        "input": command.input,
+        "output": command.output,
+        "change": change,
+    }))
 }
 
 fn handle_fpv_command(args: &Cli, command: FpvCommand) -> anyhow::Result<()> {
@@ -4057,11 +4151,14 @@ fn handle_fetch_network_snapshot(args: &Cli) -> anyhow::Result<()> {
             .connect_timeout(std::time::Duration::from_secs(10));
         // The URL actually used (https:// when gRPC TLS is configured).
         let addr = endpoint.uri().to_string();
-        let mut client = DistributedNeuromorphicClient::connect(endpoint)
-            .await
-            .with_context(|| format!("failed to connect to {addr}"))?
-            // Frames are at most 1 MiB; leave room for the metadata frame.
-            .max_decoding_message_size(64 * 1024 * 1024);
+        let mut client = crate::distributed::with_grpc_compression(
+            DistributedNeuromorphicClient::connect(endpoint)
+                .await
+                .with_context(|| format!("failed to connect to {addr}"))?
+                // Frames are at most 1 MiB; leave room for the metadata frame.
+                .max_decoding_message_size(64 * 1024 * 1024),
+            crate::distributed::grpc_client_compression(),
+        );
         let mut request = tonic::Request::new(NetworkSnapshotRequest {
             network_id: network_id.clone(),
             cut_epoch: 0,
@@ -6117,10 +6214,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     use crate::distributed::proto::{
         HeartbeatRequest, JoinRequest, NetworkCommand, NetworkCommandResult,
     };
-    use crate::distributed::{
-        DistributedNode, ManagedNetwork,
-        proto::distributed_neuromorphic_server::DistributedNeuromorphicServer,
-    };
+    use crate::distributed::{DistributedNode, ManagedNetwork};
     #[cfg(feature = "management_v1")]
     use crate::generated_management::proto::management_server::ManagementServer;
     #[cfg(feature = "management_v1")]
@@ -6605,10 +6699,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             .connect()
             .await
             .map_err(|e| format!("connect: {e}"))?;
-        let mut client = DistributedNeuromorphicClient::new(channel);
-        client = client
-            .max_decoding_message_size(grpc_max_msg_bytes)
-            .max_encoding_message_size(grpc_max_msg_bytes);
+        let mut client = crate::distributed::with_grpc_compression(
+            DistributedNeuromorphicClient::new(channel)
+                .max_decoding_message_size(grpc_max_msg_bytes)
+                .max_encoding_message_size(grpc_max_msg_bytes),
+            crate::distributed::grpc_client_compression(),
+        );
         let resources = node.get_resources().await;
         let network_resources = node.get_network_resources().await;
         let stable_executors = node.get_stable_executor_registrations().await;
@@ -6880,12 +6976,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         return;
                     }
                 };
-                let server = builder
-                    .add_service(
-                        DistributedNeuromorphicServer::new(node_clone.clone())
-                            .max_decoding_message_size(grpc_max_msg_bytes)
-                            .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                let server = crate::distributed::configure_grpc_server(builder)
+                    .add_service(crate::distributed::distributed_grpc_service(
+                        node_clone.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
@@ -6916,12 +7010,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     },
                     None => Server::builder(),
                 };
-                let server = builder
-                    .add_service(
-                        DistributedNeuromorphicServer::new(node_clone.clone())
-                            .max_decoding_message_size(grpc_max_msg_bytes)
-                            .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                let server = crate::distributed::configure_grpc_server(builder)
+                    .add_service(crate::distributed::distributed_grpc_service(
+                        node_clone.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
@@ -6937,12 +7029,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             };
             #[cfg(not(feature = "management_v1"))]
             let result = {
-                let server = Server::builder()
-                    .add_service(
-                        DistributedNeuromorphicServer::new(node_clone.clone())
-                            .max_decoding_message_size(grpc_max_msg_bytes)
-                            .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                let server = crate::distributed::configure_grpc_server(Server::builder())
+                    .add_service(crate::distributed::distributed_grpc_service(
+                        node_clone.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)

@@ -2597,10 +2597,23 @@ impl RuntimeManager {
         &self,
         user_id: &str,
         workspace_id: &str,
-        req: WorkspaceImportRequest,
+        mut req: WorkspaceImportRequest,
         limits: WorkspaceLimits,
         charge: Option<Arc<dyn ImportCharge>>,
     ) -> anyhow::Result<WorkspaceDetailResponse> {
+        if req.kind == Some(EnginePayloadKind::Sonata) {
+            // Read and map the circuit on a blocking thread before taking the
+            // workspace lease: a large circuit never holds up a running
+            // network. Paths are confined to the operator's SONATA root.
+            let request = std::mem::take(&mut req.payload_json);
+            let converted = tokio::task::spawn_blocking(move || {
+                crate::sonata::convert_from_request_json(&request)
+            })
+            .await
+            .context("SONATA conversion task failed")??;
+            req.payload_json = converted.snapshot_json;
+            req.kind = Some(EnginePayloadKind::Snapshot);
+        }
         if req.kind != Some(EnginePayloadKind::Snapshot) {
             crate::engine::check_config_neuron_cap(&req.payload_json, limits.max_total_neurons)?;
         }

@@ -550,6 +550,183 @@ fn grpc_max_message_bytes() -> usize {
         .unwrap_or(DEFAULT)
 }
 
+/// Keepalive policy of every cluster gRPC connection, client and server
+/// (`crate::management::grpc_client_endpoint`, [`configure_grpc_server`]).
+///
+/// Without it, a connection to a host that hung or lost power stays
+/// half-open until the OS gives up (hours), and a call with a long deadline
+/// waits on it. HTTP/2 PINGs close such a connection within `interval +
+/// timeout`; peers on an older release answer PINGs too (the h2 layer acks
+/// them), so this is safe in a mixed-version cluster.
+///
+/// Keepalive must never close a connection sooner than the orchestrator
+/// would evict its peer ([`peer_evict_after`], 60 s). A node whose tokio
+/// workers are busy stepping networks acks PINGs late, because its
+/// connection tasks run on the same runtime, and the eviction window was
+/// raised to 60 s (12 Dec 2026) so that such nodes keep multi-GB snapshot
+/// and warm-refresh transfers. The default PING timeout is therefore the
+/// eviction window itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrpcKeepalive {
+    /// HTTP/2 PING interval (`NM_GRPC_KEEPALIVE_SECS`, 10; `0` sends none).
+    pub interval: Option<Duration>,
+    /// How long a PING waits for its ack before the connection is closed
+    /// (`NM_GRPC_KEEPALIVE_TIMEOUT_SECS`; default the peer eviction window,
+    /// see the type's documentation).
+    pub timeout: Duration,
+    /// TCP keepalive idle time (`NM_GRPC_TCP_KEEPALIVE_SECS`, 30; `0` off).
+    /// The kernel answers these probes, so a busy runtime does not fail
+    /// them.
+    pub tcp: Option<Duration>,
+}
+
+impl GrpcKeepalive {
+    const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
+    const DEFAULT_TCP: Duration = Duration::from_secs(30);
+
+    /// The policy from the environment, read once per process.
+    pub fn from_env() -> Self {
+        static POLICY: std::sync::OnceLock<GrpcKeepalive> = std::sync::OnceLock::new();
+        *POLICY.get_or_init(|| {
+            let evict_after = peer_evict_after();
+            let policy = Self::parse(|key| std::env::var(key).ok(), evict_after);
+            if let Some(interval) = policy.interval
+                && interval + policy.timeout < evict_after
+            {
+                nm_err!(
+                    "[warn] gRPC keepalive closes a silent connection after {} s, before the {} s peer eviction window: a node busy stepping may lose its transfers; raise NM_GRPC_KEEPALIVE_TIMEOUT_SECS",
+                    (interval + policy.timeout).as_secs(),
+                    evict_after.as_secs()
+                );
+            }
+            policy
+        })
+    }
+
+    /// The policy from `var` (an environment lookup) in a process whose
+    /// peer eviction window is `evict_after`.
+    fn parse(var: impl Fn(&str) -> Option<String>, evict_after: Duration) -> Self {
+        let secs = |key: &str| var(key).and_then(|value| value.trim().parse::<u64>().ok());
+        let optional = |key: &str, default: Duration| match secs(key) {
+            Some(0) => None,
+            Some(value) => Some(Duration::from_secs(value)),
+            None => Some(default),
+        };
+        Self {
+            interval: optional("NM_GRPC_KEEPALIVE_SECS", Self::DEFAULT_INTERVAL),
+            timeout: secs("NM_GRPC_KEEPALIVE_TIMEOUT_SECS")
+                .filter(|value| *value > 0)
+                .map_or(evict_after, Duration::from_secs),
+            tcp: optional("NM_GRPC_TCP_KEEPALIVE_SECS", Self::DEFAULT_TCP),
+        }
+    }
+
+    pub fn apply_to_endpoint(
+        self,
+        endpoint: tonic::transport::Endpoint,
+    ) -> tonic::transport::Endpoint {
+        let endpoint = endpoint.tcp_keepalive(self.tcp);
+        match self.interval {
+            Some(interval) => endpoint
+                .http2_keep_alive_interval(interval)
+                .keep_alive_timeout(self.timeout)
+                .keep_alive_while_idle(true),
+            None => endpoint,
+        }
+    }
+
+    pub fn apply_to_server<L>(
+        self,
+        server: tonic::transport::Server<L>,
+    ) -> tonic::transport::Server<L> {
+        server
+            .tcp_keepalive(self.tcp)
+            .http2_keepalive_interval(self.interval)
+            .http2_keepalive_timeout(Some(self.timeout))
+    }
+}
+
+/// Handlers one connection may run at once
+/// (`NM_GRPC_SERVER_CONCURRENCY_PER_CONNECTION`, 256; `0`: no limit).
+/// Further requests wait for a slot. A streaming call holds its slot only
+/// until its handler returns the stream, so long-lived spike and snapshot
+/// streams do not use the limit up; it bounds a flood of expensive calls
+/// from one peer.
+fn grpc_server_concurrency_per_connection() -> Option<usize> {
+    const DEFAULT: usize = 256;
+    match std::env::var("NM_GRPC_SERVER_CONCURRENCY_PER_CONNECTION")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(DEFAULT),
+    }
+}
+
+/// The transport settings of every cluster gRPC server: keepalives and the
+/// per-connection concurrency limit.
+pub fn configure_grpc_server<L>(
+    server: tonic::transport::Server<L>,
+) -> tonic::transport::Server<L> {
+    let server = GrpcKeepalive::from_env().apply_to_server(server);
+    match grpc_server_concurrency_per_connection() {
+        Some(limit) => server.concurrency_limit_per_connection(limit),
+        None => server,
+    }
+}
+
+/// Compression cluster clients use (`NM_GRPC_COMPRESSION=zstd`; off by
+/// default).
+///
+/// Servers of this release accept zstd requests and answer in zstd when a
+/// client asks for it ([`distributed_grpc_service`]); a server of an older
+/// release refuses a compressed request (`Unimplemented`). Turn the flag on
+/// only once every node, orchestrator and web UI runs this release, and
+/// back off before rolling back to an older one.
+pub fn grpc_client_compression() -> Option<tonic::codec::CompressionEncoding> {
+    static ENCODING: std::sync::OnceLock<Option<tonic::codec::CompressionEncoding>> =
+        std::sync::OnceLock::new();
+    *ENCODING.get_or_init(|| {
+        let value = std::env::var("NM_GRPC_COMPRESSION").unwrap_or_default();
+        match value.trim().to_ascii_lowercase().as_str() {
+            "zstd" => Some(tonic::codec::CompressionEncoding::Zstd),
+            "" | "0" | "off" | "none" | "identity" => None,
+            other => {
+                nm_err!("[warn] NM_GRPC_COMPRESSION={other:?} is not supported (zstd); sending uncompressed");
+                None
+            }
+        }
+    })
+}
+
+/// `client` compressing its requests and accepting compressed responses
+/// with `encoding` (`None`: unchanged).
+pub fn with_grpc_compression(
+    client: DistributedNeuromorphicClient<tonic::transport::Channel>,
+    encoding: Option<tonic::codec::CompressionEncoding>,
+) -> DistributedNeuromorphicClient<tonic::transport::Channel> {
+    match encoding {
+        Some(encoding) => client.send_compressed(encoding).accept_compressed(encoding),
+        None => client,
+    }
+}
+
+/// The cluster gRPC service of `node` as every node serves it: the message
+/// bounds, and zstd accepted on requests and used for responses to clients
+/// that ask for it. A client that does not compress (every older release)
+/// is answered uncompressed.
+pub fn distributed_grpc_service(
+    node: DistributedNode,
+) -> proto::distributed_neuromorphic_server::DistributedNeuromorphicServer<DistributedNode> {
+    let max_message_bytes = grpc_max_message_bytes();
+    proto::distributed_neuromorphic_server::DistributedNeuromorphicServer::new(node)
+        .max_decoding_message_size(max_message_bytes)
+        .max_encoding_message_size(max_message_bytes)
+        .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+        .send_compressed(tonic::codec::CompressionEncoding::Zstd)
+}
+
 use proto::distributed_neuromorphic_client::DistributedNeuromorphicClient;
 use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
 use proto::*;
@@ -2470,9 +2647,12 @@ async fn connect_peer_with_timeout(
     {
         Ok(Ok(client)) => {
             let grpc_max_msg_bytes = grpc_max_message_bytes();
-            Ok(client
-                .max_decoding_message_size(grpc_max_msg_bytes)
-                .max_encoding_message_size(grpc_max_msg_bytes))
+            Ok(with_grpc_compression(
+                client
+                    .max_decoding_message_size(grpc_max_msg_bytes)
+                    .max_encoding_message_size(grpc_max_msg_bytes),
+                grpc_client_compression(),
+            ))
         }
         Ok(Err(e)) => Err(format!("connect failed for {}: {}", target, e)),
         Err(_) => Err(format!("connect timeout for {}", target)),
@@ -13592,6 +13772,46 @@ fn in_network_pool<R>(_pool: Option<&NoPool>, step: impl FnOnce() -> R) -> R {
     step()
 }
 
+/// Test-only knobs of the step loop, keyed by network id so that tests
+/// running side by side in one process never see each other's.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    fn holds() -> &'static Mutex<HashMap<String, Duration>> {
+        static HOLDS: OnceLock<Mutex<HashMap<String, Duration>>> = OnceLock::new();
+        HOLDS.get_or_init(Mutex::default)
+    }
+
+    /// Every step of `network_id` holds its thread for `hold` more, as a
+    /// long CPU-bound step would; `None` clears it.
+    pub(crate) fn set_step_hold(network_id: &str, hold: Option<Duration>) {
+        let mut holds = holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match hold {
+            Some(hold) => holds.insert(network_id.to_owned(), hold),
+            None => holds.remove(network_id),
+        };
+    }
+
+    pub(super) fn step_hold(network_id: &str) -> Option<Duration> {
+        holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(network_id)
+            .copied()
+    }
+}
+
+/// Non-blocking acceptance tests of the node's simulation and control
+/// plane (audit F01-F03).
+#[cfg(test)]
+#[path = "distributed_nonblocking_tests.rs"]
+mod nonblocking_tests;
+
 /// Opt-in fault injection for isolation tests: the named network's worker
 /// panics when it is about to compute a step. `NM_FAULT_PANIC_AT=network:step`
 /// fires at that step; `NM_FAULT_PANIC_FILE=path` fires once when that file
@@ -19562,6 +19782,7 @@ impl DistributedNode {
                     body.push_str(&network_step_watch_prometheus(&runtime_metrics));
                     body.push_str(&startup_pending_prometheus(&startup_pending));
                     body.push_str(&crate::cluster_lock::prometheus_text());
+                    body.push_str(&crate::tokio_watch::prometheus_text());
                     (
                         [(
                             axum::http::header::CONTENT_TYPE,
@@ -22672,7 +22893,19 @@ impl DistributedNode {
         Some(result)
     }
 
-    pub async fn run_simulation(&self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run_simulation(&self, shutdown: watch::Receiver<bool>) {
+        self.run_simulation_on(shutdown, crate::sim_executor::SimExecutor::from_env())
+            .await;
+    }
+
+    /// The simulation supervisor, with each network's step loop on
+    /// `executor` (`crate::sim_executor`): by default an OS thread of its
+    /// own, so no async runtime worker ever runs a step (F01).
+    pub async fn run_simulation_on(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        executor: crate::sim_executor::SimExecutor,
+    ) {
         let node_id = self.state.read().await.node_id.clone();
         let output_capacity =
             bounded_worker_queue_capacity("NM_NETWORK_OUTPUT_QUEUE_CAPACITY", 8, 1024);
@@ -22680,12 +22913,14 @@ impl DistributedNode {
             bounded_worker_queue_capacity("NM_WORKSPACE_AUTOSAVE_QUEUE_CAPACITY", 2, 64);
         let mut workers: HashMap<String, NetworkWorkerHandles> = HashMap::new();
         nm_log!(
-            "[info] Node {} simulation supervisor started (output_queue={}, autosave_queue={})",
+            "[info] Node {} simulation supervisor started (output_queue={}, autosave_queue={}, step_executor={})",
             node_id,
             output_capacity,
-            autosave_capacity
+            autosave_capacity,
+            executor.label()
         );
         crate::step_watch::spawn_roller(node_id.clone(), shutdown.clone());
+        crate::tokio_watch::ensure_started(&node_id, shutdown.clone());
 
         loop {
             if *shutdown.borrow() {
@@ -22808,18 +23043,19 @@ impl DistributedNode {
                 let worker_network = net_arc.clone();
                 let worker_sensory_ingress = sensory_ingress.clone();
                 let worker_shutdown = shutdown.clone();
-                let worker_task = tokio::spawn(async move {
-                    worker_node
-                        .run_network_worker(
-                            worker_network_id,
-                            worker_network,
-                            worker_sensory_ingress,
-                            autosave_tx,
-                            output_tx,
-                            worker_shutdown,
-                        )
-                        .await;
-                });
+                let worker_task =
+                    crate::sim_executor::spawn_network_loop(executor, network_id, async move {
+                        worker_node
+                            .run_network_worker(
+                                worker_network_id,
+                                worker_network,
+                                worker_sensory_ingress,
+                                autosave_tx,
+                                output_tx,
+                                worker_shutdown,
+                            )
+                            .await;
+                    });
                 workers.insert(
                     network_id.clone(),
                     NetworkWorkerHandles {
@@ -23166,6 +23402,12 @@ impl DistributedNode {
             // The depth controller measures the step's own work, not the
             // waits for the Runner lock above.
             let compute_start = std::time::Instant::now();
+            #[cfg(test)]
+            if let Some(hold) = test_hooks::step_hold(&net.id) {
+                // A long step holds its thread (and the network lock) for
+                // as long as it computes.
+                std::thread::sleep(hold);
+            }
 
             // The input queues are drained into the compatibility kernel
             // before the step. Keep an owned pre-step image so a failed
@@ -34099,6 +34341,220 @@ mod tests {
                 .expect("exported snapshot decodes");
         assert_eq!(exported.t, 42);
         assert_eq!(node.snapshot_export_gate.available_permits(), 1);
+    }
+
+    /// Serve `node` on a loopback port as this release does (`true`) or as
+    /// an older release did, with no compression and no transport policy
+    /// (`false`). Returns the URL.
+    async fn serve_cluster_grpc(node: DistributedNode, this_release: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            if this_release {
+                configure_grpc_server(tonic::transport::Server::builder())
+                    .add_service(distributed_grpc_service(node))
+                    .serve_with_incoming(incoming)
+                    .await
+            } else {
+                let max = grpc_max_message_bytes();
+                tonic::transport::Server::builder()
+                    .add_service(
+                        proto::distributed_neuromorphic_server::DistributedNeuromorphicServer::new(
+                            node,
+                        )
+                        .max_decoding_message_size(max)
+                        .max_encoding_message_size(max),
+                    )
+                    .serve_with_incoming(incoming)
+                    .await
+            }
+        });
+        url
+    }
+
+    /// A network snapshot export and the encoding its frames came in.
+    async fn export_over_grpc(
+        mut client: DistributedNeuromorphicClient<tonic::transport::Channel>,
+    ) -> Result<(NetworkSnapshotResponse, Option<String>), Status> {
+        let response = client
+            .stream_network_snapshot(Request::new(NetworkSnapshotRequest {
+                network_id: "alpha".to_owned(),
+                cut_epoch: 0,
+                compact_json: true,
+                ..Default::default()
+            }))
+            .await?;
+        let encoding = response
+            .metadata()
+            .get("grpc-encoding")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let mut stream = response.into_inner();
+        let mut assembler = crate::snapshot_transfer::SnapshotChunkAssembler::default();
+        while let Some(chunk) = stream.message().await? {
+            assembler.push(chunk).map_err(Status::internal)?;
+        }
+        let snapshot = assembler.finish().map_err(Status::internal)?;
+        client
+            .get_system_status(Request::new(StatusRequest {}))
+            .await?;
+        Ok((snapshot, encoding))
+    }
+
+    /// Q6 (F15): zstd rolls out without breaking a mixed-version cluster
+    /// during a one-host-at-a-time restart. A server of this release answers
+    /// a client that does not compress (every older release, and this one
+    /// by default) uncompressed, and a compressing client in zstd. A server
+    /// of an older release refuses a compressing client, which is why
+    /// clients compress only with `NM_GRPC_COMPRESSION=zstd`, set once every
+    /// host runs this release.
+    #[tokio::test]
+    async fn cluster_grpc_compression_keeps_a_mixed_version_cluster_working() {
+        let node = DistributedNode::new("owner".to_owned(), false);
+        let (_, json) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp).unwrap();
+        node.handle_command(load_command(
+            "alpha",
+            json.into_bytes(),
+            vec![0, 1],
+            Vec::new(),
+            1,
+        ))
+        .await;
+        let new_server = serve_cluster_grpc(node.clone(), true).await;
+        let old_server = serve_cluster_grpc(node.clone(), false).await;
+        let max = grpc_max_message_bytes();
+        // A client as an older release builds it: no keepalive, no
+        // compression.
+        let old_client = |url: String| async move {
+            DistributedNeuromorphicClient::connect(url)
+                .await
+                .expect("connect")
+                .max_decoding_message_size(max)
+        };
+        // A client of this release, with or without the flag.
+        let new_client = |url: String, encoding| async move {
+            let endpoint = crate::management::grpc_client_endpoint(&url).expect("endpoint");
+            with_grpc_compression(
+                DistributedNeuromorphicClient::connect(endpoint)
+                    .await
+                    .expect("connect")
+                    .max_decoding_message_size(max),
+                encoding,
+            )
+        };
+        let zstd = Some(tonic::codec::CompressionEncoding::Zstd);
+
+        let (plain, encoding) = export_over_grpc(old_client(new_server.clone()).await)
+            .await
+            .expect("an older client reaches a server of this release");
+        assert_eq!(encoding, None, "answered uncompressed");
+        let (default, encoding) = export_over_grpc(new_client(new_server.clone(), None).await)
+            .await
+            .expect("this release without the flag");
+        assert_eq!(encoding, None);
+        assert_eq!(default, plain);
+        let (compressed, encoding) = export_over_grpc(new_client(new_server.clone(), zstd).await)
+            .await
+            .expect("this release with the flag");
+        assert_eq!(encoding.as_deref(), Some("zstd"), "answered in zstd");
+        assert_eq!(compressed, plain, "the same export either way");
+
+        let (from_old, _) = export_over_grpc(new_client(old_server.clone(), None).await)
+            .await
+            .expect("this release without the flag reaches an older server");
+        assert_eq!(from_old, plain);
+        let refused = export_over_grpc(new_client(old_server, zstd).await)
+            .await
+            .expect_err("an older server refuses compressed requests");
+        assert_eq!(refused.code(), tonic::Code::Unimplemented, "{refused}");
+    }
+
+    /// Q6 (F15): a peer that accepts the connection and then never answers
+    /// (a hung host) is found by HTTP/2 keepalive, and the call fails
+    /// instead of waiting on the half-open connection.
+    #[tokio::test]
+    async fn grpc_keepalive_finds_a_silent_peer() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", silent.local_addr().expect("address"));
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let call = |keepalive: Option<GrpcKeepalive>| {
+            let url = url.clone();
+            async move {
+                let endpoint = tonic::transport::Endpoint::from_shared(url).expect("endpoint");
+                let endpoint = match keepalive {
+                    Some(keepalive) => keepalive.apply_to_endpoint(endpoint),
+                    None => endpoint,
+                };
+                let mut client = DistributedNeuromorphicClient::connect(endpoint)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                client
+                    .get_system_status(Request::new(StatusRequest {}))
+                    .await
+                    .map(|_| ())
+                    .map_err(|status| status.to_string())
+            }
+        };
+        // Without keepalive the call is still waiting after 2 s.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), call(None))
+                .await
+                .is_err(),
+            "the silent peer answered"
+        );
+        let keepalive = GrpcKeepalive {
+            interval: Some(Duration::from_millis(300)),
+            timeout: Duration::from_millis(300),
+            tcp: None,
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), call(Some(keepalive)))
+            .await
+            .expect("keepalive closes the connection to the silent peer");
+        assert!(outcome.is_err(), "the silent peer answered");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        held.abort();
+    }
+
+    /// Keepalive must not close a connection that peer eviction still
+    /// tolerates: a node busy stepping acks PINGs late, and closing its
+    /// connection would cut a multi-GB transfer the orchestrator lets run.
+    #[test]
+    fn the_default_keepalive_outlasts_the_eviction_window() {
+        let unset = |_: &str| None::<String>;
+        for evict_after in [
+            parse_peer_evict_after(None),
+            parse_peer_evict_after(Some("180")),
+            parse_peer_evict_after(Some("5")),
+        ] {
+            let keepalive = GrpcKeepalive::parse(unset, evict_after);
+            let interval = keepalive.interval.expect("PINGs are on by default");
+            assert!(
+                interval + keepalive.timeout >= evict_after,
+                "{keepalive:?} closes before {evict_after:?}"
+            );
+            assert!(keepalive.timeout >= evict_after, "{keepalive:?}");
+        }
+        assert!(
+            GrpcKeepalive::parse(unset, parse_peer_evict_after(None)).timeout
+                >= Duration::from_secs(60)
+        );
+        // An explicit setting still wins (and is warned about at startup).
+        let short = GrpcKeepalive::parse(
+            |key: &str| (key == "NM_GRPC_KEEPALIVE_TIMEOUT_SECS").then(|| "5".to_owned()),
+            parse_peer_evict_after(None),
+        );
+        assert_eq!(short.timeout, Duration::from_secs(5));
     }
 
     #[tokio::test]
