@@ -27,6 +27,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// SONATA circuits (Open Brain Institute / Blue Brain / Allen): inspect,
+    /// import as an AARNN network, export back, round-trip, stream stats and
+    /// infer neuron topology (crate `aarnn-sonata`).
+    Sonata {
+        #[command(subcommand)]
+        cmd: aarnn_sonata::cli::SonataCmd,
+    },
     /// Select a circuit from BANC metadata + edge list and write the sparse file and report.
     Extract {
         #[arg(long)]
@@ -186,6 +193,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Sonata { cmd } => aarnn_sonata::cli::run(cmd)?,
         Cmd::Extract {
             config,
             meta,

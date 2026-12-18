@@ -599,6 +599,60 @@ impl Default for AarnnBioParams {
     }
 }
 
+/// Where a neuron's soma sits relative to its signal path. Mammalian and
+/// most vertebrate neurons are multipolar: dendrites and the axon leave the
+/// soma, which is on the path. Insect (and nematode) neurons are mostly
+/// unipolar: one primary neurite (cell body fibre) leaves a soma in the
+/// cortical rind, dendrites and axon branch off it and the spike initiation
+/// zone lies on the neurite near the arbor, so the soma is a passive side
+/// branch. Pseudo-unipolar (vertebrate DRG): one stem splitting into a
+/// peripheral and a central axon. Bipolar (retinal bipolar, olfactory
+/// receptor neurons): one dendrite and one axon at opposite poles.
+/// Anaxonal (amacrine, many insect local interneurons): no axon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuronTopology {
+    #[default]
+    Multipolar,
+    Unipolar,
+    PseudoUnipolar,
+    Bipolar,
+    Anaxonal,
+    Unknown,
+}
+
+impl NeuronTopology {
+    /// The class of a biomimicry profile's typical neuron.
+    pub fn for_profile(profile: AarnnBiomimicryProfile) -> Self {
+        match profile {
+            AarnnBiomimicryProfile::Drosophila
+            | AarnnBiomimicryProfile::Hexapod
+            | AarnnBiomimicryProfile::Celegans => Self::Unipolar,
+            AarnnBiomimicryProfile::Human | AarnnBiomimicryProfile::ZebraFish => Self::Multipolar,
+        }
+    }
+
+    /// Whether the signal path from dendrites to axon runs through the soma.
+    pub fn soma_on_path(self) -> bool {
+        !matches!(self, Self::Unipolar | Self::PseudoUnipolar)
+    }
+}
+
+/// Topology of a neuron type, with the spike initiation site as data (from
+/// a reconstructed morphology when the source has one).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NeuronTopologySpec {
+    pub class: NeuronTopology,
+    /// Path distance from the soma to the spike initiation site (um).
+    pub initiation_site_um: Option<f64>,
+    /// Path distance from the soma to where the neurites diverge (um).
+    pub junction_um: Option<f64>,
+    pub confidence: Option<f64>,
+    /// How the class was decided (inferred from morphology, profile, ...).
+    pub basis: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct NeuronTypeConfig {
     pub name: String,
@@ -2640,6 +2694,30 @@ pub fn apply_aarnn_zebrafish_biomimicry_defaults(cfg: &mut NetworkConfig) {
 }
 
 /// Infer the closest biomimicry profile from a resolved network configuration.
+impl NetworkConfig {
+    /// Topology of a cell of `type_name`: its type's entry, else the
+    /// network default, else the biomimicry profile's class.
+    pub fn neuron_topology_for(&self, type_name: Option<&str>) -> NeuronTopologySpec {
+        if let Some(spec) = type_name.and_then(|t| self.aarnn_neuron_topologies.get(t)) {
+            if spec.class != NeuronTopology::Unknown {
+                return spec.clone();
+            }
+        }
+        let (class, basis) = match self.aarnn_neuron_topology_default {
+            Some(c) if c != NeuronTopology::Unknown => (c, "network default"),
+            _ => (
+                NeuronTopology::for_profile(infer_biomimicry_profile(self)),
+                "biomimicry profile",
+            ),
+        };
+        NeuronTopologySpec {
+            class,
+            basis: basis.into(),
+            ..NeuronTopologySpec::default()
+        }
+    }
+}
+
 pub fn infer_biomimicry_profile(cfg: &NetworkConfig) -> AarnnBiomimicryProfile {
     match cfg.spike_io.profile {
         NetworkIoProfileSelector::Celegans => return AarnnBiomimicryProfile::Celegans,
@@ -3393,6 +3471,12 @@ pub struct NetworkConfig {
     pub aarnn_dale_strictness: f32,
     /// Electrical coupling strength between neurons in the same hidden layer (gap-junction-like).
     pub aarnn_gap_junction_strength: f32,
+    /// Neuron topology of cells without a per-type entry (`None`: the
+    /// biomimicry profile's class, e.g. unipolar for the fly).
+    pub aarnn_neuron_topology_default: Option<NeuronTopology>,
+    /// Neuron topology per cell type name (imported circuits infer it from
+    /// each type's reconstructed morphologies).
+    pub aarnn_neuron_topologies: std::collections::BTreeMap<String, NeuronTopologySpec>,
     /// Locality radius for electrical coupling in normalized space; if <= 0, falls back to layer-mean coupling.
     pub aarnn_gap_junction_radius: f32,
     /// If true, electrical coupling is applied only among inhibitory-like neuron types.
@@ -3825,6 +3909,8 @@ impl Default for NetworkConfig {
             aarnn_inhibitory_fraction: 0.2,
             aarnn_dale_strictness: 0.0,
             aarnn_gap_junction_strength: 0.0,
+            aarnn_neuron_topology_default: None,
+            aarnn_neuron_topologies: std::collections::BTreeMap::new(),
             aarnn_gap_junction_radius: 0.0,
             aarnn_gap_junction_inhibitory_only: false,
             aarnn_nmda_voltage_sensitivity: 0.0,
