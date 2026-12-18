@@ -428,6 +428,54 @@ pub fn body_outputs(body: &crate::framework::BodySpec, frag: &mut Fragment) -> V
     out
 }
 
+/// Embodiment sensor records (`aarnn_embodiment::aer::Sensor` JSON) for a
+/// fragment's photoreceptors, as optional sensor group `group`: kind
+/// `legacy-photoreceptor`, the receptor's optical axis as a camera-frame ray
+/// (MuJoCo / Webots convention: -z forward, +x right, +y up), its acceptance
+/// (FWHM, rad) and transduction model (`cone` or `insect`). Bodies carry
+/// them in addition to their core contract; only networks that name them
+/// bind them.
+pub fn embodiment_sensors(
+    body: &crate::framework::BodySpec,
+    frag: &Fragment,
+    mount_body: &str,
+    group: &str,
+) -> Result<Vec<Value>, String> {
+    use crate::lattice::{camera_basis, dir_from_az_el};
+    let mut out = Vec::new();
+    for s in frag.sensors.iter().filter(|s| s.kind == "photoreceptor") {
+        let g = |k: &str| s.spec.get(k).and_then(Value::as_f64);
+        let cam_name = s
+            .spec
+            .get("camera")
+            .and_then(Value::as_str)
+            .ok_or("photoreceptor without camera")?;
+        let cam = body
+            .cameras
+            .iter()
+            .find(|c| c.name == cam_name)
+            .ok_or(format!("{}: camera {cam_name} not on the body", s.label))?;
+        let d = dir_from_az_el(g("az_deg").ok_or("az")?, g("el_deg").ok_or("el")?);
+        let [f, r, u] = camera_basis(cam);
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let fwhm = g("aperture_fwhm_deg")
+            .or(g("acceptance_fwhm_deg"))
+            .unwrap_or(1.0);
+        let model = if s.spec.get("model").and_then(Value::as_str) == Some("cone") {
+            "cone"
+        } else {
+            "insect"
+        };
+        out.push(json!({
+            "name": s.label, "kind": "legacy-photoreceptor", "body": mount_body, "units": "normalised",
+            "range": [0, 1], "rate_hz": 500, "missing": "fault-disarm", "camera": cam_name,
+            "direction": [dot(d, r), dot(d, u), -dot(d, f)], "angle_rad": fwhm.to_radians(),
+            "mode": model, "group": group,
+        }));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +539,29 @@ mod tests {
             "unbound motor edges must be refused"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn photoreceptor_records_point_through_the_camera() {
+        use crate::framework::{BodySpec, PathwayDepth};
+        let body = BodySpec::nao_v6();
+        let f = crate::vision::primate::build(&body, PathwayDepth::Reflex).unwrap();
+        let recs = embodiment_sensors(&body, &f, "HeadPitch_link", "vision_pathway").unwrap();
+        assert_eq!(recs.len(), f.sensors.len());
+        for (r, s) in recs.iter().zip(&f.sensors) {
+            let d: Vec<f64> = r["direction"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect();
+            assert!(d[2] < 0.0, "{d:?}");
+            let az = s.spec["az_deg"].as_f64().unwrap();
+            // Left of the axis (az > 0) is -x in the camera frame.
+            if az > 2.0 {
+                assert!(d[0] < 0.0);
+            }
+            assert_eq!(r["mode"], "cone");
+        }
     }
 }

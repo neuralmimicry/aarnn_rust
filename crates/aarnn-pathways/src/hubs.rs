@@ -60,6 +60,10 @@ pub const INSECT_APPROACH: &str = "insect.approach";
 
 /// Spiking rate the SC weights are calibrated for (Hz).
 pub const SC_RATE_HZ: f64 = 60.0;
+/// Half-width (deg az) of the deep SC map around the fovea.
+pub const DEEP_AZ_HALF_DEG: f64 = 90.0;
+/// Eccentricity at which the saccade-vector weights saturate (deg).
+pub const GAZE_CODE_ECC_DEG: f64 = 60.0;
 
 /// What [`primate_sc`] built.
 #[derive(Debug, Clone)]
@@ -128,8 +132,17 @@ pub fn primate_sc(
         PathwayDepth::Detailed => (0.5, 1.5),
     };
     let ((az0, az1), (el0, el1)) = field;
-    let keep = |az: f64, el: f64| az >= az0 && az <= az1 && el >= el0 && el <= el1;
-    let sites = crate::lattice::PrimateRetinaLattice::rings(fovea, s0, 3.0, 1.0, 90.0, keep);
+    let visual = |az: f64, el: f64| az >= az0 && az <= az1 && el >= el0 && el <= el1;
+    // The deep (multisensory) layers map well beyond the visual field: the
+    // whole contralateral hemifield for sound and touch (Middlebrooks &
+    // Knudsen 1984; King & Hutchings 1987). Deep-only sites have no
+    // superficial (visual) partner.
+    let deep_field = |az: f64, el: f64| {
+        (az - fovea.0).abs() <= DEEP_AZ_HALF_DEG
+            && el >= (el0 - 30.0).max(-60.0)
+            && el <= (el1 + 30.0).min(60.0)
+    };
+    let sites = crate::lattice::PrimateRetinaLattice::rings(fovea, s0, 3.0, 1.0, 120.0, deep_field);
     let mut deep = Vec::new();
     let mut fix = Vec::new();
     for (i, (az, el, ecc, _)) in sites.iter().copied().enumerate() {
@@ -138,22 +151,25 @@ pub fn primate_sc(
             ("el_deg", json!(el)),
             ("ecc_deg", json!(ecc)),
         ]);
-        let sup = frag.cell(
-            format!("vis.sc_sup.vis.{i:04}"),
-            "SC:sup_vis",
-            "sc_sup",
-            sc_pos(az, el, fovea, 0.0),
-            a.clone(),
-        );
-        frag.hub_add(
-            SC_SUP,
-            HubPort {
-                cell: sup.clone(),
-                az_deg: Some(az),
-                el_deg: Some(el),
-                side: None,
-            },
-        );
+        let sup = visual(az, el).then(|| {
+            let sup = frag.cell(
+                format!("vis.sc_sup.vis.{i:04}"),
+                "SC:sup_vis",
+                "sc_sup",
+                sc_pos(az, el, fovea, 0.0),
+                a.clone(),
+            );
+            frag.hub_add(
+                SC_SUP,
+                HubPort {
+                    cell: sup.clone(),
+                    az_deg: Some(az),
+                    el_deg: Some(el),
+                    side: None,
+                },
+            );
+            sup
+        });
         if ecc <= fix_ecc {
             let f = frag.cell(
                 format!("sc.sc_deep.fix.{i:04}"),
@@ -162,7 +178,9 @@ pub fn primate_sc(
                 sc_pos(az, el, fovea, 0.04),
                 a,
             );
-            frag.connect(&sup, &f, w_drive_hz(6.0, gain, SC_RATE_HZ));
+            if let Some(sup) = &sup {
+                frag.connect(sup, &f, w_drive_hz(6.0, gain, SC_RATE_HZ));
+            }
             frag.hub_add(
                 SC_FIX,
                 HubPort {
@@ -182,7 +200,9 @@ pub fn primate_sc(
                 a,
             );
             // Superficial -> deep at the same site (Isa 2002).
-            frag.connect(&sup, &b, w_drive_hz(9.0, gain, SC_RATE_HZ));
+            if let Some(sup) = &sup {
+                frag.connect(sup, &b, w_drive_hz(9.0, gain, SC_RATE_HZ));
+            }
             frag.hub_add(
                 SC_DEEP,
                 HubPort {
@@ -275,7 +295,9 @@ pub fn primate_sc(
             frag.connect(f, o, w_drive_hz(3.0, gain, SC_RATE_HZ));
         }
     }
-    let max_ecc = deep.iter().map(|d| d.3).fold(1.0f64, f64::max);
+    // Saccade-vector weights grow with the site's eccentricity up to the
+    // gaze range the generator codes; farther sites ask for the maximum.
+    let max_ecc = GAZE_CODE_ECC_DEG;
     for (b, az, el, _) in &deep {
         // Burst cells inhibit the OPNs (through local inhibitory relays in
         // the reticular formation; folded into a direct inhibitory weight).
@@ -293,7 +315,7 @@ pub fn primate_sc(
                 frag.connect(
                     b,
                     &ebn[k],
-                    w_drive_hz(14.0 * c / max_ecc + 3.0, gain, SC_RATE_HZ),
+                    w_drive_hz(14.0 * c.min(max_ecc) / max_ecc + 3.0, gain, SC_RATE_HZ),
                 );
             }
         }

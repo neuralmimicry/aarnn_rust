@@ -146,7 +146,9 @@ impl BodySpec {
             profile: "hexapod".into(),
             cameras: vec![CameraSpec {
                 name: "hex_s_26_head_camera".into(),
-                mount_m: [0.165, 0.0, 0.05],
+                // Freenove head module (scripts/embodiment_legacy.HEX_HEAD),
+                // beside the two ultrasonic transducers.
+                mount_m: [0.10, 0.0, 0.085],
                 yaw_rad: 0.0,
                 pitch_down_rad: 0.0,
                 hfov_deg: 54.0,

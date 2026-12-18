@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use aarnn_pathways::framework::{self, BodySpec, PathwayDepth};
+use aarnn_pathways::framework::{self, BodySpec, PathwayDepth, PathwayKind};
 use aarnn_pathways::snapshot::{self, SnapshotSpec};
 
 fn main() -> Result<(), String> {
@@ -47,7 +47,8 @@ fn main() -> Result<(), String> {
     }
     for body in [BodySpec::nao_v6(), BodySpec::freenove_hexapod()] {
         for &depth in &depths {
-            let sel = framework::select_pathways(&body, None, depth).ok_or("no pathway")?;
+            let mut sel = framework::select_pathways(&body, None, depth).ok_or("no pathway")?;
+            sel.pathways.retain(|k| *k == PathwayKind::Vision);
             let t0 = std::time::Instant::now();
             let mut frag = framework::build(&body, &sel)?;
             let outputs = snapshot::body_outputs(&body, &mut frag);
@@ -102,6 +103,28 @@ fn main() -> Result<(), String> {
                 "  wrote {} ({n} hidden, {s} sensors, {o} outputs, {syn} synapses, {mb:.1} MB, {:.0} ms)",
                 path.display(),
                 t1.elapsed().as_secs_f64() * 1e3
+            );
+            // The body's optional sensor group for these receptors.
+            let mount = if body.profile == "nao" {
+                "HeadPitch_link"
+            } else {
+                "chassis"
+            };
+            let recs = snapshot::embodiment_sensors(&body, &frag, mount, "vision_pathway")?;
+            let rp = out.join(format!(
+                "{}_vision_{}.sensors.json",
+                body.profile,
+                depth.name()
+            ));
+            std::fs::write(
+                &rp,
+                serde_json::to_string_pretty(&recs).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "  wrote {} ({} legacy-photoreceptor records)",
+                rp.display(),
+                recs.len()
             );
         }
     }
