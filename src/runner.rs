@@ -28025,6 +28025,13 @@ impl Runner {
             new_j
         );
 
+        // Electrical synapses are intra-layer: the moved cell's junctions go
+        // (it arrives in the next layer with none), later cells of layer
+        // `l` keep theirs, and the destination layer's routes gain an empty
+        // entry for the appended cell.
+        self.gap_routes_remove_cell(l, j);
+        self.gap_routes_fit_layer(target_l, new_j + 1);
+
         // 1. Move state vectors
         let v = self.v_h[l][j];
         self.v_h[l] = Self::remove_idx(&self.v_h[l], j);
@@ -38600,6 +38607,57 @@ mod tests {
         let m = &r.gap_matrices_for_snapshot()[0];
         assert_eq!((m.rows, m.cols), (6, 6));
         assert_eq!(m.data[6 + 2], 0.25);
+    }
+
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn electrical_routes_follow_a_cell_moved_to_the_next_layer() {
+        let net = NetworkConfig {
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 6,
+            max_layers: 3,
+            max_total_neurons: 0,
+            growth_enabled: true,
+            use_morphology: true,
+            ..NetworkConfig::default()
+        };
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.ensure_biological_growth_state();
+        let (n0, n1) = (r.layer_size(0), r.layer_size(1));
+        assert!(n0 >= 4 && n1 >= 2, "{n0} x {n1}");
+        // Layer 0: cells 0-1 and 2-3 coupled; layer 1: cells 0-1.
+        let mut g0 = Array2::<f64>::zeros((n0, n0));
+        g0[(0, 1)] = 0.5;
+        g0[(1, 0)] = 0.5;
+        g0[(2, 3)] = 0.25;
+        g0[(3, 2)] = 0.25;
+        let mut g1 = Array2::<f64>::zeros((n1, n1));
+        g1[(0, 1)] = 0.3;
+        g1[(1, 0)] = 0.3;
+        r.w_gap = vec![g0, g1];
+        r.rebuild_gap_routes().unwrap();
+        r.move_neuron_to_next_layer(0, 1);
+        assert_eq!((r.layer_size(0), r.layer_size(1)), (n0 - 1, n1 + 1));
+        // The moved cell's junction is gone; old cells 2-3 (now 1-2) keep theirs.
+        assert_eq!(r.gap_routes[0].len(), n0 - 1);
+        assert!(r.gap_routes[0][0].is_empty());
+        assert_eq!(r.gap_routes[0][1], vec![(2, 0.25)]);
+        assert_eq!(r.gap_routes[0][2], vec![(1, 0.25)]);
+        // It arrives in layer 1 uncoupled; layer 1's junctions stay put.
+        assert_eq!(r.gap_routes[1].len(), n1 + 1);
+        assert!(r.gap_routes[1][n1].is_empty());
+        assert_eq!(r.gap_routes[1][0], vec![(1, 0.3)]);
+        // A snapshot round trip keeps exactly these junctions.
+        let json = r.export_network_json().unwrap();
+        let mut back = gap_test_runner();
+        back.import_network_json(&json).unwrap();
+        assert_eq!(back.gap_routes, r.gap_routes);
     }
 
     #[test]
