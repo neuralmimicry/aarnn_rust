@@ -4,7 +4,14 @@
 #
 # Licensed under the MIT License. See LICENSE in the project root.
 """
-Build a Runner-compatible network snapshot JSON from celegans.py connectome code.
+Build a Runner-compatible network snapshot JSON of the C. elegans connectome.
+
+Source (default): Cook et al. (2019), Nature 571, 63-71, adult
+hermaphrodite (not the male), from the OpenWorm c302 edge list
+``herm_full_edgelist.csv``: chemical synapses, gap junctions and
+neuromuscular junctions. The 302-neuron set and the body's 96 muscle
+outputs come from ``celegans.py`` (Busbice 2014), whose own chemical
+wiring is used only with ``--chemical-source busbice``.
 
 The generated file follows the `Snapshot` schema used by `Runner::import_network_json`:
   - net

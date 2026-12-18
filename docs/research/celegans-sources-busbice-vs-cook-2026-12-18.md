@@ -147,3 +147,28 @@ network loads and runs:
 The muscles receive 2.5 times the neuromuscular synapses, so the gains
 need recalibrating before any behaviour comparison. The `celegans-gnat`
 study's closed-loop crawl used its own build.
+
+## Default source from 18 Dec 2026
+
+The owner decided on 18 Dec 2026: "yes, switch C. elegans to Cook 2019".
+Cook 2019 is now the default (`--chemical-source cook`). Busbice stays
+available as `--chemical-source busbice`, only to reproduce earlier
+results.
+
+- **Dataset:** Cook, S. J. et al. (2019). Whole-animal connectomes of both
+  Caenorhabditis elegans sexes. *Nature* 571, 63-71,
+  doi:10.1038/s41586-019-1352-7. Only the adult hermaphrodite is used, as
+  `herm_full_edgelist.csv` from OpenWorm c302
+  (`c302/data/herm_full_edgelist.csv`, sha256 `142693f1…`). The male
+  connectome from the same paper is not imported.
+- **Licence:** the edge list carries no licence of its own. The data are
+  the paper's supplementary tables, redistributed in the c302 repository.
+  This is treated as research use. The terms must be confirmed before the
+  data ship in a commercial product (the hosted-brain subscription).
+- **Muscles in Cook that the network does not hold.** These are the 22
+  pharyngeal muscles, the 8 uterine muscles, the anal and sphincter
+  muscles, and the separate vulval muscle cells: `vm1`/`vm2` are merged
+  into the single `MVULVA` output inherited from Busbice. Making each of
+  them an output unit needs new body outputs, which changes the Webots
+  24/96 and MuJoCo 48/96 contracts. Their synapses and junctions are
+  ledgered as accounted, not simulated, until the bodies get those muscles.
