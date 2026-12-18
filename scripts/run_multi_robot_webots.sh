@@ -2103,6 +2103,9 @@ if [ "$ORCH_READY" -ne 1 ]; then
 fi
 
 echo "Starting web_ui on $WEB_UI_LISTEN (orchestrator http://127.0.0.1:$ORCHESTRATOR_PORT)"
+# Without NM_AUTH_MODE the web UI runs without auth; on the default
+# 0.0.0.0 listener web_ui needs the explicit opt-in for that.
 exec "$ROOT_DIR/target/release/web_ui" \
   --listen "$WEB_UI_LISTEN" \
-  --orchestrator "http://127.0.0.1:$ORCHESTRATOR_PORT"
+  --orchestrator "http://127.0.0.1:$ORCHESTRATOR_PORT" \
+  --insecure-allow-unauthenticated
