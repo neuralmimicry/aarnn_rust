@@ -524,7 +524,33 @@ fn main() -> Result<(), String> {
                 }
             }
         }
+        // per MN type: (group, cells, spikes)
+        let mut by_type: BTreeMap<String, (&'static str, usize, u64)> = BTreeMap::new();
+        for (o, &c) in out_counts.iter().enumerate() {
+            let label = labels.output_nodes.get(o).map(String::as_str).unwrap_or("");
+            let t = label.split(':').nth(1).unwrap_or("unlabelled").to_string();
+            let e = by_type.entry(t).or_insert((mn_group(label), 0, 0));
+            e.1 += 1;
+            e.2 += c;
+        }
+        let mut types: Vec<(String, &'static str, usize, f64)> = by_type
+            .into_iter()
+            .map(|(t, (g, n, c))| (t, g, n, c as f64 / n.max(1) as f64 / sim_s))
+            .collect();
+        types.sort_by(|a, b| b.3.total_cmp(&a.3));
+        let row = |(t, _, n, hz): &(String, &'static str, usize, f64)| {
+            serde_json::json!([t, n, (hz * 100.0).round() / 100.0])
+        };
+        // the 25 fastest MN types, and every proboscis MN type (MN9 extends the proboscis)
+        let mn_types: Vec<serde_json::Value> = types.iter().take(25).map(row).collect();
+        let mn_types_proboscis: Vec<serde_json::Value> = types
+            .iter()
+            .filter(|(_, g, _, _)| *g == "proboscis")
+            .map(row)
+            .collect();
         let r = serde_json::json!({
+            "mn_types_top": mn_types,
+            "mn_types_proboscis": mn_types_proboscis,
             "scale": scale,
             "effective_import_scale_if_0_05": 0.05 * scale,
             "sim_s": sim_s,
