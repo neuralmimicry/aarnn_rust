@@ -280,6 +280,19 @@ fn main() -> Result<(), String> {
     }
     let w0_in = sparse(&snap.w_in);
     let w0_rec: Vec<_> = snap.w_hh_rec.iter().map(sparse).collect();
+    // The recurrent synapses of the first dopamine-gated site (pre -> post
+    // cell types) and the rest, so a checkpoint shows where learning went.
+    let (site_w0, rest_w0): (Vec<_>, Vec<_>) = match snap.net.aarnn_dopamine_gated_sites.first() {
+        Some(site) => w0_rec
+            .first()
+            .map(|w0| {
+                w0.iter().partition(|&&(r, c, _)| {
+                    site.is_post(0, r as usize) && site.is_pre(0, c as usize)
+                })
+            })
+            .unwrap_or_default(),
+        None => (Vec::new(), Vec::new()),
+    };
     let w0_out = sparse(&snap.w_out);
     let hidden_region: Vec<String> = labels
         .hidden_nodes
@@ -414,6 +427,21 @@ fn main() -> Result<(), String> {
                         mbon.1 += 1;
                     }
                 }
+                let mut by_type: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
+                for (i, c) in hid_counts.iter().enumerate() {
+                    let t = hidden_type.get(i).map(String::as_str).unwrap_or("");
+                    for p in ["KC", "MBON", "PAM", "PPL1", "PPL2", "APL", "DPM"] {
+                        if t.starts_with(p) {
+                            let e = by_type.entry(p).or_default();
+                            e.0 += c;
+                            e.1 += 1;
+                        }
+                    }
+                }
+                let rates_mb: BTreeMap<&str, f64> = by_type
+                    .iter()
+                    .map(|(k, (c, n))| (*k, *c as f64 / (*n).max(1) as f64 / secs))
+                    .collect();
                 let rates: BTreeMap<String, f64> = by_region
                     .iter()
                     .map(|(k, (c, n))| (k.clone(), *c as f64 / (*n).max(1) as f64 / secs))
@@ -428,7 +456,20 @@ fn main() -> Result<(), String> {
                         .map(|(l, (m, w0))| drift(&format!("w_hh_rec[{l}]"), m, w0))
                         .collect::<Vec<_>>(),
                     "w_out": drift("w_out", &runner.w_out, &w0_out),
+                    "site_synapses": runner.w_hh_rec.first().filter(|_| !site_w0.is_empty()).map(|m| {
+                        let (below, above) = site_w0.iter().fold((0usize, 0usize), |(b, a), &(r, c, w)| {
+                            let now = m[(r as usize, c as usize)].abs();
+                            (b + usize::from(now < w.abs()), a + usize::from(now > w.abs()))
+                        });
+                        serde_json::json!({
+                            "drift": drift("site", m, &site_w0),
+                            "depressed": below,
+                            "potentiated": above,
+                            "rest_drift": drift("rest", m, &rest_w0),
+                        })
+                    }),
                     "rate_hz_by_region": rates,
+                    "rate_hz_mushroom_body": rates_mb,
                     "rate_hz_mbon": if mbon.1 > 0 { mbon.0 as f64 / mbon.1 as f64 / secs } else { 0.0 },
                     "rate_hz_output": out_rate,
                     "dopamine_site_stats": runner.dopamine_site_stats.clone(),
