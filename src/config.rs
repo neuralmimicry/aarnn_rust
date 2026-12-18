@@ -2891,6 +2891,18 @@ pub struct PlasticCellMask {
 }
 
 impl PlasticCellMask {
+    /// Follow the removal of hidden cell `cell` of `layer`: later cells move
+    /// down one index, so their mask entries must move with them.
+    pub fn remove_hidden(&mut self, layer: usize, cell: usize) {
+        for mask in [&mut self.hidden, &mut self.pre_hidden] {
+            if let Some(l) = mask.get_mut(layer)
+                && cell < l.len()
+            {
+                l.remove(cell);
+            }
+        }
+    }
+
     #[inline]
     pub fn hidden_learns(&self, layer: usize, cell: usize) -> bool {
         if !self.enabled {
@@ -4076,6 +4088,29 @@ impl Default for NetworkConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::PlasticCellMask;
+
+    /// Removing a hidden cell shifts the mask entries of the cells after it,
+    /// so each surviving cell keeps its own plasticity (the mask used to keep
+    /// the removed cell's entry and shift every later cell's onto the wrong
+    /// cell).
+    #[test]
+    fn plastic_cell_mask_follows_hidden_cell_removal() {
+        let mut m = PlasticCellMask {
+            enabled: true,
+            hidden: vec![vec![false, true, false, true]],
+            pre_hidden: vec![vec![true, false, true, false]],
+            ..Default::default()
+        };
+        m.remove_hidden(0, 1);
+        assert_eq!(m.hidden[0], vec![false, false, true]);
+        assert_eq!(m.pre_hidden[0], vec![true, true, false]);
+        assert!(!m.hidden_learns(0, 1) && m.hidden_learns(0, 2));
+        m.remove_hidden(3, 0);
+        m.remove_hidden(0, 9);
+        assert_eq!(m.hidden[0].len(), 3);
+    }
+
     use super::*;
 
     #[test]

@@ -28084,6 +28084,8 @@ impl Runner {
         for site in &mut self.net.aarnn_dopamine_gated_sites {
             site.remove_cell(l, j);
         }
+        self.net.aarnn_plastic_cells.remove_hidden(l, j);
+        self.net.aarnn_modulatory_cells.remove_hidden(l, j);
         for state in &mut self.dopamine_site_state {
             for traces in [&mut state.pre_eligibility, &mut state.dopamine_trace] {
                 if let Some(layer) = traces.get_mut(l)
