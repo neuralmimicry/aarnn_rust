@@ -132,6 +132,8 @@ pub(super) fn load_recurrent_matrices(
         let rows_sparse = match m.csr {
             Some(csr) => SparseRows::from_csr(rows, cols, csr)
                 .map_err(|e| anyhow::anyhow!("invalid CSR in w_hh_rec[{l}]: {e}"))?,
+            // Shape-only (a neuron-shard skeleton): no synapses.
+            None if m.data.is_empty() => SparseRows::zeros(rows, cols),
             None => SparseRows::from_dense(&nd_from_mat_owned(m)?),
         };
         dense.push(sparse_placeholder(rows_sparse.nrows()));
@@ -553,6 +555,54 @@ impl Runner {
             m.remove_col(j);
             let n = m.nrows();
             self.w_hh_rec[l] = sparse_placeholder(n);
+        }
+    }
+}
+
+/// One shard's incoming rows of a recurrent layer, in the layer's storage
+/// (partitioned neuron-shard storage, see `install_shard_rows_with`).
+#[derive(Clone, Debug)]
+pub enum RecShardRows {
+    Dense(Array2<f64>),
+    Sparse(SparseRows),
+}
+
+impl RecShardRows {
+    pub fn dim(&self) -> (usize, usize) {
+        match self {
+            Self::Dense(m) => m.dim(),
+            Self::Sparse(m) => m.dim(),
+        }
+    }
+}
+
+impl Runner {
+    /// Rows `range` of recurrent layer `l` in its storage (clamped to the
+    /// stored rows). A sparse layer copies only those rows' synapses.
+    pub fn rec_shard_rows(&self, l: usize, range: &std::ops::Range<usize>) -> RecShardRows {
+        if let Some(m) = self.rec_sparse(l) {
+            let rows = range.start.min(m.nrows())..range.end.min(m.nrows());
+            return RecShardRows::Sparse(m.slice_rows(rows));
+        }
+        let m = &self.w_hh_rec[l];
+        let rows = range.start.min(m.nrows())..range.end.min(m.nrows());
+        RecShardRows::Dense(m.slice(s![rows, ..]).to_owned())
+    }
+
+    /// Install recurrent layer `l`'s shard rows in their storage.
+    pub(super) fn install_rec_shard_rows(&mut self, l: usize, rows: RecShardRows) {
+        if self.sparse_rec.len() < self.w_hh_rec.len() {
+            self.sparse_rec.resize(self.w_hh_rec.len(), None);
+        }
+        match rows {
+            RecShardRows::Dense(m) => {
+                self.w_hh_rec[l] = m;
+                self.sparse_rec[l] = None;
+            }
+            RecShardRows::Sparse(m) => {
+                self.w_hh_rec[l] = sparse_placeholder(m.nrows());
+                self.sparse_rec[l] = Some(m);
+            }
         }
     }
 }

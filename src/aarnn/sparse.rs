@@ -60,6 +60,15 @@ impl CsrValue for u32 {
 }
 
 impl<T: CsrValue> Csr<T> {
+    /// A `rows`-row matrix without entries.
+    pub fn empty(rows: usize) -> Self {
+        Self {
+            indptr: vec![0; rows + 1],
+            indices: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
     /// Check the invariants for a `rows x cols` matrix.
     pub fn validate(&self, rows: usize, cols: usize) -> Result<(), String> {
         if self.indptr.len() != rows + 1 {
