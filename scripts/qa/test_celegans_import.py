@@ -482,9 +482,12 @@ class CelegansImport(unittest.TestCase):
         with (ROOT / 'data/celegans/herm_full_edgelist.csv').open(newline='') as f:
             return [(norm(r['Source']), norm(r['Target']), int(r['Weight']), r['Type'].strip()) for r in csv.DictReader(f)]
 
-    def cook_expected(self, hidden):
+    def cook_expected(self, hidden, neurons=None):
         """Independent Cook 2019 chemical parse: body-wall muscles -> MDL/MDR/
-        MVL/MVR01-24, vm1/vm2 -> MVULVA, GABAergic NMJs negative."""
+        MVL/MVR01-24, vm1/vm2 -> MVULVA, other non-neuronal targets -> their
+        passive cells; GABAergic synapses onto anything but a neuron negative."""
+        neurons = hidden if neurons is None else neurons
+
         def target(b):
             if b in hidden:
                 return b
@@ -501,14 +504,17 @@ class CelegansImport(unittest.TestCase):
             if a not in hidden or t is None:
                 other += w
                 continue
-            want[(a, t)] += -w if (t not in hidden and a in GABA) else w
+            want[(a, t)] += -w if (t not in neurons and a in GABA) else w
         return dict(want), other, total
 
     def test_cook_is_the_default_and_every_chemical_synapse_is_imported(self):
         if not (ROOT / 'data/celegans/herm_full_edgelist.csv').exists():
             self.skipTest('data/celegans/herm_full_edgelist.csv not present')
         got, L = self.signed_counts(self.snap['cook_source'])
-        want, other, total = self.cook_expected(set(L['hidden_nodes']))
+        want, other, total = self.cook_expected(set(L['hidden_nodes']), set(L['neuron_nodes']))
+        self.assertEqual(other, 0, 'every Cook chemical synapse reaches a held cell')
+        passive = set(L['passive_cell_nodes'])
+        self.assertTrue(any(k[1] in passive for k in want), 'synapses onto passive cells are simulated')
         self.assertEqual(set(got), set(want), 'missing or extra synapses')
         for k, v in want.items():
             self.assertAlmostEqual(got[k], v, places=9, msg=k)
@@ -516,8 +522,8 @@ class CelegansImport(unittest.TestCase):
         self.assertEqual(meta['schema'], 'celegans-cook2019-chemical-v1')
         self.assertEqual(self.snap['cook']['connectome_labels']['chemical_synapses']['schema'], meta['schema'])
         led = meta['ledger']
-        kept = led['neuron->neuron']['synapses'] + led['neuron->muscle']['synapses']
-        accounted = sum(v['synapses'] for k, v in led.items() if k not in ('neuron->neuron', 'neuron->muscle'))
+        kept = sum(v['synapses'] for v in led.values() if v['status'].startswith('simulated'))
+        accounted = sum(v['synapses'] for v in led.values() if not v['status'].startswith('simulated'))
         self.assertEqual(kept, sum(abs(v) for v in want.values()))
         self.assertEqual(accounted, other)
         self.assertEqual(kept + accounted, total, 'every Cook chemical synapse is accounted')
@@ -530,7 +536,7 @@ class CelegansImport(unittest.TestCase):
         H = L['hidden_nodes']
         h = {n: i for i, n in enumerate(H)}
         rec, gap = self.dense(snap['w_hh_rec'][0]), self.dense(snap['w_gap'][0])
-        want, _, _ = self.cook_expected(set(H))
+        want, _, _ = self.cook_expected(set(H), set(L['neuron_nodes']))
         gap_pairs = {tuple(sorted((a, b))) for a, b, _, k in self.cook_rows() if k == 'electrical' and a in h and b in h and a != b}
         only_gap = [k for k in self.pairs if k[1] in h and k not in want and tuple(sorted(k)) in gap_pairs]
         self.assertEqual(len(only_gap), L['chemical_synapses']['busbice_2014_comparison']['busbice_only_pairs_that_are_cook_gap_junctions'])
@@ -551,8 +557,13 @@ class CelegansImport(unittest.TestCase):
             self.assertEqual(len(L['sensory_nodes']), sensory, name)
             self.assertEqual(L['sensory_nodes'], self.snap['v2' if sensory == 48 else 'legacy24']['connectome_labels']['sensory_nodes'])
             self.assertEqual(L['output_nodes'], self.snap['v2']['connectome_labels']['output_nodes'], name)
-            self.assertEqual(len(L['hidden_nodes']), 302)
-            self.assertEqual(self.snap[name]['w_in'], self.snap['v2' if sensory == 48 else 'legacy24']['w_in'], name)
+            self.assertEqual(len(L['neuron_nodes']), 302)
+            self.assertEqual(L['hidden_nodes'], L['neuron_nodes'] + L['passive_cell_nodes'])
+            ref = self.snap['v2' if sensory == 48 else 'legacy24']
+            self.assertEqual(L['neuron_nodes'], ref['connectome_labels']['neuron_nodes'])
+            w, wr = self.dense(self.snap[name]['w_in']), self.dense(ref['w_in'])
+            self.assertEqual(w[:302], wr[:302], name)
+            self.assertFalse(any(any(r) for r in w[302:]), 'passive cells have no sensory input')
 
     def test_muscle_gap_junctions_are_output_coupling(self):
         snap = self.snap['cook']
@@ -562,15 +573,18 @@ class CelegansImport(unittest.TestCase):
         L = snap['connectome_labels']
         H, O = L['hidden_nodes'], L['output_nodes']
         ho, oo = (self.dense(m) for m in snap['w_gap_out'])
-        self.assertEqual((len(ho), len(ho[0]), len(oo), len(oo[0])), (96, 302, 96, 96))
+        self.assertEqual((len(ho), len(ho[0]), len(oo), len(oo[0])), (96, len(H), 96, 96))
         for i in range(96):
             self.assertEqual(oo[i][i], 0.0)
             for j in range(i):
                 self.assertEqual(oo[i][j], oo[j][i])
         led = meta['ledger']
-        self.assertEqual(sum(v['pairs'] for v in led.values()), meta['source_pairs'])
-        self.assertEqual(led['body_wall_muscle-body_wall_muscle']['pairs'], sum(1 for i in range(96) for j in range(i) if oo[i][j] > 0))
-        self.assertEqual(led['neuron-body_wall_muscle']['pairs'], sum(1 for r in ho for x in r if x > 0))
+        self.assertEqual(sum(e['pairs'] for v in led.values() for e in v.values()), meta['source_pairs'])
+        self.assertEqual(led['body_wall_muscle-body_wall_muscle']['w_gap_out[1]']['pairs'],
+                         sum(1 for i in range(96) for j in range(i) if oo[i][j] > 0))
+        # Source pairs onto the vulval muscles merge into MVULVA's model pairs.
+        self.assertEqual(meta['output_pairs'], sum(1 for r in ho for x in r if x > 0))
+        self.assertGreaterEqual(sum(v.get('w_gap_out[0]', {}).get('pairs', 0) for v in led.values()), meta['output_pairs'])
         unit = meta['output_unit_per_contact']
         want = {}
         for a, b, w, k in self.cook_rows():
@@ -580,7 +594,14 @@ class CelegansImport(unittest.TestCase):
                 want[key] = max(want.get(key, 0), w)
         for (a, b), c in want.items():
             self.assertAlmostEqual(oo[O.index(a)][O.index(b)], c * unit, places=12, msg=(a, b))
-        self.assertEqual(snap['w_gap_out'], self.snap['v2']['w_gap_out'], 'electrical synapses do not depend on the chemical source')
+        def named(sn):
+            Ls = sn['connectome_labels']
+            hn, on = Ls['hidden_nodes'], Ls['output_nodes']
+            g, gho, goo = (self.dense(m) for m in (sn['w_gap'][0], *sn['w_gap_out']))
+            return ({(hn[i], hn[j]): v for i, r in enumerate(g) for j, v in enumerate(r) if v},
+                    {(on[k], hn[j]): v for k, r in enumerate(gho) for j, v in enumerate(r) if v},
+                    {(on[i], on[j]): v for i, r in enumerate(goo) for j, v in enumerate(r) if v})
+        self.assertEqual(named(snap), named(self.snap['v2']), 'electrical synapses do not depend on the chemical source')
 
 
 if __name__ == '__main__':

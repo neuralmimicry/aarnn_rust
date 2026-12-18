@@ -990,19 +990,45 @@ def cook_chemical_target(name: str, neurons: set) -> Optional[str]:
     return None
 
 
-def parse_cook_chemical(edgelist: Path, celegans_path: Path, hidden_nodes: List[str]):
+def cook_chemical_passive_cells(edgelist: Path, neuron_nodes: List[str]) -> List[str]:
+    """Non-neuronal Cook et al. (2019) chemical targets the network holds no
+    other way (not a neuron, body-wall muscle or MVULVA), sorted: they are
+    held as passive cells. Fails on an unknown endpoint."""
+    import csv
+
+    neurons = set(neuron_nodes)
+    cells = set()
+    with edgelist.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            if row["Type"].strip() != "chemical":
+                continue
+            for x in (normalise_cook_name(row["Source"]), normalise_cook_name(row["Target"])):
+                if cook_chemical_target(x, neurons) is not None:
+                    continue
+                if anatomy.non_neuronal_family(x) is None:
+                    raise SystemExit(f"chemical synapse endpoint {x!r} is neither a held neuron nor a known non-neuronal cell")
+                cells.add(x)
+    return sorted(cells)
+
+
+def parse_cook_chemical(edgelist: Path, celegans_path: Path, hidden_nodes: List[str],
+                        passive_nodes: Optional[List[str]] = None):
     """Chemical synapses of Cook et al. (2019), adult hermaphrodite, from the
     OpenWorm c302 edge list: the same rules as the ``celegans-gnat`` branch
     (``celegans_gnat.rs cook-connectome``). The neuron set is the 302 of
     ``celegans.py``; neuromuscular synapses of GABAergic neurons are
-    negative (McIntire et al. 1993), neuron-to-neuron signs follow
-    ``--polarity``. Every chemical record is ledgered: kept, or accounted
-    (not simulated) when its target is a cell the network does not hold.
-    Also compares the Busbice 2014 pairs of ``celegans.py``.
+    negative (McIntire et al. 1993), and so are their synapses onto passive
+    (non-neuronal) cells; neuron-to-neuron signs follow ``--polarity``.
+    Synapses onto passive cells (``passive_nodes``: hypodermis, pharyngeal
+    muscle, marginal cells, intestine) are simulated in ``w_hh_rec``. Every
+    chemical record is ledgered: kept, or accounted (not simulated) when its
+    target is a cell the network does not hold. Also compares the Busbice
+    2014 pairs of ``celegans.py``.
     """
     import csv
 
     neurons = set(hidden_nodes)
+    passive = set(passive_nodes or [])
     edges: Counter = Counter()
     accounted: Dict[str, List[int]] = {}
     rows = 0
@@ -1021,7 +1047,7 @@ def parse_cook_chemical(edgelist: Path, celegans_path: Path, hidden_nodes: List[
             rows += 1
             synapses += w
             src = a if a in neurons else None
-            dst = cook_chemical_target(b, neurons)
+            dst = cook_chemical_target(b, neurons) or (b if b in passive else None)
             if src is None or dst is None:
                 fam = "-".join(("neuron" if x in neurons else cook_cell_family(x)) for x in (a, b))
                 e = accounted.setdefault(fam, [0, 0])
@@ -1032,17 +1058,26 @@ def parse_cook_chemical(edgelist: Path, celegans_path: Path, hidden_nodes: List[
                 w = -w
             edges[(src, dst)] += w
     nn = {k: v for k, v in edges.items() if k[1] in neurons}
-    nmj = {k: v for k, v in edges.items() if k[1] not in neurons}
+    npc = {k: v for k, v in edges.items() if k[1] in passive}
+    nmj = {k: v for k, v in edges.items() if k[1] not in neurons and k[1] not in passive}
     ledger = {
         "neuron->neuron": {"pairs": len(nn), "synapses": int(sum(abs(v) for v in nn.values())),
                            "status": "simulated (w_hh_rec)"},
         "neuron->muscle": {"pairs": len(nmj), "synapses": int(sum(abs(v) for v in nmj.values())),
                            "status": "simulated (w_out; body-wall muscles and MVULVA)"},
     }
+    by_family: Dict[str, List[int]] = {}
+    for (_, dst), v in npc.items():
+        e = by_family.setdefault(cook_cell_family(dst), [0, 0])
+        e[0] += 1
+        e[1] += abs(v)
+    for fam, (n, c) in sorted(by_family.items()):
+        ledger[f"neuron->{fam}"] = {"pairs": n, "synapses": c, "status": "simulated (w_hh_rec, passive cells)"}
     for fam, (n, c) in sorted(accounted.items()):
         ledger[fam] = {"records": n, "synapses": c,
                        "status": "accounted, not simulated: a cell this network does not hold"}
-    kept_syn = ledger["neuron->neuron"]["synapses"] + ledger["neuron->muscle"]["synapses"]
+    kept_syn = ledger["neuron->neuron"]["synapses"] + ledger["neuron->muscle"]["synapses"] + sum(
+        c for _, c in by_family.values())
     acc_syn = sum(c for _, c in accounted.values())
     if kept_syn + acc_syn != synapses:
         raise SystemExit(f"Cook chemical ledger: {kept_syn + acc_syn} of {synapses} synapses accounted")
@@ -1063,6 +1098,10 @@ def parse_cook_chemical(edgelist: Path, celegans_path: Path, hidden_nodes: List[
         "chemical_records": rows,
         "chemical_synapses": synapses,
         "ledger": ledger,
+        "gabaergic_onto_passive_cells": sorted([pre, post, v] for (pre, post), v in npc.items() if v < 0),
+        "gabaergic_onto_passive_cells_note": "negative by the neuromuscular rule; AVL/DVB act on enteric "
+                                             "muscles through the excitatory EXP-1 channel in vivo (Beg & "
+                                             "Jorgensen 2003), a receptor-level exception not modelled",
         "busbice_2014_comparison": {
             "source": str(celegans_path),
             "busbice_pairs": len(b_pairs),
@@ -1320,7 +1359,7 @@ def cook_cell_family(name: str) -> str:
 # counts, as for the neurons. A declared gap, not biology: the hypodermis
 # is one large syncytium (hyp7) with a far lower input resistance.
 PASSIVE_CELL = {"tau_ms": 50.0, "release_hz": 0.0, "input_resistance": 5.0}
-PASSIVE_CELL_WHY = ("Cook et al. 2019 records electrical synapses from neurons to these cells; every synapse is "
+PASSIVE_CELL_WHY = ("Cook et al. 2019 records synapses from neurons to these cells; every synapse is "
                     "simulated, so the cells are held. Membrane parameters are assumed placeholders, not measurements.")
 # Cells that are held as one model cell: the eight vulval muscles drive the
 # single MVULVA output (the 96-output contract).
@@ -1882,26 +1921,28 @@ def main() -> None:
         raise SystemExit(f"Missing template JSON: {template_path}")
 
     hidden_nodes, output_nodes, edges, added_hidden_nodes = parse_connectome_edges(connectome_path)
+    # Every non-neuronal cell a synapse joins to the network is held as a
+    # passive cell after the 302 neurons (neuron indices unchanged).
+    gap_path = Path(args.gap_junctions) if args.gap_junctions and args.gap_junctions != "none" else None
+    if gap_path is not None and not gap_path.exists():
+        raise SystemExit(f"Missing electrical synapse edge list {gap_path}; fetch {GAP_EDGELIST_URL} or pass --gap-junctions none")
+    passive_nodes = electrical_passive_cells(gap_path, hidden_nodes, output_nodes) if gap_path is not None else []
     chemical_meta: dict = {"source": str(connectome_path), "dataset": "Busbice 2014 celegans.py"}
     chemical_path = connectome_path
     if args.chemical_source == "cook":
         chemical_path = Path(args.cook_edgelist or args.gap_junctions)
         if not chemical_path.exists():
             raise SystemExit(f"Missing Cook 2019 edge list {chemical_path}; fetch {GAP_EDGELIST_URL}")
-        edges, cook_outputs, chemical_meta = parse_cook_chemical(chemical_path, connectome_path, hidden_nodes)
+        passive_nodes = sorted(set(passive_nodes) | set(cook_chemical_passive_cells(chemical_path, hidden_nodes)))
+        edges, cook_outputs, chemical_meta = parse_cook_chemical(chemical_path, connectome_path, hidden_nodes,
+                                                                 passive_nodes)
         if cook_outputs != output_nodes:
             raise SystemExit(f"Cook outputs differ from the body contract: {sorted(set(cook_outputs) ^ set(output_nodes))}")
     if not hidden_nodes:
         raise SystemExit("No connectome neuron functions detected.")
     anatomy.validate(hidden_nodes)
     signed, polarity_overrides = apply_polarity(edges, hidden_nodes, args.polarity)
-    # Every non-neuronal cell an electrical synapse joins to the network is
-    # held as a passive cell after the 302 neurons (neuron indices unchanged).
     neuron_nodes = list(hidden_nodes)
-    gap_path = Path(args.gap_junctions) if args.gap_junctions and args.gap_junctions != "none" else None
-    if gap_path is not None and not gap_path.exists():
-        raise SystemExit(f"Missing electrical synapse edge list {gap_path}; fetch {GAP_EDGELIST_URL} or pass --gap-junctions none")
-    passive_nodes = electrical_passive_cells(gap_path, neuron_nodes, output_nodes) if gap_path is not None else []
     hidden_nodes = neuron_nodes + passive_nodes
 
     hidden_index = {name: i for i, name in enumerate(hidden_nodes)}
