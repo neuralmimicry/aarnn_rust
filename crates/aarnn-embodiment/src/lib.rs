@@ -16,5 +16,6 @@ pub mod motor;
 pub mod npc;
 pub mod projection;
 pub mod schema;
+pub mod sonar_echo;
 pub mod spiking;
 pub mod vision;
