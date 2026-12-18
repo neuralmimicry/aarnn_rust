@@ -30,7 +30,7 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use aarnn_pathways::fragment::Fragment;
+use aarnn_pathways::fragment::{Fragment, release_tonic};
 use aarnn_pathways::framework::{self, BodySpec, PathwayDepth, PathwayKind};
 use aarnn_pathways::lattice::angle_between;
 use aarnn_pathways::snapshot::{self, SnapshotSpec, joint_range_deg};
@@ -199,6 +199,24 @@ impl Sim {
             self.release[j] / f
         } else {
             self.counts[j] as f64 / (f * FRAME_S)
+        }
+    }
+
+    /// Current release of a graded cell, or 1.0 if a spiking cell fired in
+    /// the last frame's second step.
+    fn now(&self, name: &str) -> f64 {
+        let Some(&j) = self.index.get(name) else {
+            return f64::NAN;
+        };
+        if self.graded[j] {
+            self.runner
+                .graded_release_h(0)
+                .get(j)
+                .copied()
+                .flatten()
+                .unwrap_or(f64::NAN)
+        } else {
+            f64::from(self.runner.last_spk_h[0].get(j).copied().unwrap_or(0) != 0)
         }
     }
 
@@ -663,10 +681,61 @@ fn insect_motion_tests(sim: &mut Sim, frag: &Fragment, quick: bool) -> Value {
     for (m, (dx, dy)) in motions {
         sim.run(300.0, &|_, _, _| BG);
         sim.reset();
-        sim.run(if quick { 600.0 } else { 1000.0 }, &|az, el, t| {
+        let scene = |az: f64, el: f64, t: f64| {
             let (x, y) = (az * el.to_radians().cos(), el);
             square_grating(x * dx + y * dy - 40.0 * t, 20.0)
-        });
+        };
+        if let Ok(col) = std::env::var("PROBE_TRACE") {
+            // Time course of one left-eye column (release / spikes per 10 ms).
+            let cells: Vec<String> = [
+                "lamina.L1",
+                "medulla.Mi1",
+                "medulla.Mi4",
+                "medulla.Tm1",
+                "medulla.Tm9",
+                "lobula_plate.T4a",
+                "lobula_plate.T4b",
+                "lobula_plate.T5a",
+                "lobula_plate.T5b",
+            ]
+            .iter()
+            .map(|c| format!("vis.{c}.l{col}"))
+            .collect();
+            let mut acc = vec![0.0; cells.len()];
+            for i in 0..250 {
+                let t = i as f64 * FRAME_S;
+                sim.frame(&|az, el| scene(az, el, t));
+                for (a, c) in acc.iter_mut().zip(&cells) {
+                    *a += sim.now(c);
+                }
+                if i % 5 == 4 {
+                    let row: Vec<String> = acc.iter().map(|a| format!("{:.2}", a / 5.0)).collect();
+                    println!("  trace[{m}] t={:>3.0}ms {}", t * 1e3, row.join(" "));
+                    acc.fill(0.0);
+                }
+            }
+            sim.reset();
+        }
+        sim.run(if quick { 600.0 } else { 1000.0 }, &scene);
+        let stages = [
+            "lamina.L1",
+            "lamina.L2",
+            "lamina.L3",
+            "medulla.Mi1",
+            "medulla.Mi4",
+            "medulla.Tm1",
+            "medulla.Tm9",
+        ];
+        let row: Vec<String> = stages
+            .iter()
+            .map(|st| {
+                format!(
+                    "{st}={:.2}",
+                    mean(&sim.rates(&names(frag, &format!("vis.{st}."))))
+                )
+            })
+            .collect();
+        println!("  [{m}] {}", row.join(" "));
         for eye in ["l", "r"] {
             for s in subtypes.iter().chain(&tang) {
                 let cells = names(frag, &format!("vis.lobula_plate.{s}.{eye}"));
@@ -868,6 +937,108 @@ fn insect_object_tests(sim: &mut Sim, frag: &Fragment, labels: &[String], quick:
 
 // ------------------------------------------------------------------ main
 
+fn load_runner(
+    frag: &Fragment,
+    spec: &SnapshotSpec,
+    path: &std::path::Path,
+    seed: u64,
+) -> Result<Runner, String> {
+    snapshot::write_snapshot(frag, spec, path)?;
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut runner = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    runner
+        .import_network_json(&raw)
+        .map_err(|e| e.to_string())?;
+    fastrand::seed(seed);
+    runner.set_dt(1.0);
+    Ok(runner)
+}
+
+/// Resting-point calibration on the uniform background: the runtime's
+/// pulse-coded sensors and depressing ribbons shift graded cells from the
+/// analytic design point, so each listed type's tonic current is stepped by
+/// rt(target) - rt(measured) (the analytic map as a Newton step), all types
+/// together, `iters` times.
+fn calibrate_rest(
+    frag: &mut Fragment,
+    spec: &SnapshotSpec,
+    path: &std::path::Path,
+    targets: &std::path::Path,
+    iters: usize,
+    seed: u64,
+    out: &std::path::Path,
+) -> Result<(), String> {
+    let t: serde_json::Map<String, Value> = serde_json::from_str(
+        &std::fs::read_to_string(targets).map_err(|e| format!("{}: {e}", targets.display()))?,
+    )
+    .map_err(|e| e.to_string())?;
+    let design: HashMap<String, f64> = t
+        .keys()
+        .filter_map(|k| {
+            let v = frag.types.get(k)?.get("tonic_current")?.as_f64()?;
+            Some((k.clone(), v))
+        })
+        .collect();
+    for it in 0..=iters {
+        let runner = load_runner(frag, spec, path, seed)?;
+        let mut sim = Sim::new(runner, frag);
+        sim.run(400.0, &|_, _, _| BG);
+        sim.reset();
+        sim.run(400.0, &|_, _, _| BG);
+        let mut row = Vec::new();
+        for (ty, target) in &t {
+            let Some(target) = target.as_f64() else {
+                continue;
+            };
+            let cells: Vec<String> = frag
+                .cells
+                .iter()
+                .filter(|c| &c.ty == ty)
+                .map(|c| c.name.clone())
+                .collect();
+            if cells.is_empty() {
+                continue;
+            }
+            let m = mean(&sim.rates(&cells));
+            row.push(format!("{ty}={m:.3}"));
+            if it < iters {
+                let step = release_tonic(target) - release_tonic(m.clamp(0.005, 0.99));
+                if let Some(bio) = frag.types.get_mut(ty) {
+                    let v = bio
+                        .get("tonic_current")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    bio.insert("tonic_current".into(), json!(v + 0.8 * step));
+                }
+            }
+        }
+        println!("# calibrate-rest iteration {it}: {}", row.join(" "));
+    }
+    let mut types = serde_json::Map::new();
+    for (ty, d) in &design {
+        let v = frag.types[ty]["tonic_current"].as_f64().unwrap_or(0.0);
+        println!(
+            "# calibrated {ty}: tonic {d:.3} -> {v:.3} (offset {:+.3})",
+            v - d
+        );
+        types.insert(ty.clone(), json!({"tonic_current": v}));
+    }
+    let p = out.join("calibrated_tune.json");
+    std::fs::write(
+        &p,
+        serde_json::to_string_pretty(&json!({"types": types})).unwrap(),
+    )
+    .map_err(|e| e.to_string())?;
+    println!("# wrote {}", p.display());
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let mut template = PathBuf::from("network.json");
     let mut body_name = "nao".to_string();
@@ -876,6 +1047,11 @@ fn main() -> Result<(), String> {
     let mut out = PathBuf::from("target/pathway-probe");
     let mut quick = false;
     let mut seed = 7u64;
+    let mut hfov: Option<(f64, f64)> = None;
+    let mut cones: Option<usize> = None;
+    let mut tune: Option<PathBuf> = None;
+    let mut rest_targets: Option<PathBuf> = None;
+    let mut calib_iters = 4usize;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -899,14 +1075,49 @@ fn main() -> Result<(), String> {
             "--out" => out = it.next().map(PathBuf::from).ok_or("--out DIR")?,
             "--quick" => quick = true,
             "--seed" => seed = it.next().and_then(|x| x.parse().ok()).ok_or("--seed N")?,
+            // Calibration: a narrower camera (fewer insect columns) ...
+            "--hfov" => {
+                let v = it.next().ok_or("--hfov H,V")?;
+                let (h, w) = v.split_once(',').ok_or("--hfov H,V")?;
+                hfov = Some((
+                    h.parse().map_err(|_| "--hfov H,V")?,
+                    w.parse().map_err(|_| "--hfov H,V")?,
+                ));
+            }
+            // ... or fewer cones, with the tier's stages unchanged.
+            "--cones" => cones = Some(it.next().and_then(|x| x.parse().ok()).ok_or("--cones N")?),
+            // {"types": {type: {bio: value}}, "scale": [[pre_type|"sensor", post_type, k]]}
+            "--tune" => tune = Some(it.next().map(PathBuf::from).ok_or("--tune FILE")?),
+            // {type: target release}: measure each graded type's resting
+            // release in the runtime and Newton-step its tonic current to
+            // the design target (writes calibrated_tune.json for --tune).
+            "--calibrate-rest" => {
+                rest_targets = Some(
+                    it.next()
+                        .map(PathBuf::from)
+                        .ok_or("--calibrate-rest FILE")?,
+                )
+            }
+            "--calibrate-iters" => {
+                calib_iters = it
+                    .next()
+                    .and_then(|x| x.parse().ok())
+                    .ok_or("--calibrate-iters N")?
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    let body = match body_name.as_str() {
+    let mut body = match body_name.as_str() {
         "nao" => BodySpec::nao_v6(),
         "hexapod" => BodySpec::freenove_hexapod(),
         b => return Err(format!("unknown body {b}")),
     };
+    if let Some((h, v)) = hfov {
+        for c in &mut body.cameras {
+            c.hfov_deg = h;
+            c.vfov_deg = v;
+        }
+    }
     if tests.is_empty() {
         tests = if body_name == "nao" {
             vec!["retina", "ds", "orientation", "sc"]
@@ -928,7 +1139,50 @@ fn main() -> Result<(), String> {
         framework::select_pathways(&body, None, depth).ok_or("no pathway for this body")?;
     // Vision only: other senses' sensors are not light.
     sel.pathways.retain(|k| *k == PathwayKind::Vision);
-    let mut frag = framework::build(&body, &sel)?;
+    let mut frag = match cones {
+        Some(n) if sel.biomimicry == framework::Biomimicry::Primate => {
+            let mut b = aarnn_pathways::vision::primate::budget(depth);
+            b.cones = n;
+            let mut f = aarnn_pathways::fragment::Fragment::new();
+            f.merge(aarnn_pathways::vision::primate::build_with_budget(
+                &body, depth, b,
+            )?)?;
+            f.validate()?;
+            f
+        }
+        _ => framework::build(&body, &sel)?,
+    };
+    if let Some(p) = &tune {
+        let t: Value = serde_json::from_str(
+            &std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(types) = t.get("types").and_then(Value::as_object) {
+            for (name, bio) in types {
+                let ty = frag
+                    .types
+                    .get_mut(name)
+                    .ok_or(format!("tune: unknown type {name}"))?;
+                for (k, v) in bio.as_object().ok_or("tune: types.* must be objects")? {
+                    ty.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        for row in t
+            .get("scale")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (a, b, k) = (
+                row[0].as_str().unwrap_or(""),
+                row[1].as_str().unwrap_or(""),
+                row[2].as_f64().unwrap_or(1.0),
+            );
+            let n = frag.scale_weights(a, b, k);
+            println!("# tune: {a} -> {b} x{k} ({n} synapses)");
+        }
+    }
     let outputs = snapshot::body_outputs(&body, &mut frag);
     let labels: Vec<String> = outputs.iter().map(|o| o.label.clone()).collect();
     let spec = SnapshotSpec::new(&body.profile, tpl, outputs);
@@ -937,6 +1191,9 @@ fn main() -> Result<(), String> {
         body.profile,
         depth.name()
     ));
+    if let Some(p) = &rest_targets {
+        calibrate_rest(&mut frag, &spec, &path, p, calib_iters, seed, &out)?;
+    }
     let (n, s, o, syn) = snapshot::write_snapshot(&frag, &spec, &path)?;
     let build_s = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
@@ -974,7 +1231,9 @@ fn main() -> Result<(), String> {
     let mut spont = serde_json::Map::new();
     for (stage, _) in frag.stage_counts() {
         let cells = names(&frag, &format!("{stage}."));
-        spont.insert(stage, json!(mean(&sim.rates(&cells))));
+        let r = mean(&sim.rates(&cells));
+        println!("  spontaneous {stage:<40} {r:.3}");
+        spont.insert(stage, json!(r));
     }
     let mut report = json!({"body": body.profile, "depth": depth.name(), "receptors": s, "hidden": n, "outputs": o, "synapses": syn,
         "stage_counts": frag.stage_counts(), "spontaneous": spont, "build_s": build_s, "import_s": import_s});

@@ -21,7 +21,7 @@
 //!
 //! ```text
 //! AARNN_MUJOCO_DIR=$HOME/Developer/mujoco-3.17.0 cargo run --release -p aarnn-mujoco \
-//!   --features native --example nao_sc_orienting -- TEMPLATE.json NAO.xml OUT_DIR [depth]
+//!   --features native --example nao_sc_orienting -- TEMPLATE.json NAO.xml OUT_DIR [depth [trial,...]]
 //! ```
 use std::path::PathBuf;
 use std::time::Instant;
@@ -78,7 +78,7 @@ struct Trial {
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
-        return Err("usage: TEMPLATE.json NAO.xml OUT_DIR [depth]".into());
+        return Err("usage: TEMPLATE.json NAO.xml OUT_DIR [depth [trial,...]]".into());
     }
     let out = PathBuf::from(&args[2]);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
@@ -127,7 +127,12 @@ fn main() -> Result<(), String> {
         },
     ];
     let mut report = Vec::new();
-    for trial in &trials {
+    // Optional fifth argument: comma-separated trial names to run.
+    let only: Option<Vec<&str>> = args.get(4).map(|s| s.split(',').collect());
+    for trial in trials
+        .iter()
+        .filter(|t| only.as_ref().is_none_or(|o| o.contains(&t.name)))
+    {
         let mut physics = Physics::load(&mjcf)?;
         // Hold every joint at its starting pose; the head is the network's.
         let actuators: Vec<String> = vec![
