@@ -14084,6 +14084,13 @@ impl Runner {
         true
     }
 
+    /// Clear the eligibility and dopamine traces of every dopamine-gated
+    /// site (an experiment's inter-trial interval much longer than the
+    /// traces' time constants, without simulating it).
+    pub fn reset_dopamine_site_traces(&mut self) {
+        self.dopamine_site_state.clear();
+    }
+
     /// Dopamine-gated plasticity sites (`aarnn_dopamine_gated_sites`): each
     /// postsynaptic site cell reads the dopamine its own modulatory inputs
     /// release (their spiking weighted by their efficacy onto it), and every
