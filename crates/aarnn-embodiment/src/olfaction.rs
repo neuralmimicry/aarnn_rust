@@ -493,12 +493,12 @@ impl Epithelium {
         }
     }
 
-    /// Labels of the ORNs, in output order: `{device}.orn.{receptor}.{k:02}`.
+    /// Labels of the ORNs, in output order: `{device}.{receptor}.{k:04}`.
     pub fn labels(&self) -> Vec<String> {
         self.receptors
             .iter()
             .flat_map(|r| {
-                (0..self.per_type).map(move |k| format!("{}.orn.{}.{k:02}", self.device, r.name))
+                (0..self.per_type).map(move |k| format!("{}.{}.{k:04}", self.device, r.name))
             })
             .collect()
     }

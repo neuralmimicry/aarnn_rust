@@ -141,7 +141,10 @@ impl BrainstemConfig {
 /// What a network-facing output cell is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputCell {
+    /// Sensor label `{ear}.{receptor}.{index:04}` (the pathway convention).
     pub label: String,
+    /// Descriptive name, e.g. `Microphone/FrontLeft.mso.b05.itd+125us`.
+    pub detail: String,
     pub cell_type: &'static str,
     /// 0 left, 1 right.
     pub side: usize,
@@ -260,6 +263,7 @@ impl MammalBrainstem {
                     if k == 0 {
                         outputs.push(OutputCell {
                             label: format!("{ear}.globular_bushy.b{b:02}"),
+                            detail: String::new(),
                             cell_type: "globular_bushy",
                             side,
                             band: Some(b),
@@ -299,6 +303,7 @@ impl MammalBrainstem {
                 }
                 outputs.push(OutputCell {
                     label: format!("{ear}.lso.b{b:02}"),
+                    detail: String::new(),
                     cell_type: "lso_principal",
                     side,
                     band: Some(b),
@@ -366,6 +371,7 @@ impl MammalBrainstem {
                     }
                     outputs.push(OutputCell {
                         label,
+                        detail: String::new(),
                         cell_type: "mso_principal",
                         side,
                         band: Some(b),
@@ -389,6 +395,7 @@ impl MammalBrainstem {
                 }
                 outputs.push(OutputCell {
                     label: format!("{ear}.t_stellate.b{b:02}"),
+                    detail: String::new(),
                     cell_type: "t_stellate",
                     side,
                     band: Some(b),
@@ -412,6 +419,7 @@ impl MammalBrainstem {
                 }
                 outputs.push(OutputCell {
                     label: format!("{ear}.octopus.g{g:02}"),
+                    detail: String::new(),
                     cell_type: "octopus",
                     side,
                     band: None,
@@ -438,6 +446,7 @@ impl MammalBrainstem {
                     net.connect(v, fu, 4.0 * w_fus, 0.3e-3, Sign::Inh);
                     outputs.push(OutputCell {
                         label: format!("{ear}.dcn_fusiform.b{b:02}"),
+                        detail: String::new(),
                         cell_type: "dcn_fusiform",
                         side,
                         band: Some(b),
@@ -450,6 +459,7 @@ impl MammalBrainstem {
             }
         }
         net.finish();
+        canonical_labels(&mut outputs);
         Self {
             counts: Vec::new(),
             samples_in_frame: 0,
@@ -459,6 +469,16 @@ impl MammalBrainstem {
             net,
             outputs,
         }
+    }
+
+    /// Output values for one sensor frame: 1 if the cell spiked in it (the
+    /// runtime's one event per frame), in `outputs()` order.
+    pub fn take_frame_events(&mut self) -> Vec<i8> {
+        self.take_frame()
+            .0
+            .into_iter()
+            .map(|c| i8::from(c > 0))
+            .collect()
     }
 
     pub fn config(&self) -> &BrainstemConfig {
@@ -551,6 +571,32 @@ impl MammalBrainstem {
 
     pub fn has_subnormal_state(&self) -> bool {
         self.net.has_subnormal_state() || self.cochleae.iter().any(Cochlea::has_subnormal_state)
+    }
+}
+
+/// Short receptor name of an output type in sensor labels.
+pub fn receptor_key(cell_type: &str) -> &'static str {
+    match cell_type {
+        "globular_bushy" => "gbc",
+        "lso_principal" => "lso",
+        "mso_principal" => "mso",
+        "t_stellate" => "t_stellate",
+        "octopus" => "octopus",
+        "dcn_fusiform" => "dcn_fusiform",
+        _ => "other",
+    }
+}
+
+/// Renames outputs `{ear}.{receptor}.{index:04}` (index counted per ear and
+/// type), keeping the descriptive name in `detail`.
+fn canonical_labels(outputs: &mut [OutputCell]) {
+    let mut next: std::collections::HashMap<(String, &'static str), usize> = Default::default();
+    for o in outputs.iter_mut() {
+        let ear = o.label.split('.').next().unwrap_or("").to_string();
+        let key = receptor_key(o.cell_type);
+        let k = next.entry((ear.clone(), key)).or_default();
+        o.detail = std::mem::replace(&mut o.label, format!("{ear}.{key}.{:04}", *k));
+        *k += 1;
     }
 }
 

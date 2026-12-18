@@ -357,7 +357,10 @@ const SELF_HEARD_PA: f64 = 2.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SonarOutput {
+    /// Sensor label `{receiver}.{receptor}.{index:04}`.
     pub label: String,
+    /// Descriptive name, e.g. `Sonar/Left.fm_fm.d04660us`.
+    pub detail: String,
     pub cell_type: &'static str,
     pub receiver: usize,
     /// FM-FM cells: best echo delay (s) and the range it codes (m).
@@ -395,6 +398,7 @@ impl EchoDelayNet {
         let mut onsets = Vec::new();
         let mut outputs = vec![SonarOutput {
             label: format!("{}.pulse_onset", head.name),
+            detail: String::new(),
             cell_type: "pulse_onset",
             receiver: 0,
             best_delay_s: None,
@@ -415,6 +419,7 @@ impl EchoDelayNet {
             onsets.push(on);
             outputs.push(SonarOutput {
                 label: format!("{label}.echo_onset"),
+                detail: String::new(),
                 cell_type: "echo_onset",
                 receiver: ri,
                 best_delay_s: None,
@@ -448,6 +453,7 @@ impl EchoDelayNet {
                 net.connect(onsets[ri], c, w, 0.3e-3, Sign::Exc);
                 outputs.push(SonarOutput {
                     label: format!("{label}.fm_fm.d{:05.0}us", best * 1e6),
+                    detail: String::new(),
                     cell_type: "fm_fm_delay_tuned",
                     receiver: ri,
                     best_delay_s: Some(best),
@@ -469,6 +475,7 @@ impl EchoDelayNet {
                 }
                 outputs.push(SonarOutput {
                     label: format!("{label}.echo_ei"),
+                    detail: String::new(),
                     cell_type: "echo_ei",
                     receiver: ri,
                     best_delay_s: None,
@@ -478,6 +485,13 @@ impl EchoDelayNet {
             }
         }
         net.finish();
+        let mut next: std::collections::HashMap<(String, &'static str), usize> = Default::default();
+        for o in outputs.iter_mut() {
+            let dev = o.label.split('.').next().unwrap_or("").to_string();
+            let k = next.entry((dev.clone(), o.cell_type)).or_default();
+            o.detail = std::mem::replace(&mut o.label, format!("{dev}.{}.{:04}", o.cell_type, *k));
+            *k += 1;
+        }
         let fovea_refr = fovea.iter().map(|f| vec![1.0; f.len()]).collect();
         let fovea_adapt = fovea.iter().map(|f| vec![0.0; f.len()]).collect();
         let self_env = envelope(
