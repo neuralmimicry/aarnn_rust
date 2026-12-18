@@ -29,7 +29,7 @@ import math
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import sys
 
@@ -1158,33 +1158,88 @@ GAP_EDGELIST_URL = "https://raw.githubusercontent.com/openworm/c302/master/c302/
 GAP_UNIT_DEFAULT = 0.025
 
 
-def load_electrical_synapses(path: Path, hidden_nodes: List[str]) -> Tuple[Dict[Tuple[str, str], int], dict]:
+def cook_body_wall_muscle(name: str) -> Optional[str]:
+    """Cook et al. (2019) body-wall muscle name -> the network's output name
+    (``dBWML1`` -> ``MDL01``, ``vBWMR12`` -> ``MVR12``); None otherwise."""
+    m = re.match(r"^([dv])BWM([LR])(\d+)$", name)
+    return f"M{m.group(1).upper()}{m.group(2)}{int(m.group(3)):02d}" if m else None
+
+
+def cook_cell_family(name: str) -> str:
+    """Cell family of a Cook et al. (2019) endpoint that is not a neuron."""
+    for pattern, family in ((r"^[dv]BWM", "body_wall_muscle"), (r"^pm\d", "pharyngeal_muscle"),
+                            (r"^mc\d", "pharyngeal_marginal_cell"), (r"^(um|vm)\d", "vulval_uterine_muscle"),
+                            (r"^(anal|sph)$", "anal_sphincter_muscle"), (r"^hyp$", "hypodermis"),
+                            (r"^(intestine|intL|intR)$", "intestine")):
+        if re.match(pattern, name):
+            return family
+    return "other"
+
+
+def load_electrical_synapses(path: Path, hidden_nodes: List[str], output_nodes: Optional[List[str]] = None):
     """Electrical synapses (gap junctions) from the Cook et al. (2019)
     hermaphrodite edge list distributed with OpenWorm c302.
 
     Each pair is listed in both directions; the contact count of a pair is
     the larger listing. Neuron names are normalised (``DA01`` -> ``DA1``).
-    Muscle-muscle and neuron-muscle electrical contacts are excluded: the
-    muscles are external readout channels, not simulated cells.
+    Returns ``(neuron pairs, neuron-muscle pairs, muscle-muscle pairs,
+    meta)``. Junctions of the body-wall muscles (the network's output cells)
+    are kept: neuron-muscle and muscle-muscle coupling (``w_gap_out``).
+    Every other record is accounted in ``meta["ledger"]``: junctions of
+    cells the network does not hold (pharyngeal, vulval/uterine and anal
+    muscles, marginal cells, hypodermis, intestine) are counted, not
+    simulated.
     """
     import csv
 
     hidden = set(hidden_nodes)
+    outputs = set(output_nodes or [])
     pairs: Dict[Tuple[str, str], int] = {}
-    excluded = Counter()
+    nm_pairs: Dict[Tuple[str, str], int] = {}
+    mm_pairs: Dict[Tuple[str, str], int] = {}
+    other: Dict[Tuple[str, str], int] = {}
+    records = Counter()
+    self_records = 0
     with path.open(newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
             if row["Type"].strip() != "electrical":
                 continue
-            a, b = (re.sub(r"^([A-Z]+)0(\d)$", r"\1\2", row[k].strip()) for k in ("Source", "Target"))
-            if a not in hidden or b not in hidden:
-                excluded["non_neuron_endpoint"] += 1
+            records["electrical"] += 1
+            raw = [re.sub(r"^([A-Z]+)0(\d)$", r"\1\2", row[k].strip()) for k in ("Source", "Target")]
+            ends = [x if x in hidden else (cook_body_wall_muscle(x) if cook_body_wall_muscle(x) in outputs else None)
+                    for x in raw]
+            c = int(row["Weight"])
+            if raw[0] == raw[1]:
+                self_records += 1
                 continue
-            if a == b:
-                excluded["self"] += 1
+            if ends[0] is None or ends[1] is None:
+                key = tuple(sorted(raw))
+                other[key] = max(other.get(key, 0), c)
                 continue
-            key = tuple(sorted((a, b)))
-            pairs[key] = max(pairs.get(key, 0), int(row["Weight"]))
+            a, b = ends
+            if a in hidden and b in hidden:
+                key, bucket = tuple(sorted((a, b))), pairs
+            elif a in hidden or b in hidden:
+                key, bucket = ((a, b) if a in hidden else (b, a)), nm_pairs
+            else:
+                key, bucket = tuple(sorted((a, b))), mm_pairs
+            bucket[key] = max(bucket.get(key, 0), c)
+    by_family: Dict[str, List[int]] = {}
+    for (a, b), c in other.items():
+        fam = "-".join(sorted("neuron" if x in hidden else cook_cell_family(x) for x in (a, b)))
+        e = by_family.setdefault(fam, [0, 0])
+        e[0] += 1
+        e[1] += c
+    ledger = {
+        "neuron-neuron": {"pairs": len(pairs), "contacts": int(sum(pairs.values())), "status": "simulated (w_gap)"},
+        "neuron-body_wall_muscle": {"pairs": len(nm_pairs), "contacts": int(sum(nm_pairs.values())),
+                                    "status": "simulated (w_gap_out[0], solved with the neurons)"},
+        "body_wall_muscle-body_wall_muscle": {"pairs": len(mm_pairs), "contacts": int(sum(mm_pairs.values())),
+                                              "status": "simulated (w_gap_out[1])"},
+    }
+    for fam, (n, c) in sorted(by_family.items()):
+        ledger[fam] = {"pairs": n, "contacts": c,
+                       "status": "accounted, not simulated: a cell this network does not hold"}
     meta = {
         "source": str(path),
         "url": GAP_EDGELIST_URL,
@@ -1192,9 +1247,17 @@ def load_electrical_synapses(path: Path, hidden_nodes: List[str]) -> Tuple[Dict[
         "dataset": "Cook et al. 2019 hermaphrodite connectome (electrical), via OpenWorm c302",
         "pairs": len(pairs),
         "contacts": int(sum(pairs.values())),
-        "excluded_records": dict(excluded),
+        "records": int(records["electrical"]),
+        "self_records": self_records,
+        "self_records_note": "a cell listed as coupled to itself carries no current in a one-compartment cell",
+        "ledger": ledger,
+        "source_pairs": len(pairs) + len(nm_pairs) + len(mm_pairs) + len(other),
+        "source_contacts": int(sum(pairs.values()) + sum(nm_pairs.values()) + sum(mm_pairs.values()) + sum(other.values())),
     }
-    return pairs, meta
+    accounted = sum(v["pairs"] for v in ledger.values())
+    if accounted != meta["source_pairs"]:
+        raise SystemExit(f"electrical ledger: {accounted} of {meta['source_pairs']} pairs accounted")
+    return pairs, nm_pairs, mm_pairs, meta
 
 
 TRANSDUCER_ADAPTATION = {"stp_u": 0.3, "stp_tau_rec_ms": 1500.0, "stp_tau_facil_ms": 50.0}
@@ -1598,12 +1661,14 @@ def main() -> None:
             raise SystemExit(f"unrouted synapse {src}->{dst}")
 
     gap_pairs: Dict[Tuple[str, str], int] = {}
+    gap_nm: Dict[Tuple[str, str], int] = {}
+    gap_mm: Dict[Tuple[str, str], int] = {}
     gap_meta: dict = {"source": None, "note": "no electrical synapses imported"}
     gap_path = Path(args.gap_junctions) if args.gap_junctions and args.gap_junctions != "none" else None
     if gap_path is not None:
         if not gap_path.exists():
             raise SystemExit(f"Missing electrical synapse edge list {gap_path}; fetch {GAP_EDGELIST_URL} or pass --gap-junctions none")
-        gap_pairs, gap_meta = load_electrical_synapses(gap_path, hidden_nodes)
+        gap_pairs, gap_nm, gap_mm, gap_meta = load_electrical_synapses(gap_path, hidden_nodes, output_nodes)
         if ISOLATE["mode"] is not None:
             before = len(gap_pairs)
             gap_pairs = {k: c for k, c in gap_pairs.items() if isolation_keeps_gap(*k)}
@@ -1625,6 +1690,19 @@ def main() -> None:
         gap_meta.update(unit_per_contact=gap_unit, max_summed_contacts=max_row,
                         max_summed_conductance_per_ms=gap_unit * max_row,
                         rule="g_ij = contacts * unit; runtime integrates the coupling implicitly (backward Euler), stable for any g")
+    # Neuron-muscle and muscle-muscle junctions of the output (body-wall
+    # muscle) cells: solved with the neurons as one implicit system.
+    w_gap_ho = make_matrix(output_count, hidden_count)
+    w_gap_oo = make_matrix(output_count, output_count)
+    if gap_nm or gap_mm:
+        out_unit = args.gap_unit if args.gap_unit is not None else GAP_UNIT_DEFAULT
+        for (n, m), c in gap_nm.items():
+            w_gap_ho[output_index[m]][hidden_index[n]] = c * out_unit
+        for (a, b), c in gap_mm.items():
+            ia, ib = output_index[a], output_index[b]
+            w_gap_oo[ia][ib] = w_gap_oo[ib][ia] = c * out_unit
+        gap_meta.update(output_unit_per_contact=out_unit,
+                        output_rule="g = contacts * unit, the neurons' unit (no separate muscle measurement)")
 
     template = json.loads(template_path.read_text(encoding="utf-8"))
     net = dict(template.get("net", {}))
@@ -1747,6 +1825,10 @@ def main() -> None:
         ],
         "w_out": {"rows": output_count, "cols": hidden_count, "data": flatten_row_major(w_out)},
         "w_gap": [{"rows": hidden_count, "cols": hidden_count, "data": flatten_row_major(w_gap)}] if gap_pairs else [],
+        "w_gap_out": [
+            {"rows": output_count, "cols": hidden_count, "data": flatten_row_major(w_gap_ho)},
+            {"rows": output_count, "cols": output_count, "data": flatten_row_major(w_gap_oo)},
+        ] if (gap_nm or gap_mm) else [],
         "p_in": {"rows": hidden_count, "cols": sensory_count, "data": flatten_row_major_u32(p_in)},
         "p_fwd": [],
         "p_bwd": [],
