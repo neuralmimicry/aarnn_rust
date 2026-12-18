@@ -359,7 +359,10 @@ fn memory_summary(r: &Runner) -> serde_json::Value {
             "AxonSeg": size_of::<AxonSeg>(),
             "DendSeg": size_of::<DendSeg>(),
         },
-        "heap_bytes": heap.iter().cloned().collect::<serde_json::Map<String, serde_json::Value>>(),
+        "heap_bytes": heap
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(*v)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
         "heap_bytes_per_synapse": per_synapse,
         "site_census": m.site_census(r.net.num_hidden_layers),
     })
