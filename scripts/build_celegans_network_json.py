@@ -2008,6 +2008,9 @@ def main() -> None:
         gap_pairs, gap_nm, gap_mm, gap_meta = load_electrical_synapses(gap_path, hidden_nodes, output_nodes)
         gap_meta["passive_cells"] = len(passive_nodes)
         gap_meta["chemical_overlap"] = chemical_electrical_overlap(gap_path, signed, neuron_nodes, output_nodes)
+        if args.chemical_source == "cook":
+            gap_meta["chemical_overlap"]["status"] = ("Cook 2019 lists chemical and electrical synapses separately: "
+                                                      "no gap junction is counted as chemical")
         if ISOLATE["mode"] is not None:
             gap_pairs, gap_nm = isolate_electrical(gap_pairs, gap_nm, removed)
             gap_meta["pairs"] = len(gap_pairs)
