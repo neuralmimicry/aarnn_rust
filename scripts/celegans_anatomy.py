@@ -218,9 +218,15 @@ NON_NEURONAL_FAMILIES: Tuple[Tuple[str, str], ...] = (
     (r"^pm\d", "pharyngeal_muscle"),
     (r"^mc\d", "pharyngeal_marginal_cell"),
     (r"^(um|vm)\d", "vulval_uterine_muscle"),
-    (r"^(anal|sph)$", "anal_sphincter_muscle"),
+    (r"^anal$", "anal_depressor_muscle"),
+    (r"^sph$", "anal_sphincter_muscle"),
     (r"^hyp$", "hypodermis"),
-    (r"^(intestine|intL|intR)$", "intestine"),
+    # intL/intR: the left/right stomatointestinal (intestinal) muscles, which
+    # wrap the posterior intestine and are gap-coupled to the anal depressor
+    # and sphincter (WormAtlas, Muscle System - Nonstriated); ``intestine``
+    # is Cook's lumped intestinal epithelium.
+    (r"^int[LR]$", "stomatointestinal_muscle"),
+    (r"^intestine$", "intestine"),
 )
 
 # Schematic anterior-posterior placement (fraction of body length) of the

@@ -1350,17 +1350,117 @@ def cook_cell_family(name: str) -> str:
     return anatomy.non_neuronal_family(name) or "other"
 
 
-# Non-neuronal cells that electrical synapses join to the network (muscles,
-# epithelia, gut) are simulated as passive cells, as glia are in the BANC
-# import (Glia:passive): a graded, non-spiking leaky membrane that releases
-# no transmitter. ASSUMED placeholders: no membrane measurement of these
-# cells is used (tau 50 ms as BANC glia; input resistance that of the
-# graded neurons); the coupling conductances are the connectome's contact
-# counts, as for the neurons. A declared gap, not biology: the hypodermis
-# is one large syncytium (hyp7) with a far lower input resistance.
-PASSIVE_CELL = {"tau_ms": 50.0, "release_hz": 0.0, "input_resistance": 5.0}
-PASSIVE_CELL_WHY = ("Cook et al. 2019 records synapses from neurons to these cells; every synapse is "
-                    "simulated, so the cells are held. Membrane parameters are assumed placeholders, not measurements.")
+# Non-neuronal cells that synapses join to the network (muscles, epithelia,
+# gut) are simulated as passive cells, as glia are in the BANC import
+# (Glia:passive): a graded, non-spiking leaky membrane that releases no
+# transmitter. The coupling conductances are the connectome's contact
+# counts, as for the neurons.
+#
+# Membrane parameters come from each cell type's membrane area (biomimicry,
+# not tuning). With a neuron's specific membrane resistance and capacitance
+# (C. elegans neurons: capacitance proportional to area at ~1 uF/cm^2,
+# Goodman et al. 1998, doi:10.1016/s0896-6273(00)81014-4), a cell of area A
+# has input resistance R = R_neuron * A_neuron / A and capacitance
+# C = C_neuron * A / A_neuron; the time constant R * C is the neuron's.
+# Reference neuron: 0.65 pF = 65 um^2, the mean whole-cell capacitance of
+# AVA (0.77 pF) and AVE (0.53 pF), Lindsay et al. 2011,
+# doi:10.1038/ncomms1304.
+NEURON_MEMBRANE_UM2 = 65.0
+# Adult hermaphrodite about 1 mm long (Corsi, Wightman & Chalfie 2015,
+# doi:10.1534/genetics.115.176099); mid-body width 0.083 of the length
+# (60.3 um at 725 um, N2 at 48 h, Moore, Jordan & Baugh 2013, Table 1,
+# doi:10.1371/journal.pone.0057142).
+BODY_UM = {"length": 1000.0, "width": 1000.0 * 60.3 / 725.0}
+# Pharynx about 100 um long, ~20 um wide at the posterior bulb; 20 muscle
+# cells in 8 segments (pm1-pm8) and 9 marginal cells in 3 groups (WormAtlas,
+# Alimentary System - Pharynx).
+PHARYNX_UM = {"length": 100.0, "max_diameter": 20.0, "segments": 8, "marginal_groups": 3}
+# Geometric assumptions where no measurement was found (each listed in the
+# network's labels): mean pharynx diameter 0.65 of its maximum (narrow
+# procorpus and isthmus); tail hypodermis (hyp8-11) 50 um; uterus 0.6 of the
+# body width, uterine muscle bands 10 um wide; posterior intestine 0.35 and
+# intestine 0.4 of the body width; stomatointestinal muscles 20 um long;
+# anal depressor two 15 x 10 um sheets; sphincter a 5 um band round a 10 um
+# junction.
+PASSIVE_ASSUMED = {
+    "pharynx_mean_diameter_fraction": 0.65, "tail_hypodermis_um": 50.0, "uterus_width_fraction": 0.6,
+    "uterine_band_width_um": 10.0, "posterior_intestine_width_fraction": 0.35,
+    "intestine_width_fraction": 0.4, "stomatointestinal_length_um": 20.0,
+    "anal_depressor_sheet_um": (15.0, 10.0), "sphincter_um": {"junction_diameter": 10.0, "band_width": 5.0},
+}
+
+
+def passive_membrane_areas() -> Dict[str, dict]:
+    """Membrane area (um^2) of one cell of each passive family, with how it
+    was estimated. Sheets and plates count both faces."""
+    import math
+
+    a = PASSIVE_ASSUMED
+    length, width = BODY_UM["length"], BODY_UM["width"]
+    r = a["pharynx_mean_diameter_fraction"] * PHARYNX_UM["max_diameter"] / 2.0
+    seg = PHARYNX_UM["length"] / PHARYNX_UM["segments"]
+    covered = length - PHARYNX_UM["length"] - a["tail_hypodermis_um"]
+    sheet_l, sheet_w = a["anal_depressor_sheet_um"]
+    sph = a["sphincter_um"]
+    return {
+        "hypodermis": {
+            "area_um2": 2.0 * math.pi * width * covered,
+            "basis": "hyp7 syncytium (139 nuclei) envelops the body except the extreme head and tail (WormAtlas, "
+                     "Hypodermis): a sheet with apical and basal membranes over the body between the pharynx "
+                     "and the tail hypodermis"},
+        "pharyngeal_muscle": {
+            "area_um2": 2.0 * math.pi * r * seg / 3.0 + 2.0 * r * seg + 2.0 * math.pi * r * r / 3.0,
+            "basis": "one third of a pharynx segment (wedge): outer surface, two radial faces, two end faces"},
+        "pharyngeal_marginal_cell": {
+            "area_um2": 2.0 * (PHARYNX_UM["length"] / PHARYNX_UM["marginal_groups"]) * r,
+            "basis": "thin plate at a lumen apex spanning one third of the pharynx, pharynx radius deep, two faces"},
+        "vulval_uterine_muscle": {
+            "area_um2": 2.0 * (math.pi * a["uterus_width_fraction"] * width / 2.0) * a["uterine_band_width_um"],
+            "basis": "uterine muscle: one side (half the circumference) of a band round a uterus lobe, two per band "
+                     "(WormAtlas, Egg-laying Apparatus), two faces"},
+        "stomatointestinal_muscle": {
+            "area_um2": 2.0 * (math.pi * a["posterior_intestine_width_fraction"] * width / 2.0)
+                        * a["stomatointestinal_length_um"],
+            "basis": "one of the pair of sheets that wrap the posterior intestine (WormAtlas, Muscle System - "
+                     "Nonstriated), half its circumference, two faces"},
+        "anal_depressor_muscle": {
+            "area_um2": 2.0 * 2.0 * sheet_l * sheet_w,
+            "basis": "H-shaped muscle from the dorsal rectum wall to the dorsal hypodermis (WormAtlas, Muscle "
+                     "System - Nonstriated): two parallel sheets, two faces each"},
+        "anal_sphincter_muscle": {
+            "area_um2": 2.0 * math.pi * sph["junction_diameter"] * sph["band_width"],
+            "basis": "ring round the intestine-rectum junction (WormAtlas, Muscle System - Nonstriated), two faces"},
+        "intestine": {
+            "area_um2": 2.0 * math.pi * a["intestine_width_fraction"] * width * covered,
+            "basis": "Cook's lumped intestine: a tube of 20 epithelial cells along the body (WormAtlas, Intestine), "
+                     "apical and basal surfaces without microvilli (a lower bound); no electrical synapses"},
+    }
+
+
+def passive_membranes(mode: str = "area") -> Dict[str, dict]:
+    """Membrane parameters of each passive family. ``area`` (default) scales
+    the graded neuron's input resistance by membrane area; ``uniform`` is the
+    earlier placeholder (every family the neuron's resistance, tau 50 ms)."""
+    out = {}
+    for family, info in passive_membrane_areas().items():
+        area = info["area_um2"]
+        if mode == "uniform":
+            params = {"tau_ms": 50.0, "release_hz": 0.0, "input_resistance": GRADED["input_resistance"]}
+        else:
+            params = {"tau_ms": GRADED["neuron_tau_ms"], "release_hz": 0.0,
+                      "input_resistance": GRADED["input_resistance"] * NEURON_MEMBRANE_UM2 / area}
+        params["capacitance_rel_neuron"] = (params["tau_ms"] / params["input_resistance"]) / (
+            GRADED["neuron_tau_ms"] / GRADED["input_resistance"])
+        out[family] = {**params, "area_um2": round(area, 1), "area_rel_neuron": round(area / NEURON_MEMBRANE_UM2, 2),
+                       "basis": info["basis"]}
+    return out
+
+
+PASSIVE_MEMBRANE: Dict[str, dict] = {}
+PASSIVE_CELL_WHY = ("Cook et al. 2019 records synapses from neurons to these cells; every synapse is simulated, so "
+                    "the cells are held. Input resistance and capacitance scale with each type's membrane area "
+                    "against a neuron's (same specific membrane); the areas combine literature sizes with the "
+                    "geometric assumptions listed.")
 # Cells that are held as one model cell: the eight vulval muscles drive the
 # single MVULVA output (the 96-output contract).
 MERGED_OUTPUT_CELLS = ((r"^vm\d", "MVULVA"),)
@@ -1735,8 +1835,9 @@ def neuron_type_table(net: dict, hidden_nodes: List[str], gain: float, muscle_ga
         bio = dict(base)
         bio["izh_preset"] = "RS"
         bio["synaptic_gain"] = gain
-        bio.update(graded_bio(PASSIVE_CELL["tau_ms"], PASSIVE_CELL["release_hz"],
-                              resistance=PASSIVE_CELL["input_resistance"]))
+        membrane = PASSIVE_MEMBRANE[name.split(":", 1)[1]]
+        bio.update(graded_bio(membrane["tau_ms"], membrane["release_hz"],
+                              resistance=membrane["input_resistance"]))
         bio["tonic_current"] = 0.0
         out.append({"name": name, "bio_params": bio})
     for name in sorted(representative):
@@ -1880,6 +1981,10 @@ def main() -> None:
                         help="Also write the matching run configuration (the snapshot's net block)")
     parser.add_argument("--input-scale", type=float, default=1.0,
                         help="Scale applied to the sensory projection gains")
+    parser.add_argument("--passive-membrane", choices=("area", "uniform"), default="area",
+                        help="Passive-cell membranes: 'area' scales input resistance and capacitance with each "
+                             "cell type's membrane area (default); 'uniform' is the earlier placeholder "
+                             "(neuron resistance, tau 50 ms, for every type)")
     args = parser.parse_args()
 
     HEAD.update(preset=args.head_motor_preset)
@@ -1889,6 +1994,8 @@ def main() -> None:
                   release_v_half_mv=args.graded_v_half, release_hz=args.graded_release_hz,
                   muscle_tau_ms=args.muscle_tau, b_plateau_mv=args.b_plateau_mv,
                   head_plateau_mv=args.head_plateau_mv)
+    PASSIVE_MEMBRANE.clear()
+    PASSIVE_MEMBRANE.update(passive_membranes(args.passive_membrane))
     known = set(anatomy.CLASSES)
     GRADED_CLASSES[:] = [c.strip() for c in args.graded_classes.split(",") if c.strip()]
     TONIC.clear()
@@ -2220,7 +2327,15 @@ def main() -> None:
                 "model": "graded non-spiking leaky membrane, no transmitter release (Passive:<family> types)",
                 "assumed": True,
                 "why": PASSIVE_CELL_WHY,
-                "parameters": dict(PASSIVE_CELL),
+                "membrane_mode": args.passive_membrane,
+                "reference_neuron": {"area_um2": NEURON_MEMBRANE_UM2, "capacitance_pf": NEURON_MEMBRANE_UM2 / 100.0,
+                                     "input_resistance": GRADED["input_resistance"],
+                                     "tau_ms": GRADED["neuron_tau_ms"]},
+                "body_um": {k: round(v, 2) for k, v in BODY_UM.items()},
+                "pharynx_um": dict(PHARYNX_UM),
+                "geometric_assumptions": PASSIVE_ASSUMED,
+                "parameters": {f: PASSIVE_MEMBRANE[f] for f in sorted(
+                    {anatomy.non_neuronal_family(n) for n in passive_nodes})},
                 "families": dict(sorted(Counter(anatomy.non_neuronal_family(n) for n in passive_nodes).items())),
                 "anatomy": {n: {**anatomy.non_neuronal_anatomy(n), "placement": "schematic (assumed)"}
                             for n in passive_nodes},
