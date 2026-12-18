@@ -82,26 +82,104 @@ Every non-neuronal cell that a synapse joins to the network is held as a
 passive cell. The passive cells follow the 302 neurons in the hidden layer,
 so neuron indices do not change. Each is a graded, non-spiking leaky
 membrane that releases no transmitter (`Passive:<family>` types:
-`graded_enabled`, tau 50 ms as BANC glia, input resistance 5,
-`graded_release_max_hz` 0).
-
-The membrane parameters and the cells' positions are **assumed
-placeholders**, labelled as such in `connectome_labels.passive_cells`. The
-hypodermis in particular is one large syncytium (hyp7), whose input
-resistance is far lower than one cell's.
+`graded_enabled`, `graded_release_max_hz` 0).
 
 | Family | Cells | Cells |
 |---|---|---|
 | pharyngeal muscle | 22 | pm1–pm8 |
 | pharyngeal marginal cell | 9 | mc1–mc3 |
 | uterine muscle | 8 | um1a/um1p/um2a/um2p, L and R |
-| intestine | 3 | intL, intR, intestine (`intestine` has chemical synapses only) |
-| anal/sphincter muscle | 2 | anal, sph |
+| stomatointestinal muscle | 2 | intL, intR |
+| intestine | 1 | intestine (chemical synapses only) |
+| anal depressor muscle | 1 | anal |
+| anal sphincter muscle | 1 | sph |
 | hypodermis | 1 | hyp |
 | **Total** | **45** | (44 with the Busbice chemical source, which has no `intestine` target) |
 
-`intL`/`intR` are probably the intestinal muscles (mu_int); they couple to
-the anal muscles. The family label is Cook's grouping.
+`intL`/`intR` are the left and right stomatointestinal muscles: a pair of
+muscles that wrap the posterior intestine and are gap-coupled to the anal
+depressor and sphincter (WormAtlas, Muscle System - Nonstriated). Until 18
+Dec they shared Cook's `intestine` family.
+
+### Membrane parameters from cell size
+
+Each passive type's input resistance and capacitance scale with its
+membrane area against a neuron's. The cells are assumed to have a
+neuron's specific membrane resistance and capacitance, so:
+
+- R = R_neuron × A_neuron / A;
+- C = C_neuron × A / A_neuron;
+- the time constant R × C is the neuron's (30 ms in the model).
+
+The earlier placeholder (input resistance 5 and tau 50 ms for every type,
+copied from BANC glia) had no worm source. It remains available as
+`--passive-membrane uniform`. Gap-junction conductances are unchanged.
+
+**Sources.**
+
+- **Reference neuron:** 0.65 pF, the mean whole-cell capacitance of AVA
+  (0.77 pF) and AVE (0.53 pF) (Lindsay et al. 2011, *Nat. Commun.*,
+  doi:10.1038/ncomms1304). C. elegans neuron capacitance follows membrane
+  area at about 1 µF/cm² (Goodman et al. 1998, *Neuron*,
+  doi:10.1016/s0896-6273(00)81014-4), so 0.65 pF is 65 µm².
+- **Body:** about 1 mm long (Corsi, Wightman & Chalfie 2015, *Genetics*,
+  doi:10.1534/genetics.115.176099). Mid-body width is 0.083 of the length,
+  from N2 at 48 h: 60.3 µm wide at 725 µm long (Moore, Jordan & Baugh 2013,
+  *PLoS One*, Table 1, doi:10.1371/journal.pone.0057142). That gives 83 µm.
+- **Hypodermis:** hyp7 holds 139 nuclei and envelops the whole body except
+  the extreme head and tail (WormAtlas, Hypodermis).
+- **Pharynx:** about 100 µm long and about 20 µm wide at the posterior
+  bulb, with 20 muscle cells in eight segments and 9 marginal cells
+  (WormAtlas, Alimentary System - Pharynx).
+- **Uterine muscles:** eight cells in four bands round the uterus lobes,
+  two cells per band (WormAtlas, Egg-laying Apparatus).
+- **Enteric muscles:** the stomatointestinal pair wraps the posterior
+  intestine; the anal depressor is H-shaped, from the dorsal rectum wall
+  to the dorsal hypodermis; the sphincter circles the intestine-rectum
+  junction (WormAtlas, Muscle System - Nonstriated).
+- **Intestine:** a tube of 20 epithelial cells (WormAtlas, Intestine).
+
+WormAtlas pages were read through the Internet Archive, because the site's
+certificate chain does not verify.
+
+**Assumptions.** No measurement was found for the following. They are
+recorded in `connectome_labels.passive_cells.geometric_assumptions`.
+
+- the mean pharynx diameter, 0.65 of its maximum;
+- the tail hypodermis, 50 µm;
+- the uterus, 0.6 of the body width;
+- the uterine bands, 10 µm wide;
+- the posterior intestine, 0.35 of the body width, and the intestine,
+  0.4;
+- the stomatointestinal sheets, 20 µm long;
+- the anal depressor, two 15 × 10 µm sheets;
+- the sphincter, a 5 µm band round a 10 µm junction.
+
+Sheets and plates count both faces.
+
+| Family | Geometry | Area (µm²) | × neuron | R (neuron 5) |
+|---|---|---|---|---|
+| hypodermis | sheet over the body between the pharynx and the tail hypodermis, apical + basal | 444,200 | 6,834 | 7.3 × 10⁻⁴ |
+| pharyngeal muscle | one third of a pharynx segment (a wedge) | 421 | 6.5 | 0.77 |
+| pharyngeal marginal cell | plate along one third of the pharynx, pharynx-radius deep | 433 | 6.7 | 0.75 |
+| uterine muscle | half a band round a uterus lobe | 1,568 | 24 | 0.21 |
+| stomatointestinal muscle | half the posterior intestine circumference × 20 µm | 1,829 | 28 | 0.18 |
+| anal depressor muscle | two sheets | 600 | 9.2 | 0.54 |
+| anal sphincter muscle | ring | 314 | 4.8 | 1.03 |
+| intestine | tube without microvilli (a lower bound) | 177,700 | 2,734 | 1.8 × 10⁻³ |
+
+The result for the hypodermis does not depend on the assumptions: as a
+sheet covering most of the body, it has thousands of times a neuron's
+membrane.
+
+- **What this means.** The hypodermis behaves as a current sink held near
+  rest, not as a shared node that synchronises its 55 neuron partners.
+- **What it changes.** The intestine has no electrical synapse, so its
+  value affects only its own voltage.
+- **Caveat.** The runtime's implicit gap solver weights every cell
+  equally. It does not use the cell's capacitance, so the solver
+  under-counts the sink's effect on its partners (see the replicate
+  section).
 
 The launcher's C. elegans checks now count neurons (302) separately from
 passive cells. The sensory (48 and 24) and output (96) contracts are
