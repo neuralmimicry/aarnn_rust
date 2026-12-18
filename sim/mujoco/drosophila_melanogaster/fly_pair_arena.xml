@@ -118,5 +118,10 @@
     <!-- ripe banana flesh (Robinson and Saúco 2010 sugar fractions), with fruity esters -->
     <text name="nm:banana" data="nm_substances: sucrose=0.07 glucose=0.27 fructose=0.27 kcl=0.09 amino_acids=0.01 water=1; nm_odours: ethyl_acetate=2e-5 diacetyl=3e-6"/>
     <text name="nm:sugar_drop" data="nm_substances: sucrose=0.1 water=1"/>
+    <!-- 11-cis-vaccenyl acetate: made in the male ejaculatory bulb and carried on his cuticle,
+         absent from virgin females (Ejima et al. 2007 Curr Biol 17:599); a volatile sensed
+         by Or67d trichoid neurons in both sexes (Kurtovic et al. 2007 Nature 446:542). The
+         strength (dilution-equivalent at 1 mm, falling as 1/r) is an estimate: low confidence -->
+    <text name="nm:m_abdomen" data="nm_odours: cva=5e-6"/>
   </custom>
 </mujoco>
