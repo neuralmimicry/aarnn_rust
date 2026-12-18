@@ -42435,14 +42435,21 @@ mod myelin_model_tests {
         let segs = &migrated.morph.axons[0][pre].segments;
         assert_eq!(segs[0].myelin, 0.0, "the initial segment stays bare");
         assert!(segs[1].myelin > 0.0 && segs[2].myelin > 0.0, "{segs:?}");
-        // A single bouton on its axon: the fit reproduces its delay.
+        // A single bouton on its axon: the fit reproduces its delay, unless
+        // the legacy delay is faster than any per-segment myelin allows
+        // (legacy myelin also sped the dendrite, the bouton latency and the
+        // bare initial segment), when its segments are fully myelinated.
         let (ax_v, den_v, latency, _) = migrated.route_quantisation();
         let a = migrated.syn_ax_len[si] as f64 / ax_v as f64;
         let e = migrated.syn_den_len[si] as f64 / den_v as f64 + latency as f64;
         let target =
             (a + e) * MyelinGains::from_net(&migrated.net).time_scale(syn_myelin[si]) as f64;
         let new = a * migrated.syn_ax_time_scale(si) as f64 + e;
-        assert!((new - target).abs() < 1.0e-4 * target, "{new} vs {target}");
+        let saturated = segs[1].myelin >= 1.0 - 1.0e-6 && segs[2].myelin >= 1.0 - 1.0e-6;
+        assert!(
+            (new - target).abs() < 1.0e-4 * target || (new > target && saturated),
+            "{new} vs {target}: {segs:?}"
+        );
         let migrated_steps = migrated.syn_delay_and_atten(si).0 as i64;
         assert!((migrated_steps - legacy_delays[si] as i64).abs() <= 1);
 
@@ -42830,6 +42837,28 @@ mod morphology_slimming_tests {
             assert_eq!(r.synapse_weight(syn).to_bits(), expected.to_bits());
             nonzero += usize::from(expected != 0.0);
         }
-        assert!(nonzero > 0);
+        let mass = |m: &Array2<f64>| m.iter().filter(|w| **w != 0.0).count();
+        assert!(
+            nonzero > 0,
+            "{} synapses, kinds {:?}; nonzero cells in w_in {} w_out {} rec {:?} fwd {:?} bwd {:?}",
+            r.morph.synapses.len(),
+            r.morph
+                .synapses
+                .iter()
+                .take(6)
+                .map(|s| (
+                    s.kind,
+                    s.pre_layer(),
+                    s.pre_id(),
+                    s.post_layer(),
+                    s.post_id()
+                ))
+                .collect::<Vec<_>>(),
+            mass(&r.w_in),
+            mass(&r.w_out),
+            r.w_hh_rec.iter().map(mass).collect::<Vec<_>>(),
+            r.w_hh_fwd.iter().map(mass).collect::<Vec<_>>(),
+            r.w_hh_bwd.iter().map(mass).collect::<Vec<_>>()
+        );
     }
 }

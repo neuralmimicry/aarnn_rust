@@ -996,14 +996,29 @@ pub mod site_codec {
         if !(len2 > 0.0 && len2.is_finite()) {
             return None;
         }
-        let t0 = ((site.x - from.x) * dx + (site.y - from.y) * dy + (site.z - from.z) * dz) / len2;
-        if !t0.is_finite() {
-            return None;
-        }
-        for k in 0..=SEARCH_ULPS as i32 {
-            for t in [step_ulps(t0, k), step_ulps(t0, -k)] {
-                if t != 0.0 && t != 1.0 && same_bits(decode(from, to, t), site) {
-                    return Some(t);
+        // Seeds: the projection, and the fraction along the axis the
+        // segment spans most (rounding moves it least from the true one).
+        let projected =
+            ((site.x - from.x) * dx + (site.y - from.y) * dy + (site.z - from.z) * dz) / len2;
+        let (ad, sd) = [
+            (dx, site.x - from.x),
+            (dy, site.y - from.y),
+            (dz, site.z - from.z),
+        ]
+        .into_iter()
+        .fold((0.0f32, 0.0f32), |best, (d, s)| {
+            if d.abs() > best.0.abs() { (d, s) } else { best }
+        });
+        let along_axis = sd / ad;
+        for seed in [along_axis, projected] {
+            if !seed.is_finite() {
+                continue;
+            }
+            for k in 0..=SEARCH_ULPS as i32 {
+                for t in [step_ulps(seed, k), step_ulps(seed, -k)] {
+                    if t != 0.0 && t != 1.0 && same_bits(decode(from, to, t), site) {
+                        return Some(t);
+                    }
                 }
             }
         }
