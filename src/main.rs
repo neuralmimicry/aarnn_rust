@@ -354,6 +354,32 @@ enum CliCommand {
         #[command(subcommand)]
         command: FpvCommand,
     },
+    /// Offline maintenance of a saved network snapshot.
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum NetworkCommand {
+    /// Switch a saved network's axonal delay model and recompute its
+    /// morphological delays: `path` measures soma to bouton along the axon
+    /// tree, `straight` is the model before 17 Dec 2026 (soma->hillock plus a
+    /// straight hillock->bouton line). Prints what changed as JSON.
+    AxonDelayModel(AxonDelayModelCommand),
+}
+
+#[derive(Debug, Clone, Args)]
+struct AxonDelayModelCommand {
+    /// Network snapshot JSON to read.
+    input: String,
+    /// Where to write the switched snapshot (written atomically; may be the input).
+    #[arg(long)]
+    output: String,
+    /// Model to switch to: `path` or `straight`.
+    #[arg(long, default_value = "path")]
+    model: String,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -3652,7 +3678,65 @@ fn apply_nested_command(args: &mut Cli, command: CliCommand) -> anyhow::Result<(
             }
         },
         CliCommand::Fpv { command } => handle_fpv_command(args, command),
+        CliCommand::Network { command } => match command {
+            NetworkCommand::AxonDelayModel(command) => {
+                handle_axon_delay_model_command(args, command)
+            }
+        },
     }
+}
+
+/// `network axon-delay-model`: load a snapshot, switch its axonal delay
+/// model (recomputing every morphological delay), and write it back.
+fn handle_axon_delay_model_command(
+    args: &Cli,
+    command: AxonDelayModelCommand,
+) -> anyhow::Result<()> {
+    let model = crate::config::AxonDelayModel::parse(&command.model).ok_or_else(|| {
+        anyhow::anyhow!(
+            "--model must be `path` or `straight`, not {:?}",
+            command.model
+        )
+    })?;
+    let file =
+        std::fs::File::open(&command.input).with_context(|| format!("open {}", command.input))?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let snapshot = crate::runner::decode_snapshot_from_reader_with_profile_backfill(&mut reader)
+        .with_context(|| format!("decode {}", command.input))?;
+    drop(reader);
+    let neuron_model = match args.neuron_model {
+        NeuronModel::Lif => sim::NeuronModel::Lif,
+        NeuronModel::Izh => {
+            sim::NeuronModel::Izh(IzhikevichParams::from_preset(&args.izh_type, 1.0))
+        }
+        NeuronModel::Aarnn => sim::NeuronModel::Aarnn,
+    };
+    let learning = match args.learning {
+        LearningRule::Stdp => sim::Learning::Stdp,
+        LearningRule::Hebb => sim::Learning::Hebb,
+        LearningRule::Oja => sim::Learning::Oja,
+        LearningRule::Aarnn => sim::Learning::Aarnn,
+    };
+    let mut runner = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        snapshot.net.clone(),
+        neuron_model,
+        learning,
+    );
+    runner.import_snapshot(snapshot)?;
+    let change = runner.set_axon_delay_model(model);
+    let json = runner.export_network_json()?;
+    drop(runner);
+    let output = std::path::Path::new(&command.output);
+    let tmp = output.with_extension("axon-delay-model.tmp");
+    std::fs::write(&tmp, json.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, output).with_context(|| format!("rename to {}", output.display()))?;
+    print_json_pretty(&serde_json::json!({
+        "input": command.input,
+        "output": command.output,
+        "change": change,
+    }))
 }
 
 fn handle_fpv_command(args: &Cli, command: FpvCommand) -> anyhow::Result<()> {

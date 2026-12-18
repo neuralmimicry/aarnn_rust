@@ -746,6 +746,81 @@ where
     Ok(snapshot)
 }
 
+/// What [`Runner::set_axon_delay_model`] changed: the model, and how the
+/// axonal conduction lengths and quantised route delays of the network's
+/// morphological synapses moved (all zero without morphology).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct AxonDelayModelChange {
+    pub from: crate::config::AxonDelayModel,
+    pub to: crate::config::AxonDelayModel,
+    /// Morphological synapses compared.
+    pub synapses: usize,
+    /// Synapses whose axonal conduction length changed.
+    pub lengths_changed: usize,
+    /// Synapses whose quantised route delay (steps) changed.
+    pub steps_changed: usize,
+    /// New / old axonal length over synapses that had a length: mean,
+    /// minimum and maximum (1 when nothing was compared).
+    pub mean_length_ratio: f64,
+    pub min_length_ratio: f64,
+    pub max_length_ratio: f64,
+    /// Change of the axonal conduction time (ms) at the axonal velocity:
+    /// mean and largest increase.
+    pub mean_axon_delay_shift_ms: f64,
+    pub max_axon_delay_shift_ms: f64,
+}
+
+impl AxonDelayModelChange {
+    #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
+    fn record(
+        &mut self,
+        before_len: &[f32],
+        after_len: &[f32],
+        before_steps: &[usize],
+        after_steps: &[usize],
+        axon_velocity: f64,
+    ) {
+        let n = before_len.len().min(after_len.len());
+        self.synapses = after_len.len();
+        let (mut ratio_sum, mut ratios) = (0.0f64, 0usize);
+        let (mut min_ratio, mut max_ratio) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut shift_sum, mut max_shift) = (0.0f64, f64::NEG_INFINITY);
+        for (&old, &new) in before_len[..n].iter().zip(&after_len[..n]) {
+            if old != new {
+                self.lengths_changed += 1;
+            }
+            let shift = f64::from(new - old) / axon_velocity.max(1.0e-9);
+            shift_sum += shift;
+            max_shift = max_shift.max(shift);
+            if old > 1.0e-9 {
+                let ratio = f64::from(new) / f64::from(old);
+                ratio_sum += ratio;
+                ratios += 1;
+                min_ratio = min_ratio.min(ratio);
+                max_ratio = max_ratio.max(ratio);
+            }
+        }
+        self.steps_changed = before_steps
+            .iter()
+            .zip(after_steps)
+            .filter(|(a, b)| a != b)
+            .count();
+        if ratios > 0 {
+            self.mean_length_ratio = ratio_sum / ratios as f64;
+            self.min_length_ratio = min_ratio;
+            self.max_length_ratio = max_ratio;
+        } else {
+            self.mean_length_ratio = 1.0;
+            self.min_length_ratio = 1.0;
+            self.max_length_ratio = 1.0;
+        }
+        if n > 0 {
+            self.mean_axon_delay_shift_ms = shift_sum / n as f64;
+            self.max_axon_delay_shift_ms = max_shift;
+        }
+    }
+}
+
 /// The portions of a snapshot needed by placement and control-plane code.
 /// Weight data, runtime state, topology and morphology are deliberately
 /// skipped by the metadata decoder so a heartbeat does not materialize a
@@ -1127,6 +1202,12 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
     }
     let profile_source = serde_json::Value::Object(profile_source);
     let mut net: crate::config::NetworkConfig = serde_json::from_value(net_value)?;
+    // A snapshot written before the axonal delay model was selectable ran
+    // with the straight-line model: it keeps that timing until it is
+    // switched explicitly (`Runner::set_axon_delay_model`).
+    if net.axon_delay_model.is_none() {
+        net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
+    }
     crate::aarnn::nmda_retune::prepare_legacy_nmda_fields(&mut net, &present_net_fields);
     if let Some(profile) = infer_snapshot_biomimicry_profile(&profile_source) {
         backfill_aarnn_biomimicry_profile_missing_fields(&mut net, profile, &present_net_fields);
@@ -1446,7 +1527,15 @@ mod snapshot_payload_tests {
     fn snapshot_payload_with_top_level_net_is_accepted() {
         let payload = serde_json::to_string(&Snapshot::default()).expect("serialize snapshot");
         let decoded = decode_snapshot_with_profile_backfill(&payload).expect("decode snapshot");
-        assert_eq!(decoded.net, NetworkConfig::default());
+        // A snapshot that does not name its axonal delay model predates the
+        // setting, so it keeps the straight-line delays it was built with.
+        assert_eq!(
+            decoded.net,
+            NetworkConfig {
+                axon_delay_model: Some(crate::config::AxonDelayModel::Straight),
+                ..NetworkConfig::default()
+            }
+        );
     }
 
     #[test]
@@ -8197,6 +8286,12 @@ impl Runner {
         learning: Learning,
     ) -> Self {
         let mut net_actual = net.clone();
+        // A new network measures axonal delays along the axon tree unless
+        // its configuration (or NM_AXON_DELAY_MODEL) says otherwise.
+        net_actual.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
+            net_actual.axon_delay_model,
+            crate::config::AxonDelayModel::Path,
+        ));
         if net_actual.clumping_design != crate::config::ClumpingDesign::None
             && net_actual.num_hidden_layers <= 1
             && !(matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled)
@@ -8849,6 +8944,12 @@ impl Runner {
     pub fn import_config_json(&mut self, s: &str) -> anyhow::Result<()> {
         let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(s)?;
         cfg.deployment.migrate_legacy_import();
+        // The reset below rebuilds the morphology: a new network, so an
+        // unnamed axonal delay model is the path model.
+        cfg.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
+            cfg.axon_delay_model,
+            crate::config::AxonDelayModel::Path,
+        ));
         // Apply config and reset runner keeping current weights/topology
         self.net = cfg;
         // Rebuild morphology and histories as parameters may affect AARNN
@@ -9654,6 +9755,11 @@ impl Runner {
 
     fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
         snap.net.deployment.migrate_legacy_import();
+        // The JSON decoders resolve this; an in-memory snapshot that does not
+        // name the model is a legacy one too.
+        if snap.net.axon_delay_model.is_none() {
+            snap.net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
+        }
         // Morphology reconstruction and route selection draw from the
         // thread-local `fastrand` generator. Seed it from the snapshot so the
         // same snapshot always yields the same anatomy (delays, attenuation);
@@ -10016,6 +10122,23 @@ impl Runner {
         // The imported counters hold every step so far; the first step's
         // end runs a Dale pass over the imported weights.
         self.reset_presence_ledger();
+        // NM_AXON_DELAY_MODEL overrides the model the snapshot recorded.
+        if let Some(model) = crate::config::AxonDelayModel::from_env()
+            && model != self.axon_delay_model()
+        {
+            let change = self.set_axon_delay_model(model);
+            nm_log!(
+                "[delays] {}={} switched the imported network's axonal delay model {} -> {} \
+                     ({} synapses, {} delays changed, mean length ratio {:.3})",
+                crate::config::AxonDelayModel::ENV,
+                model,
+                change.from,
+                change.to,
+                change.synapses,
+                change.steps_changed,
+                change.mean_length_ratio
+            );
+        }
         self.note_structure_changed("structure_changed/import");
         self.t = snapshot_step;
         self.t_ms = snapshot_time_ms;
@@ -10078,6 +10201,13 @@ impl Runner {
         if new_net.aarnn_laminar_axis.is_auto() {
             new_net.aarnn_laminar_axis = self.net.aarnn_laminar_axis;
         }
+        // Likewise the axonal delay model: a configuration that does not
+        // name one keeps the network's. Naming one switches it (the
+        // morphology routes are rebuilt below).
+        new_net.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
+            new_net.axon_delay_model.or(self.net.axon_delay_model),
+            crate::config::AxonDelayModel::Path,
+        ));
         let old_s = self.net.num_sensory_neurons;
         let old_o = self.net.num_output_neurons;
         let old_layers = self.net.num_hidden_layers;
@@ -10139,6 +10269,61 @@ impl Runner {
         self.sync_presence_sizes();
         // Dale strictness, polarity or dimensions may have changed.
         self.note_structure_changed("structure_changed/apply_config");
+    }
+
+    /// The axonal delay model this network uses
+    /// ([`crate::config::AxonDelayModel`]).
+    pub fn axon_delay_model(&self) -> crate::config::AxonDelayModel {
+        self.net
+            .axon_delay_model
+            .unwrap_or(crate::config::AxonDelayModel::Path)
+    }
+
+    /// Switch the network to `model` and recompute every morphological
+    /// synapse's axonal conduction length and quantised delay (the explicit
+    /// migration of a network loaded with the legacy straight-line model;
+    /// see [`crate::config::AxonDelayModel`]). Weights, state and morphology
+    /// are untouched; snapshots written afterwards record the new model.
+    pub fn set_axon_delay_model(
+        &mut self,
+        model: crate::config::AxonDelayModel,
+    ) -> AxonDelayModelChange {
+        let from = self.axon_delay_model();
+        // The stored lengths date from the last structural change (or the
+        // snapshot); growth moves segments in between. Refresh them under
+        // the old model first, so the change reports only the model's
+        // effect on the current arbors.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if self.net.use_morphology && from != model {
+            self.rebuild_syn_maps_from_morph();
+        }
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let (before_len, before_steps) = (self.syn_ax_len.clone(), self.syn_ax_steps.clone());
+        self.net.axon_delay_model = Some(model);
+        #[allow(unused_mut)]
+        let mut change = AxonDelayModelChange {
+            from,
+            to: model,
+            ..AxonDelayModelChange::default()
+        };
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if self.net.use_morphology {
+            // Only the routes change: no weight or polarity pass is due.
+            self.rebuild_syn_maps_from_morph();
+            let v_ax = if self.net.aarnn_layer_depth > 0 && self.net.axon_velocity > 0.0 {
+                self.net.axon_velocity
+            } else {
+                self.net.aarnn_velocity.max(0.0001)
+            };
+            change.record(
+                &before_len,
+                &self.syn_ax_len,
+                &before_steps,
+                &self.syn_ax_steps,
+                f64::from(v_ax),
+            );
+        }
+        change
     }
 
     pub fn reset(&mut self) {
@@ -22304,6 +22489,16 @@ impl Runner {
             }
             None
         };
+        // Path model: every hidden bouton's length along its axon tree,
+        // each segment on the way resolved once (axons in parallel for
+        // large networks; see `aarnn::axon_path`). `NAN` where the
+        // presynaptic cell has no soma or axon in the morphology.
+        let axon_path_len: Vec<f32> =
+            if self.axon_delay_model() == crate::config::AxonDelayModel::Path {
+                crate::aarnn::axon_path::hidden_bouton_path_lengths(&self.morph)
+            } else {
+                Vec::new()
+            };
 
         for (si, syn) in self.morph.synapses.iter().enumerate() {
             use crate::morphology::SynKind;
@@ -22385,10 +22580,14 @@ impl Runner {
                     }
                 }
             }
-            // Compute exact axon and dendrite path lengths
+            // Axon and dendrite conduction lengths.
             // Axon length
             let ax_len = if syn.pre_layer >= 0 {
-                // hidden pre: soma->hillock segment plus hillock->pre_site straight
+                // Hidden pre. Path model: soma to bouton along the axon tree
+                // (`aarnn::axon_path`); a bouton on no axon segment (a
+                // dendrite that reached the presynaptic soma) is the straight
+                // soma->site line. Straight model: soma->hillock segment plus
+                // hillock->pre_site straight.
                 let l = syn.pre_layer as usize;
                 let j = syn.pre_id as usize;
                 let soma = self
@@ -22398,7 +22597,9 @@ impl Runner {
                     .and_then(|v| v.get(j))
                     .map(|s| s.pos);
                 let ax = self.morph.axons.get(l).and_then(|v| v.get(j));
-                if let (Some(soma), Some(ax)) = (soma, ax) {
+                if let Some(path) = axon_path_len.get(si).copied().filter(|len| !len.is_nan()) {
+                    path
+                } else if let (Some(soma), Some(ax)) = (soma, ax) {
                     if let Some(seg0) = ax.segments.get(0) {
                         let hill = seg0.to;
                         seg0.length
@@ -39335,5 +39536,764 @@ pub(crate) mod ownership_tests {
             r.step(Some(&drive(step, 4)));
             assert_eq!(r.total_neurons(), 302, "step {step} after replacement");
         }
+    }
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+mod axon_delay_model_tests {
+    use super::*;
+    use crate::config::AxonDelayModel;
+    use crate::morphology::{AxonSeg, Point3};
+
+    /// The model a new network gets in this process (`NM_AXON_DELAY_MODEL`
+    /// when the test environment sets it).
+    fn new_network_model() -> AxonDelayModel {
+        AxonDelayModel::from_env().unwrap_or(AxonDelayModel::Path)
+    }
+
+    /// The model a legacy snapshot loads with in this process.
+    fn legacy_model() -> AxonDelayModel {
+        AxonDelayModel::from_env().unwrap_or(AxonDelayModel::Straight)
+    }
+
+    /// Sensory 0 -> hidden 0 -> hidden 1 (one routed recurrent synapse) ->
+    /// output 0, no growth. `model: None` is a snapshot written before the
+    /// setting existed.
+    fn chain(model: Option<AxonDelayModel>) -> String {
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            num_sensory_neurons: 1,
+            num_output_neurons: 1,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 2,
+            growth_enabled: false,
+            morpho_growth_enabled: false,
+            use_morphology: true,
+            use_aarnn_delays: true,
+            aarnn_layer_depth: 1,
+            aarnn_import_topology_rewire_enabled: false,
+            aarnn_synaptic_scaling_strength: 0.0,
+            aarnn_dale_strictness: 0.0,
+            axon_delay_model: model,
+            ..NetworkConfig::default()
+        };
+        serde_json::json!({
+            "net": net,
+            "topo": {
+                "layers": [[{"x": 0.0, "y": 0.0, "z": 0.0, "layer": 0}, {"x": 0.6, "y": 0.0, "z": 0.0, "layer": 0}]],
+                "sensory_nodes": [{"x": -0.6, "y": 0.0, "z": 0.0, "layer": 0}],
+                "output_nodes": [{"x": 1.2, "y": 0.0, "z": 0.0, "layer": 0}],
+            },
+            "w_in": {"rows": 2, "cols": 1, "data": [1.0, 0.0]},
+            "w_hh_fwd": [], "w_hh_bwd": [],
+            "w_hh_rec": [{"rows": 2, "cols": 2, "data": [0.0, 0.0, 1.0, 0.0]}],
+            "w_out": {"rows": 1, "cols": 2, "data": [0.0, 1.0]},
+            "layer_range": null,
+            "rng_seed": 7
+        })
+        .to_string()
+    }
+
+    fn load(json: &str) -> Runner {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(json).expect("import chain");
+        r
+    }
+
+    /// The recurrent synapse hidden 0 -> hidden 1.
+    fn rec_synapse(r: &Runner) -> usize {
+        r.recv_rec[0][1]
+            .first()
+            .expect("routed recurrent synapse")
+            .1
+    }
+
+    /// Soma->hillock segment plus the straight hillock->bouton line.
+    fn straight_length(r: &Runner, si: usize) -> f32 {
+        let syn = r.morph.synapses[si];
+        let seg0 = &r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments[0];
+        seg0.length + seg0.to.dist(syn.pre_site)
+    }
+
+    /// Give the synapse's presynaptic cell a two-segment arbor: soma ->
+    /// hillock (a fifth of the way to the bouton), then hillock -> bouton.
+    fn hillock_arbor(r: &mut Runner, si: usize) {
+        let syn = r.morph.synapses[si];
+        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let hillock = soma.lerp(syn.pre_site, 0.2);
+        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        *segments = vec![
+            AxonSeg {
+                from: soma,
+                to: hillock,
+                length: soma.dist(hillock),
+                stimuli: 1.0,
+                parent_idx: None,
+                syn_index: None,
+                is_trunk: true,
+            },
+            AxonSeg {
+                from: hillock,
+                to: syn.pre_site,
+                length: hillock.dist(syn.pre_site),
+                stimuli: 1.0,
+                parent_idx: Some(0),
+                syn_index: Some(si),
+                is_trunk: false,
+            },
+        ];
+        r.morph.synapses[si].axon_seg_idx = Some(1);
+    }
+
+    /// Bend the bouton's branch `h` off its chord at the midpoint: the branch
+    /// now runs hillock -> bend, and a child runs bend -> bouton. Returns the
+    /// length this adds along the axon.
+    fn bend_branch(r: &mut Runner, si: usize, h: f32) -> f32 {
+        let syn = r.morph.synapses[si];
+        let asi = syn.axon_seg_idx.expect("bouton segment");
+        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        let from = segments[asi].from;
+        let d = syn.pre_site.sub(from).normalize();
+        let perp = Point3 {
+            x: -d.y,
+            y: d.x,
+            z: 0.0,
+        }
+        .normalize();
+        let bend = from.lerp(syn.pre_site, 0.5).add(perp.mul(h));
+        segments[asi].to = bend;
+        segments[asi].length = from.dist(bend);
+        segments[asi].syn_index = None;
+        let tip = segments.len();
+        segments.push(AxonSeg {
+            from: bend,
+            to: syn.pre_site,
+            length: bend.dist(syn.pre_site),
+            stimuli: 1.0,
+            parent_idx: Some(asi),
+            syn_index: Some(si),
+            is_trunk: false,
+        });
+        r.morph.synapses[si].axon_seg_idx = Some(tip);
+        from.dist(bend) + bend.dist(syn.pre_site) - from.dist(syn.pre_site)
+    }
+
+    #[test]
+    fn new_networks_use_path_and_old_snapshots_keep_straight() {
+        let fresh = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert_eq!(fresh.axon_delay_model(), new_network_model());
+        assert_eq!(fresh.net.axon_delay_model, Some(new_network_model()));
+
+        // A snapshot without the field is a legacy one.
+        let legacy = chain(None);
+        assert!(!legacy.contains("axon_delay_model"));
+        let meta = decode_snapshot_metadata_from_slice(legacy.as_bytes()).unwrap();
+        assert_eq!(meta.net.axon_delay_model, Some(AxonDelayModel::Straight));
+        let r = load(&legacy);
+        assert_eq!(r.axon_delay_model(), legacy_model());
+        // ... and records it from then on.
+        let exported = r.export_network_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(value["net"]["axon_delay_model"], legacy_model().as_str());
+        assert_eq!(load(&exported).axon_delay_model(), legacy_model());
+
+        // A snapshot that names a model keeps it.
+        let named = chain(Some(AxonDelayModel::Path));
+        let meta = decode_snapshot_metadata_from_slice(named.as_bytes()).unwrap();
+        assert_eq!(meta.net.axon_delay_model, Some(AxonDelayModel::Path));
+        assert_eq!(load(&named).axon_delay_model(), new_network_model());
+    }
+
+    #[test]
+    fn straight_model_is_unchanged_and_path_follows_the_axon_tree() {
+        let mut r = load(&chain(Some(AxonDelayModel::Straight)));
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let straight = r.syn_ax_len[si];
+        assert_eq!(
+            straight,
+            straight_length(&r, si),
+            "legacy formula, bit for bit"
+        );
+
+        // Soma, hillock and bouton on one line: both models agree.
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        assert!((r.syn_ax_len[si] - straight).abs() < 1.0e-5);
+        assert_eq!(change.from, AxonDelayModel::Straight);
+        assert_eq!(change.to, AxonDelayModel::Path);
+
+        // A winding branch: the straight model does not see the detour, the
+        // path model adds exactly its length.
+        let extra = bend_branch(&mut r, si, 0.15);
+        assert!(extra > 0.05, "{extra}");
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        assert_eq!(r.syn_ax_len[si], straight);
+        let straight_steps = r.syn_ax_steps[si];
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        assert!(
+            (r.syn_ax_len[si] - (straight + extra)).abs() < 1.0e-4,
+            "{} vs {} + {}",
+            r.syn_ax_len[si],
+            straight,
+            extra
+        );
+        assert!(r.syn_ax_steps[si] >= straight_steps);
+        assert!(change.lengths_changed >= 1);
+        assert!(change.max_length_ratio > 1.0);
+        assert!(change.max_axon_delay_shift_ms > 0.0);
+        let back = r.set_axon_delay_model(AxonDelayModel::Straight);
+        assert_eq!(r.syn_ax_len[si], straight, "the switch is reversible");
+        assert!(back.max_length_ratio <= 1.0);
+    }
+
+    /// An arbor without a hillock segment (every branch a root at the soma,
+    /// as `Morphology::from_weights` builds when the hillock coincides with
+    /// the soma): the straight model measures every bouton but the first
+    /// through the first branch's end; the path model takes its own branch.
+    #[test]
+    fn root_branches_are_measured_from_the_soma() {
+        let mut r = load(&chain(Some(AxonDelayModel::Straight)));
+        let si = rec_synapse(&r);
+        let syn = r.morph.synapses[si];
+        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let other = soma.add(Point3 {
+            x: 0.0,
+            y: 0.2,
+            z: 0.0,
+        });
+        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        *segments = vec![
+            AxonSeg {
+                from: soma,
+                to: other,
+                length: soma.dist(other),
+                stimuli: 1.0,
+                parent_idx: None,
+                syn_index: None,
+                is_trunk: false,
+            },
+            AxonSeg {
+                from: soma,
+                to: syn.pre_site,
+                length: soma.dist(syn.pre_site),
+                stimuli: 1.0,
+                parent_idx: None,
+                syn_index: Some(si),
+                is_trunk: false,
+            },
+        ];
+        r.morph.synapses[si].axon_seg_idx = Some(1);
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let legacy = r.syn_ax_len[si];
+        assert!((legacy - (0.2 + other.dist(syn.pre_site))).abs() < 1.0e-5);
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        assert!((r.syn_ax_len[si] - soma.dist(syn.pre_site)).abs() < 1.0e-5);
+        assert!(change.min_length_ratio < 1.0);
+    }
+
+    #[test]
+    fn apply_config_keeps_the_model_unless_it_names_one() {
+        let mut r = load(&chain(Some(AxonDelayModel::Straight)));
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        let extra = bend_branch(&mut r, si, 0.15);
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let straight = r.syn_ax_len[si];
+
+        let mut unnamed = r.net.clone();
+        unnamed.axon_delay_model = None;
+        r.apply_config(unnamed);
+        assert_eq!(r.axon_delay_model(), legacy_model());
+        if legacy_model() == AxonDelayModel::Straight {
+            assert_eq!(r.syn_ax_len[si], straight);
+        }
+
+        let mut named = r.net.clone();
+        named.axon_delay_model = Some(AxonDelayModel::Path);
+        r.apply_config(named);
+        if AxonDelayModel::from_env().is_none() {
+            assert_eq!(r.axon_delay_model(), AxonDelayModel::Path);
+            assert!((r.syn_ax_len[si] - (straight + extra)).abs() < 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn path_delays_are_deterministic_and_persist_in_snapshots() {
+        let mut r = load(&chain(Some(AxonDelayModel::Path)));
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        bend_branch(&mut r, si, 0.1);
+        r.set_axon_delay_model(AxonDelayModel::Path);
+        let (len, steps) = (r.syn_ax_len.clone(), r.syn_ax_steps.clone());
+        r.rebuild_syn_maps_from_morph();
+        assert_eq!(r.syn_ax_len, len);
+        assert_eq!(r.syn_ax_steps, steps);
+
+        let exported = r.export_network_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(value["net"]["axon_delay_model"], "path");
+        // The recorded model, unless NM_AXON_DELAY_MODEL overrides it.
+        let mut copy = load(&exported);
+        assert_eq!(copy.axon_delay_model(), new_network_model());
+        copy.set_axon_delay_model(AxonDelayModel::Path);
+        copy.rebuild_syn_maps_from_morph();
+        let a: Vec<u32> = len.iter().map(|x| x.to_bits()).collect();
+        let b: Vec<u32> = copy.syn_ax_len.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(a, b, "the persisted arbor gives the same path lengths");
+    }
+
+    #[test]
+    fn model_resolution_precedence() {
+        use AxonDelayModel::{Path, Straight};
+        assert_eq!(AxonDelayModel::resolve_with(None, None, Path), Path);
+        assert_eq!(AxonDelayModel::resolve_with(None, None, Straight), Straight);
+        assert_eq!(
+            AxonDelayModel::resolve_with(None, Some(Straight), Path),
+            Straight
+        );
+        assert_eq!(
+            AxonDelayModel::resolve_with(Some(Path), Some(Straight), Straight),
+            Path
+        );
+        assert_eq!(AxonDelayModel::parse(" Path "), Some(Path));
+        assert_eq!(AxonDelayModel::parse("STRAIGHT"), Some(Straight));
+        assert_eq!(AxonDelayModel::parse("euclid"), None);
+        // An unnamed model is left out of a configuration document.
+        let text = serde_json::to_string(&NetworkConfig::default()).unwrap();
+        assert!(!text.contains("axon_delay_model"));
+        let cfg = NetworkConfig {
+            axon_delay_model: Some(Straight),
+            ..NetworkConfig::default()
+        };
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("\"axon_delay_model\":\"straight\""));
+        let back: NetworkConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.axon_delay_model, Some(Straight));
+    }
+
+    // ------------------------------------------------------------------
+    // Experiment (ignored): grow a network, then compare the two models.
+    //
+    //   cargo test --release --features growth3d,morpho --lib \
+    //     axon_delay_model_tests::axon_path_delay_experiment -- --ignored --nocapture
+    //
+    // Knobs: NM_AXON_EXP_HIDDEN (cells per layer, 64), NM_AXON_EXP_LAYERS
+    // (3), NM_AXON_EXP_DENSITY_PERMILLE (initial wiring, 40),
+    // NM_AXON_EXP_GROW_STEPS (4000), NM_AXON_EXP_EVOLVE (extra morphology
+    // passes, 0), NM_AXON_EXP_CONTACT_PERMILLE (axon_contact_dist x 1000,
+    // default config), NM_AXON_EXP_PROFILE=human, NM_AXON_EXP_BENCH_STEPS
+    // (2000), NM_AXON_EXP_SAVE / NM_AXON_EXP_LOAD (grown network file).
+    // ------------------------------------------------------------------
+
+    fn knob(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Deterministic sensory drive: each channel fires with probability
+    /// `permille` / 1000 per step, plus a volley on every channel every 50
+    /// steps (for latency).
+    fn drive(step: usize, channels: usize, permille: u64) -> Vec<i8> {
+        (0..channels)
+            .map(|c| {
+                let mut x = (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (c as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                x ^= x >> 31;
+                x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x ^= x >> 29;
+                i8::from(step.is_multiple_of(50) || x % 1000 < permille)
+            })
+            .collect()
+    }
+
+    fn quantiles(mut v: Vec<f64>) -> serde_json::Value {
+        if v.is_empty() {
+            return serde_json::json!(null);
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        serde_json::json!({
+            "n": v.len(), "mean": mean, "min": v[0], "p05": q(0.05), "p25": q(0.25),
+            "p50": q(0.5), "p75": q(0.75), "p95": q(0.95), "max": v[v.len() - 1],
+        })
+    }
+
+    /// Spike statistics of `steps` steps of drive (no growth).
+    fn bench(r: &mut Runner, steps: usize) -> serde_json::Value {
+        let s = r.net.num_sensory_neurons;
+        let layers = r.net.num_hidden_layers;
+        let mut counts = vec![0usize; layers];
+        let mut out = 0usize;
+        let mut latency: Vec<Vec<f64>> = vec![Vec::new(); layers];
+        let mut first: Vec<Option<usize>> = vec![None; layers];
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        for t in 0..steps {
+            if t % 50 == 0 {
+                first.iter_mut().for_each(|f| *f = None);
+            }
+            r.step_sync(1.0, Some(&drive(t, s, 20)));
+            for l in 0..layers {
+                let n = r.last_spk_h[l].iter().filter(|&&x| x != 0).count();
+                counts[l] += n;
+                if n > 0 && first[l].is_none() {
+                    first[l] = Some(t % 50);
+                    latency[l].push((t % 50) as f64);
+                }
+                for &x in r.last_spk_h[l].iter() {
+                    digest = (digest ^ u64::from(x as u8)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            out += r.last_spk_o.iter().filter(|&&x| x != 0).count();
+        }
+        serde_json::json!({
+            "hidden_spikes_per_layer": counts,
+            "output_spikes": out,
+            "first_spike_latency_ms_after_volley": latency.into_iter().map(quantiles).collect::<Vec<_>>(),
+            "raster_digest": format!("{digest:016x}"),
+        })
+    }
+
+    #[test]
+    #[ignore = "experiment; run with --ignored --nocapture (release build)"]
+    fn axon_path_delay_experiment() {
+        let hidden = knob("NM_AXON_EXP_HIDDEN", 64);
+        let layers = knob("NM_AXON_EXP_LAYERS", 3);
+        let density = knob("NM_AXON_EXP_DENSITY_PERMILLE", 40) as u64;
+        let grow_steps = knob("NM_AXON_EXP_GROW_STEPS", 4000);
+        let evolve = knob("NM_AXON_EXP_EVOLVE", 0);
+        let bench_steps = knob("NM_AXON_EXP_BENCH_STEPS", 2000);
+        let contact_permille = knob("NM_AXON_EXP_CONTACT_PERMILLE", 0);
+        // NM_AXON_EXP_LOAD: skip the growth and study a saved network
+        // (NM_AXON_EXP_SAVE writes the grown one).
+        let loaded = std::env::var("NM_AXON_EXP_LOAD")
+            .ok()
+            .map(|path| std::fs::read_to_string(path).expect("NM_AXON_EXP_LOAD"));
+        let (mut r, initial_synapses, grow_s) = if let Some(json) = loaded {
+            let r = load(&json);
+            let n = r.morph.synapses.len();
+            (r, n, 0.0)
+        } else {
+            fastrand::seed(20261217);
+            let mut net = NetworkConfig::default();
+            if std::env::var("NM_AXON_EXP_PROFILE").as_deref() == Ok("human") {
+                crate::config::apply_aarnn_biomimicry_profile_defaults(
+                    &mut net,
+                    AarnnBiomimicryProfile::Human,
+                );
+            }
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.io_channels_are_biological = false;
+            net.num_sensory_neurons = 16;
+            net.num_output_neurons = 8;
+            net.num_hidden_layers = layers;
+            net.num_hidden_per_layer_initial = hidden;
+            net.growth_enabled = true;
+            net.use_morphology = true;
+            net.morpho_growth_enabled = true;
+            net.use_aarnn_delays = true;
+            if contact_permille > 0 {
+                net.axon_contact_dist = contact_permille as f32 / 1000.0;
+            }
+            net.axon_delay_model = Some(AxonDelayModel::Path);
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            // Initial wiring: a seeded sparse connectome, built into arbors by
+            // `Morphology::from_weights` (as a loaded network's is); growth then
+            // sprouts branches from those arbors and forms contacts on them.
+            if density > 0 {
+                let mut x = 0x2026_1217_u64;
+                let mut wire = |m: &mut Array2<f64>| {
+                    for w in m.iter_mut() {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        if x % 1000 < density {
+                            *w = 0.2;
+                        }
+                    }
+                };
+                wire(&mut r.w_in);
+                r.w_hh_fwd.iter_mut().for_each(&mut wire);
+                r.w_hh_rec.iter_mut().for_each(&mut wire);
+                wire(&mut r.w_out);
+                r.rebuild_morphology();
+                r.sync_presence_sizes();
+            }
+            let initial_synapses = r.morph.synapses.len();
+            crate::obs::Metrics::global().drain();
+            let grow_started = std::time::Instant::now();
+            for t in 0..grow_steps {
+                r.step_sync(1.0, Some(&drive(t, r.net.num_sensory_neurons, 40)));
+            }
+            for _ in 0..evolve {
+                r.apply_morpho_evolution(10.0, false);
+            }
+            // Let any asynchronous morphology result land.
+            for t in grow_steps..grow_steps + 20 {
+                r.step_sync(1.0, Some(&drive(t, r.net.num_sensory_neurons, 40)));
+            }
+            let grow_s = grow_started.elapsed().as_secs_f64();
+            (r, initial_synapses, grow_s)
+        };
+        // How often growth rebuilt the routes, and what that cost (path
+        // model; nothing recorded for a loaded network).
+        let (growth_rebuilds, growth_rebuild_ms) = crate::obs::Metrics::global()
+            .drain()
+            .into_iter()
+            .find(|(name, _, _)| *name == "morphology/rebuild_syn_maps")
+            .map_or((0, 0.0), |(_, hits, total)| {
+                (hits, total.as_secs_f64() * 1.0e3)
+            });
+        if let Ok(path) = std::env::var("NM_AXON_EXP_SAVE") {
+            std::fs::write(path, r.export_network_json().unwrap()).expect("NM_AXON_EXP_SAVE");
+        }
+
+        // Tree statistics: segments from each hidden bouton's segment to its
+        // root (0: the bouton is on no axon segment).
+        let mut axon_segments = 0usize;
+        for layer in &r.morph.axons {
+            for ax in layer {
+                axon_segments += ax.segments.len();
+            }
+        }
+        let hidden_pre: Vec<usize> = (0..r.morph.synapses.len())
+            .filter(|&si| r.morph.synapses[si].pre_layer >= 0)
+            .collect();
+        let mut depth_of = vec![0usize; r.morph.synapses.len()];
+        for &si in &hidden_pre {
+            let syn = r.morph.synapses[si];
+            let Some(segs) = r
+                .morph
+                .axons
+                .get(syn.pre_layer as usize)
+                .and_then(|v| v.get(syn.pre_id))
+                .map(|a| &a.segments)
+            else {
+                continue;
+            };
+            let (mut d, mut cur) = (0usize, syn.axon_seg_idx);
+            while let Some(i) = cur.filter(|&i| i < segs.len() && d < 4096) {
+                d += 1;
+                cur = segs[i].parent_idx;
+            }
+            depth_of[si] = d;
+        }
+        let depth: Vec<f64> = hidden_pre.iter().map(|&si| depth_of[si] as f64).collect();
+
+        // Both models on the same grown network.
+        let v_ax = f64::from(
+            if r.net.aarnn_layer_depth > 0 && r.net.axon_velocity > 0.0 {
+                r.net.axon_velocity
+            } else {
+                r.net.aarnn_velocity
+            },
+        );
+        let dt = r.lif.dt;
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let straight_len = r.syn_ax_len.clone();
+        let straight_steps: Vec<usize> = (0..r.morph.synapses.len())
+            .map(|si| r.syn_delay_and_atten(si).0)
+            .collect();
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        let path_len = r.syn_ax_len.clone();
+        let path_steps: Vec<usize> = (0..r.morph.synapses.len())
+            .map(|si| r.syn_delay_and_atten(si).0)
+            .collect();
+        let mut ratio = Vec::new();
+        let mut ratio_root = Vec::new();
+        let mut ratio_branched = Vec::new();
+        let mut ratio_soma_contact = Vec::new();
+        let mut shift_ms = Vec::new();
+        let mut step_shift = Vec::new();
+        for &si in &hidden_pre {
+            if straight_len[si] > 1.0e-6 {
+                let q = f64::from(path_len[si]) / f64::from(straight_len[si]);
+                ratio.push(q);
+                match depth_of[si] {
+                    0 => ratio_soma_contact.push(q),
+                    1 => ratio_root.push(q),
+                    _ => ratio_branched.push(q),
+                }
+            }
+            shift_ms.push(f64::from(path_len[si] - straight_len[si]) / v_ax);
+            step_shift.push((path_steps[si] as f64 - straight_steps[si] as f64) * dt);
+        }
+        // Sensory arbors (diagnostic only: their delays keep the straight
+        // sensory-soma -> bouton line in both models).
+        let mut sensory_ratio = Vec::new();
+        for (si, syn) in r.morph.synapses.iter().enumerate() {
+            if syn.pre_layer >= 0 {
+                continue;
+            }
+            let (Some(ax), Some(soma)) = (
+                r.morph.sensory_axons.get(syn.pre_id),
+                r.morph.sensory_somas.get(syn.pre_id).map(|s| s.pos),
+            ) else {
+                continue;
+            };
+            let mut starts = vec![0.0; ax.segments.len()];
+            crate::aarnn::axon_path::segment_start_distances(&ax.segments, soma, &mut starts);
+            if let (Some(asi), true) = (syn.axon_seg_idx, straight_len[si] > 1.0e-6)
+                && let Some(p) = crate::aarnn::axon_path::bouton_path_length(
+                    &ax.segments,
+                    &starts,
+                    asi,
+                    syn.pre_site,
+                )
+            {
+                sensory_ratio.push(f64::from(p) / f64::from(straight_len[si]));
+            }
+        }
+
+        // rebuild_syn_maps_from_morph cost under each model.
+        let time_rebuilds = |r: &mut Runner, model: AxonDelayModel| {
+            r.net.axon_delay_model = Some(model);
+            let mut us: Vec<f64> = (0..41)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    r.rebuild_syn_maps_from_morph();
+                    t0.elapsed().as_secs_f64() * 1.0e6
+                })
+                .collect();
+            us.sort_by(|a, b| a.total_cmp(b));
+            us[us.len() / 2]
+        };
+        // The per-synapse length computation alone (what the path model
+        // adds to a rebuild): every hidden-pre synapse, fresh caches.
+        let median_us = |f: &dyn Fn() -> f32| {
+            let mut us: Vec<f64> = (0..41)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(f());
+                    t0.elapsed().as_secs_f64() * 1.0e6
+                })
+                .collect();
+            us.sort_by(|a, b| a.total_cmp(b));
+            us[us.len() / 2]
+        };
+        // The axon length computation alone: the straight formula over
+        // every hidden-pre synapse, and each path strategy over the
+        // morphology (what a rebuild calls).
+        let straight_lengths = || {
+            let mut sum = 0.0f32;
+            for &si in &hidden_pre {
+                let syn = &r.morph.synapses[si];
+                let (l, j) = (syn.pre_layer as usize, syn.pre_id);
+                let soma = r.morph.somas[l][j].pos;
+                sum += r.morph.axons[l][j]
+                    .segments
+                    .first()
+                    .map(|s0| s0.length + s0.to.dist(syn.pre_site))
+                    .unwrap_or_else(|| soma.dist(syn.pre_site));
+            }
+            sum
+        };
+        let on_demand = || {
+            crate::aarnn::axon_path::hidden_bouton_path_lengths_on_demand(&r.morph)
+                .iter()
+                .filter(|len| !len.is_nan())
+                .sum::<f32>()
+        };
+        let by_axon = || {
+            crate::aarnn::axon_path::hidden_bouton_path_lengths_by_axon(&r.morph)
+                .iter()
+                .filter(|len| !len.is_nan())
+                .sum::<f32>()
+        };
+        let lengths_straight_us = median_us(&straight_lengths);
+        let lengths_on_demand_us = median_us(&on_demand);
+        let lengths_by_axon_us = median_us(&by_axon);
+        #[cfg(feature = "parallel")]
+        let threads = rayon::current_num_threads();
+        #[cfg(not(feature = "parallel"))]
+        let threads = 1usize;
+        let path_strategy =
+            if r.morph.synapses.len() >= crate::aarnn::axon_path::PARALLEL_MIN_SYNAPSES {
+                "by_axon"
+            } else {
+                "on_demand"
+            };
+        let straight_us = time_rebuilds(&mut r, AxonDelayModel::Straight);
+        let path_us = time_rebuilds(&mut r, AxonDelayModel::Path);
+        let straight_us_again = time_rebuilds(&mut r, AxonDelayModel::Straight);
+        let path_us_again = time_rebuilds(&mut r, AxonDelayModel::Path);
+
+        // Benchmark: the grown network, growth frozen, both models, same
+        // drive; the path run twice for determinism.
+        r.net.growth_enabled = false;
+        r.net.morpho_growth_enabled = false;
+        let snapshot = r.export_network_json().unwrap();
+        let run = |model: AxonDelayModel| {
+            let mut b = load(&snapshot);
+            b.set_axon_delay_model(model);
+            bench(&mut b, bench_steps)
+        };
+        let bench_straight = run(AxonDelayModel::Straight);
+        let bench_path = run(AxonDelayModel::Path);
+        let bench_path_again = run(AxonDelayModel::Path);
+
+        let report = serde_json::json!({
+            "network": {
+                "hidden_per_layer_initial": hidden, "layers": r.net.num_hidden_layers,
+                "neurons": r.total_neurons(), "synapses": r.morph.synapses.len(),
+                "initial_synapses": initial_synapses, "density_permille": density,
+                "hidden_pre_synapses": hidden_pre.len(), "hidden_axon_segments": axon_segments,
+                "grow_steps": grow_steps, "grow_seconds": grow_s,
+                "growth_route_rebuilds": growth_rebuilds,
+                "growth_route_rebuild_ms": growth_rebuild_ms,
+                "axon_velocity_units_per_ms": v_ax, "dt_ms": dt,
+                "bouton_segment_depth": quantiles(depth),
+            },
+            "path_over_straight_ratio": quantiles(ratio.clone()),
+            "ratio_bouton_on_root_branch": quantiles(ratio_root),
+            "ratio_bouton_on_sprouted_branch": quantiles(ratio_branched),
+            "ratio_bouton_on_no_segment": quantiles(ratio_soma_contact),
+            "ratio_above_1_001": ratio.iter().filter(|&&x| x > 1.001).count(),
+            "ratio_below_0_999": ratio.iter().filter(|&&x| x < 0.999).count(),
+            "axonal_delay_shift_ms": quantiles(shift_ms),
+            "route_delay_shift_ms_quantised": quantiles(step_shift.clone()),
+            "route_delays_changed": step_shift.iter().filter(|&&x| x != 0.0).count(),
+            "sensory_arbor_path_over_straight_diagnostic": quantiles(sensory_ratio),
+            "migration_summary": change,
+            "rebuild_syn_maps_median_us": {
+                "straight": [straight_us, straight_us_again], "path": [path_us, path_us_again],
+            },
+            "axon_lengths_only_median_us": {
+                "straight": lengths_straight_us, "path_on_demand": lengths_on_demand_us,
+                "path_by_axon": lengths_by_axon_us, "rebuild_uses": path_strategy,
+                "threads": threads,
+            },
+            "benchmark": {
+                "steps": bench_steps, "straight": bench_straight, "path": bench_path,
+                "path_repeat_identical": bench_path == bench_path_again,
+            },
+        });
+        println!(
+            "AXON_PATH_EXPERIMENT {}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
     }
 }
