@@ -53,7 +53,7 @@ nt_source = "verified-then-predicted"
 acetylcholine = "excitatory"
 gaba = "inhibitory"
 # Assumption: glutamate is inhibitory in the fly CNS, mostly through GluCl.
-# Switch with `extract --glutamate excitatory|exclude` for an ensemble.
+# Switch with `extract --glutamate excitatory|inhibitory` for an ensemble.
 glutamate = "inhibitory"
 glycine = "inhibitory"
 # Dopamine, serotonin, octopamine, tyramine, histamine and unknown: these
