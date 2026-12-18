@@ -34,7 +34,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: aarnn_sonata::cli::SonataCmd,
     },
-    /// Select a circuit from BANC metadata + edge list and write the sparse file and report.
+    /// Import the complete BANC release (every neuron and synapse) with a
+    /// regional view, and write the sparse file and report.
     Extract {
         #[arg(long)]
         config: PathBuf,
@@ -54,10 +55,6 @@ enum Cmd {
         /// Ensemble override of the count -> weight scale.
         #[arg(long)]
         scale: Option<f64>,
-        /// Ensemble override of the minimum synapse count (raises the
-        /// selection thresholds that are below it).
-        #[arg(long)]
-        min_count: Option<u32>,
     },
     /// Resolve a contract spec against an extract and write the explorer task suite.
     Suite {
@@ -202,7 +199,6 @@ fn main() -> Result<()> {
             report,
             glutamate,
             scale,
-            min_count,
         } => {
             let text = std::fs::read_to_string(&config)
                 .with_context(|| format!("read {}", config.display()))?;
@@ -213,17 +209,6 @@ fn main() -> Result<()> {
             if let Some(s) = scale {
                 cfg.dynamics.scale = s;
             }
-            if let Some(m) = min_count {
-                cfg.edges.min_count = m;
-                let s = &mut cfg.selection;
-                for v in [
-                    &mut s.hidden.premotor_min_synapses,
-                    &mut s.inputs.descending_min_synapses,
-                    &mut s.inputs.sensory_min_synapses,
-                ] {
-                    *v = (*v).max(m);
-                }
-            }
             cfg.validate()?;
             let x = extract::run(
                 &cfg,
@@ -232,8 +217,18 @@ fn main() -> Result<()> {
                     edges: &edges,
                 },
             )?;
-            let doc = serde_json::to_vec(&x.doc)?;
-            write_atomic(&out, &doc)?;
+            let tmp = out.with_extension("tmp");
+            {
+                let f = std::fs::File::create(&tmp)
+                    .with_context(|| format!("create {}", tmp.display()))?;
+                let mut w = std::io::BufWriter::with_capacity(1 << 22, f);
+                x.write_doc(&mut w)?;
+                w.flush()?;
+                w.into_inner()
+                    .map_err(|e| anyhow::anyhow!("flush {}: {e}", tmp.display()))?
+                    .sync_all()?;
+            }
+            std::fs::rename(&tmp, &out)?;
             let mut rep = x.report;
             rep["sparse_sha256"] = feather::sha256_file(&out)?.into();
             rep["sparse_path"] = out.display().to_string().into();
@@ -242,9 +237,10 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "assumption_version": rep["assumption_version"],
-                    "counts": rep["counts"],
+                    "retention": rep["retention"],
+                    "counts": rep["counts"]["view"],
+                    "nodes": rep["counts"]["nodes"],
                     "edges": rep["edges"],
-                    "excluded_neurons": rep["excluded_neurons"],
                     "sparse": out.display().to_string(),
                     "sparse_sha256": rep["sparse_sha256"],
                 }))?

@@ -2,6 +2,8 @@
 
 This document records the explorer's first real connectome: a circuit-scale extract of the BANC adult fly brain-and-nerve-cord connectome, the T1 (front-leg) VNC leg circuit, converted, imported, executed under an open-loop contract and reduced with GNATs. It follows the real-data procedure of [drosophila.md](drosophila.md), section 2.
 
+> **Superseded import rule (18 Dec 2026).** Connectome imports keep every neuron and every synapse; dropping cells at import is not allowed. The converter now imports the complete BANC release (schema 2 of `configs/connectome/banc_v888_leg_t1.toml`): all 188,508 cells are hidden cells and every edge-list row is an edge, and the import fails unless the document holds 100.000 % of the source's neurons, connections and synapses. The T1 circuit described below is now a **view**: its motor neurons are recorded through readouts, its premotor cells are shown, and its descending and proprioceptive inputs are stimulated through one electrode input node (`stim_<id>`) each, so a stimulated cell keeps all of its own inputs. Every other cell is a `context` cell. `edges.min_count`, `motor_mode = "output"` and every `exclude` sign rule are refused; dopamine, serotonin, octopamine, tyramine, histamine and unknown transmitters are now excitatory (`signs.other`), and motor-neuron central outputs are inhibitory (glutamate under the GluCl rule). The counts, the 0.05 scale calibration and the GNAT results in sections 3-9 were measured on the old reduced circuit and have not been re-run on the complete network; the explorer compiles the complete network structurally only (its native snapshot is dense, about 284 GB for 188k cells, until row-sparse runner storage lands).
+
 **Research use only.** The extract is a wiring diagram with declared, uncalibrated dynamics. Its results are statements about this simulated network under this contract; they are not claims about fly behaviour or physiology.
 
 ## 1. Dataset
@@ -48,7 +50,7 @@ target/release/aarnn-connectome-import extract \
   --meta /path/to/banc_888_meta.feather \
   --edges /path/to/banc_888_edgelist_simple_v3.feather \
   --out banc_leg_t1.sparse.json --report banc_leg_t1.report.json
-# Ensemble variants: --glutamate excitatory|exclude, --scale X, --min-count N
+# Ensemble variants: --glutamate excitatory|inhibitory, --scale X (exclusion and --min-count were removed: the import is complete)
 target/release/aarnn-connectome-import suite \
   --sparse banc_leg_t1.sparse.json \
   --contract configs/connectome/banc_leg_t1_open_loop.contract.toml \
