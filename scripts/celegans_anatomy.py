@@ -211,8 +211,65 @@ _CLASS_ORDER = sorted(CLASSES, key=len, reverse=True)
 EXCITATORY_GABA_TARGETS = {"MANAL"}
 
 
+# Non-neuronal cells, by their Cook et al. (2019) names (always lower or
+# mixed case, so no neuron name matches): muscles, epithelia and gut.
+NON_NEURONAL_FAMILIES: Tuple[Tuple[str, str], ...] = (
+    (r"^[dv]BWM", "body_wall_muscle"),
+    (r"^pm\d", "pharyngeal_muscle"),
+    (r"^mc\d", "pharyngeal_marginal_cell"),
+    (r"^(um|vm)\d", "vulval_uterine_muscle"),
+    (r"^(anal|sph)$", "anal_sphincter_muscle"),
+    (r"^hyp$", "hypodermis"),
+    (r"^(intestine|intL|intR)$", "intestine"),
+)
+
+# Schematic anterior-posterior placement (fraction of body length) of the
+# non-neuronal cells that electrical synapses join to the network. ASSUMED
+# from WormAtlas anatomy (pharynx 0-0.13, vulva at 0.5, anus at ~0.9); they
+# are not measured coordinates. The hypodermis (hyp7 syncytium) covers most
+# of the body and sits at its middle; ``intL``/``intR`` are placed at the
+# posterior intestine next to the anal muscles they couple to.
+NON_NEURONAL_AP: Dict[str, float] = {
+    "pm1": 0.010, "pm2": 0.020, "pm3": 0.035, "pm4": 0.055, "pm5": 0.080, "pm6": 0.100, "pm7": 0.110,
+    "pm8": 0.125, "mc1": 0.015, "mc2": 0.050, "mc3": 0.105, "um1a": 0.46, "um2a": 0.48, "um2p": 0.52,
+    "um1p": 0.54, "vm1a": 0.50, "vm1p": 0.50, "vm2a": 0.50, "vm2p": 0.50, "anal": 0.90, "sph": 0.89,
+    "intL": 0.86, "intR": 0.86, "intestine": 0.50, "hyp": 0.50,
+}
+
+
+def non_neuronal_family(name: str) -> Optional[str]:
+    """Family of a non-neuronal Cook et al. (2019) cell name; None for any other name."""
+    for pattern, family in NON_NEURONAL_FAMILIES:
+        if re.match(pattern, name):
+            return family
+    return None
+
+
+def non_neuronal_anatomy(name: str) -> Dict[str, object]:
+    """Family, schematic AP fraction, side and dorso-ventral position of a
+    non-neuronal cell (see ``NON_NEURONAL_AP``: assumed placement)."""
+    family = non_neuronal_family(name)
+    if family is None or family == "body_wall_muscle":
+        raise KeyError(f"{name!r} is not a non-neuronal cell with a schematic placement")
+    m = re.match(r"^((?:pm|mc)\d|(?:um|vm)\d[ap]?)([a-zA-Z]*)$", name)
+    base, suffix = (m.group(1), m.group(2)) if m else (name, "")
+    if base not in NON_NEURONAL_AP:
+        raise KeyError(f"no schematic placement for non-neuronal cell {name!r}")
+    side = "midline"
+    if suffix[-1:] in ("l", "L") or name == "intL":
+        side = "left"
+    elif suffix[-1:] in ("r", "R") or name == "intR":
+        side = "right"
+    dv = {"d": "dorsal", "v": "ventral"}.get(suffix[:1], "")
+    if name == "anal":
+        dv = "dorsal"  # the anal depressor lies dorsal to the rectum
+    return {"family": family, "ap": NON_NEURONAL_AP[base], "side": side, "dorsoventral": dv}
+
+
 def neuron_class(name: str) -> str:
     """Return the class of a neuron name, e.g. ``ASEL -> ASE``, ``VD13 -> VD``."""
+    if non_neuronal_family(name):
+        raise KeyError(f"{name!r} is a non-neuronal cell, not a neuron")
     n = name.upper()
     m = re.match(r"^([A-Z]+)(\d+)$", n)
     if m and m.group(1) in CORD_RANGES:

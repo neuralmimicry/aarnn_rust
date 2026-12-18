@@ -61,7 +61,8 @@ class CelegansImport(unittest.TestCase):
                   ('isolated_avb', ['--b-proprioception', 'stretch', '--isolate', 'bbc', '--isolate-add', 'AVB']),
                   ('bbc_full', ['--b-proprioception', 'stretch']),
                   ('minimal', ['--b-proprioception', 'stretch', '--isolate', 'bbc-minimal']),
-                  ('anterior', ['--b-proprioception', 'stretch', '--b-field', '0', '--b-field-anterior', '0.5']))
+                  ('anterior', ['--b-proprioception', 'stretch', '--b-field', '0', '--b-field-anterior', '0.5']),
+                  ('nogap', ['--gap-junctions', 'none']))
         for name, extra in builds:
             subprocess.run([sys.executable, str(ROOT / 'scripts/build_celegans_network_json.py'), '--output', str(out / f'{name}.json'),
                             '--config-out', str(out / f'{name}.config.json')] + extra, cwd=ROOT, check=True, capture_output=True)
@@ -120,7 +121,7 @@ class CelegansImport(unittest.TestCase):
             self.assertTrue(types[n].endswith(':GABA'), n)
         for n in ('DA1', 'DB7', 'VA12', 'VB11', 'AS11', 'SMDDL', 'RMDVR'):
             self.assertTrue(types[n].startswith('Motor:'), n)
-        ap = {n: L['neuron_anatomy'][n]['soma_ap'] for n in L['hidden_nodes']}
+        ap = {n: L['neuron_anatomy'][n]['soma_ap'] for n in L['neuron_nodes']}
         self.assertLess(ap['ASEL'], 0.15)
         self.assertGreater(ap['PLML'], 0.9)
         self.assertTrue(0.3 < ap['ALML'] < 0.5)
@@ -203,6 +204,98 @@ class CelegansImport(unittest.TestCase):
         self.assertGreater(g[h.index('AVAL')][h.index('DA7')], 0.0)
         self.assertEqual(meta['pairs'], sum(1 for i in range(n) for j in range(i) if g[i][j] > 0))
 
+    def test_every_electrical_synapse_is_simulated(self):
+        snap = self.snap['v2']
+        L = snap['connectome_labels']
+        meta = L['electrical_synapses']
+        if meta.get('source') is None:
+            self.skipTest('data/celegans/herm_full_edgelist.csv not present')
+        import csv
+        H, O, P = L['hidden_nodes'], L['output_nodes'], L['passive_cell_nodes']
+        # The 302 neurons keep their indices; passive cells follow them.
+        self.assertEqual(L['neuron_nodes'], self.snap['nogap']['connectome_labels']['hidden_nodes'])
+        self.assertEqual(len(L['neuron_nodes']), 302)
+        self.assertEqual(H, L['neuron_nodes'] + P)
+        self.assertTrue(P and all(A.non_neuronal_family(n) for n in P))
+        io = L['io_semantics']
+        self.assertEqual((io['biological_neuron_count'], io['passive_cell_count'], io['hidden_cell_count']),
+                         (302, len(P), len(H)))
+        self.assertEqual(snap['net']['num_hidden_per_layer_initial'], len(H))
+        # Independent re-parse: every source pair (larger of its two listings)
+        # lands on its model cells; vulval muscles are the one MVULVA output.
+        h, o = {n: i for i, n in enumerate(H)}, {n: i for i, n in enumerate(O)}
+
+        def cell(x):
+            x = re.sub(r'^([A-Z]+)0(\d)$', r'\1\2', x.strip())
+            m = re.match(r'^([dv])BWM([LR])(\d+)$', x)
+            if m:
+                return ('o', f'M{m.group(1).upper()}{m.group(2)}{int(m.group(3)):02d}')
+            if re.match(r'^vm\d', x):
+                return ('o', 'MVULVA')
+            return ('h', x)
+        raw = {}
+        with (ROOT / meta['source']).open(newline='') as f:
+            for row in csv.DictReader(f):
+                a, b = row['Source'].strip(), row['Target'].strip()
+                if row['Type'].strip() == 'electrical' and a != b:
+                    k = tuple(sorted((a, b)))
+                    raw[k] = max(raw.get(k, 0), int(row['Weight']))
+        self.assertEqual(len(raw), meta['source_pairs'])
+        want_h, want_ho, want_oo, merged = defaultdict(int), defaultdict(int), defaultdict(int), 0
+        for (ra, rb), c in raw.items():
+            (ka, a), (kb, b) = cell(ra), cell(rb)
+            for k, x in ((ka, a), (kb, b)):
+                self.assertIn(x, h if k == 'h' else o, f'{ra}-{rb}: {x} not held')
+            if a == b:
+                merged += 1
+                self.assertEqual(a, 'MVULVA')
+            elif ka == kb == 'h':
+                want_h[tuple(sorted((h[a], h[b])))] += c
+            elif ka == kb == 'o':
+                want_oo[tuple(sorted((o[a], o[b])))] += c
+            else:
+                (n, m) = (a, b) if ka == 'h' else (b, a)
+                want_ho[(o[m], h[n])] += c
+        unit = meta['unit_per_contact']
+        g, gho, goo = self.dense(snap['w_gap'][0]), self.dense(snap['w_gap_out'][0]), self.dense(snap['w_gap_out'][1])
+        got_h = {(j, i): round(g[i][j] / unit) for i in range(len(H)) for j in range(i) if g[i][j]}
+        self.assertEqual(got_h, dict(want_h))
+        self.assertEqual({(k, j): round(v / unit) for k, r in enumerate(gho) for j, v in enumerate(r) if v}, dict(want_ho))
+        self.assertEqual({(j, i): round(goo[i][j] / unit) for i in range(len(O)) for j in range(i) if goo[i][j]},
+                         dict(want_oo))
+        self.assertEqual(merged, meta['merged_pairs'])
+        self.assertEqual(sum(e['pairs'] for f in meta['ledger'].values() for e in f.values()), len(raw))
+        self.assertTrue(all(w in ('w_gap', 'w_gap_out[0]', 'w_gap_out[1]', 'merged in MVULVA (no current)')
+                            for f in meta['ledger'].values() for w in f))
+        # Passive cells: no sensory input, no transmitter release, graded.
+        w_in = self.dense(snap['w_in'])
+        rec, out = self.dense(snap['w_hh_rec'][0]), self.dense(snap['w_out'])
+        types = {t['name']: t['bio_params'] for t in snap['net']['neuron_types']}
+        for n in P:
+            i = h[n]
+            self.assertFalse(any(w_in[i]), n)
+            self.assertFalse(any(r[i] for r in rec) or any(r[i] for r in out), f'{n} has chemical output')
+            t = snap['topo']['layers'][0][i]['type_name']
+            self.assertEqual(t, 'Passive:' + A.non_neuronal_family(n))
+            self.assertTrue(types[t]['graded_enabled'])
+            self.assertEqual(types[t]['graded_release_max_hz'], 0.0)
+            self.assertEqual(types[t]['graded_plateau_mv'], 0.0)
+        self.assertTrue(L['passive_cells']['assumed'])
+        # The neuron wiring is the 302-cell build's, unchanged.
+        ng = self.snap['nogap']
+        n0 = len(L['neuron_nodes'])
+        self.assertEqual([r[:n0] for r in rec[:n0]], self.dense(ng['w_hh_rec'][0]))
+        self.assertEqual(w_in[:n0], self.dense(ng['w_in']))
+        self.assertEqual([r[:n0] for r in out], self.dense(ng['w_out']))
+        self.assertEqual(snap['net']['aarnn_inhibitory_fraction'], ng['net']['aarnn_inhibitory_fraction'])
+        self.assertEqual(ng['connectome_labels']['passive_cell_nodes'], [])
+        # Busbice chemical pairs Cook records as electrical only are ledgered.
+        ov = meta['chemical_overlap']
+        self.assertEqual(ov['chemical_pairs_electrical_only_in_cook'], len(ov['pairs']))
+        got, _ = self.signed_counts(snap)
+        for pre, post, w in ov['pairs']:
+            self.assertAlmostEqual(got[(pre, post)], w, places=9)
+
     def test_graded_motor_neurons_and_muscles(self):
         snap = self.snap['graded']
         L = snap['connectome_labels']
@@ -214,7 +307,7 @@ class CelegansImport(unittest.TestCase):
         self.assertEqual(snap['w_out'], self.snap['v2']['w_out'])
         self.assertEqual(snap['w_in'], self.snap['v2']['w_in'])
         graded = set(L['weights']['graded_motor_neurons'])
-        for n in L['hidden_nodes']:
+        for n in L['neuron_nodes']:
             motor = A.class_info(n).modality == A.MOTOR
             spiking_motor = A.neuron_class(n) in ('AVL', 'DVB')
             self.assertEqual(n in graded, motor and not spiking_motor, n)
@@ -234,7 +327,7 @@ class CelegansImport(unittest.TestCase):
             self.assertEqual(types[name]['graded_release_max_hz'], 500.0)
         # Network default and the spiking build stay spiking, with complete keys.
         self.assertFalse(net['aarnn_bio']['graded_enabled'])
-        v2_types = self.snap['v2']['net']['neuron_types']
+        v2_types = [t for t in self.snap['v2']['net']['neuron_types'] if not t['name'].startswith('Passive:')]
         self.assertFalse(any(t['bio_params']['graded_enabled'] for t in v2_types))
         for t in net['neuron_types']:
             self.assertEqual(set(t['bio_params']), set(net['aarnn_bio']), t['name'])
@@ -247,7 +340,7 @@ class CelegansImport(unittest.TestCase):
         H = L['hidden_nodes']
         w = self.dense(self.snap['bbc']['w_in'])
         names = L['sensory_nodes']
-        for n in H:
+        for n in L['neuron_nodes']:
             cls = A.neuron_class(n)
             if cls not in ('DB', 'VB'):
                 continue
@@ -303,7 +396,7 @@ class CelegansImport(unittest.TestCase):
         full, iso, avb = self.snap['bbc_full'], self.snap['isolated'], self.snap['isolated_avb']
         H = iso['connectome_labels']['hidden_nodes']
         O = iso['connectome_labels']['output_nodes']
-        cls = [A.neuron_class(n) for n in H]
+        cls = [None if A.non_neuronal_family(n) else A.neuron_class(n) for n in H]
         rec_f, rec_i, rec_a = (self.dense(x['w_hh_rec'][0]) for x in (full, iso, avb))
         out_f, out_i = self.dense(full['w_out']), self.dense(iso['w_out'])
         gap_f, gap_i, gap_a = (self.dense(x['w_gap'][0]) for x in (full, iso, avb))
@@ -350,7 +443,7 @@ class CelegansImport(unittest.TestCase):
             gho = self.dense(iso['w_gap_out'][0])
             for k in range(len(O)):
                 for j in range(n):
-                    if gho[k][j]:
+                    if gho[k][j] and cls[j] is not None:  # passive (muscle) cells keep their coupling
                         self.assertIn(cls[j], circuit, (H[j], O[k]))
             self.assertEqual(iso['w_gap_out'][1], full['w_gap_out'][1], 'muscle-muscle coupling is kept')
 
