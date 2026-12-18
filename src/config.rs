@@ -2921,6 +2921,242 @@ impl PlasticCellMask {
     }
 }
 
+/// How long-term plasticity bounds a learning synapse
+/// (`NetworkConfig::aarnn_plasticity_bound`).
+///
+/// `mode` "" or "global" (the default) keeps the runtime's clamp: every
+/// learning synapse stays within `[w_min, w_max]` (or
+/// `aarnn_plasticity_w_max`), and an imported efficacy above it can only be
+/// depressed. That clamp is calibrated for designed circuits; on an imported
+/// connectome, where an efficacy is the synapse count times a per-synapse
+/// charge, it ratchets every strong connection down to `w_max` (BANC fly:
+/// 84,767 -> 6,569 recurrent entries above 1.0 in 900 steps, D54).
+///
+/// `mode` "per_edge": each synapse is bounded relative to its own reference
+/// efficacy `w0` (the connectome or designed weight it was built with):
+/// its magnitude stays in `[lo, hi] x |w0|` with its sign kept (Dale's law),
+/// and a step changes it by `|w0|` times the rule's change, so a connection
+/// of many contacts changes in proportion to its contacts and every
+/// connection learns at the same relative rate. Inside the window the step
+/// is soft-bounded (weight-dependent STDP): potentiation scales with
+/// `(1 - x)^mu` and depression with `x^mu`, `x` the position in the window
+/// (van Rossum, Bi & Turrigiano 2000, J Neurosci 20:8812; Gutig et al. 2003,
+/// J Neurosci 23:3697). With `lo + hi = 2` balanced potentiation and
+/// depression settle at `w0`, so the built circuit is the equilibrium and
+/// only biased (correlated or modulator-gated) activity moves a synapse away
+/// from it. A synapse with no reference (made by growth after the references
+/// were taken) keeps the global clamp, unless it already exceeds it (an
+/// inherited share of a strong connection), when its first magnitude
+/// becomes its reference.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PlasticityBound {
+    /// "" / "global" (default) or "per_edge".
+    pub mode: String,
+    /// Lowest magnitude, as a fraction of the reference. KC->MBON
+    /// depression after dopamine pairing removes most of the response
+    /// (Hige et al. 2015, Neuron 88:985).
+    pub lo: f64,
+    /// Highest magnitude, as a multiple of the reference. Potentiation by
+    /// spike timing saturates near a doubling (Bi & Poo 1998, J Neurosci
+    /// 18:10464).
+    pub hi: f64,
+    /// Soft-bound exponent: 0 = additive steps with hard edges, 1 =
+    /// multiplicative (steps shrink linearly toward each edge).
+    pub mu: f64,
+}
+
+impl Default for PlasticityBound {
+    fn default() -> Self {
+        Self {
+            mode: String::new(),
+            lo: 0.2,
+            hi: 1.8,
+            mu: 1.0,
+        }
+    }
+}
+
+impl PlasticityBound {
+    /// Whether synapses are bounded relative to their own reference weight.
+    #[inline]
+    pub fn per_edge(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("per_edge")
+    }
+}
+
+/// One dopamine-gated plasticity site (`NetworkConfig::aarnn_dopamine_gated_sites`):
+/// the synapses from `pre` cells onto `post` cells learn under the dopamine
+/// that `modulator` cells release onto each postsynaptic cell.
+///
+/// Built for the Drosophila mushroom body, where long-term plasticity sits
+/// at Kenyon cell -> output neuron (KC->MBON) synapses and each compartment's
+/// dopaminergic neurons (PAM, PPL1) gate it (Aso et al. 2014, eLife
+/// 3:e04580; Hige et al. 2015, Neuron 88:985). The rule needs no
+/// postsynaptic spike (KC activity paired with dopamine depresses the
+/// synapse whatever the MBON does, Hige et al. 2015), and its sign follows
+/// the order of the two signals: KC activity followed by dopamine depresses,
+/// dopamine followed by KC activity potentiates (Handler et al. 2019, Cell
+/// 178:60; event timing turns punishment to reward, Tanimoto et al. 2004,
+/// Nature 430:983). Per synapse and step:
+/// `dw = -eta x eta_scale x (da_j x e_i - s_i x d_j)`, with `e_i` the
+/// presynaptic eligibility trace, `s_i` the presynaptic spike, `da_j` the
+/// dopamine released onto postsynaptic cell `j` this step and `d_j` its
+/// trace. `da_j` is the spiking of the modulator cells that synapse onto `j`,
+/// weighted by their synaptic efficacy onto it, so each output neuron reads
+/// its own compartment's dopamine from the connectome.
+///
+/// Cells are chosen by connectome cell type: `*_types` are prefixes of the
+/// type field of the connectome's hidden-node labels
+/// (`region:type:side:id`, e.g. "KC" matches KCg-m and KCab; "*" matches
+/// every cell). The resolved
+/// masks (`*_cells`, per hidden layer) are filled when the network loads,
+/// or may be given directly.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DopamineGatedSite {
+    pub name: String,
+    pub pre_types: Vec<String>,
+    pub post_types: Vec<String>,
+    pub modulator_types: Vec<String>,
+    /// Presynaptic eligibility time constant (ms; 0 = 2000). The pairing
+    /// window of KC activity and dopamine is seconds long (Handler et al.
+    /// 2019; Tanimoto et al. 2004).
+    pub pre_tau_ms: f64,
+    /// Dopamine trace time constant (ms; 0 = 2000).
+    pub dopamine_tau_ms: f64,
+    /// Factor on the network's learning rate (0 = 1).
+    pub eta_scale: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pre_cells: Vec<Vec<bool>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub post_cells: Vec<Vec<bool>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modulator_cells: Vec<Vec<bool>>,
+}
+
+impl DopamineGatedSite {
+    pub const DEFAULT_TAU_MS: f64 = 2000.0;
+
+    #[inline]
+    pub fn pre_tau(&self) -> f64 {
+        if self.pre_tau_ms > 0.0 {
+            self.pre_tau_ms
+        } else {
+            Self::DEFAULT_TAU_MS
+        }
+    }
+
+    #[inline]
+    pub fn dopamine_tau(&self) -> f64 {
+        if self.dopamine_tau_ms > 0.0 {
+            self.dopamine_tau_ms
+        } else {
+            Self::DEFAULT_TAU_MS
+        }
+    }
+
+    #[inline]
+    pub fn eta_factor(&self) -> f64 {
+        if self.eta_scale > 0.0 {
+            self.eta_scale
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    fn mask_has(mask: &[Vec<bool>], layer: usize, cell: usize) -> bool {
+        mask.get(layer)
+            .and_then(|l| l.get(cell))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn is_pre(&self, layer: usize, cell: usize) -> bool {
+        Self::mask_has(&self.pre_cells, layer, cell)
+    }
+
+    #[inline]
+    pub fn is_post(&self, layer: usize, cell: usize) -> bool {
+        Self::mask_has(&self.post_cells, layer, cell)
+    }
+
+    #[inline]
+    pub fn is_modulator(&self, layer: usize, cell: usize) -> bool {
+        Self::mask_has(&self.modulator_cells, layer, cell)
+    }
+
+    /// Whether the masks are resolved (any role marked in any layer).
+    pub fn resolved(&self) -> bool {
+        [&self.pre_cells, &self.post_cells, &self.modulator_cells]
+            .iter()
+            .any(|m| !m.is_empty())
+    }
+
+    /// Fill the masks from connectome hidden-node labels (`region:type:side:id`,
+    /// one list per hidden layer), matching each label's type field against
+    /// the configured prefixes. Masks given directly are kept. Returns the
+    /// counts of (pre, post, modulator) cells marked.
+    pub fn resolve_from_labels(&mut self, hidden_nodes: &[Vec<String>]) -> (usize, usize, usize) {
+        if self.resolved() {
+            let count = |m: &Vec<Vec<bool>>| m.iter().flatten().filter(|x| **x).count();
+            return (
+                count(&self.pre_cells),
+                count(&self.post_cells),
+                count(&self.modulator_cells),
+            );
+        }
+        fn cell_type(label: &str) -> &str {
+            label.split(':').nth(1).unwrap_or(label)
+        }
+        let mark = |prefixes: &[String]| -> (Vec<Vec<bool>>, usize) {
+            let mut n = 0;
+            let mask = hidden_nodes
+                .iter()
+                .map(|layer| {
+                    layer
+                        .iter()
+                        .map(|label| {
+                            let t = cell_type(label);
+                            let hit = prefixes
+                                .iter()
+                                .any(|p| p == "*" || (!p.is_empty() && t.starts_with(p.as_str())));
+                            n += usize::from(hit);
+                            hit
+                        })
+                        .collect()
+                })
+                .collect();
+            (mask, n)
+        };
+        let (pre, n_pre) = mark(&self.pre_types);
+        let (post, n_post) = mark(&self.post_types);
+        let (modulator, n_mod) = mark(&self.modulator_types);
+        self.pre_cells = pre;
+        self.post_cells = post;
+        self.modulator_cells = modulator;
+        (n_pre, n_post, n_mod)
+    }
+
+    /// Drop hidden cell `cell` of layer `layer` from the masks (the cell was
+    /// removed and later cells moved down one index).
+    pub fn remove_cell(&mut self, layer: usize, cell: usize) {
+        for mask in [
+            &mut self.pre_cells,
+            &mut self.post_cells,
+            &mut self.modulator_cells,
+        ] {
+            if let Some(l) = mask.get_mut(layer)
+                && cell < l.len()
+            {
+                l.remove(cell);
+            }
+        }
+    }
+}
+
 /// Default `NetworkConfig::aarnn_output_min_rate_hz`.
 pub const OUTPUT_MIN_RATE_HZ_DEFAULT: f32 = 0.0;
 
@@ -3528,6 +3764,18 @@ pub struct NetworkConfig {
     /// spatial NAO learned through the dendritic-bouton Hebbian/Oja path.
     /// Oja: Hebbian growth with a decay that bounds each synapse.
     pub aarnn_matrix_plasticity_rule: String,
+    /// How learning synapses are bounded: the runtime's global clamp (the
+    /// default) or relative to each synapse's own reference efficacy (see
+    /// [`PlasticityBound`]).
+    pub aarnn_plasticity_bound: PlasticityBound,
+    /// Dopamine-gated plasticity sites (see [`DopamineGatedSite`]); empty by
+    /// default.
+    pub aarnn_dopamine_gated_sites: Vec<DopamineGatedSite>,
+    /// With dopamine-gated sites: only their synapses learn, and the
+    /// network's generic long-term rule is off everywhere else (the fly's
+    /// long-term plasticity sits at identified modulated synapses; most of
+    /// its circuits are fixed by development).
+    pub aarnn_plasticity_sites_only: bool,
     /// Teacher-gated (three-factor) plasticity: cells that release a
     /// neuromodulator. Disabled (the default) = plasticity is not gated.
     /// Enabled: the marked cells' activity, cleared with
@@ -3805,6 +4053,9 @@ impl Default for NetworkConfig {
             aarnn_plasticity_eta: 0.0,
             aarnn_plasticity_w_max: 0.0,
             aarnn_matrix_plasticity_rule: String::new(),
+            aarnn_plasticity_bound: PlasticityBound::default(),
+            aarnn_dopamine_gated_sites: Vec::new(),
+            aarnn_plasticity_sites_only: false,
             aarnn_modulatory_cells: PlasticCellMask::default(),
             aarnn_modulator_tau_ms: 1000.0,
             aarnn_modulator_ref_hz: 10.0,

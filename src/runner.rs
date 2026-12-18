@@ -37,6 +37,10 @@ use crate::aarnn::dynamics::{
 use crate::aarnn::dynamics::{
     SpatialPoint3, apply_local_gap_junction_coupling, volume_transmission_factors_for_layer,
 };
+use crate::aarnn::edge_bounds::{
+    DopamineSiteSignals, EdgeReferences, PlasticReferences, apply_dopamine_site_rows,
+    apply_matrix_plasticity_per_edge, homeostatic_scale_rows_per_edge,
+};
 use crate::aarnn::maintenance::{
     PRESENCE_EPSILON, PlasticityTerms, PresenceCounts, PresenceTrack, RowDale, RowParallelism,
     RowScaling, apply_matrix_plasticity, dale_strictness_over, enforce_dale_cols_with_mask_par,
@@ -132,6 +136,15 @@ enum PlasticMatrix {
     Bwd(usize),
     Rec(usize),
     Out,
+}
+
+/// Traces of one dopamine-gated plasticity site, per hidden layer.
+#[derive(Clone, Debug, Default)]
+struct DopamineSiteState {
+    /// Presynaptic eligibility per cell.
+    pre_eligibility: Vec<Vec<f64>>,
+    /// Dopamine trace per (postsynaptic) cell.
+    dopamine_trace: Vec<Vec<f64>>,
 }
 
 /// What one step's reference plasticity shares across matrices.
@@ -435,6 +448,10 @@ pub struct SnapshotRuntimeState {
     /// Homeostatic counterweight state (rates, set points, warm-up).
     #[serde(default)]
     pub rate_homeostat: Option<RateHomeostat>,
+    /// Reference efficacies of per-edge plasticity bounds; absent unless the
+    /// network bounds plasticity per edge (`aarnn_plasticity_bound`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plastic_refs: Option<PlasticReferences>,
     /// Released modulator level of teacher-gated plasticity (Hz).
     #[serde(default)]
     pub modulator_level: f64,
@@ -1095,6 +1112,64 @@ pub(crate) fn decode_snapshot_metadata_from_reader<R: Read>(
     snapshot_metadata_from_raw(raw)
 }
 
+/// Resolve the cells of every dopamine-gated plasticity site
+/// (`NetworkConfig::aarnn_dopamine_gated_sites`) from a connectome's labels:
+/// `hidden_nodes` (`region:type:side:id`, all hidden layers in order) split by
+/// `hidden_layer_sizes`. Sites whose masks are already given are kept.
+/// Returns (site name, pre, post, modulator cells) per site.
+pub fn resolve_dopamine_gated_sites(
+    net: &mut crate::config::NetworkConfig,
+    labels: &serde_json::Value,
+) -> Vec<(String, usize, usize, usize)> {
+    if net.aarnn_dopamine_gated_sites.is_empty() {
+        return Vec::new();
+    }
+    let Some(nodes) = labels
+        .get("hidden_nodes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        nm_log!(
+            "[warn] dopamine-gated plasticity sites: the connectome labels name no hidden nodes"
+        );
+        return Vec::new();
+    };
+    let names: Vec<String> = nodes
+        .iter()
+        .map(|v| v.as_str().unwrap_or("").to_owned())
+        .collect();
+    let sizes: Vec<usize> = labels
+        .get("hidden_layer_sizes")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64())
+                .map(|v| v as usize)
+                .collect()
+        })
+        .filter(|s: &Vec<usize>| s.iter().sum::<usize>() == names.len())
+        .unwrap_or_else(|| vec![names.len()]);
+    let mut layers = Vec::with_capacity(sizes.len());
+    let mut start = 0;
+    for n in sizes {
+        layers.push(names[start..start + n].to_vec());
+        start += n;
+    }
+    net.aarnn_dopamine_gated_sites
+        .iter_mut()
+        .map(|site| {
+            let (pre, post, modulator) = site.resolve_from_labels(&layers);
+            nm_log!(
+                "[plasticity] dopamine-gated site '{}': {} presynaptic, {} postsynaptic, {} modulatory cells",
+                site.name,
+                pre,
+                post,
+                modulator
+            );
+            (site.name.clone(), pre, post, modulator)
+        })
+        .collect()
+}
+
 fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<SnapshotMetadata> {
     let Some(net_value) = raw.net else {
         anyhow::bail!("snapshot payload must contain a top-level object field named `net`");
@@ -1151,6 +1226,12 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
                     .collect();
             }
         }
+    }
+
+    // Dopamine-gated plasticity sites name their cells by connectome cell
+    // type: resolve them against the hidden-node labels.
+    if let Some(labels) = profile_source.get("connectome_labels") {
+        resolve_dopamine_gated_sites(&mut net, labels);
     }
 
     let presence_bytes = {
@@ -2340,6 +2421,14 @@ pub struct Runner {
     /// Homeostatic counterweight to long-term plasticity (per-cell firing
     /// rates and set points); see `apply_rate_homeostasis`.
     pub rate_homeostat: RateHomeostat,
+    /// Reference efficacies of per-edge plasticity bounds (taken from the
+    /// built weights when the network bounds plasticity per edge).
+    pub plastic_refs: Option<PlasticReferences>,
+    /// Eligibility and dopamine traces of each dopamine-gated site.
+    dopamine_site_state: Vec<DopamineSiteState>,
+    /// Per dopamine-gated site: synapse changes and summed |change in
+    /// efficacy| since the runner was built (diagnostics, not saved).
+    pub dopamine_site_stats: Vec<(u64, f64)>,
     /// Released modulator level (mean modulatory-cell release, Hz, cleared
     /// with `aarnn_modulator_tau_ms`); see `modulated_plasticity_gate`.
     pub modulator_level: f64,
@@ -8328,6 +8417,9 @@ impl Runner {
             rate_ema_h,
             rate_ema_o,
             rate_homeostat: RateHomeostat::default(),
+            plastic_refs: None,
+            dopamine_site_state: Vec::new(),
+            dopamine_site_stats: Vec::new(),
             modulator_level: 0.0,
             stp_u_s,
             stp_x_s,
@@ -8825,6 +8917,7 @@ impl Runner {
             rate_ema_h: vec_from_layers_f64(&self.rate_ema_h),
             rate_ema_o: vec_from_arr1_f64(&self.rate_ema_o),
             rate_homeostat: Some(self.rate_homeostat.clone()),
+            plastic_refs: self.plastic_refs.clone(),
             modulator_level: self.modulator_level,
             stp_u_s: vec_from_arr1_f64(&self.stp_u_s),
             stp_x_s: vec_from_arr1_f64(&self.stp_x_s),
@@ -9027,6 +9120,9 @@ impl Runner {
         self.rate_ema_h = layers_from_vec_f64(&state.rate_ema_h, &hidden_sizes);
         self.rate_ema_o = array1_from_vec_f64(&state.rate_ema_o, self.net.num_output_neurons);
         self.rate_homeostat = state.rate_homeostat.clone().unwrap_or_default();
+        if state.plastic_refs.is_some() {
+            self.plastic_refs = state.plastic_refs.clone();
+        }
         self.modulator_level = state.modulator_level;
         self.stp_u_s = array1_from_vec_f64(&state.stp_u_s, self.net.num_sensory_neurons);
         self.stp_x_s = array1_from_vec_f64(&state.stp_x_s, self.net.num_sensory_neurons);
@@ -9591,6 +9687,11 @@ impl Runner {
     }
 
     fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
+        // The imported weights replace any references taken from the old
+        // ones; the snapshot's runtime state may carry its own.
+        self.plastic_refs = None;
+        self.dopamine_site_state.clear();
+        self.dopamine_site_stats.clear();
         snap.net.deployment.migrate_legacy_import();
         // Morphology reconstruction and route selection draw from the
         // thread-local `fastrand` generator. Seed it from the snapshot so the
@@ -9960,6 +10061,9 @@ impl Runner {
         if let Some(seed) = snapshot_rng_seed {
             self.rng.seed(seed);
         }
+        // Per-edge bounds take their references from the imported weights
+        // (the connectome), before any step can change them.
+        self.ensure_plastic_refs();
 
         Ok(())
     }
@@ -13723,6 +13827,8 @@ impl Runner {
         if gain <= 0.0 || !self.net.aarnn_plasticity_enabled {
             return;
         }
+        let per_edge = self.ensure_plastic_refs();
+        let bound = self.net.aarnn_plasticity_bound.clone();
         let dt_ms = self.lif.dt;
         let tau_ms = (self.net.aarnn_rate_homeostasis_tau_ms as f64).max(dt_ms);
         let warmup_ms = self.net.aarnn_rate_homeostasis_warmup_ms.max(0.0) as f64;
@@ -13796,7 +13902,9 @@ impl Runner {
             }
         };
         let owned: Vec<bool> = (0..=n_hidden).map(owned_pop).collect();
-        let mut scale = |mat: &mut Array2<f64>, pop: usize| {
+        // Per-edge bounds scale a synapse with a reference within its own
+        // window (`aarnn_plasticity_bound`).
+        let mut scale = |mat: &mut Array2<f64>, refs: Option<&mut EdgeReferences>, pop: usize| {
             if !owned.get(pop).copied().unwrap_or(false) {
                 return;
             }
@@ -13808,21 +13916,47 @@ impl Runner {
                         .filter(|t| t.len() == rows)
                         .map(|t| t.as_mut_slice());
                     let parallel = par.for_matrix(mat);
-                    homeostatic_scale_rows_tracked_par(mat, e, k, w_max, t, parallel);
+                    match refs.filter(|r| r.rows.len() == rows) {
+                        Some(r) => homeostatic_scale_rows_per_edge(
+                            mat, r, e, k, w_max, &bound, t, parallel,
+                        ),
+                        None => homeostatic_scale_rows_tracked_par(mat, e, k, w_max, t, parallel),
+                    }
                 }
             }
         };
-        scale(&mut self.w_in, in_l);
+        let mut refs = if per_edge {
+            self.plastic_refs.as_mut()
+        } else {
+            None
+        };
+        scale(&mut self.w_in, refs.as_mut().map(|r| &mut r.w_in), in_l);
         for l in 0..self.w_hh_rec.len() {
-            scale(&mut self.w_hh_rec[l], l);
+            scale(
+                &mut self.w_hh_rec[l],
+                refs.as_mut().and_then(|r| r.w_hh_rec.get_mut(l)),
+                l,
+            );
         }
         for l in 0..self.w_hh_fwd.len() {
-            scale(&mut self.w_hh_fwd[l], l + 1);
+            scale(
+                &mut self.w_hh_fwd[l],
+                refs.as_mut().and_then(|r| r.w_hh_fwd.get_mut(l)),
+                l + 1,
+            );
         }
         for l in 0..self.w_hh_bwd.len() {
-            scale(&mut self.w_hh_bwd[l], l);
+            scale(
+                &mut self.w_hh_bwd[l],
+                refs.as_mut().and_then(|r| r.w_hh_bwd.get_mut(l)),
+                l,
+            );
         }
-        scale(&mut self.w_out, n_hidden);
+        scale(
+            &mut self.w_out,
+            refs.as_mut().map(|r| &mut r.w_out),
+            n_hidden,
+        );
         if track_budget {
             self.rate_homeostat.commit_budget(&totals);
         }
@@ -13872,6 +14006,197 @@ impl Runner {
         }
     }
 
+    /// Clamp of a synapse share that growth moves from a parent cell to a
+    /// newborn (or leaves on the parent). With the global bound this is the
+    /// STDP clamp, as always; with per-edge bounds a share of an existing
+    /// connection keeps its magnitude and sign: the global clamp would cut
+    /// an imported connection above `w_max` to `w_max` (and, with
+    /// `w_min >= 0`, delete an inhibitory one) at every split.
+    #[inline]
+    fn growth_share_clamp(&self, w: f64) -> f64 {
+        if self.net.aarnn_plasticity_bound.per_edge() {
+            w
+        } else {
+            w.clamp(self.stdp.w_min, self.stdp.w_max)
+        }
+    }
+
+    /// Whether only the dopamine-gated sites learn (the generic long-term
+    /// rule is off elsewhere).
+    fn plasticity_sites_only(&self) -> bool {
+        self.net.aarnn_plasticity_sites_only && !self.net.aarnn_dopamine_gated_sites.is_empty()
+    }
+
+    /// The reference set of one learning matrix.
+    fn plastic_refs_of(
+        refs: &mut PlasticReferences,
+        matrix: PlasticMatrix,
+    ) -> Option<&mut EdgeReferences> {
+        match matrix {
+            PlasticMatrix::In => Some(&mut refs.w_in),
+            PlasticMatrix::Fwd(l) => refs.w_hh_fwd.get_mut(l),
+            PlasticMatrix::Bwd(l) => refs.w_hh_bwd.get_mut(l),
+            PlasticMatrix::Rec(l) => refs.w_hh_rec.get_mut(l),
+            PlasticMatrix::Out => Some(&mut refs.w_out),
+        }
+    }
+
+    /// Per-edge plasticity bounds: make sure the reference efficacies exist
+    /// and fit the current matrices (growth appends cells, which have none).
+    /// They are taken from the weights the first time, i.e. the built or
+    /// imported connectome. A matrix cut outside neuron removal no longer
+    /// matches them; they are then re-taken from the current weights, with a
+    /// warning. Returns whether per-edge bounds are in force.
+    fn ensure_plastic_refs(&mut self) -> bool {
+        if !self.net.aarnn_plasticity_bound.per_edge() {
+            return false;
+        }
+        let fits = match self.plastic_refs.as_mut() {
+            Some(r) => r.fit(
+                &self.w_in,
+                &self.w_hh_fwd,
+                &self.w_hh_bwd,
+                &self.w_hh_rec,
+                &self.w_out,
+            ),
+            None => false,
+        };
+        if !fits {
+            if self.plastic_refs.is_some() {
+                nm_log!(
+                    "[warn] per-edge plasticity references no longer fit the weight matrices (a matrix shrank outside neuron removal); re-taking them from the current weights"
+                );
+            }
+            let refs = PlasticReferences::capture(
+                &self.w_in,
+                &self.w_hh_fwd,
+                &self.w_hh_bwd,
+                &self.w_hh_rec,
+                &self.w_out,
+            );
+            nm_log!(
+                "[plasticity] per-edge bounds: {} reference efficacies ({:.2} MiB)",
+                refs.entries(),
+                refs.heap_bytes() as f64 / (1024.0 * 1024.0)
+            );
+            self.plastic_refs = Some(refs);
+        }
+        true
+    }
+
+    /// Dopamine-gated plasticity sites (`aarnn_dopamine_gated_sites`): each
+    /// postsynaptic site cell reads the dopamine its own modulatory inputs
+    /// release (their spiking weighted by their efficacy onto it), and every
+    /// synapse from a presynaptic site cell onto it learns by the order of
+    /// presynaptic activity and dopamine
+    /// ([`apply_dopamine_site_rows`]). Sites cover each hidden layer's
+    /// recurrent synapses (pre, post and modulator cells in one layer).
+    /// Traces advance every step; weights change only when `eta` is not 0.
+    fn apply_dopamine_sites(&mut self, eta: f64) {
+        let n_sites = self.net.aarnn_dopamine_gated_sites.len();
+        if n_sites == 0 {
+            return;
+        }
+        let per_edge = self.ensure_plastic_refs();
+        let (act_h, _) = self.plasticity_activity();
+        let dt = self.lif.dt.max(1.0e-6);
+        let w_min = self.stdp.w_min;
+        let w_max = self.plastic_w_max();
+        let par = self.slow_maintenance.parallel;
+        let layers = act_h.len();
+        self.dopamine_site_state
+            .resize_with(n_sites, DopamineSiteState::default);
+        self.dopamine_site_stats.resize(n_sites, (0, 0.0));
+        for k in 0..n_sites {
+            let site = &self.net.aarnn_dopamine_gated_sites[k];
+            let state = &mut self.dopamine_site_state[k];
+            state.pre_eligibility.resize_with(layers, Vec::new);
+            state.dopamine_trace.resize_with(layers, Vec::new);
+            let pre_decay = libm::exp(-dt / site.pre_tau());
+            let da_decay = libm::exp(-dt / site.dopamine_tau());
+            let eta_site = eta * site.eta_factor();
+            for (l, act) in act_h.iter().enumerate() {
+                let n = act.len();
+                let Some(mat) = self.w_hh_rec.get_mut(l) else {
+                    continue;
+                };
+                if mat.nrows() != n || mat.ncols() != n {
+                    continue;
+                }
+                let row_post: Vec<bool> = (0..n).map(|j| site.is_post(l, j)).collect();
+                if !row_post.iter().any(|x| *x) {
+                    continue;
+                }
+                let col_pre: Vec<bool> = (0..n).map(|i| site.is_pre(l, i)).collect();
+                let modulators: Vec<usize> = (0..n).filter(|&d| site.is_modulator(l, d)).collect();
+                let elig = &mut state.pre_eligibility[l];
+                elig.resize(n, 0.0);
+                let trace = &mut state.dopamine_trace[l];
+                trace.resize(n, 0.0);
+                let mut dopamine_now = vec![0.0; n];
+                for (j, post) in row_post.iter().enumerate() {
+                    if !*post {
+                        continue;
+                    }
+                    let (mut released, mut efficacy) = (0.0, 0.0);
+                    for &d in &modulators {
+                        let w = mat[(j, d)].abs();
+                        if w > 0.0 {
+                            released += w * act[d];
+                            efficacy += w;
+                        }
+                    }
+                    if efficacy > 0.0 {
+                        dopamine_now[j] = released / efficacy;
+                    }
+                }
+                if eta_site != 0.0 {
+                    let refs = if per_edge {
+                        self.plastic_refs
+                            .as_mut()
+                            .and_then(|r| r.w_hh_rec.get_mut(l))
+                    } else {
+                        None
+                    };
+                    let parallel = par.for_matrix(mat);
+                    let sig = DopamineSiteSignals {
+                        row_post: &row_post,
+                        col_pre: &col_pre,
+                        pre_spike: act,
+                        pre_eligibility: elig,
+                        dopamine_now: &dopamine_now,
+                        dopamine_trace: trace,
+                    };
+                    let (changed, moved) = apply_dopamine_site_rows(
+                        mat,
+                        refs,
+                        &sig,
+                        eta_site,
+                        w_min,
+                        w_max,
+                        &self.net.aarnn_plasticity_bound,
+                        parallel,
+                    );
+                    let stats = &mut self.dopamine_site_stats[k];
+                    stats.0 += changed as u64;
+                    stats.1 += moved;
+                }
+                for (i, e) in elig.iter_mut().enumerate() {
+                    if col_pre[i] {
+                        *e = *e * pre_decay + act[i];
+                    }
+                }
+                for (j, d) in trace.iter_mut().enumerate() {
+                    if row_post[j] {
+                        *d = *d * da_decay + dopamine_now[j];
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
+    }
+
     /// Clamp of learning synapses: the network's own cap when it sets one
     /// (`aarnn_plasticity_w_max`), never above the runtime's STDP clamp.
     fn plastic_w_max(&self) -> f64 {
@@ -13913,6 +14238,10 @@ impl Runner {
             Some("matrix_rule_override")
         } else if self.plastic_w_max().to_bits() != self.stdp.w_max.to_bits() {
             Some("plastic_w_max_cap")
+        } else if self.net.aarnn_plasticity_bound.per_edge() {
+            Some("per_edge_bound")
+        } else if !self.net.aarnn_dopamine_gated_sites.is_empty() {
+            Some("dopamine_gated_sites")
         } else if self.layer_range.is_some() {
             Some("layer_shard")
         } else {
@@ -14233,9 +14562,37 @@ impl Runner {
             PlasticMatrix::Rec(l) => &mut self.w_hh_rec[l],
             PlasticMatrix::Out => &mut self.w_out,
         };
-        apply_matrix_plasticity(
-            target, &terms, step.rule, step.eta, step.w_min, step.w_max, parallel,
-        );
+        // Per-edge bounds (`aarnn_plasticity_bound`): the references were
+        // brought to the matrices' shapes for this step by
+        // `apply_cpu_plasticity_proposals`.
+        let refs = if self.net.aarnn_plasticity_bound.per_edge() {
+            self.plastic_refs
+                .as_mut()
+                .and_then(|r| Self::plastic_refs_of(r, matrix))
+                .filter(|r| r.rows.len() == target.nrows())
+        } else {
+            None
+        };
+        match refs {
+            Some(refs) => {
+                apply_matrix_plasticity_per_edge(
+                    target,
+                    refs,
+                    &terms,
+                    step.rule,
+                    step.eta,
+                    step.w_min,
+                    step.w_max,
+                    &self.net.aarnn_plasticity_bound,
+                    parallel,
+                );
+            }
+            None => {
+                apply_matrix_plasticity(
+                    target, &terms, step.rule, step.eta, step.w_min, step.w_max, parallel,
+                );
+            }
+        }
         #[cfg(feature = "opencl")]
         {
             let dirty = match matrix {
@@ -14263,6 +14620,13 @@ impl Runner {
         num_hidden_layers: usize,
         is_aarnn: bool,
     ) {
+        // With dopamine-gated sites only, the generic rule is off elsewhere
+        // (`aarnn_plasticity_sites_only`); the sites learn in
+        // `apply_dopamine_sites`.
+        if self.plasticity_sites_only() {
+            return;
+        }
+        self.ensure_plastic_refs();
         let step = self.plasticity_step(eta, num_hidden_layers);
         // Every hidden layer learns its own recurrent synapses (the last one
         // was skipped before, so a single-layer connectome never learned
@@ -20433,6 +20797,10 @@ impl Runner {
                     eta *= triplet_eta_scale(pre_mean, post_mean, rate_mean, ltp_gain, ltd_gain);
                 }
             }
+            if self.net.aarnn_plasticity_enabled && !self.net.aarnn_dopamine_gated_sites.is_empty()
+            {
+                self.apply_dopamine_sites(eta);
+            }
             if eta != 0.0 {
                 // The device kernel serves a step only when it gives the
                 // reference weights (`plasticity_reference_reason`); a
@@ -23832,13 +24200,12 @@ impl Runner {
                     if room && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0) {
                         let alpha = 0.4 + 0.2 * fastrand::f32();
                         let w_new = (alpha as f64) * w_old;
-                        let w_par =
-                            ((1.0 - alpha as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                        let w_par = self.growth_share_clamp((1.0 - alpha as f64) * w_old);
                         if let Some(cell) = new_w_in.get_mut((parent_j, i)) {
                             *cell = w_par;
                         }
                         if let Some(cell) = new_w_in.get_mut((j_new, i)) {
-                            *cell = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                            *cell = self.growth_share_clamp(w_new);
                         }
                         migrated += 1;
                     } else {
@@ -23887,13 +24254,12 @@ impl Runner {
                 if fastrand::f32() < self.net.migrate_out_prob.clamp(0.0, 1.0) {
                     let beta = 0.4 + 0.2 * fastrand::f32();
                     let w_new = (beta as f64) * w_old;
-                    let w_par =
-                        ((1.0 - beta as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                    let w_par = self.growth_share_clamp((1.0 - beta as f64) * w_old);
                     if let Some(cell) = new_w_out.get_mut((k, parent_j)) {
                         *cell = w_par;
                     }
                     if let Some(cell) = new_w_out.get_mut((k, j_new)) {
-                        *cell = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                        *cell = self.growth_share_clamp(w_new);
                     }
                     migrated_out += 1;
                 } else {
@@ -23943,13 +24309,12 @@ impl Runner {
                 if fastrand::f32() < self.net.migrate_out_prob.clamp(0.0, 1.0) {
                     let beta = 0.4 + 0.2 * fastrand::f32();
                     let w_new = (beta as f64) * w_old;
-                    let w_par =
-                        ((1.0 - beta as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                    let w_par = self.growth_share_clamp((1.0 - beta as f64) * w_old);
                     if let Some(cell) = new_fwd.get_mut((j, parent_j)) {
                         *cell = w_par;
                     }
                     if let Some(cell) = new_fwd.get_mut((j, j_new)) {
-                        *cell = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                        *cell = self.growth_share_clamp(w_new);
                     }
                 } else {
                     if let Some(cell) = new_fwd.get_mut((j, parent_j)) {
@@ -26221,13 +26586,12 @@ impl Runner {
                     if room && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0) {
                         let a = 0.4 + 0.2 * fastrand::f32();
                         let w_new = (a as f64) * w_old;
-                        let w_par =
-                            ((1.0 - a as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                        let w_par = self.growth_share_clamp((1.0 - a as f64) * w_old);
                         if let Some(cell) = new_w_in.get_mut((parent_j, i)) {
                             *cell = w_par;
                         }
                         if let Some(cell) = new_w_in.get_mut((j_new, i)) {
-                            *cell = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                            *cell = self.growth_share_clamp(w_new);
                         }
                         migrated_in += 1;
                     } else {
@@ -26289,12 +26653,12 @@ impl Runner {
             if fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0) {
                 let a = 0.4 + 0.2 * fastrand::f32();
                 let w_new = (a as f64) * w_old;
-                let w_par = ((1.0 - a as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                let w_par = self.growth_share_clamp((1.0 - a as f64) * w_old);
                 if let Some(cell) = new_fwd.get_mut((parent_j, i)) {
                     *cell = w_par;
                 }
                 if let Some(cell) = new_fwd.get_mut((j_new, i)) {
-                    *cell = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                    *cell = self.growth_share_clamp(w_new);
                 }
                 if let Some(cell) = new_bwd.get_mut((i, parent_j)) {
                     *cell = w_par;
@@ -26389,13 +26753,12 @@ impl Runner {
                     if fastrand::f32() < self.net.migrate_out_prob.clamp(0.0, 1.0) {
                         let b = 0.4 + 0.2 * fastrand::f32();
                         let w_new = (b as f64) * w_old;
-                        let w_par =
-                            ((1.0 - b as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                        let w_par = self.growth_share_clamp((1.0 - b as f64) * w_old);
                         if let Some(cell) = new_w_out.get_mut((k, parent_j)) {
                             *cell = w_par;
                         }
                         if let Some(cell) = new_w_out.get_mut((k, j_new)) {
-                            *cell = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                            *cell = self.growth_share_clamp(w_new);
                         }
                         migrated_out += 1;
                     } else {
@@ -26503,12 +26866,12 @@ impl Runner {
                 if fastrand::f32() < self.net.migrate_out_prob.clamp(0.0, 1.0) {
                     let b = 0.4 + 0.2 * fastrand::f32();
                     let w_new = (b as f64) * w_old;
-                    let w_par = ((1.0 - b as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                    let w_par = self.growth_share_clamp((1.0 - b as f64) * w_old);
                     if let Some(cell) = new_fwd_next.get_mut((j, parent_j)) {
                         *cell = w_par;
                     }
                     if let Some(cell) = new_fwd_next.get_mut((j, j_new)) {
-                        *cell = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                        *cell = self.growth_share_clamp(w_new);
                     }
                     if let Some(cell) = new_bwd_next.get_mut((parent_j, j)) {
                         *cell = w_par;
@@ -26938,7 +27301,7 @@ impl Runner {
                     let a = 0.4 + 0.2 * fastrand::f32();
                     let w_new = (a as f64) * w_old; // to new receiver
                     // parent row unchanged here (stays with original), optional: damp a bit
-                    new_fwd[(j_new_next, i)] = w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                    new_fwd[(j_new_next, i)] = self.growth_share_clamp(w_new);
                     new_bwd[(i, j_new_next)] = new_fwd[(j_new_next, i)];
                     migrated_in += 1;
                 } else {
@@ -26996,11 +27359,9 @@ impl Runner {
                     if fastrand::f32() < self.net.migrate_out_prob.clamp(0.0, 1.0) {
                         let beta = 0.4 + 0.2 * fastrand::f32();
                         let w_new = (beta as f64) * w_old;
-                        let w_par =
-                            ((1.0 - beta as f64) * w_old).clamp(self.stdp.w_min, self.stdp.w_max);
+                        let w_par = self.growth_share_clamp((1.0 - beta as f64) * w_old);
                         new_fwd_next[(j, parent_j.min(num_old.saturating_sub(1)))] = w_par;
-                        new_fwd_next[(j, num_new - 1)] =
-                            w_new.clamp(self.stdp.w_min, self.stdp.w_max);
+                        new_fwd_next[(j, num_new - 1)] = self.growth_share_clamp(w_new);
                     } else {
                         new_fwd_next[(j, num_new - 1)] =
                             if fastrand::f32() < self.net.p_hidden as f32 {
@@ -27647,6 +28008,49 @@ impl Runner {
 
         self.conn_presence_rec[l].remove_row(j);
         self.conn_presence_rec[l].remove_col(j);
+
+        // Per-edge plasticity references and dopamine-gated site cells
+        // follow the same rows and columns.
+        if let Some(refs) = self.plastic_refs.as_mut() {
+            if l == in_l {
+                refs.w_in.remove_row(j);
+            }
+            if l == out_l {
+                refs.w_out.remove_col(j);
+            }
+            if l > 0 {
+                if let Some(r) = refs.w_hh_fwd.get_mut(l - 1) {
+                    r.remove_row(j);
+                }
+                if let Some(r) = refs.w_hh_bwd.get_mut(l - 1) {
+                    r.remove_col(j);
+                }
+            }
+            if l < self.net.num_hidden_layers - 1 {
+                if let Some(r) = refs.w_hh_fwd.get_mut(l) {
+                    r.remove_col(j);
+                }
+                if let Some(r) = refs.w_hh_bwd.get_mut(l) {
+                    r.remove_row(j);
+                }
+            }
+            if let Some(r) = refs.w_hh_rec.get_mut(l) {
+                r.remove_row(j);
+                r.remove_col(j);
+            }
+        }
+        for site in &mut self.net.aarnn_dopamine_gated_sites {
+            site.remove_cell(l, j);
+        }
+        for state in &mut self.dopamine_site_state {
+            for traces in [&mut state.pre_eligibility, &mut state.dopamine_trace] {
+                if let Some(layer) = traces.get_mut(l)
+                    && j < layer.len()
+                {
+                    layer.remove(j);
+                }
+            }
+        }
 
         // 4. Topology
         if let Some(layer) = self.topo.layers.get_mut(l) {
@@ -38583,5 +38987,215 @@ pub(crate) mod ownership_tests {
             r.step(Some(&drive(step, 4)));
             assert_eq!(r.total_neurons(), 302, "step {step} after replacement");
         }
+    }
+}
+
+#[cfg(all(test, feature = "growth3d", feature = "morpho"))]
+mod plasticity_bound_regression {
+    use super::ownership_tests::{drive, growth_heavy_snapshot, runner_from_snapshot};
+    use super::*;
+
+    /// FNV-1a over every weight's bits, the morphology synapse count and
+    /// the neuron count.
+    fn weights_hash(r: &Runner) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |x: u64| {
+            for b in x.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mats = std::iter::once(&r.w_in)
+            .chain(r.w_hh_fwd.iter())
+            .chain(r.w_hh_bwd.iter())
+            .chain(r.w_hh_rec.iter())
+            .chain(std::iter::once(&r.w_out));
+        for m in mats {
+            eat(m.nrows() as u64);
+            eat(m.ncols() as u64);
+            for w in m.iter() {
+                eat(w.to_bits());
+            }
+        }
+        eat(r.morph.synapses.len() as u64);
+        eat(r.total_neurons() as u64);
+        h
+    }
+
+    /// The growth-heavy shared-brain-like network (growth, morphology,
+    /// pruning, plasticity, homeostat, neuromodulation) after 400 steps.
+    fn legacy_run() -> u64 {
+        let json = growth_heavy_snapshot();
+        let mut r = runner_from_snapshot(&json, None);
+        for step in 0..400 {
+            r.step(Some(&drive(step, 6)));
+        }
+        weights_hash(&r)
+    }
+
+    /// The default bound ("" = global) runs the legacy plasticity, homeostat
+    /// and growth-split code: the weights after 400 steps of a network with
+    /// every growth and learning path on are bit-identical to those of the
+    /// runtime before per-edge bounds existed (hash recorded from main at
+    /// 7040a46e with this same scenario).
+    #[test]
+    fn default_bound_is_bit_identical_to_the_legacy_runtime() {
+        let hash = legacy_run();
+        eprintln!("[regression] growth-heavy 400-step weights hash {hash:#018x}");
+        assert_eq!(hash, LEGACY_GROWTH_HEAVY_HASH);
+    }
+
+    const LEGACY_GROWTH_HEAVY_HASH: u64 = 0x0bad_e468_dd69_54e1;
+
+    /// Per-edge bounds on the same network change the weights (the test
+    /// above is not vacuous) and keep every synapse's sign.
+    #[test]
+    fn per_edge_bound_changes_the_run_and_keeps_signs() {
+        let json = growth_heavy_snapshot();
+        let mut r = runner_from_snapshot(&json, None);
+        r.net.aarnn_plasticity_bound.mode = "per_edge".into();
+        let before: Vec<Vec<f64>> = r
+            .w_hh_rec
+            .iter()
+            .map(|m| m.iter().copied().collect())
+            .collect();
+        let shapes: Vec<(usize, usize)> = r.w_hh_rec.iter().map(|m| m.dim()).collect();
+        for step in 0..60 {
+            r.step(Some(&drive(step, 6)));
+        }
+        assert!(r.plastic_refs.is_some());
+        assert_ne!(weights_hash(&r), legacy_run());
+        for (l, m) in r.w_hh_rec.iter().enumerate() {
+            if m.dim() != shapes[l] {
+                continue;
+            }
+            for (w, w0) in m.iter().zip(&before[l]) {
+                if *w != 0.0 && *w0 != 0.0 {
+                    assert_eq!(w.is_sign_negative(), w0.is_sign_negative());
+                }
+            }
+        }
+    }
+
+    /// References survive a snapshot round trip and follow neuron removal.
+    #[test]
+    fn plastic_refs_round_trip_and_follow_removal() {
+        let json = growth_heavy_snapshot();
+        let mut r = runner_from_snapshot(&json, None);
+        r.net.aarnn_plasticity_bound.mode = "per_edge".into();
+        for step in 0..10 {
+            r.step(Some(&drive(step, 6)));
+        }
+        let refs = r.plastic_refs.clone().expect("references");
+        let snap = serde_json::to_string(&r.snapshot()).expect("snapshot");
+        let restored = runner_from_snapshot(&snap, None);
+        assert_eq!(restored.plastic_refs.as_ref(), Some(&refs));
+        // Remove hidden cell 0 of layer 0: its recurrent row and column go.
+        let mut r2 = restored;
+        let n0 = r2.w_hh_rec[0].nrows();
+        let below = r2.plastic_refs.as_ref().unwrap().w_hh_rec[0].get(1, 1);
+        r2.remove_neuron_in_layer(0, 0);
+        let refs2 = r2.plastic_refs.as_ref().unwrap();
+        assert_eq!(refs2.w_hh_rec[0].rows.len(), n0 - 1);
+        assert_eq!(refs2.w_hh_rec[0].get(0, 0), below);
+        assert!(r2.plastic_refs.as_mut().unwrap().fit(
+            &r2.w_in,
+            &r2.w_hh_fwd,
+            &r2.w_hh_bwd,
+            &r2.w_hh_rec,
+            &r2.w_out
+        ));
+    }
+
+    /// A dopamine-gated site on a hand-wired layer: forward pairing
+    /// (presynaptic activity, then the modulatory cell) depresses the
+    /// pre -> post synapse; the other synapses do not change.
+    #[test]
+    fn dopamine_site_learns_only_its_synapses() {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 2;
+        net.num_output_neurons = 1;
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = 4;
+        net.max_layers = 1;
+        net.growth_enabled = false;
+        net.aarnn_plasticity_enabled = true;
+        net.aarnn_rate_homeostasis_gain = 0.0;
+        net.aarnn_plasticity_bound.mode = "per_edge".into();
+        net.aarnn_plasticity_sites_only = true;
+        net.aarnn_dopamine_gated_sites = vec![crate::config::DopamineGatedSite {
+            name: "test".into(),
+            pre_cells: vec![vec![true, false, false, false]],
+            post_cells: vec![vec![false, true, false, false]],
+            modulator_cells: vec![vec![false, false, true, false]],
+            ..Default::default()
+        }];
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.set_dt(1.0);
+        let n = r.w_hh_rec[0].nrows();
+        assert_eq!(n, 4);
+        r.w_hh_rec[0].fill(0.0);
+        r.w_hh_rec[0][(1, 0)] = 3.0; // pre (KC) -> post (MBON), above w_max
+        r.w_hh_rec[0][(1, 2)] = 0.5; // modulator (DAN) -> post
+        r.w_hh_rec[0][(3, 0)] = 2.0; // pre -> a non-site cell
+        r.plastic_refs = None;
+        // Forward pairing: cell 0 spikes, then cell 2 spikes a few ms later.
+        let set = |r: &mut Runner, spikes: [i8; 4]| {
+            r.last_spk_h[0] = Array1::from(spikes.to_vec());
+        };
+        set(&mut r, [1, 0, 0, 0]);
+        r.apply_dopamine_sites(0.01);
+        for _ in 0..5 {
+            set(&mut r, [0, 0, 0, 0]);
+            r.apply_dopamine_sites(0.01);
+        }
+        set(&mut r, [0, 0, 1, 0]);
+        r.apply_dopamine_sites(0.01);
+        let w = r.w_hh_rec[0][(1, 0)];
+        assert!(w < 3.0, "forward pairing depresses: {w}");
+        assert!(w > 0.2 * 3.0, "within the per-edge window: {w}");
+        assert_eq!(r.w_hh_rec[0][(3, 0)], 2.0);
+        assert_eq!(r.w_hh_rec[0][(1, 2)], 0.5);
+        assert!(r.dopamine_site_stats[0].0 >= 1);
+        // Backward pairing on a fresh trace state: dopamine, then pre.
+        r.dopamine_site_state.clear();
+        set(&mut r, [0, 0, 1, 0]);
+        r.apply_dopamine_sites(0.01);
+        set(&mut r, [1, 0, 0, 0]);
+        r.apply_dopamine_sites(0.01);
+        assert!(r.w_hh_rec[0][(1, 0)] > w, "backward pairing potentiates");
+    }
+
+    /// Site cells resolve from connectome labels by cell-type prefix.
+    #[test]
+    fn dopamine_sites_resolve_from_labels() {
+        let mut net = NetworkConfig::default();
+        net.aarnn_dopamine_gated_sites = vec![crate::config::DopamineGatedSite {
+            name: "MB".into(),
+            pre_types: vec!["KC".into()],
+            post_types: vec!["MBON".into()],
+            modulator_types: vec!["PAM".into(), "PPL1".into()],
+            ..Default::default()
+        }];
+        let labels = serde_json::json!({
+            "hidden_layer_sizes": [5],
+            "hidden_nodes": [
+                "central_brain:KCg-m:R:1", "central_brain:MBON01:L:2",
+                "central_brain:PAM04:R:3", "central_brain:PPL101:L:4",
+                "ventral_nerve_cord:IN12A:L:5"
+            ]
+        });
+        let counts = resolve_dopamine_gated_sites(&mut net, &labels);
+        assert_eq!(counts, vec![("MB".to_string(), 1, 1, 2)]);
+        let site = &net.aarnn_dopamine_gated_sites[0];
+        assert!(site.is_pre(0, 0) && site.is_post(0, 1));
+        assert!(site.is_modulator(0, 2) && site.is_modulator(0, 3));
+        assert!(!site.is_pre(0, 4) && !site.is_post(0, 4) && !site.is_modulator(0, 4));
     }
 }
