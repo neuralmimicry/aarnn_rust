@@ -146,6 +146,8 @@ version = "0.1.0"
 dependencies = [
  "aarnn-embodiment",
  "aarnn-explorer",
+ "aarnn-pathways",
+ "aarnn_rust",
  "axum",
  "bindgen 0.73.2",
  "fastrand",

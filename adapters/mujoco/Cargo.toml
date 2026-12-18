@@ -17,6 +17,7 @@ service = ["native", "dep:axum", "dep:tokio"]
 
 [dependencies]
 aarnn-embodiment = { path = "../../crates/aarnn-embodiment" }
+aarnn-pathways = { path = "../../crates/aarnn-pathways" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
@@ -43,8 +44,15 @@ required-features = ["service"]
 # itself keeps no dependency on the AARNN runtime.
 [dev-dependencies]
 aarnn-explorer = { path = "../../crates/aarnn-explorer" }
+# Same features as the explorer's runtime dependency (one build).
+aarnn_rust = { path = "../..", default-features = false, features = ["parallel", "growth3d", "morpho"] }
 fastrand = "2"
 
 [[example]]
 name = "banc_closed_loop"
+required-features = ["native"]
+
+# Superior-colliculus head orienting through the biomimetic visual pathway.
+[[example]]
+name = "nao_sc_orienting"
 required-features = ["native"]

@@ -6,6 +6,7 @@
 //! proxies and proposed readouts are versioned separately from neural state.
 use crate::native::Physics;
 use aarnn_embodiment::{aer::Model, vision::Cell};
+use aarnn_pathways::transduction::{Cone, InsectPhotoreceptor};
 use std::collections::HashMap;
 
 fn rotate(r: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -18,9 +19,17 @@ fn norm(v: f64, a: f64, b: f64) -> f64 {
     ((v - a) / (b - a)).clamp(0., 1.)
 }
 
+/// Adapting photoreceptor of a `legacy-photoreceptor` sensor.
+enum Photoreceptor {
+    Cone(Cone),
+    Insect(InsectPhotoreceptor),
+}
+
 #[derive(Default)]
 pub struct Senses {
     cells: HashMap<String, Vec<Cell>>,
+    /// `legacy-photoreceptor` transduction state, by sensor index.
+    photoreceptors: HashMap<usize, Photoreceptor>,
     step: Option<u64>,
     values: Vec<f64>,
     /// Sample-and-hold readings (`period_s`): sensor index -> (time, value).
@@ -55,6 +64,8 @@ impl Senses {
             return Ok(self.values.clone());
         }
         let mut cameras: HashMap<String, Vec<[f64; 4]>> = HashMap::new();
+        // Camera poses this step, shared by a camera's photoreceptors.
+        let mut eye_poses: HashMap<String, ([f64; 3], [[f64; 3]; 3], usize)> = HashMap::new();
         let mut out = Vec::with_capacity(model.io.sensors.len());
         let now = physics.time();
         for (index, s) in model.io.sensors.iter().enumerate() {
@@ -192,6 +203,35 @@ impl Senses {
                         Some("gradient") => 3,
                         _ => return Err("camera mode".into()),
                     }]
+                }
+                "legacy-photoreceptor" => {
+                    // One receptor of a biomimetic eye (aarnn-pathways): a
+                    // native ray along `direction` (camera frame, MuJoCo
+                    // convention: -z forward, +x right, +y up) through the
+                    // receptor's optical axis, then cone (glutamate, high in
+                    // the dark) or insect R1-6 (depolarising) adaptation.
+                    // The value is the receptor's event density per frame.
+                    let name = s.camera.as_ref().ok_or("photoreceptor camera absent")?;
+                    let dir = s.direction.ok_or("photoreceptor direction absent")?;
+                    if !eye_poses.contains_key(name) {
+                        eye_poses.insert(name.clone(), physics.camera_state(name)?);
+                    }
+                    let (point, cr, owner) = eye_poses[name];
+                    let mut ray = rotate(cr, dir);
+                    let length = ray.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+                    ray = ray.map(|v| v / length);
+                    let light = physics.ray_light(point, ray, owner)?;
+                    let cell = self.photoreceptors.entry(index).or_insert_with(|| {
+                        if s.mode.as_deref() == Some("cone") {
+                            Photoreceptor::Cone(Cone::default())
+                        } else {
+                            Photoreceptor::Insect(InsectPhotoreceptor::default())
+                        }
+                    });
+                    match cell {
+                        Photoreceptor::Cone(c) => c.step(light, 0.002),
+                        Photoreceptor::Insect(p) => p.step(light, 0.002),
+                    }
                 }
                 "legacy-acoustic" => {
                     use aarnn_embodiment::acoustics;
