@@ -14,6 +14,7 @@ pub mod flight;
 pub mod force;
 pub mod motor;
 pub mod npc;
+pub mod olfaction;
 pub mod projection;
 pub mod schema;
 pub mod sonar_echo;
