@@ -983,6 +983,11 @@ pub mod site_codec {
         f32::from_bits((if o < 0 { i32::MIN - o } else { o }) as u32)
     }
 
+    /// The middle of `[a, b)`; the ordered range spans more than `i32::MAX`.
+    fn midpoint(a: i32, b: i32) -> i32 {
+        ((a as i64 + b as i64).div_euclid(2)) as i32
+    }
+
     /// The ordered fractions `[lo, hi)` within `[lo, hi)` whose coordinate
     /// `from + d * t` equals `site`. The coordinate is monotone in `t` (a
     /// rounded product, then a rounded sum), so two binary searches find
@@ -1003,7 +1008,7 @@ pub mod site_codec {
         let first = |pred: &dyn Fn(f32) -> bool| {
             let (mut a, mut b) = (lo, hi);
             while a < b {
-                let m = a + (b - a) / 2;
+                let m = midpoint(a, b);
                 if pred(key(m)) {
                     b = m;
                 } else {
@@ -1040,7 +1045,7 @@ pub mod site_codec {
         let one = ordered(1.0);
         // Any fraction in the run decodes alike; prefer one that is not an
         // endpoint marker (0 and 1 decode as the endpoints themselves).
-        [lo + (hi - lo) / 2, lo, hi - 1]
+        [midpoint(lo, hi), lo, hi - 1]
             .into_iter()
             .filter(|&o| o != zero && o != one && o != ordered(-0.0))
             .map(unordered)
