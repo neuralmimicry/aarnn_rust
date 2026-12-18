@@ -111,6 +111,32 @@ struct PlasticityHostInputs {
 
 #[inline]
 
+/// Environment knob for replicate runs: the step RNG seed applied after a
+/// network import ([`step_seed_override`]).
+pub const STEP_SEED_ENV: &str = "NM_RUNNER_STEP_SEED";
+
+/// The `NM_RUNNER_STEP_SEED` value, if set to an unsigned integer.
+fn step_seed_override() -> Option<u64> {
+    parse_step_seed(std::env::var(STEP_SEED_ENV).ok().as_deref())
+}
+
+fn parse_step_seed(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod step_seed_tests {
+    #[test]
+    fn step_seed_accepts_only_unsigned_integers() {
+        use super::parse_step_seed as p;
+        assert_eq!(p(None), None);
+        assert_eq!(p(Some(" 3 ")), Some(3));
+        assert_eq!(p(Some("")), None);
+        assert_eq!(p(Some("-1")), None);
+        assert_eq!(p(Some("seed")), None);
+    }
+}
+
 fn runner_plasticity_rule(learning: Learning) -> PlasticityRule {
     match learning {
         Learning::Stdp | Learning::Aarnn => PlasticityRule::Stdp,
@@ -10637,6 +10663,14 @@ impl Runner {
         self.t = snapshot_step;
         self.t_ms = snapshot_time_ms;
         self.rng.seed(import_seed);
+        // Replicate runs: `NM_RUNNER_STEP_SEED` reseeds the step RNG (the
+        // stepping thread's draws: spontaneous kicks, stochastic release)
+        // after the import, so the anatomy, which the import reconstructed
+        // from the snapshot seed, is unchanged. Unset: no change.
+        if let Some(seed) = step_seed_override() {
+            nm_log!("[rng] {STEP_SEED_ENV}={seed}: step RNG reseeded after import");
+            self.rng.seed(seed);
+        }
 
         Ok(())
     }
