@@ -1756,9 +1756,11 @@ def main() -> None:
                         help="Neuromuscular junction efficacy relative to neuron-neuron synapses")
     parser.add_argument("--muscle-preset", default=MUSCLE_PRESET_DEFAULT,
                         help="Izhikevich preset of the muscle readout cells")
-    parser.add_argument("--chemical-source", choices=("busbice", "cook"), default="busbice",
-                        help="Chemical synapses: Busbice 2014 celegans.py (deployed) or Cook 2019 (the --cook-edgelist, "
-                             "default the --gap-junctions file); the neuron set is celegans.py's 302 either way")
+    parser.add_argument("--chemical-source", choices=("cook", "busbice"), default="cook",
+                        help="Chemical synapses: Cook et al. 2019 adult hermaphrodite (default; the --cook-edgelist, "
+                             "default the --gap-junctions file) or Busbice 2014 celegans.py (only to reproduce results "
+                             "from before 18 Dec 2026: it also lists gap junctions as chemical synapses). The neuron "
+                             "set and the output order are celegans.py's either way")
     parser.add_argument("--cook-edgelist", default=None,
                         help="Cook 2019 edge list for --chemical-source cook (default: --gap-junctions)")
     parser.add_argument("--gap-junctions", default=GAP_EDGELIST_DEFAULT,
