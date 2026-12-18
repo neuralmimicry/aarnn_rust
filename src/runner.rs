@@ -42818,7 +42818,12 @@ mod morphology_slimming_tests {
     #[test]
     fn synapse_weight_reads_the_matrices() {
         let json = ownership_tests::growth_heavy_snapshot();
-        let r = ownership_tests::runner_from_snapshot(&json, None);
+        let mut r = ownership_tests::runner_from_snapshot(&json, None);
+        // The fixture starts unwired; growth makes the synapses.
+        for step in 0..300 {
+            let input = ownership_tests::drive(step, r.net.num_sensory_neurons);
+            r.step(Some(&input));
+        }
         let mut nonzero = 0;
         for syn in &r.morph.synapses {
             let (pre, post) = (syn.pre_layer(), syn.post_layer());

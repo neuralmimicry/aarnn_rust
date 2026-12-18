@@ -949,8 +949,9 @@ mod synapse_record {
 pub mod site_codec {
     use super::Point3;
 
-    /// Fractions tried on each side of the projected one, in ulps.
-    const SEARCH_ULPS: u32 = 8;
+    /// Fractions searched: `[-SPAN, SPAN]` (a site in line with its segment
+    /// but past an end still encodes).
+    const SPAN: f32 = 8.0;
 
     /// The point at fraction `t` from `from` to `to`; the endpoints exactly.
     #[inline]
@@ -971,19 +972,51 @@ pub mod site_codec {
             && a.z.to_bits() == b.z.to_bits()
     }
 
-    fn step_ulps(t: f32, k: i32) -> f32 {
-        if k == 0 || !t.is_finite() {
-            return t;
-        }
-        // Ordered integer view of the float: adjacent values differ by one.
+    /// The float's position in the total order of finite floats: adjacent
+    /// values differ by one.
+    fn ordered(t: f32) -> i32 {
         let bits = t.to_bits() as i32;
-        let ordered = if bits < 0 { i32::MIN - bits } else { bits };
-        let moved = ordered.saturating_add(k);
-        let back = if moved < 0 { i32::MIN - moved } else { moved };
-        f32::from_bits(back as u32)
+        if bits < 0 { i32::MIN - bits } else { bits }
     }
 
-    /// The fraction along `from -> to` that decodes to `site` bit for bit.
+    fn unordered(o: i32) -> f32 {
+        f32::from_bits((if o < 0 { i32::MIN - o } else { o }) as u32)
+    }
+
+    /// The ordered fractions `[lo, hi)` within `[lo, hi)` whose coordinate
+    /// `from + d * t` equals `site`. The coordinate is monotone in `t` (a
+    /// rounded product, then a rounded sum), so two binary searches find
+    /// the run; a coordinate the segment does not span (`d == 0`) is
+    /// either every fraction or none.
+    fn axis_run(from: f32, d: f32, site: f32, lo: i32, hi: i32) -> (i32, i32) {
+        let at = |o: i32| from + d * unordered(o);
+        if d == 0.0 {
+            return if at(lo).to_bits() == site.to_bits() {
+                (lo, hi)
+            } else {
+                (lo, lo)
+            };
+        }
+        // `key` rises with `t` whatever the sign of `d`.
+        let key = |o: i32| if d > 0.0 { at(o) } else { -at(o) };
+        let target = if d > 0.0 { site } else { -site };
+        let first = |pred: &dyn Fn(f32) -> bool| {
+            let (mut a, mut b) = (lo, hi);
+            while a < b {
+                let m = a + (b - a) / 2;
+                if pred(key(m)) {
+                    b = m;
+                } else {
+                    a = m + 1;
+                }
+            }
+            a
+        };
+        (first(&|v| v >= target), first(&|v| v > target))
+    }
+
+    /// The fraction along `from -> to` that decodes to `site` bit for bit,
+    /// if any: the intersection of the three coordinates' runs.
     pub fn encode(from: Point3, to: Point3, site: Point3) -> Option<f32> {
         if same_bits(site, from) {
             return Some(0.0);
@@ -991,38 +1024,27 @@ pub mod site_codec {
         if same_bits(site, to) {
             return Some(1.0);
         }
-        let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z);
-        let len2 = dx * dx + dy * dy + dz * dz;
-        if !(len2 > 0.0 && len2.is_finite()) {
-            return None;
-        }
-        // Seeds: the projection, and the fraction along the axis the
-        // segment spans most (rounding moves it least from the true one).
-        let projected =
-            ((site.x - from.x) * dx + (site.y - from.y) * dy + (site.z - from.z) * dz) / len2;
-        let (ad, sd) = [
-            (dx, site.x - from.x),
-            (dy, site.y - from.y),
-            (dz, site.z - from.z),
-        ]
-        .into_iter()
-        .fold((0.0f32, 0.0f32), |best, (d, s)| {
-            if d.abs() > best.0.abs() { (d, s) } else { best }
-        });
-        let along_axis = sd / ad;
-        for seed in [along_axis, projected] {
-            if !seed.is_finite() {
-                continue;
-            }
-            for k in 0..=SEARCH_ULPS as i32 {
-                for t in [step_ulps(seed, k), step_ulps(seed, -k)] {
-                    if t != 0.0 && t != 1.0 && same_bits(decode(from, to, t), site) {
-                        return Some(t);
-                    }
-                }
+        let (mut lo, mut hi) = (ordered(-SPAN), ordered(SPAN) + 1);
+        for (f, t, p) in [
+            (from.x, to.x, site.x),
+            (from.y, to.y, site.y),
+            (from.z, to.z, site.z),
+        ] {
+            let (a, b) = axis_run(f, t - f, p, lo, hi);
+            (lo, hi) = (lo.max(a), hi.min(b));
+            if lo >= hi {
+                return None;
             }
         }
-        None
+        let zero = ordered(0.0);
+        let one = ordered(1.0);
+        // Any fraction in the run decodes alike; prefer one that is not an
+        // endpoint marker (0 and 1 decode as the endpoints themselves).
+        [lo + (hi - lo) / 2, lo, hi - 1]
+            .into_iter()
+            .filter(|&o| o != zero && o != one && o != ordered(-0.0))
+            .map(unordered)
+            .find(|&t| same_bits(decode(from, to, t), site))
     }
 
     /// How many synapse sites of a morphology a fraction holds exactly.
