@@ -31,10 +31,20 @@ use serde_json::{Map, Value, json};
 
 pub const SCHEMA: &str = "aarnn-pathway-fragment-v1";
 
-/// Step sums of the runtime's AMPA / GABA kernels at dt 1 ms with NMDA off
-/// (`scripts/aarnn_circuit.py`: KERNEL_EXC / KERNEL_INH).
+/// Step sums of the runtime's AMPA (5 ms) / GABA (10 ms) kernels at dt 1 ms
+/// with NMDA off (`scripts/aarnn_circuit.py`: KERNEL_EXC / KERNEL_INH).
 pub const KERNEL_EXC: f64 = 5.52;
 pub const KERNEL_INH: f64 = 10.51;
+/// GABA kernel time constant of designed cell types (ms), equal to the AMPA
+/// one. The runtime sums a cell's excitatory and inhibitory input before it
+/// applies the kernel of the net sign, so with the template's 5 / 10 ms
+/// kernels a cell whose excitation wins counts its inhibition at only
+/// KERNEL_EXC / KERNEL_INH (~0.53) of nominal, and the reverse when
+/// inhibition wins. That broke every push-pull design (T4's Mi1 - Mi4
+/// veto, centre-surround balance). Equal kernels make excitation and
+/// inhibition sum linearly at their design values; at depth 0 (the designed
+/// circuits' tier) only the kernel's step sum matters, not its shape.
+pub const DESIGN_GABA_TAU_MS: f64 = 5.0;
 /// Full release of a graded presynaptic cell (spike-equivalents per second).
 pub const RELEASE_HZ: f64 = 20.0;
 /// A sensor value of 1.0 is one event per 2 ms frame.
@@ -42,9 +52,10 @@ pub const SENSOR_HZ: f64 = 500.0;
 
 /// Weight giving `mv` mV/ms of input current when the presynaptic cell
 /// releases at `release_hz` onto a type of synaptic gain `gain`.
+/// Both signs use the AMPA step sum: designed types carry
+/// [`DESIGN_GABA_TAU_MS`] (set by the snapshot writer).
 pub fn w_drive_hz(mv: f64, gain: f64, release_hz: f64) -> f64 {
-    let k = if mv >= 0.0 { KERNEL_EXC } else { KERNEL_INH };
-    mv / (release_hz / 1000.0 * k * gain)
+    mv / (release_hz / 1000.0 * KERNEL_EXC * gain)
 }
 
 /// [`w_drive_hz`] at a graded cell's full release (20 Hz).
@@ -618,10 +629,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weights_match_the_python_builder() {
+    fn weights_follow_the_design_kernel() {
         // drive_weight(10, 1) = 10 / (0.02 * 5.52) in scripts/aarnn_circuit.py
         assert!((w_drive(10.0, 1.0) - 10.0 / (0.02 * 5.52)).abs() < 1e-12);
-        assert!((w_sensor(-5.0, 1.0) + 5.0 / (0.5 * 10.51)).abs() < 1e-12);
+        // Inhibition uses the same (AMPA) step sum: designed types carry
+        // DESIGN_GABA_TAU_MS, so their GABA kernel sums to KERNEL_EXC too.
+        assert!((w_sensor(-5.0, 1.0) + 5.0 / (0.5 * 5.52)).abs() < 1e-12);
         // release_tonic(0.5) = 5.670768145106557 in the Python builder
         let t = release_tonic(0.5);
         assert!((t - 5.670768145106557).abs() < 1e-9, "{t}");

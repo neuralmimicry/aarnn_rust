@@ -78,16 +78,39 @@ pub const MED_LAM_MV: f64 = 16.0;
 /// Spike rate at which projection weights are calibrated.
 pub const PN_RATE_HZ: f64 = 60.0;
 
-const T4_MI1: f64 = 14.0;
-const T4_MI4: f64 = 14.0;
+// T4/T5 drive (mV/ms at full release) and resting drive. T4 and T5 sit
+// below threshold at rest (T4 2 mV/ms under, T5 4 under; Izhikevich RS
+// rheobase 4) so that only coincident or unvetoed input fires them, as in
+// the fly where both are nearly silent without motion. Tuned in the
+// runtime with visual_pathway_probe (square gratings, 20 deg at 2 Hz):
+// at Core T4 DSI 0.24-0.37, T5 0.5-1.0, HS 0.44, VS 0.46.
+const T4_MI1: f64 = 21.0;
+const T4_MI4: f64 = 21.0;
 const T4_TM3: f64 = 6.0;
 const T4_MI9: f64 = 8.0;
-const T4_REST: f64 = 2.0;
+const T4_REST: f64 = -2.0;
 const T5_TM1: f64 = 14.0;
 const T5_TM9: f64 = 10.0;
 const T5_TM2: f64 = 6.0;
 const T5_CT1: f64 = 10.0;
-const T5_REST: f64 = -1.0;
+const T5_REST: f64 = -4.0;
+
+/// Tonic-current corrections (mV/ms) measured in the runtime so each graded
+/// type rests at its design release on a uniform adapted background
+/// (`visual_pathway_probe --calibrate-rest`, Core tier). The pulse-coded
+/// receptor input and the conductance-like graded membrane shift the
+/// resting point from the analytic `release_tonic` value; L3 (tau 20 ms)
+/// is the most affected and still rests near 0.4, which Tm9's correction
+/// absorbs.
+const REST_OFFSETS: &[(&str, f64)] = &[
+    ("Lamina:L1", -0.645),
+    ("Lamina:L2", -0.645),
+    ("Lamina:L3", 6.835),
+    ("Medulla:Mi1", -0.223),
+    ("Medulla:Mi4_GABA", -0.140),
+    ("Medulla:Tm1", 1.540),
+    ("Medulla:Tm9", 2.882),
+];
 
 /// Directions of the four T4/T5 subtypes: a front-to-back, b back-to-front,
 /// c upward, d downward, as (az, el) unit vectors for an eye on side
@@ -243,7 +266,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
     );
     f.ty(
         "Medulla:Mi4_GABA",
-        exact(graded(50.0, 20.0, rt(0.5) + rest_from_lamina)),
+        exact(graded(100.0, 20.0, rt(0.5) + rest_from_lamina)),
     );
     f.ty(
         "Medulla:Mi9",
@@ -259,7 +282,7 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
     );
     f.ty(
         "Medulla:Tm9",
-        exact(graded(40.0, 20.0, rt(0.5) - rest_from_lamina)),
+        exact(graded(80.0, 20.0, rt(0.5) - rest_from_lamina)),
     );
     f.ty(
         "Lobula:CT1_GABA",
@@ -284,6 +307,16 @@ pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
     f.ty("Lobula:LC10a", spiking("RS", 0.0));
     f.ty("Lobula:LC11", spiking("RS", 0.0));
     f.ty("Lobula:wide_field_GABA", exact(graded(60.0, 20.0, 0.0)));
+
+    for (ty, off) in REST_OFFSETS {
+        if let Some(bio) = f.types.get_mut(*ty) {
+            let v = bio
+                .get("tonic_current")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            bio.insert("tonic_current".into(), json!(v + off));
+        }
+    }
 
     let mut counts = Map::new();
     let mut t4t5_all: Vec<Vec<(String, usize, char)>> = Vec::new();

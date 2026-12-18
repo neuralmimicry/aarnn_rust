@@ -191,6 +191,14 @@ pub fn net_block(frag: &Fragment, spec: &SnapshotSpec) -> Map<String, Value> {
     for (name, bio) in &all {
         let mut b = base.clone();
         b.extend(bio.clone());
+        // Linear excitation/inhibition summation (see DESIGN_GABA_TAU_MS).
+        if !bio.contains_key("gaba_tau_ms") {
+            b.insert("ampa_tau_ms".into(), json!(5.0));
+            b.insert(
+                "gaba_tau_ms".into(),
+                json!(crate::fragment::DESIGN_GABA_TAU_MS),
+            );
+        }
         types.push(json!({"name": name, "bio_params": b}));
     }
     if growth && !all.contains_key(NEWBORN_TYPE) {
