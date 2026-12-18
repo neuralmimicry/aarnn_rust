@@ -94,9 +94,18 @@ tyramine = 1.0
 unknown = 1.0
 
 [dynamics]
-# Explorer calibration of the BANC T1 extract (weight = count x 0.05); the
-# male CNS weights are synapse counts on the same scale.
-scale = 0.05
+# Explorer calibration of the BANC T1 extract (weight = count x 0.05), per
+# synapse as BANC detects synapses. The male CNS (FIB-SEM, minconf 0.5)
+# detects 2.6x as many synapses per neuron in the same kind of animal:
+# 124.0 M synapses over 211,577 neurons (586 per neuron) against BANC's
+# 42.3 M over 188,508 (224), the edge totals of the two import reports
+# (every category, kept or dropped). At 0.05 the male network carried 2.7x
+# BANC's summed excitatory input per hidden cell (46.2 vs 17.1) and rested at
+# 9 Hz with its wing power MNs at 18 Hz, against BANC's 2 Hz and 0.6 Hz
+# (fly_rate_probe, 18 Dec 2026). One synapse's charge is the animal's, not the
+# detector's, so the male CNS takes 0.05 x 224 / 586 = 0.0191 per detected
+# synapse: the same mean synaptic drive per neuron as the BANC network.
+scale = 0.0191
 izh_preset = "RS"
 use_morphology = false
 # Long-term plasticity of the imported synapses (D54): off. The runtime
