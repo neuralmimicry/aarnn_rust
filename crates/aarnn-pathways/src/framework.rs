@@ -343,8 +343,11 @@ pub fn runtime_depth(b: Biomimicry) -> u8 {
 }
 
 /// Default pathways for a body: every sense whose receptors the body has.
-/// Vision whenever there is a camera; the audition, olfaction and
-/// echolocation modules register their own conditions here.
+/// Vision whenever there is a camera; audition with ear microphones
+/// (primate) or tympanum / antenna pairs (insect); olfaction with odour
+/// sensors; echolocation with a sonar head. Option defaults: insect hearing
+/// tympanal when there is a tympanum pair (else Johnston's organ), insect
+/// sonar the cross-species echo-delay graft.
 pub fn select_pathways(
     body: &BodySpec,
     biomimicry: Option<Biomimicry>,
@@ -352,19 +355,51 @@ pub fn select_pathways(
 ) -> Option<Selection> {
     let biomimicry = biomimicry.or_else(|| Biomimicry::for_profile(&body.profile))?;
     let mut pathways = Vec::new();
+    let mut options = BTreeMap::new();
     if !body.cameras.is_empty() {
         pathways.push(PathwayKind::Vision);
+    }
+    let has = |r: MicRole| body.mics.iter().any(|m| m.role == r);
+    match biomimicry {
+        Biomimicry::Primate if has(MicRole::Ear) => pathways.push(PathwayKind::Audition),
+        Biomimicry::Insect if has(MicRole::Tympanum) || has(MicRole::AntennaFront) => {
+            pathways.push(PathwayKind::Audition);
+            let h = if has(MicRole::Tympanum) {
+                "tympanal"
+            } else {
+                "johnstons_organ"
+            };
+            options.insert(
+                crate::audition::insect::OPTION.into(),
+                Value::String(h.into()),
+            );
+        }
+        _ => {}
+    }
+    if body.olfactory.is_some() {
+        pathways.push(PathwayKind::Olfaction);
+    }
+    if body.sonar.is_some() {
+        pathways.push(PathwayKind::Echolocation);
+        if biomimicry == Biomimicry::Insect {
+            options.insert(
+                crate::sonar::OPTION.into(),
+                Value::String("echo_delay_graft".into()),
+            );
+        }
     }
     Some(Selection {
         biomimicry,
         depth,
         pathways,
-        options: BTreeMap::new(),
+        options,
     })
 }
 
-/// Builds the selected pathways at one depth (vision here; the other
-/// modalities add their builders to this match).
+/// Builds the selected pathways at one depth. Vision is built as a separate
+/// fragment and merged first; audition, olfaction and echolocation build
+/// into the merged fragment, because they project onto hub cells (the SC,
+/// the insect descending centre) that vision may already have made.
 pub fn build(body: &BodySpec, sel: &Selection) -> Result<Fragment, String> {
     let mut frag = Fragment::new();
     frag.meta.insert(
@@ -379,17 +414,36 @@ pub fn build(body: &BodySpec, sel: &Selection) -> Result<Fragment, String> {
         "brain_half_extent_mm".into(),
         body.brain_half_extent_mm.into(),
     );
-    for kind in &sel.pathways {
-        let part = match (kind, sel.biomimicry) {
+    let mut kinds = sel.pathways.clone();
+    kinds.sort();
+    kinds.dedup();
+    for kind in &kinds {
+        match (kind, sel.biomimicry) {
             (PathwayKind::Vision, Biomimicry::Primate) => {
-                crate::vision::primate::build(body, sel.depth)?
+                frag.merge(crate::vision::primate::build(body, sel.depth)?)?
             }
             (PathwayKind::Vision, Biomimicry::Insect) => {
-                crate::vision::insect::build(body, sel.depth)?
+                frag.merge(crate::vision::insect::build(body, sel.depth)?)?
             }
-            (other, b) => return Err(format!("no {other:?} pathway for {b:?} in this build")),
-        };
-        frag.merge(part)?;
+            (PathwayKind::Audition, Biomimicry::Primate) => {
+                crate::audition::primate::build_into(&mut frag, body, sel.depth)?
+            }
+            (PathwayKind::Audition, Biomimicry::Insect) => {
+                crate::audition::insect::build_into(&mut frag, body, sel)?
+            }
+            (PathwayKind::Olfaction, Biomimicry::Primate) => {
+                crate::olfaction::primate::build_into(&mut frag, body, sel.depth)?
+            }
+            (PathwayKind::Olfaction, Biomimicry::Insect) => {
+                crate::olfaction::insect::build_into(&mut frag, body, sel.depth)?
+            }
+            (PathwayKind::Echolocation, Biomimicry::Primate) => {
+                crate::sonar::primate::build_into(&mut frag, body, sel.depth)?
+            }
+            (PathwayKind::Echolocation, Biomimicry::Insect) => {
+                crate::sonar::insect::build_into(&mut frag, body, sel)?
+            }
+        }
     }
     frag.validate()?;
     Ok(frag)
@@ -431,6 +485,47 @@ mod tests {
         );
         assert_eq!(Biomimicry::for_profile("celegans"), None);
         let sel = select_pathways(&BodySpec::nao_v6(), None, PathwayDepth::Standard).unwrap();
-        assert_eq!(sel.pathways, vec![PathwayKind::Vision]);
+        assert!(sel.pathways.contains(&PathwayKind::Vision));
+    }
+
+    #[test]
+    fn senses_follow_the_body_devices() {
+        use PathwayKind::*;
+        let p = |b: &BodySpec| select_pathways(b, None, PathwayDepth::Core).unwrap();
+        assert_eq!(
+            p(&BodySpec::nao_v6()).pathways,
+            vec![Vision, Audition, Echolocation]
+        );
+        assert_eq!(
+            p(&BodySpec::nao_plus()).pathways,
+            vec![Vision, Audition, Olfaction, Echolocation]
+        );
+        assert_eq!(
+            p(&BodySpec::freenove_hexapod()).pathways,
+            vec![Vision, Echolocation]
+        );
+        let hx = p(&BodySpec::hexapod_plus());
+        assert_eq!(hx.pathways, vec![Vision, Audition, Olfaction, Echolocation]);
+        assert_eq!(hx.options[crate::audition::insect::OPTION], "tympanal");
+        assert_eq!(hx.options[crate::sonar::OPTION], "echo_delay_graft");
+    }
+
+    #[test]
+    fn every_sense_builds_together_with_vision() {
+        for body in [BodySpec::nao_plus(), BodySpec::hexapod_plus()] {
+            let sel = select_pathways(&body, None, PathwayDepth::Core).unwrap();
+            let f = build(&body, &sel).unwrap();
+            let c = f.stage_counts();
+            let has = |p: &str| c.keys().any(|k| k.starts_with(p));
+            assert!(
+                has("vis.") && has("aud.") && has("olf.") && has("sonar."),
+                "{}",
+                body.profile
+            );
+            // body devices survive a JSON round trip
+            let back: BodySpec =
+                serde_json::from_value(serde_json::to_value(&body).unwrap()).unwrap();
+            assert_eq!(back, body);
+        }
     }
 }

@@ -37,6 +37,7 @@ pub mod framework;
 pub mod hubs;
 pub mod lattice;
 pub mod olfaction;
+pub mod periphery;
 pub mod snapshot;
 pub mod sonar;
 pub mod transduction;
