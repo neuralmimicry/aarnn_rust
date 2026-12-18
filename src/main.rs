@@ -845,6 +845,13 @@ struct Cli {
     #[arg(long)]
     network: Option<String>,
 
+    /// Write a legacy network snapshot's migrated deployment back over the
+    /// file given by --network (or an orchestrator's or node's snapshot
+    /// --config). Without it the migration happens in memory only and the
+    /// file is left as it was.
+    #[arg(long, default_value_t = false)]
+    persist_network_migration: bool,
+
     /// FPAA startup policy: auto-detect, disable, or require hardware readiness.
     #[arg(long, value_enum)]
     fpaa_mode: Option<FpaaModeArg>,
@@ -1242,6 +1249,36 @@ fn apply_deployment_autodetect(net_cfg: &mut NetworkConfig, args: &Cli) {
 fn resolve_deployment(net_cfg: &mut NetworkConfig, args: &Cli) {
     apply_cli_deployment_overrides(net_cfg, args);
     apply_deployment_autodetect(net_cfg, args);
+}
+
+/// Migrates the legacy deployment of a network snapshot named on the
+/// command line (`--network`, or an orchestrator's or node's snapshot
+/// `--config`) and returns the text to import with the migrated
+/// configuration. The migration is in memory: the runner's import migrates
+/// the deployment again ([`crate::runner::Runner::import_snapshot`]), so the
+/// text goes on as read and the file is not touched. Only `persist`
+/// (`--persist-network-migration`) writes the migrated snapshot back over
+/// `path`; without it every start re-encoded a 330 MB connectome into a 2 GB
+/// copy written over the input.
+fn migrate_cli_network_snapshot(
+    path: &str,
+    text: String,
+    mut snap: crate::runner::Snapshot,
+    persist: bool,
+) -> anyhow::Result<(String, NetworkConfig)> {
+    if !snap.net.deployment.migrate_legacy_import() {
+        return Ok((text, snap.net));
+    }
+    if persist {
+        let canonical = serde_json::to_string_pretty(&snap)?;
+        persist_imported_network_payload(path, &canonical)?;
+        return Ok((canonical, snap.net));
+    }
+    nm_log!(
+        "[startup] {path}: legacy deployment migrated in memory; the file is left as it was \
+         (--persist-network-migration writes it back)"
+    );
+    Ok((text, snap.net))
 }
 
 /// Replaces `path` with `payload` atomically: written to a temporary file
@@ -4708,17 +4745,20 @@ fn main() -> anyhow::Result<()> {
         if Path::new(&args.config).exists() {
             let s = fs::read_to_string(&args.config)?;
             if args.network.is_none() {
-                if let Ok(mut snap) = crate::runner::decode_snapshot_with_profile_backfill(&s) {
-                    if (args.orchestrator || args.node)
-                        && snap.net.deployment.migrate_legacy_import()
-                    {
-                        let canonical = serde_json::to_string_pretty(&snap)?;
-                        persist_imported_network_payload(&args.config, &canonical)?;
-                        startup_snapshot_json = Some(canonical);
+                if let Ok(snap) = crate::runner::decode_snapshot_with_profile_backfill(&s) {
+                    if args.orchestrator || args.node {
+                        let (text, net) = migrate_cli_network_snapshot(
+                            &args.config,
+                            s,
+                            snap,
+                            args.persist_network_migration,
+                        )?;
+                        startup_snapshot_json = Some(text);
+                        net
                     } else {
                         startup_snapshot_json = Some(s);
+                        snap.net
                     }
-                    snap.net
                 } else {
                     serde_json::from_str(&s)?
                 }
@@ -4741,15 +4781,11 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(network_path) = args.network.as_deref() {
         let s = std::fs::read_to_string(network_path)?;
-        let mut snap = crate::runner::decode_snapshot_with_profile_backfill(&s)?;
-        if snap.net.deployment.migrate_legacy_import() {
-            let canonical = serde_json::to_string_pretty(&snap)?;
-            persist_imported_network_payload(network_path, &canonical)?;
-            startup_snapshot_json = Some(canonical);
-        } else {
-            startup_snapshot_json = Some(s);
-        }
-        net_cfg = snap.net;
+        let snap = crate::runner::decode_snapshot_with_profile_backfill(&s)?;
+        let (text, net) =
+            migrate_cli_network_snapshot(network_path, s, snap, args.persist_network_migration)?;
+        startup_snapshot_json = Some(text);
+        net_cfg = net;
         if let Some(contract) = io_contract.as_ref() {
             if apply_io_contract(&mut net_cfg, contract) {
                 nm_log!(
@@ -6350,6 +6386,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     cfg.use_morphology = true;
                     cfg.aarnn_layer_depth = 5;
                 }
+                // The startup file is no longer rewritten with its migrated
+                // deployment, so migrate it here as the import does.
+                cfg.deployment.migrate_legacy_import();
                 resolve_deployment(&mut cfg, args);
                 if let Some(contract) = preload_io_contract.as_ref() {
                     if apply_io_contract(&mut cfg, contract) {
@@ -7762,7 +7801,8 @@ mod startup_builder_tests {
         Cli, OrchestratorNetworkSpec, StartupBuildContext, StartupNetworkJob,
         build_orchestrator_startup_network, build_startup_network_once,
         check_startup_spec_settings, legacy_migrations_written, load_network_config_or_snapshot,
-        owner_backup_restore_path, planned_startup_io_contract, planned_startup_io_contracts,
+        migrate_cli_network_snapshot, owner_backup_restore_path, planned_startup_io_contract,
+        planned_startup_io_contracts,
     };
     use crate::config::{LIFParams, NetworkConfig, STDPParams};
     use crate::deployment::ExecutionMode;
@@ -7881,6 +7921,64 @@ mod startup_builder_tests {
             cfg.num_hidden_per_layer_initial,
             config.num_hidden_per_layer_initial
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `--network FILE` (as `--ui` uses it) migrates a legacy snapshot in
+    /// memory and leaves the file byte for byte as it was; the text handed
+    /// to the import is the file's own. Only `--persist-network-migration`
+    /// writes the migrated snapshot back.
+    #[test]
+    fn a_legacy_cli_network_is_migrated_in_memory_only() {
+        let dir = temp_dir("cli-network");
+        let (_, text) = checkpoint(true);
+        let path = write(&dir, "legacy.json", &text);
+        let cli =
+            Cli::try_parse_from(["aarnn_rust", "--ui", "--network", path.as_str()]).expect("parse");
+        assert!(!cli.persist_network_migration);
+
+        let snap = crate::runner::decode_snapshot_with_profile_backfill(&text).expect("decode");
+        let (handed_on, net) = migrate_cli_network_snapshot(&path, text.clone(), snap, false)
+            .expect("migrated in memory");
+        assert!(net.deployment.has_mode(ExecutionMode::Distributed));
+        assert!(net.deployment.has_mode(ExecutionMode::Sharded));
+        assert_eq!(handed_on, text);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "nothing written beside it: {leftovers:?}"
+        );
+
+        // The handed-on text imports with the same migrated deployment.
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            sim::NeuronModel::Aarnn,
+            sim::Learning::Aarnn,
+        );
+        runner.import_network_json(&handed_on).expect("import");
+        assert_eq!(runner.net.deployment, net.deployment);
+
+        let cli = Cli::try_parse_from([
+            "aarnn_rust",
+            "--network",
+            path.as_str(),
+            "--persist-network-migration",
+        ])
+        .expect("parse");
+        assert!(cli.persist_network_migration);
+        let snap = crate::runner::decode_snapshot_with_profile_backfill(&text).expect("decode");
+        let (written, net) =
+            migrate_cli_network_snapshot(&path, text.clone(), snap, true).expect("persisted");
+        assert_ne!(written, text);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), written);
+        assert!(net.deployment.has_mode(ExecutionMode::Sharded));
         let _ = std::fs::remove_dir_all(dir);
     }
 
