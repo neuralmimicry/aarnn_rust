@@ -4424,13 +4424,36 @@ impl App {
         } else {
             Learning::Stdp
         };
-        let mut runner = Runner::new(lif, stdp, net_cfg.clone(), initial_model, initial_learning);
+        // A startup snapshot replaces the runner's network wholesale (its
+        // config, matrices, topology and morphology), so the runner it is
+        // imported into starts from the default configuration. Built from the
+        // snapshot's own configuration instead, the runner first generated
+        // and morphologically rebuilt a random dense network of the
+        // snapshot's size: for the 12k-cell fly connectomes that ran for more
+        // than six minutes on eight threads before the import even started.
+        let runner_cfg = if startup_snapshot_json.is_some() {
+            crate::config::NetworkConfig::default()
+        } else {
+            net_cfg.clone()
+        };
+        let mut runner = Runner::new(lif, stdp, runner_cfg, initial_model, initial_learning);
         if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
             nm_err!("{note}");
         }
         if let Some(json) = startup_snapshot_json.as_ref() {
             if let Err(e) = runner.import_network_json(json) {
                 nm_err!("[warn] Startup snapshot import failed: {}", e);
+                // Keep the configured network rather than the placeholder.
+                runner = Runner::new(
+                    initial_lif.clone(),
+                    initial_stdp.clone(),
+                    net_cfg.clone(),
+                    initial_model,
+                    initial_learning,
+                );
+                if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
+                    nm_err!("{note}");
+                }
             }
         }
 
