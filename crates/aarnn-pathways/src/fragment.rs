@@ -70,12 +70,22 @@ pub fn graded(tau_ms: f64, release_hz: f64, tonic: f64) -> Map<String, Value> {
 
 /// Bio overrides of a spiking cell type with an Izhikevich preset
 /// (RS, IB, CH, FS, LTS, RZ, TC).
+///
+/// Designed drive weights ([`w_drive`]) are calibrated on the runtime's
+/// first-order AMPA/GABA kernels, so designed spiking cells are
+/// calibration-exact like the graded ones ([`exact`]: no NMDA component, no
+/// generic active-dendrite plateau, adaptive threshold or depression), as
+/// in `scripts/aarnn_circuit.py` (`nmda_ratio` 0, `exact_cells`). The
+/// template's defaults (NMDA 0.25 at 100 ms, a 350 ms dendritic plateau)
+/// would add slow excitation that the weights do not account for and smear
+/// the millisecond timing that motion and looming detection rely on. Cells
+/// added by growth keep the template biology.
 pub fn spiking(preset: &str, tonic: f64) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("graded_enabled".into(), json!(false));
     m.insert("izh_preset".into(), json!(preset));
     m.insert("tonic_current".into(), json!(tonic));
-    m
+    exact(m)
 }
 
 /// Tonic current (mV/ms) holding a graded cell at release fraction `target`
@@ -328,6 +338,31 @@ impl Fragment {
             .syn
             .entry((pre.to_string(), post.to_string()))
             .or_default() += w;
+    }
+
+    /// Multiplies every chemical synapse from cells of type `pre_ty` onto
+    /// cells of type `post_ty` by `k` (`pre_ty` "sensor" scales sensory
+    /// projections). Returns the number of synapses changed. Used by
+    /// calibration probes to retune a pathway stage without rebuilding.
+    pub fn scale_weights(&mut self, pre_ty: &str, post_ty: &str, k: f64) -> usize {
+        let ty = |name: &str| self.index.get(name).map(|&i| self.cells[i].ty.as_str());
+        let mut n = 0;
+        if pre_ty == "sensor" {
+            for ((_, post), w) in self.sense.iter_mut() {
+                if ty(post) == Some(post_ty) {
+                    *w *= k;
+                    n += 1;
+                }
+            }
+        } else {
+            for ((pre, post), w) in self.syn.iter_mut() {
+                if ty(pre) == Some(pre_ty) && ty(post) == Some(post_ty) {
+                    *w *= k;
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 
     /// Electrical synapse (symmetric).

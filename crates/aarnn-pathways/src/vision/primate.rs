@@ -243,10 +243,19 @@ fn pool(
 
 /// Builds the primate pathway for `body` at `depth`.
 pub fn build(body: &BodySpec, depth: PathwayDepth) -> Result<Fragment, String> {
+    build_with_budget(body, depth, budget(depth))
+}
+
+/// [`build`] with an explicit budget (e.g. fewer cones for a calibration
+/// probe; the stages present still follow the budget's flags).
+pub fn build_with_budget(
+    body: &BodySpec,
+    depth: PathwayDepth,
+    b: Budget,
+) -> Result<Fragment, String> {
     if body.cameras.is_empty() {
         return Err("primate vision needs a camera".into());
     }
-    let b = budget(depth);
     let gain = 1.0;
     let mut f = Fragment::new();
     let lattice = PrimateRetinaLattice::build(&body.cameras, b.cones, 11);
