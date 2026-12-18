@@ -599,7 +599,9 @@ pub struct Snapshot {
     /// neuron-muscle and muscle-muscle junctions: `[0]` output x readout
     /// layer (the `w_out` shape), `[1]` (optional) symmetric output x
     /// output. Solved with the readout layer's `w_gap` as one implicit
-    /// system; empty when not imported.
+    /// system; empty when not imported (and then not written, so a network
+    /// without output junctions saves exactly as before they existed).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub w_gap_out: Vec<Matrix2>,
     // Presence tracking
     pub p_in: Option<Matrix2U32>,
@@ -38334,6 +38336,7 @@ mod tests {
             "w_hh_fwd": [], "w_hh_bwd": [],
             "w_hh_rec": [{"rows": hidden, "cols": hidden, "data": vec![0.0; hidden * hidden]}],
             "w_out": {"rows": 2, "cols": hidden, "data": w_out},
+            "rng_seed": 7,
         });
         if !w_gap.is_null() {
             snap["w_gap"] = w_gap;
@@ -38360,6 +38363,69 @@ mod tests {
             NeuronModel::Aarnn,
             Learning::Aarnn,
         )
+    }
+
+    #[test]
+    fn networks_without_electrical_synapses_step_and_save_as_before() {
+        // One network three ways: junction fields absent, present but empty,
+        // and a w_gap of self-coupling only (never simulated: a cell coupled
+        // to itself carries no current).
+        let diagonal = serde_json::json!([{
+            "rows": 3, "cols": 3,
+            "data": [0.4, 0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.4],
+        }]);
+        let variants = [
+            gap_test_snapshot(3, serde_json::Value::Null, serde_json::Value::Null),
+            gap_test_snapshot(3, serde_json::json!([]), serde_json::json!([])),
+            gap_test_snapshot(3, diagonal, serde_json::Value::Null),
+        ];
+        type Raster = Vec<(Vec<Vec<i8>>, Vec<i8>)>;
+        let run = |json: &str| -> (Raster, Vec<u64>, Runner) {
+            let mut r = gap_test_runner();
+            r.import_network_json(json).unwrap();
+            let mut raster = Vec::new();
+            for t in 0..400 {
+                let out = r.step(Some(&[i8::from(t % 2 == 0)]));
+                raster.push((
+                    out.spk_h.iter().map(|a| a.to_vec()).collect(),
+                    out.spk_o.to_vec(),
+                ));
+            }
+            let state = r
+                .v_h
+                .iter()
+                .flat_map(|v| v.iter())
+                .chain(r.v_o.iter())
+                .map(|x| x.to_bits())
+                .collect();
+            (raster, state, r)
+        };
+        let (raster, state, r) = run(&variants[0]);
+        assert!(
+            raster
+                .iter()
+                .any(|(h, _)| h.iter().flatten().any(|s| *s != 0)),
+            "the reference network fires"
+        );
+        for json in &variants[1..] {
+            let (other_raster, other_state, _) = run(json);
+            assert!(
+                other_raster == raster && other_state == state,
+                "junction fields without junctions change no spike or membrane"
+            );
+        }
+        // It saves as before output junctions existed: no `w_gap_out` key
+        // and an empty `w_gap`.
+        let saved: serde_json::Value =
+            serde_json::from_str(&r.export_network_json().unwrap()).unwrap();
+        assert!(saved.get("w_gap_out").is_none());
+        assert_eq!(saved["w_gap"], serde_json::json!([]));
+        // Self-coupling is not written back: it was never simulated.
+        let mut diag = gap_test_runner();
+        diag.import_network_json(&variants[2]).unwrap();
+        let m = &diag.gap_matrices_for_snapshot()[0];
+        assert_eq!((m.rows, m.cols), (3, 3));
+        assert!(m.data.iter().all(|g| *g == 0.0));
     }
 
     #[test]
