@@ -12105,6 +12105,11 @@
     }
   ],
   "units": "real-fly values in mm, g, N m; *_model values are SI after scaling",
+  "volatiles": {
+    "description": "nm_odours: cva=5e-6",
+    "source": "the male's 11-cis-vaccenyl acetate (cVA) for other flies' Or67d/Or65a neurons (Kurtovic et al. 2007 Nature 446:542; Ejima et al. 2007 Curr Biol 17:599); virgin females carry none; strength an estimate",
+    "units": "odour source strength: concentration (mol/L) x 1 mm at r >= 1 mm real (~ 1/r)"
+  },
   "wing": {
     "area_real_mm2": 1.464943500174887,
     "hinge_left_real_mm": [

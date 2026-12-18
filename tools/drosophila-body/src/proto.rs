@@ -497,7 +497,7 @@ pub struct ProtoText<'a> {
     pub physical_hinge2: bool,
     /// Scale of the shared visual meshes relative to the body (1, or the male length ratio).
     pub vis_scale: f64,
-    /// Default Robot description: the cuticle's substance table (D45).
+    /// Default Robot description: the cuticle's substance table (D45) and the volatiles.
     pub description: &'a str,
 }
 
