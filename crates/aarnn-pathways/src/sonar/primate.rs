@@ -65,12 +65,8 @@ pub fn build_into(f: &mut Fragment, body: &BodySpec, depth: PathwayDepth) -> Res
         f.connect(&m, &a, w_drive_hz(16.0, 1.0, RATE));
         range_cells.push((a, r));
     }
-    // neighbouring range cells excite each other weakly (map continuity)
-    for k in 1..range_cells.len() {
-        let (a, b) = (range_cells[k - 1].0.clone(), range_cells[k].0.clone());
-        f.connect(&a, &b, w_drive_hz(1.5, 1.0, RATE));
-        f.connect(&b, &a, w_drive_hz(1.5, 1.0, RATE));
-    }
+    // no recurrent excitation between range cells: chained both ways it
+    // spread one echo over the whole map (every range coded ~0.8 m)
     // echo azimuth from the EI cells: left receiver points left
     let mut space = Vec::new();
     for o in outs.iter().filter(|o| o.cell_type == "echo_ei") {

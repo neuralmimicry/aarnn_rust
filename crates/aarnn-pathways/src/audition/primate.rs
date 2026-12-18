@@ -249,8 +249,11 @@ pub fn build_into(f: &mut Fragment, body: &BodySpec, depth: PathwayDepth) -> Res
             space.push((name, az, 0.0));
         }
     }
-    if deep {
-        // commissural GABAergic pool per IC: the two maps compete
+    {
+        // commissural GABAergic pool per IC (via the DNLL and the commissure
+        // of the IC): the two maps compete, so the space code is opponent
+        // and spontaneous or midline activity cancels instead of driving
+        // the SC (Pollak et al. 2003; Grothe et al. 2010)
         f.ty("AUD:ic_space_inh_GABA", spiking("FS", 0.0));
         for s in 0..2 {
             let inh = f.cell(
