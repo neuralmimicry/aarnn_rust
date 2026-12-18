@@ -1,6 +1,6 @@
 # ExecPlan: sparse recurrent weights (complete connectomes on one node)
 
-Status: phase 1 implemented for `w_hh_rec`, 18 Dec 2026 (see "Progress and plan changes").
+Status: phases 1-2 implemented for `w_hh_rec`, 18 Dec 2026 (see "Progress and plan changes").
 Branch `feat/sparse-recurrent-weights` (off `origin/main` 5680885e).
 Owner of the runner storage and its interface: plasticity agent. Owner of the importers:
 complete-import agent (`fix/connectome-import-complete`).
@@ -147,6 +147,9 @@ dense arithmetic order.
   (`edge_bounds.rs`: references align 1:1 with `SparseRow::idx`, so `w0` becomes a third
   per-row vector and the cursor walk disappears), the dopamine-gated sites and STP on existing
   edges.
+- Dale (a, moved here from the phase 1 guards): `dale_column_masks`,
+  `enforce_dale_constraints_over` and `dale_violation_count` run on the stored synapses and look
+  the presynaptic mask up by column.
 
 **Phase 3: shards and the distributed engine.**
 - `install_shard_rows`, `compact_to_shard_rows`, `owned_weight_matrices`, `weight_matrix_ids`,
@@ -272,6 +275,20 @@ has to persist per edge is what the two boutons themselves store, plus the conne
   worktree and on this branch.
 - Follow-up: the UI's `compute_edges_from_snapshot` reads `Matrix2::data` only, so it draws no
   edges for a CSR snapshot.
+
+### Phase 2 (growth, removal, plasticity)
+
+- Growth appends a row and a column with the same random draws in the same order as the dense
+  code (two per older cell, then the self-synapse), so growth is bit-identical. Removal drops
+  the row and the column (one binary search per row). Rate homeostasis, slow maintenance
+  (scaling and Dale fused), Dale and CPU plasticity have sparse kernels over the stored synapses
+  only (plasticity changes existing synapses; zeros stay absent).
+- `apply_morpho_evolution_result` writes new and broken connections into sparse layers.
+- `edge_bounds.rs` is not on this branch (it lives on `feat/connectome-plasticity-bounds`), so
+  nothing of it was ported here; the stacking note stands.
+- Known dense quirk mirrored on purpose: after a neuron removal the presence track's bits are
+  not shifted, so they misalign when more than one step is pending; the sparse track keeps the
+  same behaviour so the counters stay equal.
 
 ## Stacking
 

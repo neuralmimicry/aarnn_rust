@@ -489,3 +489,70 @@ pub(super) fn add_graded_drive_sparse(
             .fold(false, |any, ((o, oi), row)| row_add(o, Some(oi), row) | any),
     }
 }
+
+impl Runner {
+    /// Grow sparse recurrent layer `l` by one cell appended as the last row
+    /// and column, wired from `parent` as the dense growth code wires it,
+    /// with the same random draws in the same order: for every older cell
+    /// `i`, the newborn's synapse from `i` (`w[parent][i] * scale_in`), then
+    /// `i`'s synapse from the newborn (`w[i][parent] * scale_out`), each
+    /// kept unless `draw` and a draw is at or above `keep_p`; last the
+    /// newborn's self-synapse (`w[parent][parent] * scale_out`).
+    /// O(H log d): the newborn column is appended to each row (it exceeds
+    /// every stored column), and the parent column is a binary search.
+    pub(super) fn grow_sparse_rec(
+        &mut self,
+        l: usize,
+        parent: usize,
+        scale_in: f64,
+        scale_out: f64,
+        draw: bool,
+        keep_p: f32,
+    ) {
+        let Some(m) = self.sparse_rec.get_mut(l).and_then(Option::as_mut) else {
+            return;
+        };
+        let old = m.nrows();
+        let j_new = old;
+        let parent_row = m.rows.get(parent).cloned().unwrap_or_default();
+        let parent_self = parent_row.get(parent);
+        let mut newborn = SparseRow::default();
+        for i in 0..old {
+            let v1 = parent_row.get(i) * scale_in;
+            let v2 = m.rows[i].get(parent) * scale_out;
+            let v1 = if draw && fastrand::f32() >= keep_p {
+                0.0
+            } else {
+                v1
+            };
+            let v2 = if draw && fastrand::f32() >= keep_p {
+                0.0
+            } else {
+                v2
+            };
+            newborn.push(i, v1);
+            m.rows[i].push(j_new, v2);
+        }
+        let v3 = parent_self * scale_out;
+        let v3 = if draw && fastrand::f32() >= keep_p {
+            0.0
+        } else {
+            v3
+        };
+        newborn.push(j_new, v3);
+        m.rows.push(newborn);
+        m.cols = old + 1;
+        self.w_hh_rec[l] = sparse_placeholder(old + 1);
+    }
+
+    /// Remove cell `j` of sparse recurrent layer `l`: its row, and its
+    /// column from every row (one binary search per row).
+    pub(super) fn remove_sparse_rec_cell(&mut self, l: usize, j: usize) {
+        if let Some(m) = self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
+            m.remove_row(j);
+            m.remove_col(j);
+            let n = m.nrows();
+            self.w_hh_rec[l] = sparse_placeholder(n);
+        }
+    }
+}
