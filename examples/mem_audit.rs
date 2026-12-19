@@ -8,8 +8,9 @@
 //! heap (`live`) and its high-water mark (`peak`) through the phases a node
 //! goes through:
 //!
-//! 1. streaming decode of the snapshot and `import_snapshot`, the way a
-//!    node's `LoadNetwork` does (import peak);
+//! 1. streaming decode of the snapshot and `import_snapshot` into the
+//!    runner a node's `LoadNetwork` builds (`Runner::for_snapshot_import`:
+//!    an import shell for a snapshot that loads sparse) (import peak);
 //! 2. the loaded runner (live bytes per copy), with
 //!    `Runner::heap_bytes_breakdown`;
 //! 3. `steps` simulation steps with deterministic sensory input (step time
@@ -170,6 +171,9 @@ fn main() -> anyhow::Result<()> {
     let decode_s = t0.elapsed().as_secs_f64();
     report("decoded snapshot");
     let decoded = live() - base;
+    // A snapshot that loads sparse goes into an import shell
+    // (`Runner::for_snapshot_import`), as in LoadNetwork.
+    let loads_sparse = snap.loads_sparse();
     let mut cfg = snap.net.clone();
     cfg.growth_enabled = true;
     cfg.use_morphology = true;
@@ -178,14 +182,19 @@ fn main() -> anyhow::Result<()> {
     if cfg.aarnn_velocity <= 0.0 {
         cfg.aarnn_velocity = 10.0;
     }
-    let mut runner = Runner::new(
+    let mut runner = Runner::for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         cfg,
         NeuronModel::Aarnn,
         Learning::Aarnn,
+        loads_sparse,
     );
-    report("Runner::new + decoded snapshot");
+    report("pre-import runner + decoded snapshot");
+    println!(
+        "loads_sparse={loads_sparse} pre-import resident_weight_bytes={}",
+        runner.resident_weight_bytes()
+    );
     let t1 = Instant::now();
     runner.import_snapshot(snap)?;
     let import_s = t1.elapsed().as_secs_f64();
@@ -205,29 +214,40 @@ fn main() -> anyhow::Result<()> {
         + runner.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
         + runner.w_hh_rec.iter().map(|m| m.len()).sum::<usize>()
         + runner.w_out.len()) as i64;
+    let sparse_synapses: usize = runner
+        .sparse_rec
+        .iter()
+        .flatten()
+        .chain(runner.sparse_in.iter())
+        .chain(runner.sparse_out.iter())
+        .map(|m| m.nnz())
+        .sum();
     println!(
-        "layers={layers:?} sensory={} outputs={} matrix cells={cells}",
+        "layers={layers:?} sensory={} outputs={} matrix cells={cells} sparse synapses={sparse_synapses}",
         runner.net.num_sensory_neurons, runner.net.num_output_neurons
     );
 
     // 2. Per-field breakdown of the loaded runner (heap bytes it holds).
-    let breakdown = runner.heap_bytes_breakdown();
-    let accounted: usize = breakdown.iter().map(|(_, b)| *b).sum();
-    println!("--- Runner::heap_bytes_breakdown (largest first) ---");
-    let mut rows = breakdown.clone();
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
-    for (name, b) in rows.iter().filter(|r| r.1 >= 1 << 20) {
+    let print_breakdown = |runner: &Runner, live: i64| {
+        let breakdown = runner.heap_bytes_breakdown();
+        let accounted: usize = breakdown.iter().map(|(_, b)| *b).sum();
+        println!("--- Runner::heap_bytes_breakdown (largest first) ---");
+        let mut rows = breakdown.clone();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        for (name, b) in rows.iter().filter(|r| r.1 >= 1 << 20) {
+            println!(
+                "{:>10.1} MiB {:>6.2}%  {name}",
+                mib(*b as i64),
+                100.0 * *b as f64 / live.max(1) as f64
+            );
+        }
         println!(
-            "{:>10.1} MiB {:>6.2}%  {name}",
-            mib(*b as i64),
-            100.0 * *b as f64 / loaded.max(1) as f64
+            "accounted {:.1} MiB of {:.1} MiB measured live",
+            mib(accounted as i64),
+            mib(live)
         );
-    }
-    println!(
-        "accounted {:.1} MiB of {:.1} MiB measured live",
-        mib(accounted as i64),
-        mib(loaded)
-    );
+    };
+    print_breakdown(&runner, loaded);
 
     // 3. Steps.
     let mut rng = 0x5eedu64;
@@ -254,6 +274,9 @@ fn main() -> anyhow::Result<()> {
         println!("steps={steps} mean_ms={mean_ms:.1} p50_ms={p50_ms:.1}");
     }
     let stepped = live() - base;
+    if steps > 0 {
+        print_breakdown(&runner, stepped);
+    }
 
     // 4. Export as a node's GetNetworkSnapshot / autosave does.
     reset_peak();
@@ -272,7 +295,8 @@ fn main() -> anyhow::Result<()> {
     let rss_exported_trimmed = rss().0;
     report("after export + malloc_trim(0)");
 
-    let per_cell = |b: i64| b as f64 / cells.max(1) as f64;
+    // Per possible connection: a dense matrix cell or a stored synapse.
+    let per_cell = |b: i64| b as f64 / (cells + sparse_synapses as i64).max(1) as f64;
     println!("--- summary ---");
     println!(
         "decoded snapshot  {:>9.1} MiB  ({decode_s:.1} s decode)",
@@ -309,6 +333,10 @@ fn main() -> anyhow::Result<()> {
         );
     };
     versus("steady", estimate.steady, loaded);
+    if steps > 0 {
+        // A running network holds more than a just-loaded one.
+        versus("steady/steps", estimate.steady, stepped);
+    }
     versus("import peak", estimate.import_peak, import_peak);
     versus("export peak", estimate.export_peak, export_peak);
     println!(
@@ -323,6 +351,8 @@ fn main() -> anyhow::Result<()> {
             "snapshot_bytes": payload_bytes,
             "layers": layers,
             "matrix_cells": cells,
+            "sparse_synapses": sparse_synapses,
+            "loads_sparse": loads_sparse,
             "decoded_bytes": decoded,
             "import_peak_bytes": import_peak,
             "live_after_import_bytes": loaded,

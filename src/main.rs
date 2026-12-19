@@ -1909,12 +1909,14 @@ fn align_startup_snapshot(
     // consuming or reseeding the process-wide random stream.
     let snapshot_seed = decoded.rng_seed;
     let seed = snapshot_seed.unwrap_or_else(|| stable_snapshot_seed(&snapshot_json));
-    let mut runner = crate::runner::Runner::new(
+    let loads_sparse = decoded.loads_sparse();
+    let mut runner = crate::runner::Runner::for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         decoded.net,
         neuron_model,
         learning,
+        loads_sparse,
     );
     if snapshot_seed.is_none() {
         // Import may reset runtime arrays before restoring the optional seed.
@@ -3730,12 +3732,14 @@ fn handle_axon_delay_model_command(
         LearningRule::Oja => sim::Learning::Oja,
         LearningRule::Aarnn => sim::Learning::Aarnn,
     };
-    let mut runner = Runner::new(
+    let loads_sparse = snapshot.loads_sparse();
+    let mut runner = Runner::for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         snapshot.net.clone(),
         neuron_model,
         learning,
+        loads_sparse,
     );
     runner.import_snapshot(snapshot)?;
     let change = runner.set_axon_delay_model(model);
@@ -6344,6 +6348,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         if preload_enabled {
             let mut preload_snapshot_json: Option<String> = None;
             let mut preload_cfg: Option<NetworkConfig> = None;
+            // The startup snapshot's weights load sparse: it is imported
+            // into an import shell (`Runner::for_snapshot_import`).
+            let mut preload_loads_sparse = false;
             let preload_io_contract = load_io_contract_from_path(&args.config);
 
             if let Some(network_path) = args.network.as_deref() {
@@ -6401,6 +6408,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     }
                     if let Ok(s) = std::fs::read_to_string(network_path) {
                         preload_snapshot_json = Some(s);
+                        preload_loads_sparse = metadata.loads_sparse();
                         preload_cfg = Some(metadata.net);
                     }
                 }
@@ -6412,6 +6420,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     if let Ok(s) = std::fs::read_to_string(cfg_path) {
                         if let Ok(snap) = crate::runner::decode_snapshot_with_profile_backfill(&s) {
                             preload_snapshot_json = Some(s);
+                            preload_loads_sparse = snap.loads_sparse();
                             preload_cfg = Some(snap.net);
                         } else if let Ok(cfg) =
                             crate::aarnn::nmda_retune::network_config_from_json_str(&s)
@@ -6476,8 +6485,14 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
 
                 let lif = LIFParams::default();
                 let stdp = STDPParams::default();
-                let mut runner =
-                    Runner::new(lif.clone(), stdp.clone(), cfg.clone(), model, learning);
+                let mut runner = Runner::for_snapshot_import(
+                    lif.clone(),
+                    stdp.clone(),
+                    cfg.clone(),
+                    model,
+                    learning,
+                    preload_loads_sparse && preload_snapshot_json.is_some(),
+                );
 
                 // Fingerprint the preloaded network the way the load path
                 // fingerprints the orchestrator's later LoadNetwork, so an
@@ -6538,13 +6553,18 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         ),
                     }
                 }
-                let preload_config_fingerprint = preload_raw_fingerprint.map(|raw| {
-                    crate::distributed::ConfigFingerprint::preloaded(
-                        raw,
-                        &cfg,
-                        preload_snapshot_hash,
-                    )
-                });
+                // A sparse preload that did not import leaves the import
+                // shell, not this network: no fingerprint, so the
+                // orchestrator's `LoadNetwork` of it is applied.
+                let preload_config_fingerprint = preload_raw_fingerprint
+                    .filter(|_| !runner.is_import_shell())
+                    .map(|raw| {
+                        crate::distributed::ConfigFingerprint::preloaded(
+                            raw,
+                            &cfg,
+                            preload_snapshot_hash,
+                        )
+                    });
 
                 // Ensure robot/runtime I/O contract comes from the active config,
                 // even when startup snapshots carry stale S/O dimensions.

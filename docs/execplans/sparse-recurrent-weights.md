@@ -594,6 +594,45 @@ node.
   - `EnginePayloadKind::Auto` returns a checkpoint's import error. Before, it read the
     checkpoint as a default `NetworkConfig` and returned `Ok`.
 
+### Production load (`feat/sparse-production-load`, 19 Dec)
+
+Parts (a) and (b) of the plan above, together. Dense snapshots take the code paths they took
+before.
+
+- (a) Size model:
+  - `sparse::stores_sparse` decides storage for the import (`load_matrix`) and the estimate
+    alike.
+  - The metadata decoder reads `w_hh_rec` and, for `w_in`, `w_hh_rec` and `w_out`, the
+    shape, whether the matrix is CSR, and its entries (the last `indptr` offset; indices
+    and values are skipped). A dense `data` matrix that loads sparse (only under explicit
+    `sparse` storage or a lowered threshold) is charged every cell: its non-zero values
+    would have to be parsed to be counted, on every metadata decode.
+  - CSR presence matrices are counted row by row from their offsets, as
+    `PresenceCounts::from_csr` stores them. Before, their bytes read as empty rows.
+  - `SnapshotMetadata::loads_sparse` and `Snapshot::loads_sparse` say whether a snapshot
+    loads sparse.
+  - `estimate_runner_memory` charges a sparse matrix its rows (48 B a row, 12 B a synapse),
+    its ledger track (32 B a row, 4 B a synapse), its decoded CSR (three doubling vectors),
+    a one-cell skeleton instead of the dense initial runner, and, at export, its CSR copy
+    and pretty text. Every new term is zero for a snapshot that loads dense, so dense
+    estimates are the same numbers.
+- (b) Load paths: `Runner::for_snapshot_import(.., loads_sparse)` is `Runner::new` for a
+  dense snapshot, and for a sparse one a skeleton of its configuration (one cell per layer,
+  no routed morphology). It is used by:
+  - `LoadNetwork`, which no longer forces routed morphology on a sparse snapshot, and logs
+    the skeleton's weight bytes;
+  - the node preload (`main.rs`);
+  - the warm-copy and reload rebuilds (`RunnerParameters::new_runner_for`);
+  - the startup resize (`align_startup_snapshot`) and `network axon-delay-model`;
+  - `examples/mem_audit.rs`, and `examples/runner_step_bench.rs --node-load`.
+- Not changed, follow-ups:
+  - A `Reset` control rebuilds `Runner::new(initial_config)`. For a connectome that is a
+    random network of its size, dense, which the node cannot hold. It should reload the
+    snapshot or refuse.
+  - The UI's startup and `RecreateRunner` paths still import into `Runner::new` of their
+    own configuration.
+- Proof: see the results below.
+
 ## Stacking
 
 `feat/connectome-plasticity-bounds` (per-edge bounds, DA-gated sites, mask fix, probes) and
