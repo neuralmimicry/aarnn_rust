@@ -8623,6 +8623,7 @@ impl Runner {
                 panic!("[error] [synaptic] {msg}");
             }
         }
+        warn_synaptic_integration_unsupported(&net, neuron_model);
         let mut net_actual = net.clone();
         // A new network measures axonal delays along the axon tree unless
         // its configuration (or NM_AXON_DELAY_MODEL) says otherwise.
@@ -10110,6 +10111,7 @@ impl Runner {
         crate::monitor::release_free_heap(false);
         if imported.is_ok() {
             warn_per_type_biology_ignored(&self.net);
+            warn_synaptic_integration_unsupported(&self.net, self.neuron_model);
         }
         imported
     }
@@ -10558,6 +10560,7 @@ impl Runner {
         {
             return;
         }
+        warn_synaptic_integration_unsupported(&new_net, self.neuron_model);
         let new_design = new_net.clumping_design;
         if new_design != self.net.clumping_design
             && new_design != crate::config::ClumpingDesign::None
@@ -29391,6 +29394,52 @@ pub fn synaptic_reversal_refusal(net: &crate::config::NetworkConfig) -> Option<S
             problems.join("; ")
         )
     })
+}
+
+/// Synaptic integration `net` asks for that the neuron model `model`
+/// cannot run, if any: separate excitatory / inhibitory channels and
+/// conductance-based inhibition (`inhibitory_reversal_mv`) exist for the
+/// AARNN model only (the LIF and plain Izhikevich models have no receptor
+/// kinetics or per-type biology), so such a network runs the net,
+/// current-based input there.
+pub fn synaptic_integration_unsupported(
+    net: &crate::config::NetworkConfig,
+    model: NeuronModel,
+) -> Option<String> {
+    let mut asked = Vec::new();
+    if matches!(model, NeuronModel::Aarnn) {
+        return None;
+    }
+    if net.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate {
+        asked.push("aarnn_synaptic_integration = separate");
+    }
+    let reversal = match model {
+        NeuronModel::Izh(p) => p.inh_reversal_mv.is_some() || p.exc_reversal_mv.is_some(),
+        _ => false,
+    } || net.aarnn_bio.inhibitory_reversal_mv.is_some()
+        || net
+            .neuron_types
+            .iter()
+            .any(|t| t.bio_params.inhibitory_reversal_mv.is_some());
+    if reversal {
+        asked.push("synaptic reversal potentials");
+    }
+    (!asked.is_empty()).then(|| {
+        format!(
+            "{} need the AARNN neuron model; the {model:?} model has no receptor kinetics, \
+             so this network runs the net, current-based synaptic input",
+            asked.join(" and ")
+        )
+    })
+}
+
+/// Log [`synaptic_integration_unsupported`] loudly (stderr and the runtime
+/// log).
+fn warn_synaptic_integration_unsupported(net: &crate::config::NetworkConfig, model: NeuronModel) {
+    if let Some(msg) = synaptic_integration_unsupported(net, model) {
+        eprintln!("[error] [synaptic] {msg}");
+        nm_log!("[error] [synaptic] {msg}");
+    }
 }
 
 /// [`synaptic_reversal_refusal`] logged loudly (stderr and the runtime

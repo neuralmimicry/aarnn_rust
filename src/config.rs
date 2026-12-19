@@ -612,9 +612,23 @@ pub enum SynapticIntegration {
     /// semi-implicitly so none drives the membrane past its reversal. A
     /// reversal within `MIN_DRIVING_FORCE_MV` of the reference (or beyond
     /// it) refuses the network; reversals are never moved.
+    /// Graded (non-spiking) cells use their own reversals for the two
+    /// channels, `AarnnBioParams::graded_e_exc_mv` and `graded_e_inh_mv`
+    /// (not the spiking cells' `excitatory_reversal_mv` /
+    /// `inhibitory_reversal_mv`).
     /// The receptor class of an event is the sign of its synapse's weight.
-    /// AARNN neuron model only; the OpenCL core pipeline has no kernel for it
-    /// and is refused (the CPU reference runs), see `Runner::device_blocker`.
+    /// AARNN neuron model only (the LIF and plain Izhikevich models log an
+    /// error and run the net form; the batch simulator `sim::run_snn`
+    /// refuses it); the OpenCL core pipeline has no kernel for it and is
+    /// refused (the CPU reference runs), see `Runner::device_blocker`.
+    ///
+    /// Deployment: a binary built before this mode existed drops the
+    /// `aarnn_synaptic_integration` and reversal fields when it loads a
+    /// snapshot or configuration (unknown fields are ignored), so it would
+    /// silently run a separate-mode network as `net`. Do not enable
+    /// `separate` in production (shared brain, distributed owners and
+    /// workers, backups restored by other nodes) until every node that can
+    /// load the network runs a version with it.
     #[serde(alias = "conductance", alias = "split")]
     Separate,
 }

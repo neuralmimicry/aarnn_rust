@@ -388,3 +388,54 @@ fn net_reversal_shunts_only_synaptic_inhibition() {
     );
     assert!(shunted_min > -78.0, "conductance-based: {shunted_min}");
 }
+
+/// Nor does it have conductance-based inhibition: a reversal refuses too.
+#[test]
+#[should_panic(
+    expected = "inhibitory_reversal_mv (conductance-based inhibition) is not implemented"
+)]
+fn batch_simulator_refuses_inhibitory_reversals() {
+    let mut cfg = NetworkConfig::default();
+    cfg.aarnn_bio.inhibitory_reversal_mv = Some(-75.0);
+    use rand::SeedableRng;
+    let built = crate::network::build_network(&cfg, &mut rand::rngs::StdRng::seed_from_u64(1));
+    let spikes = Array2::<i8>::zeros((2, cfg.num_sensory_neurons));
+    let _ = crate::sim::run_snn(
+        2.0,
+        &LIFParams::default(),
+        &STDPParams::default(),
+        &cfg,
+        built,
+        &spikes,
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+}
+
+/// Separate channels and synaptic reversals are AARNN features: another
+/// neuron model asked for them is reported (it runs the net form), the
+/// AARNN model is not.
+#[test]
+fn other_neuron_models_report_unsupported_synaptic_integration() {
+    let mut net = NetworkConfig::default();
+    let izh = NeuronModel::Izh(crate::config::IzhikevichParams::from_preset("RS", 1.0));
+    for model in [NeuronModel::Lif, izh, NeuronModel::Aarnn] {
+        assert_eq!(synaptic_integration_unsupported(&net, model), None);
+    }
+    net.aarnn_synaptic_integration = SynapticIntegration::Separate;
+    let msg = synaptic_integration_unsupported(&net, NeuronModel::Lif).expect("reported");
+    assert!(
+        msg.contains("separate") && msg.contains("net, current-based"),
+        "{msg}"
+    );
+    assert!(synaptic_integration_unsupported(&net, izh).is_some());
+    assert_eq!(
+        synaptic_integration_unsupported(&net, NeuronModel::Aarnn),
+        None
+    );
+    net.aarnn_synaptic_integration = SynapticIntegration::Net;
+    let mut p = crate::config::IzhikevichParams::from_preset("RS", 1.0);
+    p.inh_reversal_mv = Some(-75.0);
+    let msg = synaptic_integration_unsupported(&net, NeuronModel::Izh(p)).expect("reported");
+    assert!(msg.contains("reversal"), "{msg}");
+}
