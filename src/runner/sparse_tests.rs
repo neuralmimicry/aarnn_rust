@@ -42,8 +42,12 @@ mod default_storage_regression {
 
     /// Hash of the growth-heavy network (growth, morphology, pruning,
     /// plasticity, homeostat, neuromodulation) after 400 steps on
-    /// `origin/main` 5680885e, before weight storage existed.
-    const MAIN_GROWTH_HEAVY_HASH: u64 = 0x2c2b_4b64_f137_136f;
+    /// `origin/main` d068d34b and 3e63242b, which have no weight storage.
+    /// Measured there with this function. Main's own changes since 5680885e
+    /// moved it from 0x2c2b_4b64_f137_136f (not bisected; #166 neuron
+    /// topologies and #177 route lengths both change this morphology
+    /// network).
+    const MAIN_GROWTH_HEAVY_HASH: u64 = 0x4097_b4b5_9b6b_4bff;
 
     /// The default storage ("dense") runs the code it ran before sparse
     /// storage existed: the weights after 400 steps are bit-identical.
