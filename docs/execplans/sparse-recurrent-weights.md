@@ -632,21 +632,20 @@ before.
   defaults, so it loads what `Runner::new` of the snapshot's own configuration loads. It is
   used by:
   - `LoadNetwork`, which logs the shell's weight bytes;
-  - the node preload (`main.rs`). A sparse preload that does not import leaves the shell,
-    so it records no configuration fingerprint, and the orchestrator's `LoadNetwork` of
-    the network is applied;
+  - the node preload. Main's #175 imports every startup snapshot into a shell
+    (`node_preload`). This branch adds two things there:
+    - When a snapshot that loads sparse fails to import, `import_into_new_runner` keeps the
+      shell. Building its configuration instead would give dense matrices of its size.
+    - A preload left as a shell records no configuration fingerprint, so the
+      orchestrator's `LoadNetwork` of the network is applied.
+    - Test: `node_preload::tests::failed_sparse_import_keeps_the_shell`.
   - the warm-copy and reload rebuilds (`RunnerParameters::new_runner_for`);
   - the startup resize (`align_startup_snapshot`) and `network axon-delay-model`;
   - `examples/mem_audit.rs`, and `examples/runner_step_bench.rs --node-load`.
-- An import rebuilds a network file's morphology once. Before, `import_snapshot_inner`
-  rebuilt it and the reset after it rebuilt the same morphology again: every import that
-  rebuilds morphology, dense included, paid for it twice. A reset that rebuilds the default
-  topology still gets a morphology rebuilt for it.
-  `sparse_tests::one_import_morphology_rebuild_matches_two` compares the result with the
-  double rebuild: morphology, routing caches, `hist_len`, spike histories and the whole
-  snapshot, after the import and after 60 steps with growth and plasticity on. It runs a
-  dense network with routed morphology and morphology growth, and a sparse one (sparse
-  layers have no routed morphology, but the import still builds their morphology).
+- An import builds a network file's morphology once. Before, `import_snapshot_inner`
+  rebuilt it and the reset after it rebuilt the same morphology again. This branch had its
+  own fix and test (`one_import_morphology_rebuild_matches_two`). Main's #186 made the same
+  change (the reset builds it), so the merge keeps main's and drops this branch's.
 - Complete connectomes run without morphology for now, a known biomimicry gap. The import
   morphology rebuild (`Morphology::from_weights_rows` with `enforce_unique_geometry`) does
   not finish for BANC: over 16 min at 600 % CPU and more than 8 GB. A node that loads a
