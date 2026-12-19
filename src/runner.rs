@@ -159,7 +159,11 @@ struct PlasticityStep {
 }
 
 // -------------------- Save / Load helper types --------------------
-#[derive(Serialize, Deserialize, Clone, Default)]
+/// Serialized as `rows`, `cols` and either `data` or `csr`: a CSR matrix
+/// leaves `data` out (`sparse::MatrixWire`), so a binary without CSR
+/// support refuses it instead of reading an all-zero matrix.
+#[derive(Deserialize, Clone, Default)]
+#[serde(try_from = "sparse::MatrixWire<f64, crate::aarnn::sparse::Csr<f64>>")]
 pub struct Matrix2 {
     pub rows: usize,
     pub cols: usize,
@@ -167,7 +171,6 @@ pub struct Matrix2 {
     /// The matrix as compressed sparse rows (rows = postsynaptic cells);
     /// `data` is then empty. Written for sparse-stored matrices and by
     /// connectome importers (see `crate::aarnn::sparse::Csr`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csr: Option<crate::aarnn::sparse::Csr<f64>>,
 }
 
@@ -218,13 +221,14 @@ fn nd_from_mat_owned(mut matrix: Matrix2) -> anyhow::Result<Array2<f64>> {
         .map_err(|error| anyhow::anyhow!("invalid snapshot matrix shape: {error}"))
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+/// Serialized as [`Matrix2`] is.
+#[derive(Deserialize, Clone)]
+#[serde(try_from = "sparse::MatrixWire<u32, crate::aarnn::sparse::Csr<u32>>")]
 pub struct Matrix2U32 {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<u32>,
     /// Compressed sparse rows (the presence counters of a sparse matrix).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csr: Option<crate::aarnn::sparse::Csr<u32>>,
 }
 
@@ -627,6 +631,11 @@ pub struct Snapshot {
     /// and export unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connectome_labels: Option<serde_json::Value>,
+    /// Snapshot format: `sparse::SNAPSHOT_FORMAT_CSR` when a matrix is
+    /// stored as CSR, 0 (not written) otherwise. A newer format than
+    /// `sparse::SNAPSHOT_FORMAT_VERSION` is refused at import.
+    #[serde(skip_serializing_if = "sparse::is_unversioned_format")]
+    pub format_version: u32,
 }
 
 /// The generator seed a snapshot without `rng_seed` is imported with (and
@@ -672,6 +681,7 @@ impl Default for Snapshot {
             layer_range: None,
             runtime_state: None,
             connectome_labels: None,
+            format_version: 0,
         }
     }
 }
@@ -9311,7 +9321,7 @@ impl Runner {
     pub fn snapshot(&self) -> Snapshot {
         // Presence counters as a per-step scan would have left them.
         let (p_in, p_fwd, p_bwd, p_rec, p_out) = self.effective_presence_counters();
-        Snapshot {
+        let mut snap = Snapshot {
             net: self.net.clone(),
             t: self.t,
             t_ms: self.t_ms,
@@ -9368,7 +9378,10 @@ impl Runner {
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
             connectome_labels: self.connectome_labels.clone(),
-        }
+            format_version: 0,
+        };
+        snap.format_version = sparse::snapshot_format_of(&snap);
+        snap
     }
 
     pub fn export_network_json(&self) -> anyhow::Result<String> {
@@ -10015,6 +10028,7 @@ impl Runner {
     }
 
     fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
+        sparse::check_snapshot_format(snap.format_version)?;
         snap.net.deployment.migrate_legacy_import();
         // The JSON decoders resolve this; an in-memory snapshot that does not
         // name the model is a legacy one too.
