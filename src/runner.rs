@@ -39330,6 +39330,9 @@ mod import_rewiring_presence_tests {
     }
 }
 
+#[cfg(all(test, feature = "growth3d", feature = "morpho"))]
+mod frame_tests;
+
 /// Structural ownership on layer shards, and the C. elegans population cap.
 #[cfg(all(test, feature = "growth3d", feature = "morpho"))]
 pub(crate) mod ownership_tests {
