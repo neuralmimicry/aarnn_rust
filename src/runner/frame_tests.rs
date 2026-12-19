@@ -37,14 +37,18 @@ fn legacy_weights_hash(r: &Runner) -> u64 {
 }
 
 /// The growth-heavy network (growth, morphology, pruning, plasticity,
-/// homeostat, neuromodulation) after 400 steps on `origin/main` 5680885e.
-const MAIN_GROWTH_HEAVY_HASH: u64 = 0x2c2b_4b64_f137_136f;
+/// homeostat, neuromodulation) after 400 steps on `origin/main` d068d34b and
+/// 3e63242b.
+/// It was 0x2c2b_4b64_f137_136f before #177 refreshed route lengths when
+/// arbor geometry changes.
+const MAIN_GROWTH_HEAVY_HASH: u64 = 0x4097_b4b5_9b6b_4bff;
 
 /// The designed NAO body network (configs/networks/nao_webots_body.network.json:
 /// growth, morphology, volume transmission, 25 `Neuromodulatory` cells)
-/// with `rng_seed` 7, after [`NAO_STEPS`] serial steps, before coordinate
-/// frames reached the runner.
-const NAO_HASH: u64 = 0x40ee_3009_45ad_32fa;
+/// with `rng_seed` 7, after [`NAO_STEPS`] serial steps, on `origin/main`
+/// 3e63242b, before coordinate frames reached the runner. It was
+/// 0x40ee_3009_45ad_32fa before #177 and 0x33bd_17a3_637e_086b before #181.
+const NAO_HASH: u64 = 0xf575_558f_7caa_382c;
 const NAO_STEPS: usize = 100;
 
 /// Serial stepping on this thread until dropped. Whether a step's branches
