@@ -512,6 +512,9 @@ mod tests {
                     integral_err: p(0.0, 0.0, 0.0),
                     region_name: None,
                     type_name: None,
+                    topology: Default::default(),
+                    neurite_root: None,
+                    initiation_site: None,
                 });
                 let n = 1 + (unit() * 24.0) as usize;
                 // Parents are drawn from a shuffled order, so some come
