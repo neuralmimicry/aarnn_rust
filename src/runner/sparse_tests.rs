@@ -859,7 +859,7 @@ fn apply_config_refuses_morphology_for_sparse_layers() {
     let mut cfg = refused.net.clone();
     cfg.use_morphology = true;
     cfg.aarnn_neuromod_decay = 0.5;
-    refused.apply_config(cfg);
+    assert!(!refused.apply_config(cfg), "the caller is told");
     assert!(!refused.net.use_morphology, "morphology stays off");
     assert_eq!(
         refused.net.aarnn_neuromod_decay,
@@ -886,8 +886,92 @@ fn apply_config_refuses_morphology_for_sparse_layers() {
     let mut dense = twin(&json, WeightStorage::Dense);
     let mut cfg = dense.net.clone();
     cfg.use_morphology = true;
-    dense.apply_config(cfg);
+    assert!(dense.apply_config(cfg));
     assert!(dense.net.use_morphology);
+}
+
+/// A refused import (sparse layers next to routed morphology, or a
+/// rewiring import) leaves the runner exactly as it was: configuration,
+/// labels, weights and state.
+#[test]
+fn refused_import_leaves_the_runner_unchanged() {
+    let json = small_network(1, false, false, false);
+    let mut r = twin(&json, WeightStorage::Dense);
+    r.connectome_labels = Some(serde_json::json!({"dataset": "kept"}));
+    let before = serde_json::to_value(r.snapshot()).expect("snapshot");
+    let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+    v["net"]["weight_storage"] = serde_json::to_value(WeightStorage::Sparse).expect("storage");
+    v["connectome_labels"] = serde_json::json!({"dataset": "refused"});
+    v["net"]["num_hidden_per_layer_initial"] = 7.into();
+    let mut refused = Vec::new();
+    let mut morphology = v.clone();
+    morphology["net"]["use_morphology"] = true.into();
+    refused.push(("routed morphology", morphology));
+    #[cfg(feature = "growth3d")]
+    {
+        let mut rewiring = v.clone();
+        rewiring["runtime_state"] = serde_json::Value::Null;
+        rewiring["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+        rewiring["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.78.into();
+        refused.push(("import topology rewiring", rewiring));
+    }
+    for (reason, v) in refused {
+        let err = r
+            .import_network_json(&v.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{reason}: refused"));
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        assert_eq!(
+            serde_json::to_value(r.snapshot()).expect("snapshot"),
+            before,
+            "{reason}: the runner is unchanged"
+        );
+    }
+}
+
+/// A configuration import keeps the weights: for sparse layers it refuses
+/// routed morphology and keeps the configuration. A sparse request next to
+/// morphology, applied or imported on a dense runner, is recorded dense, so
+/// the runner's snapshots re-import.
+#[test]
+fn config_paths_apply_the_sparse_rules() {
+    let json = small_network(1, false, false, false);
+    let mut s = twin(&json, WeightStorage::Sparse);
+    let before = serde_json::to_value(&s.net).expect("net");
+    let mut cfg = s.net.clone();
+    cfg.use_morphology = true;
+    cfg.aarnn_neuromod_decay = 0.5;
+    let err = s
+        .import_config_json(&serde_json::to_string(&cfg).expect("cfg"))
+        .err()
+        .expect("refused");
+    assert!(format!("{err:#}").contains("routed morphology"), "{err:#}");
+    assert_eq!(serde_json::to_value(&s.net).expect("net"), before);
+    assert!(s.rec_is_sparse(0));
+
+    let mut cfg = twin(&json, WeightStorage::Dense).net.clone();
+    cfg.use_morphology = true;
+    cfg.weight_storage = WeightStorage::Sparse;
+    let mut applied = twin(&json, WeightStorage::Dense);
+    assert!(applied.apply_config(cfg.clone()));
+    let mut imported = twin(&json, WeightStorage::Dense);
+    imported
+        .import_config_json(&serde_json::to_string(&cfg).expect("cfg"))
+        .expect("config import");
+    for r in [&applied, &imported] {
+        assert!(r.net.use_morphology);
+        assert_eq!(r.net.weight_storage, WeightStorage::Dense);
+        let mut back = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        back.import_network_json(&serde_json::to_string(&r.snapshot()).expect("snapshot"))
+            .unwrap_or_else(|e| panic!("own snapshot re-imports: {e:#}"));
+        assert!(!back.any_sparse_weights());
+    }
 }
 
 /// Import rewiring has no sparse form (review finding 5): a designed

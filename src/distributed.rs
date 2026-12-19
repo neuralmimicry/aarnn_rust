@@ -22404,12 +22404,15 @@ impl DistributedNode {
                                 cmd.network_id
                             ),
                             Some(Ok(ConfigPayload::Config(new_cfg))) => {
-                                loaded_config = Some((*new_cfg).clone());
-                                net.runner.apply_config(*new_cfg);
-                                #[cfg(feature = "superdense_executor")]
-                                net.superdense.reset();
+                                // A refused configuration (logged) changes
+                                // nothing and is not retried.
                                 net.last_config_fingerprint = incoming_fingerprint;
-                                config_applied = true;
+                                if net.runner.apply_config((*new_cfg).clone()) {
+                                    loaded_config = Some(*new_cfg);
+                                    #[cfg(feature = "superdense_executor")]
+                                    net.superdense.reset();
+                                    config_applied = true;
+                                }
                             }
                             Some(Ok(ConfigPayload::Invalid(error))) => nm_err!(
                                 "[warn] Ignoring unreadable configuration payload for {}: {}",

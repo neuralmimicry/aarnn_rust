@@ -9170,6 +9170,10 @@ impl Runner {
             cfg.axon_delay_model,
             crate::config::AxonDelayModel::Path,
         ));
+        // The weights stay: a configuration their storage cannot run is
+        // refused, and a sparse request next to morphology recorded dense.
+        self.check_sparse_config(&cfg)?;
+        sparse::record_dense_for_morphology(&mut cfg, "this configuration");
         // Apply config and reset runner keeping current weights/topology
         self.net = cfg;
         // Rebuild morphology and histories as parameters may affect AARNN
@@ -10035,16 +10039,6 @@ impl Runner {
         if snap.net.axon_delay_model.is_none() {
             snap.net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
         }
-        // Morphology reconstruction, route selection and a rebuilt default
-        // topology (each cell's type drawn from its region's distribution)
-        // draw from the thread-local `fastrand` generator. Seed it from the
-        // snapshot so the same snapshot always yields the same anatomy
-        // (delays, attenuation, cell types); otherwise every load of a
-        // connectome produced different routes. A snapshot saved without a
-        // seed gets a fixed one, for the same reason: two loads of it gave
-        // two different networks.
-        let import_seed = snap.rng_seed.unwrap_or(UNSEEDED_SNAPSHOT_RNG_SEED);
-        fastrand::seed(import_seed);
         let snapshot_step = snap.t;
         let snapshot_time_ms = snap.t_ms.max(0.0);
         let snapshot_runtime_state = snap.runtime_state.take();
@@ -10063,39 +10057,53 @@ impl Runner {
         let snapshot_presence_bwd = snap.p_bwd.take();
         let snapshot_presence_rec = snap.p_rec.take();
         let snapshot_presence_out = snap.p_out.take();
+        // Load the weights and check what their storage supports before the
+        // runner changes: a refused import leaves it as it was.
+        let (storage, dense_max) = (
+            snap.net.weight_storage,
+            snap.net.weight_storage_dense_max_bytes,
+        );
+        let (w_in, sparse_in) =
+            sparse::load_matrix("w_in", std::mem::take(&mut snap.w_in), storage, dense_max)?;
+        let w_hh_fwd = std::mem::take(&mut snap.w_hh_fwd)
+            .into_iter()
+            .map(nd_from_mat_owned)
+            .collect::<anyhow::Result<_>>()?;
+        let w_hh_bwd = std::mem::take(&mut snap.w_hh_bwd)
+            .into_iter()
+            .map(nd_from_mat_owned)
+            .collect::<anyhow::Result<_>>()?;
+        let (w_hh_rec, sparse_rec) = sparse::load_recurrent_matrices(
+            std::mem::take(&mut snap.w_hh_rec),
+            storage,
+            dense_max,
+        )?;
+        let (w_out, sparse_out) =
+            sparse::load_matrix("w_out", std::mem::take(&mut snap.w_out), storage, dense_max)?;
+        let any_sparse =
+            sparse_in.is_some() || sparse_out.is_some() || sparse_rec.iter().any(Option::is_some);
+        sparse::check_sparse_net(&snap.net, any_sparse)?;
+        #[cfg(feature = "growth3d")]
+        sparse::check_sparse_rewiring(&snap.net, any_sparse, snapshot_runtime_state.is_some())?;
+        // Morphology reconstruction, route selection and a rebuilt default
+        // topology (each cell's type drawn from its region's distribution)
+        // draw from the thread-local `fastrand` generator. Seed it from the
+        // snapshot so the same snapshot always yields the same anatomy
+        // (delays, attenuation, cell types); otherwise every load of a
+        // connectome produced different routes. A snapshot saved without a
+        // seed gets a fixed one, for the same reason: two loads of it gave
+        // two different networks.
+        let import_seed = snap.rng_seed.unwrap_or(UNSEEDED_SNAPSHOT_RNG_SEED);
+        fastrand::seed(import_seed);
         self.connectome_labels = snap.connectome_labels.take();
         // Update config first to ensure dimensions agree
         self.net = snap.net;
         self.layer_range = snap.layer_range.map(|(s, e)| s..e);
         // Replace weights
-        (self.w_in, self.sparse_in) = sparse::load_matrix(
-            "w_in",
-            std::mem::take(&mut snap.w_in),
-            self.net.weight_storage,
-            self.net.weight_storage_dense_max_bytes,
-        )?;
-        self.w_hh_fwd = std::mem::take(&mut snap.w_hh_fwd)
-            .into_iter()
-            .map(nd_from_mat_owned)
-            .collect::<anyhow::Result<_>>()?;
-        self.w_hh_bwd = std::mem::take(&mut snap.w_hh_bwd)
-            .into_iter()
-            .map(nd_from_mat_owned)
-            .collect::<anyhow::Result<_>>()?;
-        (self.w_hh_rec, self.sparse_rec) = sparse::load_recurrent_matrices(
-            std::mem::take(&mut snap.w_hh_rec),
-            self.net.weight_storage,
-            self.net.weight_storage_dense_max_bytes,
-        )?;
-        (self.w_out, self.sparse_out) = sparse::load_matrix(
-            "w_out",
-            std::mem::take(&mut snap.w_out),
-            self.net.weight_storage,
-            self.net.weight_storage_dense_max_bytes,
-        )?;
-        self.check_sparse_import()?;
-        #[cfg(feature = "growth3d")]
-        self.check_sparse_import_rewiring(snapshot_runtime_state.is_some())?;
+        (self.w_in, self.sparse_in) = (w_in, sparse_in);
+        (self.w_hh_fwd, self.w_hh_bwd) = (w_hh_fwd, w_hh_bwd);
+        (self.w_hh_rec, self.sparse_rec) = (w_hh_rec, sparse_rec);
+        (self.w_out, self.sparse_out) = (w_out, sparse_out);
         self.w_gap = std::mem::take(&mut snap.w_gap)
             .into_iter()
             .map(nd_from_mat_owned)
@@ -10471,14 +10479,11 @@ impl Runner {
     /// Safely apply a new network configuration, ensuring that structural parameters
     /// (like sensory/output counts) are correctly handled via resizes and that
     /// the internal state remains consistent with the new parameters.
-    pub fn apply_config(&mut self, mut new_net: NetworkConfig) {
+    ///
+    /// Returns `false`, with the reason logged and the runner unchanged, for
+    /// a configuration this runner's sparse layers cannot run.
+    pub fn apply_config(&mut self, mut new_net: NetworkConfig) -> bool {
         observe_time!("Runner::apply_config");
-        // Sparse layers run only what `check_sparse_import` allows: a
-        // configuration they cannot run is refused whole.
-        if let Err(e) = self.check_sparse_config(&new_net) {
-            nm_err!("[error] configuration refused, the network keeps its current one: {e:#}");
-            return;
-        }
         let new_design = new_net.clumping_design;
         if new_design != self.net.clumping_design
             && new_design != crate::config::ClumpingDesign::None
@@ -10498,6 +10503,14 @@ impl Runner {
             new_net.axon_delay_model.or(self.net.axon_delay_model),
             crate::config::AxonDelayModel::Path,
         ));
+        // Sparse layers run only what an import allows: a configuration they
+        // cannot run is refused whole. A sparse request that routed
+        // morphology rules out is recorded as dense, as for a built network.
+        if let Err(e) = self.check_sparse_config(&new_net) {
+            nm_err!("[error] configuration refused, the network keeps its current one: {e:#}");
+            return false;
+        }
+        sparse::record_dense_for_morphology(&mut new_net, "this configuration");
         let old_s = self.net.num_sensory_neurons;
         let old_o = self.net.num_output_neurons;
         let old_layers = self.net.num_hidden_layers;
@@ -10559,6 +10572,7 @@ impl Runner {
         self.sync_presence_sizes();
         // Dale strictness, polarity or dimensions may have changed.
         self.note_structure_changed("structure_changed/apply_config");
+        true
     }
 
     /// The axonal delay model this network uses
