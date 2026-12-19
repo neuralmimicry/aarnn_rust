@@ -581,6 +581,18 @@ node.
     runtime state, parameters that change synapses). Designed networks that rewire stay dense.
   - Connectome imports are never rewired, in either storage: `fix/connectome-no-import-rewiring`
     (off `main`) adds a provenance marker to the labels and skips rewiring for it.
+- Second review of these fixes:
+  - The import checked the sparse rules only after it had replaced the configuration, labels
+    and weights. A refused import into a live runner left it half-applied, with sparse layers
+    next to `use_morphology`, the state that panics. The weights are now loaded and checked
+    against the snapshot's configuration before anything changes.
+  - `Runner::import_config_json`, which keeps the weights, applies the finding 4 check too.
+  - `apply_config` returns whether it applied the configuration. The distributed config loop
+    and the UI no longer keep a refused configuration as `initial_config` or resize I/O to it.
+  - A sparse request next to routed morphology is recorded as dense on every path: build,
+    `apply_config` and config import.
+  - `EnginePayloadKind::Auto` returns a checkpoint's import error. Before, it read the
+    checkpoint as a default `NetworkConfig` and returned `Ok`.
 
 ## Stacking
 
