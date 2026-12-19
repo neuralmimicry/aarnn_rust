@@ -805,3 +805,44 @@ fn csr_snapshot_matrices_carry_no_data_key() {
         "{err:#}"
     );
 }
+
+/// A built network with routed morphology keeps its weights dense when
+/// sparse (or auto) storage is asked for, and records `dense`, so its own
+/// snapshot re-imports (it was refused: sparse matrices with morphology).
+#[test]
+fn ignored_sparse_request_is_recorded_as_dense() {
+    for storage in [WeightStorage::Sparse, WeightStorage::Auto] {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 6;
+        net.num_output_neurons = 4;
+        net.num_hidden_layers = 1;
+        net.max_layers = 1;
+        net.num_hidden_per_layer_initial = 24;
+        net.p_hidden = 0.3;
+        net.use_morphology = true;
+        net.weight_storage = storage;
+        // Auto: every matrix is over the dense budget.
+        net.weight_storage_dense_max_bytes = 0;
+        let r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert!(!r.any_sparse_weights(), "{storage:?}: kept dense");
+        assert_eq!(r.net.weight_storage, WeightStorage::Dense, "{storage:?}");
+        let json = serde_json::to_string(&r.snapshot()).expect("snapshot");
+        let mut back = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        back.import_network_json(&json)
+            .unwrap_or_else(|e| panic!("{storage:?}: own snapshot re-imports: {e:#}"));
+        assert!(!back.any_sparse_weights());
+        assert_eq!(back.net.weight_storage, WeightStorage::Dense);
+    }
+}
