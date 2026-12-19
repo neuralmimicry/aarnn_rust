@@ -1311,3 +1311,96 @@ fn shell_import_matches_new() {
         assert_eq!(text_of(r), ran, "runner {k} after 60 steps");
     }
 }
+
+/// An import that rebuilds a network file's morphology rebuilds it once:
+/// the reset after it no longer rebuilds the same morphology again. The
+/// runner is the one the two rebuilds gave (morphology, routing caches,
+/// history length, every snapshot field), after the import and after
+/// steps with growth and plasticity on: dense with routed morphology and
+/// morphology growth, and sparse (which has no routed morphology).
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn one_import_morphology_rebuild_matches_two() {
+    for storage in [WeightStorage::Dense, WeightStorage::Sparse] {
+        let mut file: serde_json::Value =
+            serde_json::from_str(&small_network(2, true, true, false)).expect("snapshot json");
+        // A network file: the import rebuilds its morphology.
+        file["runtime_state"] = serde_json::Value::Null;
+        file["net"]["weight_storage"] = serde_json::to_value(storage).expect("storage");
+        let routed = storage == WeightStorage::Dense;
+        file["net"]["use_morphology"] = routed.into();
+        file["net"]["morpho_growth_enabled"] = routed.into();
+        let file = file.to_string();
+        let import = |twice: bool| {
+            IMPORT_REBUILDS_MORPHOLOGY_TWICE.with(|c| c.set(twice));
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            let imported = r.import_network_json(&file);
+            IMPORT_REBUILDS_MORPHOLOGY_TWICE.with(|c| c.set(false));
+            imported.expect("import");
+            r.set_morpho_async(false);
+            r
+        };
+        let caches = |r: &Runner| {
+            format!(
+                "{} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                serde_json::to_string(&r.morph).expect("morphology json"),
+                r.hist_len,
+                r.syn_in_map,
+                r.syn_fwd_map,
+                r.syn_bwd_map,
+                r.syn_rec_map,
+                r.syn_out_map,
+                r.syn_ax_len.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                r.syn_den_len
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                r.syn_myelin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                r.recv_in,
+                r.recv_fwd,
+                r.recv_bwd,
+                r.recv_rec,
+                r.recv_out,
+                r.spk_hist_h.iter().map(|h| h.len()).collect::<Vec<_>>(),
+                (r.spk_hist_s.len(), r.spk_hist_o.len()),
+            )
+        };
+        let text_of = |r: &Runner| serde_json::to_string(&r.snapshot()).expect("snapshot json");
+        let mut once = import(false);
+        let mut twice = import(true);
+        assert!(!once.morph.synapses.is_empty(), "{storage:?}: a morphology");
+        assert_eq!(once.any_sparse_weights(), !routed);
+        assert_eq!(once.net.use_morphology, routed);
+        assert_eq!(
+            caches(&once),
+            caches(&twice),
+            "{storage:?} after the import"
+        );
+        assert_eq!(
+            text_of(&once),
+            text_of(&twice),
+            "{storage:?} after the import"
+        );
+        for r in [&mut once, &mut twice] {
+            crate::morphology::with_private_evolve_state(|| {
+                fastrand::seed(7);
+                r.rng = fastrand::Rng::with_seed(7);
+                for step in 0..60 {
+                    r.step(Some(&input(step, 6)));
+                }
+            });
+        }
+        assert_eq!(caches(&once), caches(&twice), "{storage:?} after 60 steps");
+        assert_eq!(
+            text_of(&once),
+            text_of(&twice),
+            "{storage:?} after 60 steps"
+        );
+    }
+}

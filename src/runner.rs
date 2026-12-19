@@ -3843,6 +3843,12 @@ thread_local! {
     /// (the policy itself is read from the environment once per process).
     static FORCED_REALTIME_MORPHO_SKIP: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+
+    /// Test-only: an import on this thread rebuilds the morphology twice,
+    /// as before the reset skipped the import's rebuild (the reference of
+    /// `sparse_tests::one_import_morphology_rebuild_matches_two`).
+    static IMPORT_REBUILDS_MORPHOLOGY_TWICE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -10959,6 +10965,10 @@ impl Runner {
             self.clear_cl_buffers();
             self.cl_stp_ok = self.device_stp_allowed();
         }
+        // Whether the morphology was rebuilt here, from the imported
+        // weights and topology: the reset below would rebuild the same one.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let mut rebuilt_morphology = false;
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
             let rt_policy = realtime_ipc_policy();
@@ -10979,7 +10989,12 @@ impl Runner {
                 observe_time!("import/rebuild_morphology");
                 control.enter(ImportPhase::Morphology)?;
                 self.rebuild_morphology();
+                rebuilt_morphology = true;
             }
+        }
+        #[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+        if IMPORT_REBUILDS_MORPHOLOGY_TWICE.with(std::cell::Cell::get) {
+            rebuilt_morphology = false;
         }
         control.enter(ImportPhase::State)?;
         let span_reset = crate::obs::DebugTimer::new("import/reset_and_runtime_state");
@@ -10998,8 +11013,23 @@ impl Runner {
         #[cfg(feature = "growth3d")]
         let imported_early_cells = std::mem::take(&mut self.topo.early_cells);
         // Clear all runtime state after structural update
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let reset_rebuilds = !has_snapshot_morphology && !rebuilt_morphology;
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let reset_rebuilds = !has_snapshot_morphology;
         #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
-        let topology_kept = self.reset_with_morphology_rebuild(!has_snapshot_morphology);
+        let topology_kept = self.reset_with_morphology_rebuild(reset_rebuilds);
+        // A reset that rebuilt the default topology needs its morphology;
+        // one that kept it keeps the morphology rebuilt above, and its
+        // spike histories need the length that morphology's delays need.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if rebuilt_morphology {
+            if topology_kept {
+                self.recalc_hist_len_and_resize();
+            } else {
+                self.rebuild_morphology();
+            }
+        }
         control.check()?;
         #[cfg(feature = "growth3d")]
         // reset clears dynamic values but does not rebuild per-neuron biology;
