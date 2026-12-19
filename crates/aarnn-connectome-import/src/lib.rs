@@ -31,6 +31,7 @@ pub mod config;
 pub mod csr;
 pub mod dataset;
 pub mod extract;
+pub mod eye_lattice;
 pub mod feather;
 pub mod fly_motor;
 pub mod inspect;

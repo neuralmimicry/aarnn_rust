@@ -379,6 +379,9 @@ pub struct Layout {
     /// R1-R6 reconstruction entries: (channel, lamina cell, synapses).
     pub r16: Vec<(u32, u32, f64)>,
     pub vision: Option<vision::Plan>,
+    /// Eye groups whose individual lattice has more ommatidia than the
+    /// contract: the number of channels added in the contract's pattern.
+    pub eye_labels_from_lattice: BTreeMap<String, usize>,
 }
 
 pub struct Sources<'a> {
@@ -497,6 +500,13 @@ fn eye_group(g: &ChannelGroup) -> Option<(usize, &'static str)> {
     Some((side, rec))
 }
 
+/// Eye channel label of ommatidium `id` (lattice order) of side `l`/`r`,
+/// receptor `r16`/`r7`/`r8`: the contract's pattern
+/// `dros_s_eye_{l|r}_{id}_{rec}`, the id zero-padded to three digits.
+pub fn eye_label(side: &str, id: usize, rec: &str) -> String {
+    format!("dros_s_eye_{side}_{id:03}_{rec}")
+}
+
 fn side_token(n: &Neuron) -> &'static str {
     match n.side.as_deref() {
         Some("left") => "l",
@@ -521,6 +531,72 @@ fn token(s: &str) -> String {
     t.trim_matches('-').to_string()
 }
 
+/// Photoreceptors of the eye groups' selectors (R7, R8): cell -> receptor.
+fn eye_receptors(
+    ds: &Dataset,
+    groups: &[ChannelGroup],
+    sensory: &[u32],
+) -> HashMap<u32, &'static str> {
+    let mut receptor_of: HashMap<u32, &'static str> = HashMap::new();
+    for g in groups {
+        let Some((_, rec)) = eye_group(g) else {
+            continue;
+        };
+        if rec == "r16" {
+            continue;
+        }
+        let Some(selector) = g.selector(ds.kind) else {
+            continue;
+        };
+        for &i in sensory {
+            if selector.matches(&ds.neurons[i as usize]) {
+                receptor_of.entry(i).or_insert(rec);
+            }
+        }
+    }
+    receptor_of
+}
+
+/// A release's neurons and edges.
+pub fn load_release(src: &Sources) -> Result<(Dataset, EdgeStore)> {
+    let mut ds = match src.kind {
+        Kind::Banc => dataset::load_banc(src.meta)?,
+        Kind::MaleCns => {
+            dataset::load_malecns(src.meta, src.nts.context("the male CNS needs --nts")?)?
+        }
+    };
+    let es = match src.kind {
+        Kind::Banc => dataset::load_banc_edges(&mut ds, src.edges)?,
+        Kind::MaleCns => dataset::load_malecns_edges(&mut ds, src.edges)?,
+    };
+    Ok((ds, es))
+}
+
+/// The eye's column plan alone (no network), with `lattice` in place of
+/// the config's (the generic eye or a seed, to build an individual
+/// lattice); the channel contract's eye groups select the photoreceptors.
+pub fn vision_plan(
+    cfg: &BioConfig,
+    ds: &Dataset,
+    es: &EdgeStore,
+    contract: &Path,
+    lattice: &str,
+) -> Result<vision::Plan> {
+    let mut vc = cfg
+        .vision
+        .clone()
+        .context("the config has no [vision] section")?;
+    vc.lattice = lattice.to_string();
+    let groups = channels::load(contract)?;
+    let sensory: Vec<u32> = (0..ds.neurons.len() as u32)
+        .filter(|&i| ds.neurons[i as usize].super_class.starts_with("sensory"))
+        .collect();
+    let receptor_of = eye_receptors(ds, &groups, &sensory);
+    let mut extras: Vec<u32> = receptor_of.keys().copied().collect();
+    extras.sort_by_key(|&i| ds.neurons[i as usize].id);
+    vision::plan(&vc, ds, es, &cfg.io.type_fields, &extras)
+}
+
 fn layout(
     cfg: &BioConfig,
     ds: &Dataset,
@@ -541,6 +617,7 @@ fn layout(
         type_override: HashMap::new(),
         r16: Vec::new(),
         vision: None,
+        eye_labels_from_lattice: BTreeMap::new(),
     };
     let bump = |m: &mut BTreeMap<String, u64>, k: String| *m.entry(k).or_default() += 1;
 
@@ -615,24 +692,8 @@ fn layout(
     let sensory: Vec<u32> = (0..ds.neurons.len() as u32)
         .filter(|&i| ds.neurons[i as usize].super_class.starts_with("sensory"))
         .collect();
-    let mut receptor_of: HashMap<u32, &'static str> = HashMap::new();
+    let receptor_of = eye_receptors(ds, &lay.groups, &sensory);
     if let Some(vc) = &cfg.vision {
-        for g in &lay.groups {
-            let Some((_, rec)) = eye_group(g) else {
-                continue;
-            };
-            if rec == "r16" {
-                continue;
-            }
-            let Some(selector) = g.selector(ds.kind) else {
-                continue;
-            };
-            for &i in &sensory {
-                if selector.matches(&ds.neurons[i as usize]) {
-                    receptor_of.entry(i).or_insert(rec);
-                }
-            }
-        }
         let mut extras: Vec<u32> = receptor_of.keys().copied().collect();
         extras.sort_by_key(|&i| ds.neurons[i as usize].id);
         let plan = vision::plan(vc, ds, es, &cfg.io.type_fields, &extras)?;
@@ -670,19 +731,37 @@ fn layout(
             continue;
         }
         if let (Some(plan), Some((side, rec))) = (&lay.vision, eye_group(g)) {
-            if g.labels.len() != plan.ommatidia[side] {
+            let n = plan.ommatidia[side];
+            if g.labels.len() > n {
                 bail!(
-                    "eye group {}: {} labels for {} lattice ommatidia",
+                    "eye group {}: {} contract labels for {} lattice ommatidia",
                     g.group,
                     g.labels.len(),
-                    plan.ommatidia[side]
+                    n
                 );
             }
-            // Labels are in lattice order (ommatidium id = position).
+            // Labels are in lattice order (ommatidium id = position). An
+            // individual's lattice has one ommatidium per cartridge column
+            // of its own connectome, more than the contract's generic eye:
+            // the extra ommatidia take the contract's label pattern.
+            let sl = if side == 0 { "l" } else { "r" };
             for (omm, l) in g.labels.iter().enumerate() {
+                if *l != eye_label(sl, omm, rec) {
+                    bail!(
+                        "eye group {}: label {l} is not {}",
+                        g.group,
+                        eye_label(sl, omm, rec)
+                    );
+                }
+            }
+            if n > g.labels.len() {
+                lay.eye_labels_from_lattice
+                    .insert(g.group.clone(), n - g.labels.len());
+            }
+            for omm in 0..n {
                 eye_ch.insert((side, omm, rec), lay.channels.len() as u32);
                 lay.channels.push(Channel {
-                    label: l.clone(),
+                    label: eye_label(sl, omm, rec),
                     group: Some(gi),
                     auto: None,
                 });
@@ -1965,6 +2044,7 @@ fn reports(
         "counts": {
             "neurons": h, "neurons_by_super_class": by_sc, "neurons_by_proofreading": proofread,
             "sensory_channels": s, "contract_channels": n_contract, "eye_channels": n_eye,
+            "eye_channels_beyond_the_contract_eye": lay.eye_labels_from_lattice,
             "type_channels": n_type, "channels_driving_an_afferent": driving,
             "afferent_entries": lay.feeds.len(),
             "sensory_neurons_without_a_channel": lay.sensory_without_channel,
