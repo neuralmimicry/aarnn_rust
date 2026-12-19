@@ -652,6 +652,41 @@ impl Default for Snapshot {
     }
 }
 
+/// The dataset of a snapshot whose `connectome_labels` mark an imported
+/// connectome, or `None` for a designed network. An import keeps every
+/// neuron and synapse, so a connectome is never rewired at import
+/// (`Runner::apply_import_topology_sparse_rewiring`) and the species
+/// profile never turns that rewiring on for it.
+///
+/// Connectome importers write `provenance: {"kind": "connectome", ..}`.
+/// Snapshots from before that field are recognised by what each importer
+/// wrote: the label schema of `aarnn-connectome-import`
+/// (`aarnn-fly-bio-labels-v1`), `aarnn-sonata` (`aarnn-sonata-labels-v1`)
+/// and `build_celegans_network_json.py` (`celegans-import-v2`); the
+/// `source_files.connections` table of `build_drosophila_network_json.py`;
+/// the Seung Lab dataset of `build_zebrafish_network_json.py`. Designed
+/// networks (NAO, hexapod) carry labels with a dataset too, but none of
+/// these, so a dataset or species alone does not mark a connectome.
+pub fn connectome_provenance(labels: &serde_json::Value) -> Option<String> {
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+    let dataset = || {
+        text(&labels["provenance"]["dataset"])
+            .or_else(|| text(&labels["dataset"]))
+            .or_else(|| text(&labels["bio_profile"]["dataset"]))
+            .unwrap_or_else(|| "a connectome".to_owned())
+    };
+    let explicit = labels["provenance"]["kind"] == "connectome";
+    let schema = matches!(
+        labels["schema"].as_str(),
+        Some("aarnn-fly-bio-labels-v1" | "aarnn-sonata-labels-v1" | "celegans-import-v2")
+    );
+    let connections = labels["source_files"]["connections"].is_string();
+    let seung_zebrafish = labels["bio_profile"]["dataset"]
+        .as_str()
+        .is_some_and(|d| d.starts_with("seunglab_zebrafish"));
+    (explicit || schema || connections || seung_zebrafish).then(dataset)
+}
+
 fn infer_snapshot_biomimicry_profile(raw: &serde_json::Value) -> Option<AarnnBiomimicryProfile> {
     let mut hints: Vec<String> = Vec::new();
 
@@ -1217,6 +1252,16 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
     crate::aarnn::nmda_retune::prepare_legacy_nmda_fields(&mut net, &present_net_fields);
     if let Some(profile) = infer_snapshot_biomimicry_profile(&profile_source) {
         backfill_aarnn_biomimicry_profile_missing_fields(&mut net, profile, &present_net_fields);
+    }
+    // A connectome keeps every synapse: the profile never turns import
+    // rewiring on for it (an explicit value stays; the import skips it).
+    if profile_source
+        .get("connectome_labels")
+        .and_then(connectome_provenance)
+        .is_some()
+        && !present_net_fields.contains("aarnn_import_topology_rewire_enabled")
+    {
+        net.aarnn_import_topology_rewire_enabled = false;
     }
     // A snapshot written before the NMDA gate became selectable was tuned
     // and trained under the legacy gate: give its cell types the NMDA ratios
@@ -9622,6 +9667,17 @@ impl Runner {
     #[cfg(feature = "growth3d")]
     fn apply_import_topology_sparse_rewiring(&mut self) {
         if !self.net.aarnn_import_topology_rewire_enabled {
+            return;
+        }
+        if let Some(dataset) = self
+            .connectome_labels
+            .as_ref()
+            .and_then(connectome_provenance)
+        {
+            nm_log!(
+                "[import-rewire] skipped: {dataset} is an imported connectome, which keeps \
+                 every neuron and synapse"
+            );
             return;
         }
 
@@ -39321,6 +39377,184 @@ mod import_rewiring_presence_tests {
             };
             assert_eq!(counts[(r, c)], expected, "presence at ({r},{c})");
         }
+    }
+}
+
+/// Connectome imports keep every synapse: never rewired at import, in
+/// any storage, and the species profile never turns rewiring on for them.
+/// Designed networks are rewired as before.
+#[cfg(all(test, feature = "growth3d"))]
+mod connectome_import_rewiring_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// A small AARNN network as a snapshot without runtime state (an
+    /// import), with rewiring parameters that change synapses.
+    fn fresh_import() -> Value {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 6;
+        net.num_output_neurons = 4;
+        net.num_hidden_layers = 1;
+        net.max_layers = 1;
+        net.num_hidden_per_layer_initial = 24;
+        net.p_hidden = 0.3;
+        net.use_morphology = false;
+        net.morpho_growth_enabled = false;
+        net.aarnn_distance_attenuation_per_unit = 0.2;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.rng = fastrand::Rng::with_seed(0x5eed);
+        let mut v = serde_json::to_value(r.snapshot()).expect("snapshot");
+        v["runtime_state"] = Value::Null;
+        v
+    }
+
+    /// `v` with `labels` and the rewiring fields: absent (`None`, the
+    /// profile backfills them) or on (`Some(true)`) or off.
+    fn with(v: &Value, labels: &Value, rewire: Option<bool>) -> String {
+        let mut v = v.clone();
+        v["connectome_labels"] = labels.clone();
+        let net = v["net"].as_object_mut().expect("net");
+        match rewire {
+            None => {
+                net.remove("aarnn_import_topology_rewire_enabled");
+                net.remove("aarnn_import_topology_rewire_keep_fraction");
+                net.remove("aarnn_import_topology_rewire_region_bias");
+            }
+            Some(on) => {
+                net.insert("aarnn_import_topology_rewire_enabled".into(), on.into());
+                net.insert(
+                    "aarnn_import_topology_rewire_keep_fraction".into(),
+                    0.78.into(),
+                );
+                net.insert(
+                    "aarnn_import_topology_rewire_region_bias".into(),
+                    0.24.into(),
+                );
+            }
+        }
+        v.to_string()
+    }
+
+    fn import(json: &str) -> Runner {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(json).expect("import");
+        r
+    }
+
+    /// Every weight's bits, all matrices.
+    fn weights(r: &Runner) -> Vec<u64> {
+        std::iter::once(&r.w_in)
+            .chain(&r.w_hh_fwd)
+            .chain(&r.w_hh_bwd)
+            .chain(&r.w_hh_rec)
+            .chain(std::iter::once(&r.w_out))
+            .flat_map(|m| m.iter().map(|w| w.to_bits()))
+            .collect()
+    }
+
+    fn synapses(r: &Runner) -> usize {
+        weights(r)
+            .iter()
+            .filter(|&&b| f64::from_bits(b) != 0.0)
+            .count()
+    }
+
+    /// Labels of each connectome importer (the explicit provenance and the
+    /// markers of snapshots from before it). Each names BANC, so the
+    /// drosophila profile (rewiring on, keep 0.78) would be backfilled.
+    fn connectome_labels() -> Vec<Value> {
+        let banc = "BANC v626";
+        vec![
+            json!({"dataset": banc, "provenance": {"kind": "connectome",
+                   "importer": "build_drosophila_network_json.py", "dataset": banc}}),
+            json!({"dataset": banc, "schema": "aarnn-fly-bio-labels-v1"}),
+            json!({"dataset": banc, "schema": "aarnn-sonata-labels-v1"}),
+            json!({"dataset": banc, "schema": "celegans-import-v2"}),
+            json!({"dataset": banc, "species": "drosophila_melanogaster",
+                   "source_files": {"neurons": "neurons.csv.gz",
+                                    "connections": "connections_princeton.csv.gz"}}),
+            json!({"dataset": banc, "bio_profile": {"species": "danio_rerio",
+                   "dataset": "seunglab_zebrafish_04152019"}}),
+        ]
+    }
+
+    /// Labels of designed networks, as `build_nao_network_json.py` and
+    /// `build_hexapod_network_json.py` write them.
+    fn designed_labels() -> Vec<Value> {
+        vec![
+            json!({"dataset": "NAO reverse engineered (small-primate profile)"}),
+            json!({"dataset": "Hexapod sensorimotor scaffold (drosophila-aligned IO)",
+                   "species": "freenove_big_hexapod",
+                   "source_file": "webots_world/protos/HexapodRobot.proto",
+                   "source_files": {"proto": "webots_world/protos/HexapodRobot.proto"}}),
+            json!({"dataset": "BANC v626"}),
+        ]
+    }
+
+    #[test]
+    fn provenance_marks_connectomes_not_designed_networks() {
+        for labels in connectome_labels() {
+            assert!(connectome_provenance(&labels).is_some(), "{labels}");
+        }
+        for labels in designed_labels() {
+            assert_eq!(connectome_provenance(&labels), None, "{labels}");
+        }
+        let explicit = &connectome_labels()[0];
+        assert_eq!(
+            connectome_provenance(explicit).as_deref(),
+            Some("BANC v626")
+        );
+    }
+
+    /// A connectome snapshot keeps every synapse after import, whether its
+    /// rewiring fields are missing (the profile would turn rewiring on) or
+    /// say on (as the BANC, FAFB and zebrafish builders wrote them).
+    #[test]
+    fn connectome_import_keeps_every_synapse() {
+        let v = fresh_import();
+        for labels in connectome_labels() {
+            let whole = import(&with(&v, &labels, Some(false)));
+            assert!(synapses(&whole) > 0);
+            let backfilled = import(&with(&v, &labels, None));
+            assert!(
+                !backfilled.net.aarnn_import_topology_rewire_enabled,
+                "the profile does not turn rewiring on: {labels}"
+            );
+            assert_eq!(weights(&backfilled), weights(&whole), "{labels}");
+            let flagged = import(&with(&v, &labels, Some(true)));
+            assert!(flagged.net.aarnn_import_topology_rewire_enabled);
+            assert_eq!(weights(&flagged), weights(&whole), "{labels}");
+        }
+    }
+
+    /// A designed network is rewired as before: by an explicit flag, and by
+    /// the species profile when its fields are missing.
+    #[test]
+    fn designed_network_import_rewiring_is_unchanged() {
+        let v = fresh_import();
+        for labels in designed_labels() {
+            let whole = import(&with(&v, &labels, Some(false)));
+            let flagged = import(&with(&v, &labels, Some(true)));
+            assert!(synapses(&flagged) < synapses(&whole), "rewired: {labels}");
+        }
+        // The BANC-named designed labels carry the drosophila profile.
+        let labels = json!({"dataset": "BANC v626"});
+        let backfilled = import(&with(&v, &labels, None));
+        assert!(backfilled.net.aarnn_import_topology_rewire_enabled);
+        let whole = import(&with(&v, &labels, Some(false)));
+        assert!(synapses(&backfilled) < synapses(&whole));
     }
 }
 
