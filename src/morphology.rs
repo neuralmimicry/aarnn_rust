@@ -1500,16 +1500,71 @@ struct MorphoEnergyTuning {
     skip_bias: f32,
 }
 
+impl MorphoEnergyTuning {
+    const INITIAL: Self = Self {
+        ema: 0.2,
+        dev: 0.05,
+        cap_scale: 1.0,
+        skip_bias: 1.0,
+    };
+}
+
+/// The contact-search tuning that every 100th `Morphology::evolve` call
+/// adapts. Process-wide: every network evolving in the process reads and
+/// adapts the same tuning.
 fn morpho_energy_tuning() -> &'static Mutex<MorphoEnergyTuning> {
+    #[cfg(test)]
+    if let Some((tuning, _)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
+        return tuning;
+    }
     static TUNING: OnceLock<Mutex<MorphoEnergyTuning>> = OnceLock::new();
-    TUNING.get_or_init(|| {
-        Mutex::new(MorphoEnergyTuning {
-            ema: 0.2,
-            dev: 0.05,
-            cap_scale: 1.0,
-            skip_bias: 1.0,
-        })
-    })
+    TUNING.get_or_init(|| Mutex::new(MorphoEnergyTuning::INITIAL))
+}
+
+/// `Morphology::evolve` calls so far, which pace the tuning updates and
+/// their log (every 100th call). Process-wide, as the tuning.
+fn morpho_evolve_calls() -> &'static std::sync::atomic::AtomicU64 {
+    #[cfg(test)]
+    if let Some((_, calls)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
+        return calls;
+    }
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &CALLS
+}
+
+#[cfg(test)]
+type PrivateEvolveState = (
+    &'static Mutex<MorphoEnergyTuning>,
+    &'static std::sync::atomic::AtomicU64,
+);
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only evolve state of this thread ([`with_private_evolve_state`]).
+    static PRIVATE_EVOLVE_STATE: std::cell::Cell<Option<PrivateEvolveState>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: run `f` with its own contact-search tuning and evolve-call
+/// count, fresh as at process start, in place of the process-wide ones that
+/// every network evolving at the same time (tests run in parallel) also
+/// advances. A bit-exact comparison of growing networks needs it, with
+/// morphology evolved on this thread (`Runner::set_morpho_async(false)`).
+#[cfg(test)]
+pub(crate) fn with_private_evolve_state<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<PrivateEvolveState>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PRIVATE_EVOLVE_STATE.with(|state| state.set(self.0));
+        }
+    }
+    // Leaked: a few bytes per scope, test builds only.
+    let private: PrivateEvolveState = (
+        Box::leak(Box::new(Mutex::new(MorphoEnergyTuning::INITIAL))),
+        Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0))),
+    );
+    let _restore = Restore(PRIVATE_EVOLVE_STATE.with(|state| state.replace(Some(private))));
+    f()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4921,8 +4976,8 @@ impl Morphology {
         dt: f32,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
-        static CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let should_log = CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 99;
+        let should_log =
+            morpho_evolve_calls().fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 99;
         let is_trace = std::env::var("NM_TRACE").is_ok();
         let mut stats = MorphoStats::default();
         let mut phase_start = std::time::Instant::now();
@@ -8554,7 +8609,7 @@ impl Morphology {
             };
             nm_log!(
                 "[morpho] evolve {} - Axons: {} (sprouted {}/{}), Dendrites: {} (sprouted {}/{}, too_near {}, low_e {}), Synapses: {} (checks {}, candidates {}, incompatible {}, too_far {}, successes {}, rejected_cap {}, rejected_close {}, self_skips {}, exist_skips {}, post_cap_skips {}, probe_checks {}, skipped_low_e {}, cap_hits {}, tip_e avg {:.3} min {:.3} max {:.3}, tune_ema {:.3} tune_dev {:.3} cap_scale {:.2} skip_bias {:.2}, pair_cap {})",
-                CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+                morpho_evolve_calls().load(std::sync::atomic::Ordering::Relaxed),
                 total_axons,
                 stats.axon_sprout_successes,
                 stats.axon_sprout_attempts,
