@@ -41,24 +41,42 @@ mod default_storage_regression {
     use crate::runner::ownership_tests::{drive, growth_heavy_snapshot, runner_from_snapshot};
 
     /// Hash of the growth-heavy network (growth, morphology, pruning,
-    /// plasticity, homeostat, neuromodulation) after 400 steps on
-    /// `origin/main` d068d34b and 3e63242b, which have no weight storage.
-    /// Measured there with this function. Main's own changes since 5680885e
-    /// moved it from 0x2c2b_4b64_f137_136f (not bisected; #166 neuron
-    /// topologies and #177 route lengths both change this morphology
-    /// network).
+    /// plasticity, homeostat, neuromodulation) after 400 steps on main,
+    /// which has no weight storage, measured there with this test's run
+    /// (its own morphology evolve state). It is pinned per build because a
+    /// direct `Runner::step` of a `superdense_executor` build admits the
+    /// configured ambient drive as a field event (#188).
+    ///
+    /// Without `superdense_executor` (`--features growth3d,morpho`):
+    /// measured on `origin/main` d068d34b, 3e63242b, edc4014c and 403713ef,
+    /// and on 403713ef with #188. Main's own changes since 5680885e moved
+    /// it from 0x2c2b_4b64_f137_136f (not bisected; #166 neuron topologies
+    /// and #177 route lengths both change this morphology network).
+    #[cfg(not(feature = "superdense_executor"))]
     const MAIN_GROWTH_HEAVY_HASH: u64 = 0x4097_b4b5_9b6b_4bff;
 
+    /// With `superdense_executor` (`--features
+    /// growth3d,morpho,superdense_executor`): measured on 403713ef with
+    /// #188 (tree 0ff5fc0b). Before #188 it was 0x7645_b326_da02_75fb
+    /// (edc4014c).
+    #[cfg(feature = "superdense_executor")]
+    const MAIN_GROWTH_HEAVY_HASH: u64 = 0xe35c_f0b5_d08e_a53f;
+
     /// The default storage ("dense") runs the code it ran before sparse
-    /// storage existed: the weights after 400 steps are bit-identical.
+    /// storage existed: the weights after 400 steps are bit-identical. The
+    /// run has its own morphology evolve state, fresh as at process start
+    /// ([`crate::morphology::with_private_evolve_state`]), so the tests
+    /// running alongside do not adapt its contact search.
     #[test]
     fn default_storage_is_bit_identical_to_main() {
-        let json = growth_heavy_snapshot();
-        let mut r = runner_from_snapshot(&json, None);
-        for step in 0..400 {
-            r.step(Some(&drive(step, 6)));
-        }
-        let hash = legacy_weights_hash(&r);
+        let hash = crate::morphology::with_private_evolve_state(|| {
+            let json = growth_heavy_snapshot();
+            let mut r = runner_from_snapshot(&json, None);
+            for step in 0..400 {
+                r.step(Some(&drive(step, 6)));
+            }
+            legacy_weights_hash(&r)
+        });
         eprintln!("[regression] growth-heavy 400-step weights hash {hash:#018x}");
         assert_eq!(hash, MAIN_GROWTH_HEAVY_HASH);
     }
