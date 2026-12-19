@@ -611,6 +611,10 @@ pub struct Snapshot {
     pub connectome_labels: Option<serde_json::Value>,
 }
 
+/// The generator seed a snapshot without `rng_seed` is imported with (and
+/// then steps with), so every load of it builds the same network.
+const UNSEEDED_SNAPSHOT_RNG_SEED: u64 = 0x5EED_A44A_0000_0001;
+
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
@@ -9838,16 +9842,18 @@ impl Runner {
         if snap.net.axon_delay_model.is_none() {
             snap.net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
         }
-        // Morphology reconstruction and route selection draw from the
-        // thread-local `fastrand` generator. Seed it from the snapshot so the
-        // same snapshot always yields the same anatomy (delays, attenuation);
-        // otherwise every load of a connectome produced different routes.
-        if let Some(seed) = snap.rng_seed {
-            fastrand::seed(seed);
-        }
+        // Morphology reconstruction, route selection and a rebuilt default
+        // topology (each cell's type drawn from its region's distribution)
+        // draw from the thread-local `fastrand` generator. Seed it from the
+        // snapshot so the same snapshot always yields the same anatomy
+        // (delays, attenuation, cell types); otherwise every load of a
+        // connectome produced different routes. A snapshot saved without a
+        // seed gets a fixed one, for the same reason: two loads of it gave
+        // two different networks.
+        let import_seed = snap.rng_seed.unwrap_or(UNSEEDED_SNAPSHOT_RNG_SEED);
+        fastrand::seed(import_seed);
         let snapshot_step = snap.t;
         let snapshot_time_ms = snap.t_ms.max(0.0);
-        let snapshot_rng_seed = snap.rng_seed;
         let snapshot_runtime_state = snap.runtime_state.take();
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         let has_snapshot_morphology = snapshot_runtime_state
@@ -10023,11 +10029,7 @@ impl Runner {
             );
             self.procedural_reconstruction_error = snapshot_procedural_reconstruction_error;
             if self.procedural_reconstruction.is_none() {
-                match self.reconstruct_point_only_import(
-                    snapshot_rng_seed
-                        .unwrap_or_else(|| self.rng.get_seed())
-                        .max(1),
-                ) {
+                match self.reconstruct_point_only_import(import_seed.max(1)) {
                     Ok(reconstruction) => {
                         self.procedural_reconstruction = Some(reconstruction);
                         self.procedural_reconstruction_error = None;
@@ -10223,9 +10225,7 @@ impl Runner {
         self.note_structure_changed("structure_changed/import");
         self.t = snapshot_step;
         self.t_ms = snapshot_time_ms;
-        if let Some(seed) = snapshot_rng_seed {
-            self.rng.seed(seed);
-        }
+        self.rng.seed(import_seed);
 
         Ok(())
     }
@@ -23183,8 +23183,14 @@ impl Runner {
         self.morpho_async_seq = seq;
         let (tx, rx) = mpsc::sync_channel::<MorphoAsyncResult>(1);
         self.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        // Evolution draws (sprouting, contact choice) come from the
+        // thread-local generator. A new thread's is seeded at random, so
+        // start the worker's from the step's stream, as the synchronous path
+        // draws from it. When the result lands still depends on the clock.
+        let rng_seed = fastrand::get_seed();
 
         std::thread::spawn(move || {
+            fastrand::seed(rng_seed);
             let mut morph_local = morph;
             let res = {
                 #[cfg(feature = "opencl")]

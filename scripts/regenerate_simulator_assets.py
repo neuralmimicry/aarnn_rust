@@ -16,6 +16,7 @@ import sim_content as content
 import build_webots_celegans_assets as worm
 import build_webots_drosophila_assets as fly
 import build_webots_zebrafish_assets as fish
+import build_webots_hexapod_assets as hexapod
 import build_webots_multi_world as multi
 
 
@@ -38,6 +39,7 @@ def generated_assets():
                                include_compound_eyes=True, eye_camera_width=32, eye_camera_height=24)
             yield root / f'webots_world/protos/{name}.proto', scratch.read_text()
         yield root / 'webots_world/protos/ZebrafishRobot.proto', fish.build_proto()
+        yield root / 'webots_world/protos/HexapodRobot.proto', hexapod.build_proto()
         worm.generate_world(scratch)
         yield root / 'webots_world/worlds/celegans_neuroworld.wbt', scratch.read_text()
         yield root / 'webots_world/worlds/zebrafish_neuroworld.wbt', fish.build_world()
