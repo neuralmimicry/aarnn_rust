@@ -2199,11 +2199,46 @@ fn path_hits_foreign_soma(
     })
 }
 
-/// Uniform-grid cells of the boxes of a segment's pieces (each piece at
-/// most `cell` long per axis), each box grown by `reach`; the cells hold
-/// every point within `reach` of the segment.
-fn segment_cells(start: Vec3, end: Vec3, reach: f64, cell: f64, out: &mut Vec<(i64, i64, i64)>) {
-    out.clear();
+/// Grid cells, keyed by `cell_key`. Two cells may share a key; that only
+/// adds candidates to the exact test that follows every lookup.
+#[derive(Default)]
+struct CellKeyHasher(u64);
+
+impl std::hash::Hasher for CellKeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+type CellMap = HashMap<u64, Vec<u32>, std::hash::BuildHasherDefault<CellKeyHasher>>;
+
+fn cell_key(x: i64, y: i64, z: i64) -> u64 {
+    const AXIS: u64 = (1 << 21) - 1;
+    let packed = ((x as u64 & AXIS) << 42) | ((y as u64 & AXIS) << 21) | (z as u64 & AXIS);
+    let mixed = packed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed ^ (mixed >> 29)
+}
+
+/// Visits the uniform-grid cells of the boxes of a segment's pieces (each
+/// piece at most `cell` long per axis), each box grown by `reach`: together
+/// they hold every point within `reach` of the segment. A cell already in the
+/// previous piece's box is skipped; others can repeat. Stops, and returns
+/// true, as soon as `visit` returns true.
+fn visit_segment_cells(
+    start: Vec3,
+    end: Vec3,
+    reach: f64,
+    cell: f64,
+    mut visit: impl FnMut(u64) -> bool,
+) -> bool {
     let p = [start.x, start.y, start.z];
     let q = [end.x, end.y, end.z];
     let span = (0..3).map(|k| (q[k] - p[k]).abs()).fold(0.0f64, f64::max);
@@ -2212,6 +2247,7 @@ fn segment_cells(start: Vec3, end: Vec3, reach: f64, cell: f64, out: &mut Vec<(i
     // Rounding of the piece ends and the cell division.
     let reach = reach * (1.0 + 1.0e-9) + 1.0e-12 * scale;
     let at = |t: f64| [0, 1, 2].map(|k| p[k] + (q[k] - p[k]) * t);
+    let mut previous: Option<[(i64, i64); 3]> = None;
     for s in 0..pieces {
         let e0 = at(s as f64 / pieces as f64);
         let e1 = at((s + 1) as f64 / pieces as f64);
@@ -2221,16 +2257,25 @@ fn segment_cells(start: Vec3, end: Vec3, reach: f64, cell: f64, out: &mut Vec<(i
                 ((e0[k].max(e1[k]) + reach) / cell).floor() as i64,
             )
         });
+        let seen = |x: i64, y: i64, z: i64| {
+            previous.is_some_and(|r| {
+                (r[0].0..=r[0].1).contains(&x)
+                    && (r[1].0..=r[1].1).contains(&y)
+                    && (r[2].0..=r[2].1).contains(&z)
+            })
+        };
         for x in range[0].0..=range[0].1 {
             for y in range[1].0..=range[1].1 {
                 for z in range[2].0..=range[2].1 {
-                    out.push((x, y, z));
+                    if !seen(x, y, z) && visit(cell_key(x, y, z)) {
+                        return true;
+                    }
                 }
             }
         }
+        previous = Some(range);
     }
-    out.sort_unstable();
-    out.dedup();
+    false
 }
 
 /// The swept volume reserved by routed paths. `path_conflicts` asks
@@ -2243,7 +2288,7 @@ fn segment_cells(start: Vec3, end: Vec3, reach: f64, cell: f64, out: &mut Vec<(i
 /// cell both visit.
 struct OccupiedIndex {
     segments: Vec<OccupiedSegment>,
-    cells: HashMap<(i64, i64, i64), Vec<u32>>,
+    cells: CellMap,
     cell: f64,
     clearance_mm: f64,
     max_candidate_radius_mm: f64,
@@ -2256,7 +2301,7 @@ impl OccupiedIndex {
         let usable = reach.is_finite() && max_candidate_radius_mm >= 0.0;
         Self {
             segments: Vec::new(),
-            cells: HashMap::new(),
+            cells: CellMap::default(),
             cell: 2.0 * reach,
             clearance_mm,
             max_candidate_radius_mm,
@@ -2269,7 +2314,6 @@ impl OccupiedIndex {
     }
 
     fn extend(&mut self, segments: impl IntoIterator<Item = OccupiedSegment>) {
-        let mut keys = Vec::new();
         for segment in segments {
             let index = self.segments.len() as u32;
             if !segment.start.is_finite() || !segment.end.is_finite() {
@@ -2281,10 +2325,16 @@ impl OccupiedIndex {
                 continue;
             }
             let reach = segment.radius_mm + self.clearance_mm + self.max_candidate_radius_mm;
-            segment_cells(segment.start, segment.end, reach, self.cell, &mut keys);
-            for key in &keys {
-                self.cells.entry(*key).or_default().push(index);
-            }
+            let cells = &mut self.cells;
+            visit_segment_cells(segment.start, segment.end, reach, self.cell, |key| {
+                let items = cells.entry(key).or_default();
+                // No other segment is entered while this one is, so a cell
+                // it already holds has it last.
+                if items.last() != Some(&index) {
+                    items.push(index);
+                }
+                false
+            });
             self.segments.push(segment);
         }
     }
@@ -2303,11 +2353,9 @@ impl OccupiedIndex {
         {
             return path_conflicts(path, &self.segments, environment);
         }
-        let mut keys = Vec::new();
         candidates.iter().any(|candidate| {
-            segment_cells(candidate.start, candidate.end, 0.0, self.cell, &mut keys);
-            keys.iter().any(|key| {
-                self.cells.get(key).is_some_and(|items| {
+            visit_segment_cells(candidate.start, candidate.end, 0.0, self.cell, |key| {
+                self.cells.get(&key).is_some_and(|items| {
                     items.iter().any(|&index| {
                         let existing = &self.segments[index as usize];
                         segment_distance(
@@ -2328,7 +2376,7 @@ impl OccupiedIndex {
 /// within that reach of the segment.
 struct SomaIndex {
     positions: Vec<Vec3>,
-    cells: HashMap<(i64, i64, i64), Vec<u32>>,
+    cells: CellMap,
     cell: f64,
     broadphase: Broadphase,
 }
@@ -2342,9 +2390,9 @@ impl SomaIndex {
         let cell = (2.0 * (config.soma_radius_mm + config.neurite_radius_mm + config.clearance_mm))
             .max(1.0e-9);
         let positions: Vec<Vec3> = connectome.neurons.iter().map(|n| n.position_mm).collect();
-        let mut cells: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+        let mut cells = CellMap::default();
         for (index, p) in positions.iter().enumerate() {
-            let key = (
+            let key = cell_key(
                 (p.x / cell).floor() as i64,
                 (p.y / cell).floor() as i64,
                 (p.z / cell).floor() as i64,
@@ -2370,7 +2418,6 @@ impl SomaIndex {
         if self.broadphase == Broadphase::Linear || !self.cell.is_finite() {
             return path_hits_foreign_soma(path, connectome, config);
         }
-        let mut keys = Vec::new();
         route_segments(path).iter().any(|segment| {
             let reach = config.soma_radius_mm + segment.radius_mm + config.clearance_mm;
             if !reach.is_finite() || !segment.start.is_finite() || !segment.end.is_finite() {
@@ -2379,9 +2426,8 @@ impl SomaIndex {
                     .iter()
                     .any(|p| point_segment_distance(*p, segment.start, segment.end) <= reach);
             }
-            segment_cells(segment.start, segment.end, reach, self.cell, &mut keys);
-            keys.iter().any(|key| {
-                self.cells.get(key).is_some_and(|items| {
+            visit_segment_cells(segment.start, segment.end, reach, self.cell, |key| {
+                self.cells.get(&key).is_some_and(|items| {
                     items.iter().any(|&index| {
                         point_segment_distance(
                             self.positions[index as usize],
@@ -3956,6 +4002,56 @@ mod tests {
             neurons,
             connections,
         }
+    }
+
+    /// Every point within `reach` of a segment lies in a cell the visitor
+    /// reports, for short, long, axis-aligned and degenerate segments.
+    #[test]
+    fn segment_cells_hold_every_point_within_reach() {
+        let cell = 0.3;
+        let mut checked = 0usize;
+        for k in 0..400u64 {
+            let start = deterministic_unit(k, 1).scale(2.0 * (k % 7) as f64);
+            let direction = match k % 5 {
+                0 => Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                1 => Vec3::ZERO,
+                _ => deterministic_unit(k, 2),
+            };
+            let end = start.add(direction.scale(0.05 + (k % 11) as f64 * 0.9));
+            let reach = [0.0, 0.01, 0.15, 0.4][(k % 4) as usize];
+            let mut visited = BTreeSet::new();
+            visit_segment_cells(start, end, reach, cell, |key| {
+                visited.insert(key);
+                false
+            });
+            for n in 0..200u64 {
+                let t = (n as f64 + 0.5) / 200.0;
+                let on = start.add(end.sub(start).scale(t));
+                let offset =
+                    deterministic_unit(k ^ (n << 20), 3).scale(reach * (n % 3) as f64 / 2.0);
+                let point = on.add(offset);
+                assert!(point_segment_distance(point, start, end) <= reach + 1.0e-12);
+                let key = cell_key(
+                    (point.x / cell).floor() as i64,
+                    (point.y / cell).floor() as i64,
+                    (point.z / cell).floor() as i64,
+                );
+                assert!(visited.contains(&key), "segment {k}, point {n}");
+                checked += 1;
+            }
+            // The visitor stops at the first cell it is told to.
+            let mut calls = 0;
+            assert!(visit_segment_cells(start, end, reach, cell, |_| {
+                calls += 1;
+                true
+            }));
+            assert_eq!(calls, 1);
+        }
+        assert_eq!(checked, 80_000);
     }
 
     /// A connectome dense enough that routes collide with reserved routes
