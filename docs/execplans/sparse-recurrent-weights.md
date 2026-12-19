@@ -491,6 +491,91 @@ result bit for bit.
 - Precomputing per-cell decays once per step (or per cell type) would remove most of the
   per-cell cost.
 
+### Next PR: `feat/sparse-production-load` (review finding 2, after this branch merges)
+
+The bench and tests load a sparse snapshot into a runner built from a small default
+configuration. The production paths do not, so today a node cannot host BANC even though one
+node has the memory for it. Parts (a) and (b) ship together: (a) alone would admit BANC to a
+node and then abort the worker on the dense allocation of (b), taking down every network on that
+node.
+
+**(a) The size model assumes dense matrices.**
+
+- Today:
+  - `SnapshotMetadata` carries shapes only (`hidden_weight_shapes`, input and output rows and
+    columns, `presence_bytes`). `snapshot_weight_shapes` turns them into dense matrices.
+  - `estimate_runner_memory` charges `rows x cols x 8` for every weight, a presence ledger
+    per slot, and a dense "initial" runner. For BANC that is about 293 GB.
+  - Node admission and the memory-peak warnings (`main.rs` ~2982, ~6342), orchestrator
+    placement (`distributed.rs` ~3544, ~3554), the N5 rule and central backup sizing all read
+    this one estimate.
+- Change:
+  - The metadata decoder reads each matrix's `csr` without materialising it. It records the
+    storage and the stored-synapse count: the last `indptr` entry, or the `values` length
+    from a counting seed like `SnapshotPresenceMetadata`'s. It does the same for CSR presence
+    matrices, and adds `w_hh_rec`, which the decoder skips today.
+  - `SnapshotMetadata` gains a per-matrix storage and nnz. `resolved_storage(meta)` applies
+    `weight_storage`, `auto` and `weight_storage_dense_max_bytes` exactly as the import does,
+    sharing one function with `sparse::load_matrix`.
+  - `estimate_runner_memory` charges sparse matrices `SparseRows` heap bytes, using one
+    helper shared with `resident_weight_bytes`. It charges CSR presence from its nnz, and the
+    ledger as the sparse runner keeps it.
+  - Import peak: the decoded CSR vectors (indptr, indices and values in doubling vectors),
+    plus the skeleton runner of (b), plus steady state minus weights.
+  - Export peak: the CSR snapshot copy plus its JSON text.
+  - The dense estimates do not change, and the existing estimate tests pin them.
+- Proof:
+  - Within the existing tolerance (+-11 %) of the measured complete loads: BANC peak RSS
+    0.76 GB with 194 MB resident weights; male CNS 1.26 GB with 347 MB.
+  - Within tolerance of `examples/mem_audit.rs` on the parity CSR snapshot.
+  - Every consumer above is read once for its own dense assumptions (`rows * cols` on
+    shapes).
+
+**(b) The node load paths build a dense runner before the import.**
+
+- Today:
+  - `main.rs` ~6467 (node preload) and `distributed.rs` ~22545 (`LoadNetwork`) call
+    `Runner::new(.., snapshot.net, ..)`. That builds random dense matrices at the snapshot's
+    layer size (H x H, about 284 GB for BANC), and its morphology, before
+    `import_snapshot` replaces them.
+  - `distributed.rs` ~22503 also forces `use_morphology`, `morpho_growth_enabled` and
+    `growth_enabled` on the pre-import configuration of every AARNN load.
+- Change:
+  - Add `Runner::for_snapshot_import(lif, stdp, &net, model, learning)`. It is a runner with
+    the snapshot's settings, one-cell layers, no random weights and no morphology. The import
+    replaces sizes, weights, topology and RNG state.
+  - The two paths use it when the snapshot holds a CSR matrix, or its resolved storage
+    (above) is sparse. Dense snapshots keep `Runner::new`, so their generator draws and
+    results stay bit-identical.
+  - The other `Runner::new` sites that take a snapshot's configuration are checked too:
+    `main.rs` ~1899, ~3720, ~5742; `distributed.rs` ~2069, ~2271, ~2308, ~10602.
+  - `LoadNetwork` stops forcing routed morphology on a snapshot whose matrices are sparse,
+    and logs it. A later `ConfigPayload` that turns it on is refused (review finding 4).
+- Proof:
+  - A `LoadNetwork` of the parity CSR snapshot through the distributed path: the
+    pre-import runner's resident weights are under 1 MB, the import succeeds, and the state
+    digest equals the bench's.
+  - The same under `systemd-run -p MemoryMax=4G` for BANC on this laptop.
+  - Dense loads unchanged: existing load tests and the default-hash test.
+
+### Review fixes (19 Dec)
+
+- Finding 1, CSR snapshots loaded as all-zero brains by older binaries:
+  - A CSR matrix is now written without `data`, so main's `Matrix2` (`data` required)
+    refuses the file. Dense output is byte for byte as before.
+  - `format_version` is 1 when a snapshot holds CSR and absent otherwise. A newer format is
+    refused at import.
+- Finding 3: a built network whose sparse or auto request is ignored (routed morphology) now
+  records `weight_storage = dense`, so its own snapshot re-imports.
+- Finding 4: `apply_config` refuses a configuration that turns on routed morphology for a
+  runner with sparse layers, and keeps the old configuration.
+- Finding 5, import rewiring (`apply_import_topology_sparse_rewiring`): with the flag on, it
+  removes the lowest-scored `1 - keep_fraction` of the synapses and rescales the rest by a
+  distance and region gain. The profiles that turn it on are C. elegans 0.74, Drosophila
+  0.78, hexapod 0.80 and zebrafish 0.78; profile backfill turns it on for a snapshot that does
+  not name it. The complete fly snapshots name it off. Sparse layers skip it. The decision
+  for connectome imports in both storages is open with the owner.
+
 ## Stacking
 
 `feat/connectome-plasticity-bounds` (per-edge bounds, DA-gated sites, mask fix, probes) and
