@@ -2453,6 +2453,303 @@ impl SynapseIndexMap {
     }
 }
 
+/// Where a snapshot import has got to (see [`ImportControl`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportPhase {
+    Pending,
+    Decode,
+    Matrices,
+    Topology,
+    /// Procedural anatomy of a point-only network (`done`/`total` count
+    /// routed connections).
+    Anatomy,
+    Morphology,
+    State,
+    Done,
+}
+
+impl ImportPhase {
+    const ALL: [Self; 8] = [
+        Self::Pending,
+        Self::Decode,
+        Self::Matrices,
+        Self::Topology,
+        Self::Anatomy,
+        Self::Morphology,
+        Self::State,
+        Self::Done,
+    ];
+}
+
+/// A snapshot of an import's progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProgress {
+    pub phase: ImportPhase,
+    pub done: u64,
+    pub total: u64,
+    /// Cancelled: the import stops at its next check and never commits.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Default)]
+struct ImportProgressCells {
+    phase: std::sync::atomic::AtomicU8,
+    done: std::sync::atomic::AtomicU64,
+    total: std::sync::atomic::AtomicU64,
+}
+
+/// Whether an import may still be cancelled (see [`ImportControl::commit`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ImportDecision {
+    #[default]
+    Open,
+    Cancelled,
+    Committed,
+}
+
+/// Progress and cancellation for a snapshot import. Clones share state, so
+/// one clone can watch or cancel an import another thread runs.
+///
+/// A cancelled import returns [`ImportCancelled`] inside its error. It may
+/// stop part-way, so import into a runner that is not in use and drop it on
+/// error (as [`crate::engine::RunnerEngine::prepare_snapshot_json`] does).
+///
+/// Whoever installs the result calls [`ImportControl::commit`] first, under
+/// the same lock as the install: cancel and commit are decided under one
+/// mutex, so once [`ImportControl::cancel`] returns `true` the result is
+/// never installed, and once `commit` succeeds `cancel` returns `false`.
+#[derive(Clone, Debug, Default)]
+pub struct ImportControl {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<ImportProgressCells>,
+    decision: std::sync::Arc<std::sync::Mutex<ImportDecision>>,
+}
+
+impl ImportControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Share an existing cancellation flag. Setting the flag directly
+    /// cancels too, but only [`ImportControl::cancel`] reports whether the
+    /// result was already committed.
+    pub fn with_cancel_flag(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            cancel,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `other` is a clone of this control.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.progress, &other.progress)
+    }
+
+    pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancel.clone()
+    }
+
+    fn decision(&self) -> std::sync::MutexGuard<'_, ImportDecision> {
+        self.decision
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Cancel the import. Returns `false` when it is too late: the result was
+    /// already committed (and may be installed). Once this returns `true`,
+    /// [`ImportControl::commit`] fails and the result is never installed.
+    pub fn cancel(&self) -> bool {
+        let mut decision = self.decision();
+        if *decision == ImportDecision::Committed {
+            return false;
+        }
+        *decision = ImportDecision::Cancelled;
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// Claim the right to install the result: fails if the import was
+    /// cancelled, and afterwards [`ImportControl::cancel`] returns `false`.
+    /// Call it under the lock that guards the install, right before it.
+    pub fn commit(&self) -> Result<(), ImportCancelled> {
+        let mut decision = self.decision();
+        if *decision == ImportDecision::Cancelled || self.is_cancelled() {
+            *decision = ImportDecision::Cancelled;
+            return Err(ImportCancelled);
+        }
+        *decision = ImportDecision::Committed;
+        Ok(())
+    }
+
+    pub fn is_committed(&self) -> bool {
+        *self.decision() == ImportDecision::Committed
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop here if the import was cancelled.
+    pub fn check(&self) -> Result<(), ImportCancelled> {
+        if self.is_cancelled() {
+            Err(ImportCancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn progress(&self) -> ImportProgress {
+        use std::sync::atomic::Ordering::Relaxed;
+        ImportProgress {
+            phase: ImportPhase::ALL
+                .get(self.progress.phase.load(Relaxed) as usize)
+                .copied()
+                .unwrap_or(ImportPhase::Pending),
+            done: self.progress.done.load(Relaxed),
+            total: self.progress.total.load(Relaxed),
+            cancelled: self.is_cancelled(),
+        }
+    }
+
+    /// Enter `phase`, or stop if the import was cancelled.
+    fn enter(&self, phase: ImportPhase) -> Result<(), ImportCancelled> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.check()?;
+        self.progress.done.store(0, Relaxed);
+        self.progress.total.store(0, Relaxed);
+        self.progress.phase.store(phase as u8, Relaxed);
+        Ok(())
+    }
+
+    fn finish(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.progress.phase.store(ImportPhase::Done as u8, Relaxed);
+    }
+
+    fn set_counts(&self, done: u64, total: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.progress.total.store(total, Relaxed);
+        self.progress.done.store(done, Relaxed);
+    }
+}
+
+/// The error an [`ImportControl`] cancellation returns (downcast the
+/// `anyhow::Error` to tell it from a failed import).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportCancelled;
+
+impl std::fmt::Display for ImportCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot import cancelled")
+    }
+}
+
+impl std::error::Error for ImportCancelled {}
+
+/// The network [`Runner::new`] builds for `net` with `neuron_model`:
+/// `net` with its axonal delay model resolved, the clumping layer defaults
+/// and design regions applied and, under AARNN growth, biological I/O left
+/// for growth to form and at least one hidden cell.
+pub fn runner_network_config(net: &NetworkConfig, neuron_model: NeuronModel) -> NetworkConfig {
+    let mut net = net.clone();
+    // A new network measures axonal delays along the axon tree unless
+    // its configuration (or NM_AXON_DELAY_MODEL) says otherwise.
+    net.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
+        net.axon_delay_model,
+        crate::config::AxonDelayModel::Path,
+    ));
+    let aarnn_growth = matches!(neuron_model, NeuronModel::Aarnn) && net.growth_enabled;
+    if net.clumping_design != crate::config::ClumpingDesign::None
+        && net.num_hidden_layers <= 1
+        && !aarnn_growth
+    {
+        apply_clumping_layer_defaults(&mut net);
+    }
+    if net.clumping_design != crate::config::ClumpingDesign::None && net.brain_regions.is_empty() {
+        let design = net.clumping_design;
+        crate::config::apply_clumping_design(&mut net, design);
+    }
+    if aarnn_growth {
+        // AARNN growth forms I/O populations dynamically for unprofiled
+        // biological networks. Profile snapshots carry mapped I/O
+        // populations, so retain them as the append-only baseline.
+        if net.clumping_design == crate::config::ClumpingDesign::None
+            && net.io_channels_are_biological
+        {
+            net.num_sensory_neurons = 0;
+            net.num_output_neurons = 0;
+        }
+        net.num_hidden_layers = net.num_hidden_layers.max(1);
+        net.num_hidden_per_layer_initial = net.num_hidden_per_layer_initial.max(1);
+    }
+    net
+}
+
+/// The runner fields [`Runner::new`] derives from a network's configuration
+/// that an import of a **network file** keeps from the runner it goes into:
+/// the output-to-sensory feedback map and the growth I/O population
+/// targets.
+///
+/// A network file carries no runtime state (the MaleCNS fly's,
+/// `nao_network.json`); a runner's own export does, and its import restores
+/// all three. So a network file imported into a runner built for its
+/// network keeps that runner's values, and one imported into a
+/// [`Runner::import_shell`] needs the same values set first
+/// ([`Runner::apply_network_io_defaults`]; an import into a shell does it
+/// itself). [`Runner::new`] computes them here too, so the two cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkIoDefaults {
+    /// Output `k` feeds back to sensory `k mod S`; all `-1` without sensory
+    /// cells.
+    pub feedback_map: Vec<i32>,
+    /// Sensory population growth aims for.
+    pub target_num_sensory: usize,
+    /// Motor (output) population growth aims for.
+    pub target_num_output: usize,
+}
+
+impl NetworkIoDefaults {
+    /// What `Runner::new(.., net, neuron_model, ..)` sets.
+    pub fn for_network(net: &NetworkConfig, neuron_model: NeuronModel) -> Self {
+        Self::for_runner_network(&runner_network_config(net, neuron_model), neuron_model)
+    }
+
+    /// [`Self::for_network`] for a network already as `Runner::new` builds
+    /// it ([`runner_network_config`]).
+    fn for_runner_network(net: &NetworkConfig, neuron_model: NeuronModel) -> Self {
+        let (sensory, outputs) = (net.num_sensory_neurons, net.num_output_neurons);
+        let feedback_map = if sensory > 0 {
+            (0..outputs).map(|k| (k % sensory) as i32).collect()
+        } else {
+            vec![-1; outputs]
+        };
+        let (target_sensory, target_output) = if matches!(neuron_model, NeuronModel::Aarnn)
+            && net.growth_enabled
+            && net.io_channels_are_biological
+            && net.growth_io_ratio_policy.enabled
+        {
+            let interneurons = (net.num_hidden_layers as u64)
+                .saturating_mul(net.num_hidden_per_layer_initial as u64);
+            let (ratio_sensory, ratio_output) = net
+                .growth_io_ratio_policy
+                .targets_for_interneurons(interneurons);
+            (
+                ratio_sensory.max(sensory as u64),
+                ratio_output.max(outputs as u64),
+            )
+        } else {
+            (sensory as u64, outputs as u64)
+        };
+        Self {
+            feedback_map,
+            target_num_sensory: target_sensory.min(usize::MAX as u64) as usize,
+            target_num_output: target_output.min(usize::MAX as u64) as usize,
+        }
+    }
+}
+
 /// Interactive executor holding parameters, weights, membrane state, and
 /// optional morphology/routing caches. See module docs for an overview.
 pub struct Runner {
@@ -2765,6 +3062,8 @@ pub struct Runner {
     morpho_async_rx: Option<std::sync::Arc<std::sync::Mutex<Receiver<MorphoAsyncResult>>>>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_seq: u64,
+    /// Built by [`Runner::import_shell`] and not yet imported into.
+    import_shell: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     // Per-step list of released synapses for simple visualization (capped in size)
     /// Per‑frame list of released synapses (capped) for UI flashes.
@@ -3321,6 +3620,27 @@ fn realtime_ipc_policy() -> &'static RealtimeIpcPolicy {
                 .unwrap_or(200_000),
         }
     })
+}
+
+/// Whether the realtime IPC policy skips a morphology rebuild for a network
+/// whose weight matrices hold `synapse_upper_bound` entries.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn realtime_policy_skips_morphology(synapse_upper_bound: usize) -> bool {
+    #[cfg(test)]
+    if FORCED_REALTIME_MORPHO_SKIP.with(std::cell::Cell::get) {
+        return true;
+    }
+    let rt_policy = realtime_ipc_policy();
+    rt_policy.disable_morpho
+        || (rt_policy.enabled && synapse_upper_bound > rt_policy.morpho_safe_max_synapses)
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+thread_local! {
+    /// Test-only: act as if `NM_REALTIME_DISABLE_MORPHO=1` on this thread
+    /// (the policy itself is read from the environment once per process).
+    static FORCED_REALTIME_MORPHO_SKIP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -8342,39 +8662,25 @@ impl Runner {
         neuron_model: NeuronModel,
         learning: Learning,
     ) -> Self {
-        let mut net_actual = net.clone();
-        // A new network measures axonal delays along the axon tree unless
-        // its configuration (or NM_AXON_DELAY_MODEL) says otherwise.
-        net_actual.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
-            net_actual.axon_delay_model,
-            crate::config::AxonDelayModel::Path,
-        ));
-        if net_actual.clumping_design != crate::config::ClumpingDesign::None
-            && net_actual.num_hidden_layers <= 1
-            && !(matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled)
-        {
-            apply_clumping_layer_defaults(&mut net_actual);
-        }
-        if net_actual.clumping_design != crate::config::ClumpingDesign::None
-            && net_actual.brain_regions.is_empty()
-        {
-            let design = net_actual.clumping_design;
-            crate::config::apply_clumping_design(&mut net_actual, design);
-        }
-        if matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled {
-            // AARNN growth forms I/O populations dynamically for unprofiled
-            // biological networks. Profile snapshots carry mapped I/O
-            // populations, so retain them as the append-only baseline.
-            if net_actual.clumping_design == crate::config::ClumpingDesign::None
-                && net_actual.io_channels_are_biological
-            {
-                net_actual.num_sensory_neurons = 0;
-                net_actual.num_output_neurons = 0;
-            }
-            net_actual.num_hidden_layers = net_actual.num_hidden_layers.max(1);
-            net_actual.num_hidden_per_layer_initial =
-                net_actual.num_hidden_per_layer_initial.max(1);
-        }
+        Self::new_runner(lif, stdp, net, neuron_model, learning, true)
+    }
+
+    /// [`Runner::new`]; without `initial_morphology` no morphology is built
+    /// (as when the realtime IPC policy skips it).
+    fn new_runner(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+        #[cfg_attr(
+            not(all(feature = "morpho", feature = "growth3d")),
+            allow(unused_variables)
+        )]
+        initial_morphology: bool,
+    ) -> Self {
+        let net_actual = runner_network_config(&net, neuron_model);
+        let io_defaults = NetworkIoDefaults::for_runner_network(&net_actual, neuron_model);
         // Build initial weights
         let mut built: BuiltNetwork = build_network(&net_actual, &mut rand::rng());
         if matches!(neuron_model, NeuronModel::Aarnn) && net_actual.use_morphology {
@@ -8449,11 +8755,12 @@ impl Runner {
         let decay_m = libm::exp(-lif.dt / lif.tau_m);
         let decay_pre = libm::exp(-lif.dt / stdp.tau_pre);
         let decay_post = libm::exp(-lif.dt / stdp.tau_post);
-        let feedback_map = if s_count > 0 {
-            (0..o_count).map(|k| (k % s_count) as i32).collect()
-        } else {
-            vec![-1; o_count]
-        };
+        #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
+        let NetworkIoDefaults {
+            feedback_map,
+            target_num_sensory,
+            target_num_output,
+        } = io_defaults;
         #[cfg(feature = "growth3d")]
         let topo = crate::topology::Topology3D::new();
 
@@ -8468,25 +8775,6 @@ impl Runner {
 
         let spk_hist_s = VecDeque::from(vec![Array1::<i8>::zeros(s_count); hist_len]);
         let spk_hist_o = VecDeque::from(vec![Array1::<i8>::zeros(o_count); hist_len]);
-        #[cfg(feature = "growth3d")]
-        let initial_growth_io_targets = if matches!(neuron_model, NeuronModel::Aarnn)
-            && net_actual.growth_enabled
-            && net_actual.io_channels_are_biological
-            && net_actual.growth_io_ratio_policy.enabled
-        {
-            let ratio_targets = net_actual
-                .growth_io_ratio_policy
-                .targets_for_interneurons((l_count as u64).saturating_mul(h_size as u64));
-            (
-                ratio_targets.0.max(net_actual.num_sensory_neurons as u64),
-                ratio_targets.1.max(net_actual.num_output_neurons as u64),
-            )
-        } else {
-            (
-                net_actual.num_sensory_neurons as u64,
-                net_actual.num_output_neurons as u64,
-            )
-        };
         let spk_hist_h = (0..l_count)
             .map(|_| VecDeque::from(vec![Array1::<i8>::zeros(h_size); hist_len]))
             .collect();
@@ -8703,9 +8991,9 @@ impl Runner {
             #[cfg(feature = "growth3d")]
             early_cell_next_id: 1,
             #[cfg(feature = "growth3d")]
-            target_num_sensory: initial_growth_io_targets.0.min(usize::MAX as u64) as usize,
+            target_num_sensory,
             #[cfg(feature = "growth3d")]
-            target_num_output: initial_growth_io_targets.1.min(usize::MAX as u64) as usize,
+            target_num_output,
             #[cfg(feature = "growth3d")]
             spawn_energy_depletion_zones: Vec::new(),
             #[cfg(feature = "growth3d")]
@@ -8736,6 +9024,7 @@ impl Runner {
             morpho_async_rx: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: 0,
+            import_shell: false,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             released_events: Vec::with_capacity(256),
             #[cfg(any(feature = "ui", feature = "growth3d"))]
@@ -8954,16 +9243,14 @@ impl Runner {
 
         // Build initial morphology snapshot (no behavior dependency)
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        {
+        if initial_morphology {
             let rt_policy = realtime_ipc_policy();
             let morpho_synapse_upper_bound = this.w_in.len()
                 + this.w_out.len()
                 + this.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + this.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + this.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
-            if rt_policy.disable_morpho || rt_force_morpho_off {
+            if realtime_policy_skips_morphology(morpho_synapse_upper_bound) {
                 nm_log!(
                     "[info] Morphology rebuild skipped during runner init for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -8974,6 +9261,8 @@ impl Runner {
                 this.rebuild_morphology();
             }
         }
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let _ = initial_morphology;
 
         #[cfg(feature = "growth3d")]
         {
@@ -9809,17 +10098,104 @@ impl Runner {
     }
 
     #[allow(dead_code)]
+    /// A runner to import a snapshot into, built for the small default
+    /// network instead of the network the snapshot will replace.
+    ///
+    /// An import replaces the whole network, so building the real one first
+    /// (`Runner::new` with its configuration: random initial weights and their
+    /// morphology) is thrown away, and for large networks it costs more than
+    /// the import (over 15 minutes for the 12,000-cell male CNS fly).
+    ///
+    /// An import into a shell gives what an import into a runner built for
+    /// the snapshot's network gives:
+    /// - The shell has no morphology. The import builds one from the
+    ///   imported weights when the snapshot stores none, unless the realtime
+    ///   IPC policy (`NM_REALTIME_IPC`, `NM_REALTIME_DISABLE_MORPHO`) skips
+    ///   that rebuild; then the network has none, as a runner built for it
+    ///   under that policy has none.
+    /// - A network file (no runtime state) gets the [`NetworkIoDefaults`] of
+    ///   its own network, set by the import before it installs the network.
+    ///
+    /// Use it wherever a fresh runner exists only to receive a snapshot
+    /// ([`crate::engine::RunnerEngine::prepare_snapshot_json`], a node's
+    /// startup preload); if the import fails, build the real runner instead.
+    pub fn import_shell(
+        lif: LIFParams,
+        stdp: STDPParams,
+        neuron_model: NeuronModel,
+        learning: Learning,
+    ) -> Self {
+        let mut runner = Self::new_runner(
+            lif,
+            stdp,
+            NetworkConfig::default(),
+            neuron_model,
+            learning,
+            false,
+        );
+        runner.import_shell = true;
+        runner
+    }
+
+    /// Whether this runner is an [`Runner::import_shell`] not yet imported
+    /// into.
+    pub fn is_import_shell(&self) -> bool {
+        self.import_shell
+    }
+
+    /// Set the [`NetworkIoDefaults`] fields to what `Runner::new` sets for
+    /// `net` with this runner's neuron model: needed before a network file
+    /// of `net` is imported into a runner not built for `net`. An import into
+    /// a [`Runner::import_shell`] calls it itself.
+    pub fn apply_network_io_defaults(&mut self, net: &NetworkConfig) {
+        #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
+        let NetworkIoDefaults {
+            feedback_map,
+            target_num_sensory,
+            target_num_output,
+        } = NetworkIoDefaults::for_network(net, self.neuron_model);
+        self.feedback_map = feedback_map;
+        #[cfg(feature = "growth3d")]
+        {
+            self.target_num_sensory = target_num_sensory;
+            self.target_num_output = target_num_output;
+        }
+    }
+
     pub fn import_network_json(&mut self, s: &str) -> anyhow::Result<()> {
+        self.import_network_json_with(s, &ImportControl::default())
+    }
+
+    /// [`Runner::import_network_json`] with progress and cancellation.
+    pub fn import_network_json_with(
+        &mut self,
+        s: &str,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        control.enter(ImportPhase::Decode)?;
         let snap = decode_snapshot_with_profile_backfill(s)?;
-        self.import_snapshot(snap)
+        self.import_snapshot_with(snap, control)
     }
 
     pub fn import_network_reader<R>(&mut self, reader: &mut R) -> anyhow::Result<()>
     where
         R: Read + Seek,
     {
+        self.import_network_reader_with(reader, &ImportControl::default())
+    }
+
+    /// [`Runner::import_network_reader`] with progress and cancellation.
+    pub fn import_network_reader_with<R>(
+        &mut self,
+        reader: &mut R,
+        control: &ImportControl,
+    ) -> anyhow::Result<()>
+    where
+        R: Read + Seek,
+    {
+        control.enter(ImportPhase::Decode)?;
         let snap = decode_snapshot_from_reader_with_profile_backfill(reader)?;
-        self.import_snapshot(snap)
+        self.import_snapshot_with(snap, control)
     }
 
     /// Import an already decoded checkpoint, moving its matrices into this
@@ -9830,12 +10206,61 @@ impl Runner {
     /// The decode and rebuild transients are handed back to the kernel
     /// afterwards ([`crate::monitor::release_free_heap`]).
     pub fn import_snapshot(&mut self, snap: Snapshot) -> anyhow::Result<()> {
-        let imported = self.import_snapshot_inner(snap);
+        self.import_snapshot_with(snap, &ImportControl::default())
+    }
+
+    /// [`Runner::import_snapshot`] with progress and cancellation. A
+    /// cancelled import may stop part-way (see [`ImportControl`]).
+    ///
+    /// Started outside any rayon pool, the import (its anatomy and morphology
+    /// rebuilds) runs on a pool of its own with threads from the node's
+    /// import share at `NM_IMPORT_NICE` ([`crate::node_loads::run_import`]:
+    /// `NM_IMPORT_THREADS`, `NM_IMPORT_THREADS_TOTAL`), so it does not
+    /// compete for the global pool with networks that are stepping. Inside a
+    /// pool (a node load's, a test's) it stays there.
+    pub fn import_snapshot_with(
+        &mut self,
+        snap: Snapshot,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        #[cfg(feature = "parallel")]
+        let imported = if rayon::current_thread_index().is_none() {
+            // The import seeds and draws from the thread-local `fastrand`
+            // generator. Carry its state to the pool thread and back, so
+            // the hop is invisible to a caller that keeps drawing.
+            let seed = fastrand::get_seed();
+            let (imported, seed) = crate::node_loads::run_import(|| {
+                fastrand::seed(seed);
+                let imported = self.import_snapshot_inner(snap, control);
+                (imported, fastrand::get_seed())
+            });
+            fastrand::seed(seed);
+            imported
+        } else {
+            self.import_snapshot_inner(snap, control)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let imported = self.import_snapshot_inner(snap, control);
         crate::monitor::release_free_heap(false);
+        if imported.is_ok() {
+            control.finish();
+        }
         imported
     }
 
-    fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
+    fn import_snapshot_inner(
+        &mut self,
+        mut snap: Snapshot,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        observe_time!("import/total");
+        control.enter(ImportPhase::Matrices)?;
+        let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
+        if self.import_shell {
+            // What a runner built for the snapshot's network holds and a
+            // network file does not restore (see `NetworkIoDefaults`).
+            self.apply_network_io_defaults(&snap.net);
+        }
         snap.net.deployment.migrate_legacy_import();
         // The JSON decoders resolve this; an in-memory snapshot that does not
         // name the model is a legacy one too.
@@ -9995,8 +10420,11 @@ impl Runner {
             }
             self.u_o = None;
         }
+        drop(span_matrices);
+        control.enter(ImportPhase::Topology)?;
         #[cfg(feature = "growth3d")]
         {
+            let span_topology = crate::obs::DebugTimer::new("import/topology");
             if let Some(topo) = snap.topo {
                 // Use provided topology
                 self.topo = topo;
@@ -10028,11 +10456,22 @@ impl Runner {
                 },
             );
             self.procedural_reconstruction_error = snapshot_procedural_reconstruction_error;
+            drop(span_topology);
             if self.procedural_reconstruction.is_none() {
-                match self.reconstruct_point_only_import(import_seed.max(1)) {
+                observe_time!("import/point_only_reconstruction");
+                control.enter(ImportPhase::Anatomy)?;
+                let progress = |done: u64, total: u64| control.set_counts(done, total);
+                let hooks = crate::morphology_contract::ReconstructionHooks {
+                    cancel: Some(&control.cancel),
+                    progress: Some(&progress),
+                };
+                match self.reconstruct_point_only_import(import_seed.max(1), hooks) {
                     Ok(reconstruction) => {
                         self.procedural_reconstruction = Some(reconstruction);
                         self.procedural_reconstruction_error = None;
+                    }
+                    Err(crate::morphology_contract::MorphologyError::Cancelled) => {
+                        return Err(ImportCancelled.into());
                     }
                     Err(error) => {
                         // Keep the imported connectome executable while
@@ -10048,6 +10487,7 @@ impl Runner {
                     }
                 }
             }
+            let _span_bio = crate::obs::DebugTimer::new("import/histories_bio_rewiring");
             if snapshot_runtime_state.is_none() {
                 self.biological_neuron_ids.clear();
                 self.biological_ownership = None;
@@ -10090,11 +10530,12 @@ impl Runner {
                 + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
+            let rt_skips_morpho = realtime_policy_skips_morphology(morpho_synapse_upper_bound);
             if has_snapshot_morphology {
                 nm_log!("[info] Import morphology rebuild skipped; restoring persisted morphology");
-            } else if rt_policy.disable_morpho || rt_force_morpho_off {
+            } else if rt_skips_morpho {
+                // An import shell has no morphology, so the network gets
+                // none, as a runner built for it under this policy has none.
                 nm_log!(
                     "[info] Import morphology rebuild skipped for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -10102,9 +10543,13 @@ impl Runner {
                     rt_policy.morpho_safe_max_synapses
                 );
             } else {
+                observe_time!("import/rebuild_morphology");
+                control.enter(ImportPhase::Morphology)?;
                 self.rebuild_morphology();
             }
         }
+        control.enter(ImportPhase::State)?;
+        let span_reset = crate::obs::DebugTimer::new("import/reset_and_runtime_state");
         // Sanitize feedback map to match outputs
         if self.feedback_map.len() != self.net.num_output_neurons {
             self.feedback_map = vec![-1; self.net.num_output_neurons];
@@ -10122,6 +10567,7 @@ impl Runner {
         // Clear all runtime state after structural update
         #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
         let topology_kept = self.reset_with_morphology_rebuild(!has_snapshot_morphology);
+        control.check()?;
         #[cfg(feature = "growth3d")]
         // reset clears dynamic values but does not rebuild per-neuron biology;
         // restore it from the authoritative imported topology before applying
@@ -10138,6 +10584,7 @@ impl Runner {
                 self.topo.early_cells = imported_early_cells;
             }
             self.apply_snapshot_runtime_state(runtime_state);
+            control.check()?;
             // Restored route delays (a snapshot without its morphology) were
             // quantised for the exporting run's depth/dt; re-quantise them for
             // this configuration on the next step (same lengths, so an
@@ -10148,8 +10595,11 @@ impl Runner {
                 self.route_steps_depth = Some(usize::MAX);
             }
         }
+        drop(span_reset);
+        let _span_finish = crate::obs::DebugTimer::new("import/growth_state_presence");
         #[cfg(feature = "growth3d")]
         self.ensure_biological_growth_state();
+        control.check()?;
         #[cfg(feature = "growth3d")]
         if self.net.aarnn_relayout_laminae_on_import
             && self.laminar_axis() == AarnnLaminarAxis::LegacyX
@@ -10202,6 +10652,7 @@ impl Runner {
             self.conn_presence_out = counts(presence)?;
         }
         self.sync_presence_sizes();
+        control.check()?;
         // The imported counters hold every step so far; the first step's
         // end runs a Dale pass over the imported weights.
         self.reset_presence_ledger();
@@ -10226,6 +10677,7 @@ impl Runner {
         self.t = snapshot_step;
         self.t_ms = snapshot_time_ms;
         self.rng.seed(import_seed);
+        self.import_shell = false;
 
         Ok(())
     }
@@ -10542,12 +10994,10 @@ impl Runner {
                 + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
             if !rebuild_morphology {
                 // Snapshot import restores its authoritative Morphology after
                 // reset, so rebuilding morphology here would be discarded.
-            } else if rt_policy.disable_morpho || rt_force_morpho_off {
+            } else if realtime_policy_skips_morphology(morpho_synapse_upper_bound) {
                 nm_log!(
                     "[info] Reset morphology rebuild skipped for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -11382,7 +11832,10 @@ impl Runner {
         self.delay_cache_dirty = true;
         self.recalc_hist_len_and_resize();
         if self.procedural_reconstruction.is_some() {
-            match self.reconstruct_point_only_import(self.rng.get_seed().max(1)) {
+            match self.reconstruct_point_only_import(
+                self.rng.get_seed().max(1),
+                crate::morphology_contract::ReconstructionHooks::default(),
+            ) {
                 Ok(reconstruction) => {
                     self.procedural_reconstruction = Some(reconstruction);
                     self.procedural_reconstruction_error = None;
@@ -11815,6 +12268,7 @@ impl Runner {
     fn reconstruct_point_only_import(
         &self,
         seed: u64,
+        hooks: crate::morphology_contract::ReconstructionHooks<'_>,
     ) -> Result<
         crate::morphology_contract::PointOnlyReconstruction,
         crate::morphology_contract::MorphologyError,
@@ -11985,6 +12439,7 @@ impl Runner {
             }
             Ok(())
         };
+        let span_edges = crate::obs::DebugTimer::new("import/point_only/edges");
         let mut count = 0usize;
         visit_edges(&mut |_, _, _| count += 1)?;
         // Route checks against every routed path and soma scale with the
@@ -12025,6 +12480,7 @@ impl Runner {
             neurons,
             connections,
         };
+        drop(span_edges);
         let mut config = ReconstructionConfig::default();
         config.seed = seed.max(1);
         config.conduction_velocity_m_per_s = self.net.aarnn_velocity.max(1.0e-6) as f64;
@@ -12097,11 +12553,13 @@ impl Runner {
             forbidden: Vec::new(),
             clearance_mm: 0.002,
         };
-        let mut reconstruction = crate::morphology_contract::reconstruct_point_only_connectome(
-            connectome,
-            environment,
-            config,
-        )?;
+        let mut reconstruction =
+            crate::morphology_contract::reconstruct_point_only_connectome_with(
+                connectome,
+                environment,
+                config,
+                hooks,
+            )?;
         reconstruction.heuristic_calibration = Some(calibration);
         reconstruction.source_positions = source_positions;
         reconstruction.validate_calibration()?;
@@ -33288,6 +33746,300 @@ mod tests {
             out_l, in_l,
             "AARNN output source should not precede sensory target layer"
         );
+    }
+
+    #[test]
+    fn cancel_and_commit_are_decided_once() {
+        let cancelled = ImportControl::new();
+        assert!(cancelled.cancel());
+        assert_eq!(cancelled.commit(), Err(ImportCancelled));
+        assert!(cancelled.progress().cancelled);
+
+        let committed = ImportControl::new();
+        assert_eq!(committed.commit(), Ok(()));
+        assert!(!committed.cancel(), "a committed import reported a cancel");
+        assert!(!committed.is_cancelled());
+        assert!(committed.is_committed());
+
+        // A raw shared flag still stops the commit.
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(ImportControl::with_cancel_flag(flag).commit().is_err());
+    }
+
+    /// A network file (no runtime state, as the MaleCNS fly's and NAO's)
+    /// imported into an import shell exports byte for byte what an import
+    /// into a runner built for its network exports, before and after
+    /// stepping: the shell takes the network's [`NetworkIoDefaults`] (the
+    /// feedback map and growth I/O targets the import keeps). One case per
+    /// branch of the helper.
+    #[test]
+    fn a_network_file_imports_into_a_shell_as_into_a_full_build() {
+        let model = NeuronModel::Aarnn;
+        let build = |net: NetworkConfig| {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                model,
+                Learning::Aarnn,
+            )
+        };
+        let grown = || NetworkConfig {
+            num_sensory_neurons: 24,
+            num_output_neurons: 10,
+            num_hidden_layers: 3,
+            num_hidden_per_layer_initial: 24,
+            use_morphology: true,
+            growth_enabled: true,
+            ..NetworkConfig::default()
+        };
+        let profiled = || NetworkConfig {
+            io_channels_are_biological: false,
+            aarnn_neuromod_baseline_dopamine: 0.3,
+            ..grown()
+        };
+        let cases: Vec<(&str, NetworkConfig)> = vec![
+            ("biological I/O, ratio targets", grown()),
+            ("profiled I/O", profiled()),
+            (
+                "growth off",
+                NetworkConfig {
+                    growth_enabled: false,
+                    ..profiled()
+                },
+            ),
+            (
+                "clumping, one layer, growth off",
+                NetworkConfig {
+                    growth_enabled: false,
+                    num_hidden_layers: 1,
+                    clumping_design: crate::config::ClumpingDesign::FruitFly,
+                    ..profiled()
+                },
+            ),
+        ];
+        for (name, net) in cases {
+            let json = {
+                let mut source = build(net.clone());
+                let input: Vec<i8> = (0..source.net.num_sensory_neurons)
+                    .map(|i| i8::from(i % 3 == 0))
+                    .collect();
+                for _ in 0..8 {
+                    source.step(Some(&input));
+                }
+                let mut snapshot =
+                    decode_snapshot_with_profile_backfill(&source.export_network_json().unwrap())
+                        .unwrap();
+                snapshot.runtime_state = None;
+                serde_json::to_string(&snapshot).unwrap()
+            };
+            let cfg = decode_snapshot_with_profile_backfill(&json).unwrap().net;
+
+            let built = build(cfg.clone());
+            let defaults = NetworkIoDefaults::for_network(&cfg, model);
+            assert_eq!(defaults.feedback_map, built.feedback_map, "{name}");
+            #[cfg(feature = "growth3d")]
+            assert_eq!(
+                (defaults.target_num_sensory, defaults.target_num_output),
+                (built.target_num_sensory, built.target_num_output),
+                "{name}"
+            );
+            let mut full = built;
+            full.import_snapshot(decode_snapshot_with_profile_backfill(&json).unwrap())
+                .unwrap();
+            let mut shell = Runner::import_shell(
+                LIFParams::default(),
+                STDPParams::default(),
+                model,
+                Learning::Aarnn,
+            );
+            shell
+                .import_snapshot(decode_snapshot_with_profile_backfill(&json).unwrap())
+                .unwrap();
+            assert_eq!(
+                shell.export_network_json().unwrap(),
+                full.export_network_json().unwrap(),
+                "{name}"
+            );
+            let input: Vec<i8> = (0..full.net.num_sensory_neurons)
+                .map(|i| i8::from(i % 2 == 0))
+                .collect();
+            for _ in 0..3 {
+                full.step(Some(&input));
+                shell.step(Some(&input));
+            }
+            assert_eq!(
+                shell.export_network_json().unwrap(),
+                full.export_network_json().unwrap(),
+                "{name} after stepping"
+            );
+        }
+    }
+
+    /// Under the realtime IPC policy a snapshot without stored morphology
+    /// gets none, through an import shell as through a runner built for its
+    /// network (no rebuild from its weights: for a BANC extract that took
+    /// about 370 s instead of 3 s). Without the policy both rebuild the same
+    /// morphology from the imported weights.
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
+    fn a_shell_import_under_the_realtime_policy_builds_no_morphology() {
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 29,
+            num_sensory_neurons: 7,
+            num_output_neurons: 5,
+            ..NetworkConfig::default()
+        };
+        let make = || {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let shell = || {
+            Runner::import_shell(
+                LIFParams::default(),
+                STDPParams::default(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let mut snapshot = make().snapshot();
+        snapshot.runtime_state = None;
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let morph_json = |runner: &Runner| serde_json::to_string(&runner.morph).unwrap();
+        let empty = serde_json::to_string(&Morphology::default()).unwrap();
+        // One pool thread, so the thread-local policy override, the runner
+        // builds and the imports all see it.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let imported = |realtime: bool| {
+            pool.install(|| {
+                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(realtime));
+                let mut full = make();
+                full.import_network_json(&json).unwrap();
+                let mut from_shell = shell();
+                assert!(from_shell.is_import_shell());
+                assert_eq!(morph_json(&from_shell), empty, "a shell built a morphology");
+                from_shell.import_network_json(&json).unwrap();
+                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(false));
+                (full, from_shell)
+            })
+        };
+
+        let (full, from_shell) = imported(true);
+        assert!(!from_shell.is_import_shell());
+        assert_eq!(morph_json(&from_shell), empty, "rebuilt under the policy");
+        assert_eq!(morph_json(&full), empty);
+        assert_eq!(
+            from_shell.export_network_json().unwrap(),
+            full.export_network_json().unwrap()
+        );
+
+        let (full, from_shell) = imported(false);
+        let sizes: Vec<usize> = from_shell.topo.layers.iter().map(Vec::len).collect();
+        let somas: Vec<usize> = from_shell.morph.somas.iter().map(Vec::len).collect();
+        assert_eq!(somas, sizes, "the morphology does not cover the network");
+        assert_eq!(morph_json(&from_shell), morph_json(&full));
+        assert_eq!(
+            from_shell.export_network_json().unwrap(),
+            full.export_network_json().unwrap()
+        );
+    }
+
+    /// A point-only snapshot (no stored anatomy) imports to the same network,
+    /// bit for bit, with the sequential reference router (the code before
+    /// the indexed, parallel one) and with the indexed router on 1 and on
+    /// several threads.
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "parallel"))]
+    fn point_only_import_is_bit_identical_to_the_reference_on_any_thread_count() {
+        let make = || {
+            let mut net = NetworkConfig::default();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_hidden_layers = 1;
+            net.num_hidden_per_layer_initial = 48;
+            net.num_sensory_neurons = 12;
+            net.num_output_neurons = 6;
+            net.growth_enabled = true;
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let mut source = make();
+        // About 40 % of every matrix, deterministically.
+        let mut state = 0x5EED_u64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut fill = |matrix: &mut Array2<f64>| {
+            for weight in matrix.iter_mut() {
+                let u = draw();
+                *weight = if u < 0.4 { 0.05 + u } else { 0.0 };
+            }
+        };
+        fill(&mut source.w_in);
+        fill(&mut source.w_hh_rec[0]);
+        fill(&mut source.w_out);
+        let mut snapshot = source.snapshot();
+        snapshot.procedural_reconstruction = None;
+        snapshot.procedural_reconstruction_error = None;
+        let json = serde_json::to_string(&snapshot).unwrap();
+
+        let import = |reference: bool, threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    crate::morphology_contract::RECONSTRUCT_WITH_REFERENCE
+                        .with(|flag| flag.set(reference));
+                    let mut runner = make();
+                    runner.import_network_json(&json).unwrap();
+                    crate::morphology_contract::RECONSTRUCT_WITH_REFERENCE
+                        .with(|flag| flag.set(false));
+                    let reconstruction = runner
+                        .procedural_reconstruction
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{:?}", runner.procedural_reconstruction_error));
+                    let routed = reconstruction
+                        .connections
+                        .iter()
+                        .filter(|result| {
+                            matches!(
+                                result.status,
+                                crate::morphology_contract::ReconstructionConnectionStatus::Reconstructed { .. }
+                            )
+                        })
+                        .count();
+                    (routed, serde_json::to_string(&runner.snapshot()).unwrap())
+                })
+        };
+        let (routed, before) = import(true, 1);
+        assert!(routed >= 50, "only {routed} routes");
+        for threads in [1, 4] {
+            let (_, after) = import(false, threads);
+            assert!(
+                after == before,
+                "{threads} threads: the import differs from the reference"
+            );
+        }
     }
 
     #[test]
