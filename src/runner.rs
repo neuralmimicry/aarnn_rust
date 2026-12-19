@@ -1382,6 +1382,19 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
     {
         net.aarnn_import_topology_rewire_enabled = false;
     }
+    // A connectome's contacts are placed at the soma midpoints, so densely
+    // that the uniqueness pass would act on every pair of them (about 2.9e10
+    // conflicts in the complete BANC) without separating them. It is skipped
+    // unless the file names it (an explicit `true` stays).
+    if !present_net_fields.contains("enforce_unique_geometry")
+        && profile_source
+            .get("connectome_labels")
+            .and_then(connectome_provenance)
+            .is_some()
+    {
+        net.enforce_unique_geometry = false;
+        nm_log!("[import-geometry] uniqueness skipped (connectome provenance)");
+    }
     // A snapshot written before the NMDA gate became selectable was tuned
     // and trained under the legacy gate: give its cell types the NMDA ratios
     // that carry the same charge under the Mg2+ block (after the profile
@@ -40707,7 +40720,7 @@ mod connectome_import_rewiring_tests {
 
     /// A small AARNN network as a snapshot without runtime state (an
     /// import), with rewiring parameters that change synapses.
-    fn fresh_import() -> Value {
+    pub(super) fn fresh_import() -> Value {
         let mut net = NetworkConfig::default();
         net.num_sensory_neurons = 6;
         net.num_output_neurons = 4;
@@ -40758,7 +40771,7 @@ mod connectome_import_rewiring_tests {
         v.to_string()
     }
 
-    fn import(json: &str) -> Runner {
+    pub(super) fn import(json: &str) -> Runner {
         let mut r = Runner::new(
             LIFParams::default(),
             STDPParams::default(),
@@ -40791,7 +40804,7 @@ mod connectome_import_rewiring_tests {
     /// Labels of each connectome importer (the explicit provenance and the
     /// markers of snapshots from before it). Each names BANC, so the
     /// drosophila profile (rewiring on, keep 0.78) would be backfilled.
-    fn connectome_labels() -> Vec<Value> {
+    pub(super) fn connectome_labels() -> Vec<Value> {
         let banc = "BANC v626";
         vec![
             json!({"dataset": banc, "provenance": {"kind": "connectome",
@@ -40809,7 +40822,7 @@ mod connectome_import_rewiring_tests {
 
     /// Labels of designed networks, as `build_nao_network_json.py` and
     /// `build_hexapod_network_json.py` write them.
-    fn designed_labels() -> Vec<Value> {
+    pub(super) fn designed_labels() -> Vec<Value> {
         vec![
             json!({"dataset": "NAO reverse engineered (small-primate profile)"}),
             json!({"dataset": "Hexapod sensorimotor scaffold (drosophila-aligned IO)",
@@ -40872,6 +40885,60 @@ mod connectome_import_rewiring_tests {
         assert!(backfilled.net.aarnn_import_topology_rewire_enabled);
         let whole = import(&with(&v, &labels, Some(false)));
         assert!(synapses(&backfilled) < synapses(&whole));
+    }
+}
+
+/// A connectome import skips the uniqueness pass unless its file names
+/// `enforce_unique_geometry`; designed networks keep the pass.
+#[cfg(all(test, feature = "growth3d"))]
+mod connectome_import_geometry_tests {
+    use super::connectome_import_rewiring_tests::{
+        connectome_labels, designed_labels, fresh_import, import,
+    };
+    use serde_json::Value;
+
+    /// `v` with `labels`, and `enforce_unique_geometry` absent (`None`) or
+    /// set.
+    fn with(v: &Value, labels: &Value, unique: Option<bool>) -> String {
+        let mut v = v.clone();
+        v["connectome_labels"] = labels.clone();
+        let net = v["net"].as_object_mut().expect("net");
+        match unique {
+            None => {
+                net.remove("enforce_unique_geometry");
+            }
+            Some(on) => {
+                net.insert("enforce_unique_geometry".into(), on.into());
+            }
+        }
+        v.to_string()
+    }
+
+    #[test]
+    fn a_connectome_skips_the_uniqueness_pass_unless_its_file_names_it() {
+        let v = fresh_import();
+        for labels in connectome_labels() {
+            let r = import(&with(&v, &labels, None));
+            assert!(!r.net.enforce_unique_geometry, "skipped: {labels}");
+            let r = import(&with(&v, &labels, Some(true)));
+            assert!(
+                r.net.enforce_unique_geometry,
+                "an explicit true stays: {labels}"
+            );
+            let r = import(&with(&v, &labels, Some(false)));
+            assert!(!r.net.enforce_unique_geometry, "{labels}");
+        }
+    }
+
+    #[test]
+    fn a_designed_network_keeps_the_uniqueness_pass() {
+        let v = fresh_import();
+        for labels in designed_labels() {
+            let r = import(&with(&v, &labels, None));
+            assert!(r.net.enforce_unique_geometry, "kept: {labels}");
+            let r = import(&with(&v, &labels, Some(false)));
+            assert!(!r.net.enforce_unique_geometry, "{labels}");
+        }
     }
 }
 
