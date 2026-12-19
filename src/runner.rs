@@ -10471,6 +10471,12 @@ impl Runner {
     /// the internal state remains consistent with the new parameters.
     pub fn apply_config(&mut self, mut new_net: NetworkConfig) {
         observe_time!("Runner::apply_config");
+        // Sparse layers run only what `check_sparse_import` allows: a
+        // configuration they cannot run is refused whole.
+        if let Err(e) = self.check_sparse_config(&new_net) {
+            nm_err!("[error] configuration refused, the network keeps its current one: {e:#}");
+            return;
+        }
         let new_design = new_net.clumping_design;
         if new_design != self.net.clumping_design
             && new_design != crate::config::ClumpingDesign::None

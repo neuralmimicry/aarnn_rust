@@ -846,3 +846,46 @@ fn ignored_sparse_request_is_recorded_as_dense() {
         assert_eq!(back.net.weight_storage, WeightStorage::Dense);
     }
 }
+
+/// `apply_config` refuses to turn on routed morphology for a runner with
+/// sparse layers (the next step indexed the empty dense placeholder, and
+/// layer 0 lost its recurrent drive): the old configuration stays and the
+/// runner steps as its untouched twin does.
+#[test]
+fn apply_config_refuses_morphology_for_sparse_layers() {
+    let json = small_network(1, false, false, false);
+    let mut kept = twin(&json, WeightStorage::Sparse);
+    let mut refused = twin(&json, WeightStorage::Sparse);
+    let mut cfg = refused.net.clone();
+    cfg.use_morphology = true;
+    cfg.aarnn_neuromod_decay = 0.5;
+    refused.apply_config(cfg);
+    assert!(!refused.net.use_morphology, "morphology stays off");
+    assert_eq!(
+        refused.net.aarnn_neuromod_decay,
+        kept.net.aarnn_neuromod_decay
+    );
+    assert!(refused.rec_is_sparse(0));
+    let n_in = kept.net.num_sensory_neurons;
+    let mut spiked = 0usize;
+    for step in 0..60 {
+        let x = input(step, n_in);
+        kept.step(Some(&x));
+        refused.step(Some(&x));
+        assert_eq!(spikes(&kept), spikes(&refused), "spikes at step {step}");
+        assert_eq!(
+            voltages(&kept),
+            voltages(&refused),
+            "voltages at step {step}"
+        );
+        spiked += kept.last_spk_h[0].iter().filter(|&&s| s != 0).count();
+    }
+    assert!(spiked > 0, "the comparison saw activity");
+
+    // A dense runner takes the same configuration.
+    let mut dense = twin(&json, WeightStorage::Dense);
+    let mut cfg = dense.net.clone();
+    cfg.use_morphology = true;
+    dense.apply_config(cfg);
+    assert!(dense.net.use_morphology);
+}
