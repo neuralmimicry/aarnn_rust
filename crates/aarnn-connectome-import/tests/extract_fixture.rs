@@ -126,11 +126,22 @@ fn fixture_rows() -> Vec<Row> {
         ..row(id, "sensory", "acetylcholine")
     };
     vec![
+        // Motor neurons are predicted GABA (score 0.9) unless stated: MN2
+        // has a verified transmitter, MN3 a confident monoamine prediction
+        // (an aminergic efferent), MN4 one below aminergic_min_score.
         mn(MN1, "left", "front_leg"),
-        mn(MN2, "right", "front_leg"),
-        mn(MN3, "left", "middle_leg"),
+        Row {
+            verified: "glutamate",
+            ..mn(MN2, "right", "front_leg")
+        },
+        Row {
+            nt: "octopamine",
+            ..mn(MN3, "left", "middle_leg")
+        },
         Row {
             proofread: false,
+            nt: "serotonin",
+            score: 0.5,
             ..mn(MN4, "left", "front_leg")
         },
         row(P1, vi, "acetylcholine"),
@@ -444,7 +455,38 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
         assert_eq!(n[id]["sign_class"], "excitatory-provisional", "{id}");
     }
     assert_eq!(n[P1]["sign_provisional"], false);
-    assert_eq!(n[MN3]["sign"], -1, "motor outputs rule");
+    // Motor neurons: the verified transmitter, a confident monoamine
+    // prediction (an aminergic efferent) or the assumed glutamate,
+    // provisional; their other predictions are not used.
+    assert_eq!(n[MN2]["nt"], "glutamate");
+    assert_eq!(n[MN2]["nt_source"], "verified");
+    assert_eq!(n[MN2]["sign_class"], "inhibitory");
+    for id in [MN1, MN4] {
+        assert_eq!(n[id]["nt"], "glutamate", "{id}");
+        assert_eq!(n[id]["nt_source"], "assumed-motor-neuron", "{id}");
+        assert_eq!(n[id]["sign"], -1, "{id}");
+        assert_eq!(n[id]["sign_class"], "inhibitory-provisional", "{id}");
+        assert_eq!(n[id]["sign_provisional"], true, "{id}");
+    }
+    assert_eq!(n[MN1]["nt_predicted"], "gaba");
+    assert_eq!(n[MN4]["nt_predicted"], "serotonin", "below the score");
+    assert_eq!(n[MN3]["nt"], "octopamine");
+    assert_eq!(n[MN3]["nt_source"], "predicted-aminergic");
+    assert_eq!(n[MN3]["sign_class"], "modulatory");
+    assert_eq!(n[MN3]["sign"], Value::Null);
+    // The neuromuscular junction sign is recorded separately; an aminergic
+    // efferent has no fast junction.
+    for id in [MN1, MN2, MN4] {
+        assert_eq!(n[id]["nmj_sign"], 1, "{id}");
+    }
+    assert_eq!(n[MN3]["nmj_sign"], Value::Null);
+    assert!(
+        n[MN3]["nmj"]
+            .as_str()
+            .unwrap()
+            .starts_with("aminergic efferent: peripheral release of octopamine")
+    );
+    assert!(n[P1].get("nmj_sign").is_none());
     // Non-neurons are passive graded cells with all their synapses; a cell
     // without a class stays a neuron.
     assert_eq!(n[G1]["type"], "Glia:passive");
@@ -521,12 +563,12 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
     // Sign classes, provisional and modulatory cells in the ledger.
     let ret = &r["retention"];
     assert_eq!(
-        ret["neurons with a provisional sign (transmitter unknown)"]["output"],
-        4
+        ret["neurons with a provisional sign (transmitter unknown or assumed)"]["output"],
+        6
     );
     assert_eq!(
         ret["neurons recorded modulatory (signs.modulatory)"]["output"],
-        2
+        3
     );
     assert_eq!(
         ret["synapses from modulatory cells (modulatory edges)"]["output"],
@@ -544,11 +586,20 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
     );
     let c = &r["sign_classes"]["classes"];
     assert_eq!(c["excitatory"]["neurons"], 11);
-    assert_eq!(c["inhibitory"]["neurons"], 8);
-    assert_eq!(c["modulatory"]["neurons"], 2);
+    assert_eq!(c["inhibitory"]["neurons"], 5);
+    assert_eq!(c["modulatory"]["neurons"], 3);
     assert_eq!(c["modulatory"]["synapses"], 13);
     assert_eq!(c["excitatory-provisional"]["neurons"], 4);
-    assert_eq!(c["inhibitory-provisional"]["neurons"], 0);
+    assert_eq!(c["inhibitory-provisional"]["neurons"], 2);
+    let m = &r["motor"];
+    assert_eq!(m["cells"], 4);
+    assert_eq!(m["by_basis"]["verified"]["glutamate"], 1);
+    assert_eq!(m["by_basis"]["predicted-aminergic"]["octopamine"], 1);
+    assert_eq!(m["by_basis"]["assumed-motor-neuron"]["glutamate"], 2);
+    assert_eq!(m["predictions_not_used"]["gaba"], 1);
+    assert_eq!(m["predictions_not_used"]["serotonin"], 1);
+    assert_eq!(m["sign_classes"]["inhibitory-provisional"], 2);
+    assert_eq!(m["nmj"]["sign"], 1);
     let total: u64 = c
         .as_object()
         .unwrap()
@@ -592,6 +643,10 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
         av.contains("his-inh") && av.contains("mod-dopamine+octopamine"),
         "{av}"
     );
+    assert!(
+        av.contains("mn-glutamate(provisional)-amine0.8-nmj-exc"),
+        "{av}"
+    );
     let types: Vec<&String> = dy["cell_types"].as_object().unwrap().keys().collect();
     assert_eq!(
         types,
@@ -607,8 +662,9 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
             "IN:dopamine",
             "IN:histamine",
             "MN-readout",
-            "MN:GABA",
+            "MN:Glu",
             "MN:leg",
+            "MN:octopamine",
             "NotANeuron:passive",
             "SN:proprioception:ACh",
             "Trachea:passive",
@@ -641,13 +697,13 @@ fn an_edge_naming_an_unknown_cell_fails_the_import() {
 
 #[test]
 fn exclusion_and_selection_configs_are_refused() {
-    for k in ["other", "glutamate", "histamine", "motor_outputs"] {
+    for k in ["other", "glutamate", "histamine", "motor.nmj"] {
         let mut cfg = config();
         match k {
             "other" => cfg.signs.other = SignRule::Exclude,
             "glutamate" => cfg.signs.glutamate = SignRule::Exclude,
             "histamine" => cfg.signs.histamine = SignRule::Exclude,
-            _ => cfg.signs.motor_outputs = SignRule::Exclude,
+            _ => cfg.signs.motor.nmj = SignRule::Exclude,
         }
         let e = cfg.validate().unwrap_err().to_string();
         assert!(
@@ -866,4 +922,43 @@ fn explorer_importer_accepts_and_compiles_the_extract() {
         .unwrap()
         .weight;
     assert!((w + 5.0 * config().dynamics.scale).abs() < 1e-12);
+}
+
+/// Motor neurons are all kept; only a verified transmitter or a confident
+/// monoamine prediction moves one off the assumed glutamate, and the
+/// neuromuscular junction sign is separate from the central one.
+#[test]
+fn motor_neurons_take_verified_or_confident_aminergic_transmitters() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    // Above MN3's 0.9: its octopamine prediction is no longer taken.
+    cfg.signs.motor.aminergic_min_score = 0.95;
+    let x = run(&cfg, dir.path());
+    let n = by_id(&x.doc());
+    assert_eq!(n[MN3]["nt_source"], "assumed-motor-neuron");
+    assert_eq!(n[MN3]["sign_class"], "inhibitory-provisional");
+    assert_eq!(n[MN3]["type"], "MN:Glu");
+    assert_eq!(x.report["motor"]["cells"], 4);
+    assert_eq!(x.report["retention"]["neurons: motor"]["output"], 4);
+    // An inhibitory NMJ flips the readout relay, not the central sign. With
+    // the middle leg recorded too, MN3 (an aminergic efferent) gets a
+    // readout that records its spikes whatever the NMJ rule.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.signs.motor.nmj = SignRule::Inhibitory;
+    cfg.view.legs.push("middle_leg".into());
+    let doc = run(&cfg, dir.path()).doc();
+    let n = by_id(&doc);
+    assert_eq!(n[MN1]["nmj_sign"], -1);
+    assert_eq!(n[MN1]["sign"], -1);
+    assert_eq!(n[MN2]["sign_class"], "inhibitory");
+    assert_eq!(n[MN3]["nmj_sign"], Value::Null);
+    let e = edge_signs(&doc);
+    assert_eq!(e[&(MN1.to_string(), format!("readout_{MN1}"))], -20.0);
+    assert_eq!(e[&(MN3.to_string(), format!("readout_{MN3}"))], 20.0);
+    // The assumed transmitter needs a fast sign rule of its own.
+    let mut cfg = config();
+    cfg.signs.motor.assumed_transmitter = "octopamine".into();
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("signs.motor.assumed_transmitter"), "{err}");
 }

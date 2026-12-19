@@ -69,11 +69,27 @@ modulatory = ["dopamine", "serotonin", "octopamine", "tyramine"]
 # marked PROVISIONAL in the document, the retention ledger and the report.
 other = "excitatory"
 min_nt_score = 0.0
-# Central output synapses of every motor neuron are kept. Their transmitter
-# predictions are unreliable (most predict GABA), while the verified
-# transmitter of fly motor neurons is glutamate; this rule set's glutamate
-# rule is inhibitory (GluCl), so they are inhibitory.
-motor_outputs = "inhibitory"
+
+# Motor neurons. Every motor cell and all its central synapses are kept.
+# Insect skeletal motor neurons are glutamatergic, and their transmitter
+# predictions are unreliable: all 30 BANC motor neurons with a verified
+# transmitter are glutamatergic, and 28 of them are predicted something
+# else (22 GABA, scores up to 0.84). A motor neuron's central synapses
+# therefore take its verified transmitter; else a predicted monoamine at
+# least aminergic_min_score confident (an aminergic efferent, modulatory);
+# else the assumed transmitter's rule (glutamate: inhibitory under GluCl),
+# marked PROVISIONAL. aminergic_min_score 0.8: on all BANC cells with a
+# verified transmitter, monoamine predictions at score >= 0.8 are right
+# 90-94 % of the time (octopamine 48/51, serotonin 39/42, dopamine
+# 214/239), against 16-40 % over all scores.
+[signs.motor]
+assumed_transmitter = "glutamate"
+aminergic_min_score = 0.8
+# The neuromuscular junction (motor neuron -> readout relay), recorded
+# separately from the central sign: insect skeletal NMJs are glutamatergic
+# and excitatory (ionotropic glutamate receptors). An aminergic efferent
+# has no fast junction: its readout relay only records its spikes.
+nmj = "excitatory"
 
 [dynamics]
 assumption_base = "banc888-leg-v1"
