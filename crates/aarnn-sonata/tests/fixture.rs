@@ -287,6 +287,10 @@ fn mapping_carries_signs_stp_topology_and_labels() {
     assert!(negatives > 0);
     let labels = &snap["connectome_labels"];
     assert_eq!(labels["schema"], "aarnn-sonata-labels-v1");
+    // Marked as an imported circuit, so the runtime never rewires it.
+    assert_eq!(labels["provenance"]["kind"], "connectome");
+    assert_eq!(labels["provenance"]["dataset"], labels["dataset"]);
+    assert_eq!(snap["net"]["aarnn_import_topology_rewire_enabled"], false);
     let attrs = &labels["node_attributes"];
     assert_eq!(attrs["topology"].as_array().unwrap().len(), 10);
     assert!(report["gaps"].as_array().is_some());

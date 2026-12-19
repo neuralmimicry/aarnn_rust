@@ -1400,10 +1400,16 @@ fn write_snapshot_impl<W: Write>(
         "topology_classes": crate::topology::class_counts(&store.topologies),
         "gaps": gap_list(store, &compartments),
     });
+    let dataset = format!(
+        "SONATA {}",
+        store.base_tail.last().cloned().unwrap_or_default()
+    );
     let mut labels = json!({
         "schema": LABEL_SCHEMA,
+        // Marks an imported circuit: the runtime never rewires it at import.
+        "provenance": {"kind": "connectome", "importer": "aarnn-sonata map", "dataset": dataset},
         "species": species,
-        "dataset": format!("SONATA {}", store.base_tail.last().cloned().unwrap_or_default()),
+        "dataset": dataset,
         "source_file": store.config_rel_path,
         "source_files": store.provenance,
         "sensory_nodes": sensory_labels,

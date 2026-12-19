@@ -2305,6 +2305,11 @@ def main() -> None:
         # Extra metadata is ignored by loader but useful for post-load interpretation.
         "connectome_labels": {
             "schema": "celegans-import-v2",
+            "provenance": {
+                "kind": "connectome",
+                "importer": "build_celegans_network_json.py",
+                "dataset": "openworm_celegans_connectome",
+            },
             "sensory_nodes": sensory_channels,
             "hidden_nodes": hidden_nodes,
             "neuron_nodes": neuron_nodes,
