@@ -113,6 +113,10 @@ mod shared_fs;
 mod sim;
 mod sim_executor;
 mod snapshot_transfer;
+// The library API (re-exports, runner entry point) is wider than the
+// binary uses.
+#[allow(dead_code, unused_imports)]
+mod sonata;
 #[allow(dead_code)]
 mod spike_io;
 mod stable_executor_authority;
@@ -134,7 +138,10 @@ mod topology;
 mod topology_model;
 #[cfg(feature = "ui")]
 mod ui;
-#[cfg(feature = "ui")]
+// The UI draws with it; engine's tests check display stages against it in
+// every build.
+#[cfg(any(feature = "ui", test))]
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 mod visualization;
 #[cfg(feature = "viz")]
 mod viz;
@@ -236,6 +243,9 @@ enum RuntimePayloadKindArg {
     Auto,
     Config,
     Snapshot,
+    /// A SONATA import request (`{"config_path": ...}`, a circuit under the
+    /// server's AARNN_SONATA_ROOT).
+    Sonata,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, ValueEnum)]
@@ -249,6 +259,7 @@ impl RuntimePayloadKindArg {
             Self::Auto => crate::engine::EnginePayloadKind::Auto,
             Self::Config => crate::engine::EnginePayloadKind::Config,
             Self::Snapshot => crate::engine::EnginePayloadKind::Snapshot,
+            Self::Sonata => crate::engine::EnginePayloadKind::Sonata,
         }
     }
 }

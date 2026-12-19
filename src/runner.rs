@@ -604,7 +604,16 @@ pub struct Snapshot {
     /// Global layer range if this is a partial snapshot (distributed)
     pub layer_range: Option<(usize, usize)>,
     pub runtime_state: Option<SnapshotRuntimeState>,
+    /// The source's labels and records (cell names, species, provenance; an
+    /// imported SONATA circuit's lossless store), carried through import
+    /// and export unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectome_labels: Option<serde_json::Value>,
 }
+
+/// The generator seed a snapshot without `rng_seed` is imported with (and
+/// then steps with), so every load of it builds the same network.
+const UNSEEDED_SNAPSHOT_RNG_SEED: u64 = 0x5EED_A44A_0000_0001;
 
 impl Default for Snapshot {
     fn default() -> Self {
@@ -642,6 +651,7 @@ impl Default for Snapshot {
             p_out: None,
             layer_range: None,
             runtime_state: None,
+            connectome_labels: None,
         }
     }
 }
@@ -2734,6 +2744,8 @@ pub struct Runner {
     /// Range of layers assigned to this runner in a distributed setup.
     /// If None, it handles all layers.
     pub layer_range: Option<std::ops::Range<usize>>,
+    /// The imported network's `connectome_labels` (see [`Snapshot`]).
+    pub connectome_labels: Option<serde_json::Value>,
     /// Cadence and bookkeeping of the amortised slow maintenance passes
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
@@ -8565,6 +8577,7 @@ impl Runner {
             spk_hist_o,
             hist_len,
             layer_range: None,
+            connectome_labels: None,
             // The first step ends with a Dale pass over the built weights.
             slow_maintenance: SlowMaintenance {
                 structure_changed: true,
@@ -9131,6 +9144,7 @@ impl Runner {
             p_out: Some(mat_from_nd_u32_owned(p_out)),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
+            connectome_labels: self.connectome_labels.clone(),
         }
     }
 
@@ -9265,18 +9279,30 @@ impl Runner {
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
+            // The conduction lengths and route delays are derived from the
+            // geometry: a network that routes through its morphology keeps
+            // the rebuild's, not the persisted copies. A snapshot written
+            // while evolution left them stale (see
+            // `apply_morpho_evolution_result`) would otherwise reload the
+            // stale values, and pass them on in every later export.
+            let derived = state.morph.is_some() && self.net.use_morphology;
             if let Some(morph) = state.morph {
                 self.morph = morph;
+                // Snapshots older than neuron topologies carry no policy.
+                self.morph.topology_policy =
+                    crate::morphology::TopologyPolicy::from_config(&self.net);
                 self.rebuild_syn_maps_from_morph();
             }
-            self.syn_ax_len = state.syn_ax_len;
-            self.syn_den_len = state.syn_den_len;
-            self.syn_path_len_scale = state.syn_path_len_scale;
+            if !derived {
+                self.syn_ax_len = state.syn_ax_len;
+                self.syn_den_len = state.syn_den_len;
+                self.syn_path_len_scale = state.syn_path_len_scale;
+                self.syn_ax_steps = state.syn_ax_steps;
+                self.syn_den_steps = state.syn_den_steps;
+                self.bouton_latency_steps = state.bouton_latency_steps;
+                self.bouton_jitter_steps = state.bouton_jitter_steps;
+            }
             self.syn_myelin = state.syn_myelin;
-            self.syn_ax_steps = state.syn_ax_steps;
-            self.syn_den_steps = state.syn_den_steps;
-            self.bouton_latency_steps = state.bouton_latency_steps;
-            self.bouton_jitter_steps = state.bouton_jitter_steps;
             self.morpho_accumulated_dt = state.morpho_accumulated_dt;
             self.metabolic_accumulated_dt = state.metabolic_accumulated_dt;
             self.morpho_async_seq = state.morpho_async_seq;
@@ -9760,16 +9786,18 @@ impl Runner {
         if snap.net.axon_delay_model.is_none() {
             snap.net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
         }
-        // Morphology reconstruction and route selection draw from the
-        // thread-local `fastrand` generator. Seed it from the snapshot so the
-        // same snapshot always yields the same anatomy (delays, attenuation);
-        // otherwise every load of a connectome produced different routes.
-        if let Some(seed) = snap.rng_seed {
-            fastrand::seed(seed);
-        }
+        // Morphology reconstruction, route selection and a rebuilt default
+        // topology (each cell's type drawn from its region's distribution)
+        // draw from the thread-local `fastrand` generator. Seed it from the
+        // snapshot so the same snapshot always yields the same anatomy
+        // (delays, attenuation, cell types); otherwise every load of a
+        // connectome produced different routes. A snapshot saved without a
+        // seed gets a fixed one, for the same reason: two loads of it gave
+        // two different networks.
+        let import_seed = snap.rng_seed.unwrap_or(UNSEEDED_SNAPSHOT_RNG_SEED);
+        fastrand::seed(import_seed);
         let snapshot_step = snap.t;
         let snapshot_time_ms = snap.t_ms.max(0.0);
-        let snapshot_rng_seed = snap.rng_seed;
         let snapshot_runtime_state = snap.runtime_state.take();
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         let has_snapshot_morphology = snapshot_runtime_state
@@ -9786,6 +9814,7 @@ impl Runner {
         let snapshot_presence_bwd = snap.p_bwd.take();
         let snapshot_presence_rec = snap.p_rec.take();
         let snapshot_presence_out = snap.p_out.take();
+        self.connectome_labels = snap.connectome_labels.take();
         // Update config first to ensure dimensions agree
         self.net = snap.net;
         self.layer_range = snap.layer_range.map(|(s, e)| s..e);
@@ -9944,11 +9973,7 @@ impl Runner {
             );
             self.procedural_reconstruction_error = snapshot_procedural_reconstruction_error;
             if self.procedural_reconstruction.is_none() {
-                match self.reconstruct_point_only_import(
-                    snapshot_rng_seed
-                        .unwrap_or_else(|| self.rng.get_seed())
-                        .max(1),
-                ) {
+                match self.reconstruct_point_only_import(import_seed.max(1)) {
                     Ok(reconstruction) => {
                         self.procedural_reconstruction = Some(reconstruction);
                         self.procedural_reconstruction_error = None;
@@ -10057,9 +10082,11 @@ impl Runner {
                 self.topo.early_cells = imported_early_cells;
             }
             self.apply_snapshot_runtime_state(runtime_state);
-            // Restored route delays were quantised for the exporting run's
-            // depth/dt; re-quantise them for this configuration on the next
-            // step (same lengths, so an unchanged depth gives identical delays).
+            // Restored route delays (a snapshot without its morphology) were
+            // quantised for the exporting run's depth/dt; re-quantise them for
+            // this configuration on the next step (same lengths, so an
+            // unchanged depth gives identical delays). Delays rebuilt from a
+            // restored morphology are already this configuration's.
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             if self.net.use_morphology {
                 self.route_steps_depth = Some(usize::MAX);
@@ -10142,9 +10169,7 @@ impl Runner {
         self.note_structure_changed("structure_changed/import");
         self.t = snapshot_step;
         self.t_ms = snapshot_time_ms;
-        if let Some(seed) = snapshot_rng_seed {
-            self.rng.seed(seed);
-        }
+        self.rng.seed(import_seed);
 
         Ok(())
     }
@@ -10289,10 +10314,10 @@ impl Runner {
         model: crate::config::AxonDelayModel,
     ) -> AxonDelayModelChange {
         let from = self.axon_delay_model();
-        // The stored lengths date from the last structural change (or the
-        // snapshot); growth moves segments in between. Refresh them under
-        // the old model first, so the change reports only the model's
-        // effect on the current arbors.
+        // Refresh the stored lengths under the old model first (every
+        // geometry change refreshes them, but an arbor edited directly is
+        // not seen), so the change reports only the model's effect on the
+        // current arbors.
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         if self.net.use_morphology && from != model {
             self.rebuild_syn_maps_from_morph();
@@ -22995,7 +23020,6 @@ impl Runner {
         }
         if changed {
             self.note_structure_changed("structure_changed/morphology_result");
-            self.rebuild_syn_maps_from_morph();
         }
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -23034,6 +23058,21 @@ impl Runner {
                 self.topo.output_nodes[k].y = soma.pos.y;
                 self.topo.output_nodes[k].z = soma.pos.z;
             }
+        }
+
+        // Evolution reshapes the arbors whether or not a weight changed: it
+        // grows and retracts segments, moves somas and the segment ends and
+        // contact sites at them, migrates contacts and adds contacts to
+        // pairs that are already connected. A network that routes through
+        // its morphology refreshes every conduction length, and the route
+        // delays and maps derived from them, from the evolved geometry, once,
+        // after the positions above are synced (sensory lengths are measured
+        // from the topology). Rebuilding only when a weight changed, and
+        // before the sync, left 7818 of 7820 stored axon lengths of a grown
+        // network off its arbors (median by 40 %). Without morphology routing
+        // nothing reads them: rebuild on a weight change, as before.
+        if self.net.use_morphology || changed {
+            self.rebuild_syn_maps_from_morph();
         }
     }
 
@@ -23088,8 +23127,14 @@ impl Runner {
         self.morpho_async_seq = seq;
         let (tx, rx) = mpsc::sync_channel::<MorphoAsyncResult>(1);
         self.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        // Evolution draws (sprouting, contact choice) come from the
+        // thread-local generator. A new thread's is seeded at random, so
+        // start the worker's from the step's stream, as the synchronous path
+        // draws from it. When the result lands still depends on the clock.
+        let rng_seed = fastrand::get_seed();
 
         std::thread::spawn(move || {
+            fastrand::seed(rng_seed);
             let mut morph_local = morph;
             let res = {
                 #[cfg(feature = "opencl")]
@@ -31989,6 +32034,10 @@ mod tests {
         net.num_hidden_per_layer_initial = 8;
         net.num_output_neurons = 3;
         net.growth_enabled = false;
+        // Arbor growth draws from the thread's shared generator: two runners
+        // stepped in turn grow different arbors, and their routes (now
+        // refreshed on every evolution pass) would differ.
+        net.morpho_growth_enabled = false;
         net.use_morphology = true;
         net.use_aarnn_delays = true;
         net.aarnn_synaptic_energy_randomness = 0.0;
@@ -39886,6 +39935,270 @@ mod axon_delay_model_tests {
     }
 
     // ------------------------------------------------------------------
+    // Stored lengths follow the geometry: every path that reshapes an arbor
+    // leaves the stored conduction lengths, route delays and receive lists
+    // exactly what a rebuild derives from the new geometry.
+    // ------------------------------------------------------------------
+
+    /// Stored route state, bit for bit.
+    type RouteState = (
+        Vec<u32>,
+        Vec<u32>,
+        Vec<usize>,
+        u32,
+        Vec<Vec<(usize, usize)>>,
+    );
+
+    fn route_state(r: &Runner) -> RouteState {
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let recv = r
+            .recv_fwd
+            .iter()
+            .chain(&r.recv_bwd)
+            .chain(&r.recv_rec)
+            .flatten()
+            .chain(&r.recv_in)
+            .chain(&r.recv_out)
+            .cloned()
+            .collect();
+        (
+            bits(&r.syn_ax_len),
+            bits(&r.syn_den_len),
+            r.syn_ax_steps.clone(),
+            r.syn_path_len_scale.to_bits(),
+            recv,
+        )
+    }
+
+    /// Synapses whose stored axon or dendrite length or route delay differs
+    /// from a rebuild from the current geometry, plus one for stale receive
+    /// lists or path scale. The runner keeps the rebuild.
+    fn stale_routes(r: &mut Runner) -> usize {
+        let stored = route_state(r);
+        r.rebuild_syn_maps_from_morph();
+        let fresh = route_state(r);
+        let n = r.morph.synapses.len().max(stored.0.len());
+        let per_synapse = (0..n)
+            .filter(|&si| {
+                stored.0.get(si) != fresh.0.get(si)
+                    || stored.1.get(si) != fresh.1.get(si)
+                    || stored.2.get(si) != fresh.2.get(si)
+            })
+            .count();
+        per_synapse + usize::from(stored.3 != fresh.3) + usize::from(stored.4 != fresh.4)
+    }
+
+    /// The chain with a two-segment arbor on hidden 0, path model, routes
+    /// fresh. Returns the recurrent synapse.
+    fn chain_with_arbor() -> (Runner, usize) {
+        let mut r = load(&chain(Some(AxonDelayModel::Path)));
+        r.set_axon_delay_model(AxonDelayModel::Path);
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        r.rebuild_syn_maps_from_morph();
+        assert_eq!(stale_routes(&mut r), 0);
+        (r, si)
+    }
+
+    /// A background evolution result whose arbor grew (a bend in the bouton
+    /// branch) and changed no weight. Previously the routes were rebuilt only
+    /// when a weight changed: the stored axon length stayed the old arbor's.
+    #[test]
+    fn background_evolution_without_a_weight_change_refreshes_routes() {
+        let (mut r, si) = chain_with_arbor();
+        let before = r.syn_ax_len[si];
+        let base = r.morph.clone();
+        let extra = bend_branch(&mut r, si, 0.15);
+        let evolved = std::mem::replace(&mut r.morph, base);
+        let (tx, rx) = mpsc::sync_channel(1);
+        r.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        tx.send(MorphoAsyncResult {
+            seq: r.morpho_async_seq,
+            morph: evolved,
+            res: EvolutionResult::default(),
+        })
+        .unwrap();
+        r.apply_ready_morpho_async_result();
+        assert!(r.morpho_async_rx.is_none(), "the result was applied");
+        assert!(
+            (r.syn_ax_len[si] - (before + extra)).abs() < 1.0e-4,
+            "{} vs {} + {}",
+            r.syn_ax_len[si],
+            before,
+            extra
+        );
+        assert_eq!(stale_routes(&mut r), 0);
+    }
+
+    /// Evolution on the stepping thread moves a soma (spatial forces carry
+    /// the segment ends at it) and a dendritic contact site, again without
+    /// changing a weight.
+    #[test]
+    fn stepping_thread_evolution_that_moves_cells_refreshes_routes() {
+        let (mut r, si) = chain_with_arbor();
+        let syn = r.morph.synapses[si];
+        let (l, j) = (syn.pre_layer as usize, syn.pre_id);
+        let shift = Point3 {
+            x: 0.0,
+            y: 0.1,
+            z: 0.05,
+        };
+        let soma = r.morph.somas[l][j].pos;
+        let moved = soma.add(shift);
+        r.morph.somas[l][j].pos = moved;
+        for seg in &mut r.morph.axons[l][j].segments {
+            if seg.from.dist(soma) < 1.0e-5 {
+                seg.from = moved;
+            }
+        }
+        r.morph.synapses[si].post_site = syn.post_site.add(shift);
+        let (ax, den) = (r.syn_ax_len[si], r.syn_den_len[si]);
+        r.apply_morpho_evolution_result(EvolutionResult::default());
+        assert_ne!(r.syn_ax_len[si], ax);
+        assert_ne!(r.syn_den_len[si], den);
+        let node = &r.topo.layers[l][j];
+        assert_eq!((node.x, node.y, node.z), (moved.x, moved.y, moved.z));
+        assert_eq!(stale_routes(&mut r), 0);
+    }
+
+    /// A sensory length is measured from the topology node, which the
+    /// evolution result syncs from the stored soma. The refresh follows the
+    /// sync, also when a weight changed (the old rebuild ran before it).
+    #[test]
+    fn evolution_measures_sensory_lengths_after_syncing_positions() {
+        let (mut r, _) = chain_with_arbor();
+        let si = r.recv_in[0].first().expect("routed sensory synapse").1;
+        // No weight change, then a weight change (hidden 1 -> hidden 0, a
+        // pair that is not connected: the weight stays 0).
+        for broken in [Vec::new(), vec![(0, 1, 0, 0)]] {
+            let before = r.syn_ax_len[si];
+            let soma = &mut r.morph.sensory_somas[0];
+            soma.pos = soma.pos.add(Point3 {
+                x: 0.0,
+                y: 0.2,
+                z: 0.0,
+            });
+            let pos = soma.pos;
+            r.apply_morpho_evolution_result(EvolutionResult {
+                broken_connections: broken,
+                ..EvolutionResult::default()
+            });
+            let node = &r.topo.sensory_nodes[0];
+            assert_eq!((node.x, node.y, node.z), (pos.x, pos.y, pos.z));
+            assert_ne!(r.syn_ax_len[si], before);
+            assert_eq!(stale_routes(&mut r), 0);
+        }
+        assert_eq!(r.recv_rec[0][1].len(), 1, "routing unchanged");
+    }
+
+    /// The B-style snapshot: written while the stored lengths were off the
+    /// arbors (a grown network's were, 7818 of 7820). It loads with the
+    /// lengths of its arbors, and exports those; previously the persisted
+    /// lengths overwrote the rebuild on every load.
+    #[test]
+    fn import_derives_route_lengths_from_the_restored_arbors() {
+        let (mut r, si) = chain_with_arbor();
+        // Reshape the arbor without a refresh: the stored lengths are now
+        // the old arbor's, as evolution used to leave them.
+        let extra = bend_branch(&mut r, si, 0.15);
+        let stale = r.syn_ax_len[si];
+        let exported = r.export_network_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            value["runtime_state"]["syn_ax_len"][si]
+                .as_f64()
+                .map(|x| x as f32),
+            Some(stale),
+            "the snapshot carries the stale length"
+        );
+        assert!(stale_routes(&mut r) > 0, "the exporting runner was stale");
+
+        let mut copy = load(&exported);
+        if copy.axon_delay_model() == AxonDelayModel::Path {
+            assert_eq!(copy.syn_ax_len[si].to_bits(), r.syn_ax_len[si].to_bits());
+            assert!(copy.syn_ax_len[si] > stale + 0.5 * extra);
+        }
+        let loaded = route_state(&copy);
+        assert_eq!(stale_routes(&mut copy), 0);
+        // Its export reloads to the same routes, bit for bit.
+        let mut again = load(&copy.export_network_json().unwrap());
+        assert_eq!(route_state(&again), loaded);
+        assert_eq!(stale_routes(&mut again), 0);
+    }
+
+    /// Seeded sparse wiring of every weight matrix, built into arbors.
+    fn wire_sparse(r: &mut Runner, permille: u64, seed: u64) {
+        let mut x = seed.max(1);
+        let mut wire = |m: &mut Array2<f64>| {
+            for w in m.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if x % 1000 < permille {
+                    *w = 0.2;
+                }
+            }
+        };
+        wire(&mut r.w_in);
+        r.w_hh_fwd.iter_mut().for_each(&mut wire);
+        r.w_hh_rec.iter_mut().for_each(&mut wire);
+        wire(&mut r.w_out);
+        r.rebuild_morphology();
+        r.sync_presence_sizes();
+    }
+
+    /// A growing network (cell growth and morphology evolution on the
+    /// stepping thread): after every step its stored routes are what its
+    /// arbors give.
+    #[test]
+    fn growing_network_routes_match_its_arbors_after_every_step() {
+        fastrand::seed(20261218);
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            io_channels_are_biological: false,
+            num_sensory_neurons: 8,
+            num_output_neurons: 4,
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 12,
+            growth_enabled: true,
+            use_morphology: true,
+            morpho_growth_enabled: true,
+            use_aarnn_delays: true,
+            saturation_threshold: 0.01,
+            saturation_window_ms: 10.0,
+            growth_cooldown_ms: 0.0,
+            global_growth_cooldown_ms: 0.0,
+            axon_delay_model: Some(AxonDelayModel::Path),
+            ..NetworkConfig::default()
+        };
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.set_morpho_async(false);
+        wire_sparse(&mut r, 100, 0x2026_1218);
+        assert_eq!(stale_routes(&mut r), 0);
+        let (neurons, mut reshaped) = (r.total_neurons(), 0usize);
+        for t in 0..200 {
+            let before = r.syn_ax_len.clone();
+            r.step_sync(1.0, Some(&drive(t, r.net.num_sensory_neurons, 40)));
+            reshaped += usize::from(r.syn_ax_len != before);
+            assert_eq!(stale_routes(&mut r), 0, "step {t}");
+        }
+        assert!(reshaped > 0, "evolution reshaped the arbors");
+        eprintln!(
+            "growing network: {} -> {} neurons, {} synapses, lengths changed on {reshaped} steps",
+            neurons,
+            r.total_neurons(),
+            r.morph.synapses.len()
+        );
+    }
+
+    // ------------------------------------------------------------------
     // Experiment (ignored): grow a network, then compare the two models.
     //
     //   cargo test --release --features growth3d,morpho --lib \
@@ -40293,6 +40606,127 @@ mod axon_delay_model_tests {
         });
         println!(
             "AXON_PATH_EXPERIMENT {}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Experiment (ignored): what stale route lengths do to a grown network.
+    //
+    //   NM_STALE_EXP_LOAD=grown.json NM_METRICS_REPORT_INTERVAL_MS=3600000 \
+    //   cargo test --release --features growth3d,morpho --lib \
+    //     axon_delay_model_tests::stale_route_length_experiment -- --ignored --nocapture
+    //
+    // Run it with and without the fix. It compares the loaded network's
+    // routes with a rebuild from its arbors, then runs NM_STALE_EXP_STEPS
+    // (2000) steps of drive with growth frozen, and with growth as saved
+    // (morphology evolving on the stepping thread), and compares again.
+    // ------------------------------------------------------------------
+
+    /// Per synapse: stored axon and dendrite lengths, delay steps and
+    /// attenuation.
+    fn route_values(r: &Runner) -> Vec<(f32, f32, usize, f64)> {
+        (0..r.morph.synapses.len())
+            .map(|si| {
+                let (steps, atten) = r.syn_delay_and_atten(si);
+                let ax = r.syn_ax_len.get(si).copied().unwrap_or(f32::NAN);
+                let den = r.syn_den_len.get(si).copied().unwrap_or(f32::NAN);
+                (ax, den, steps, atten)
+            })
+            .collect()
+    }
+
+    /// How the stored routes of `r` differ from a rebuild from its arbors
+    /// (the runner keeps the rebuild).
+    fn drift_after_rebuild(r: &mut Runner) -> serde_json::Value {
+        let stored = route_values(r);
+        let (stored_entries, stored_scale) = (r.syn_ax_len.len(), r.syn_path_len_scale);
+        r.rebuild_syn_maps_from_morph();
+        let fresh = route_values(r);
+        // A missing stored entry (NAN) counts as off.
+        let off = |a: f32, b: f32| {
+            let d = (a - b).abs();
+            d.is_nan() || d > 1.0e-6 * b.abs().max(1.0e-6)
+        };
+        let (mut ax_off, mut den_off, mut steps, mut atten) = (0usize, 0usize, 0usize, 0usize);
+        let (mut ratio, mut atten_ratio, mut shift) = (Vec::new(), Vec::new(), Vec::new());
+        for (s, f) in stored.iter().zip(&fresh) {
+            ax_off += usize::from(off(s.0, f.0));
+            den_off += usize::from(off(s.1, f.1));
+            steps += usize::from(s.2 != f.2);
+            atten += usize::from((s.3 - f.3).abs() > 1.0e-9);
+            if f.0 > 1.0e-6 && s.0.is_finite() {
+                ratio.push(f64::from(s.0) / f64::from(f.0));
+            }
+            if f.3 > 0.0 {
+                atten_ratio.push(s.3 / f.3);
+            }
+            shift.push(s.2 as f64 - f.2 as f64);
+        }
+        serde_json::json!({
+            "synapses": fresh.len(), "stored_length_entries": stored_entries,
+            "axon_lengths_off": ax_off, "dendrite_lengths_off": den_off,
+            "stored_over_fresh_axon_length": quantiles(ratio),
+            "route_delays_changed": steps,
+            "route_delay_shift_steps": quantiles(shift),
+            "attenuations_changed": atten,
+            "stored_over_fresh_attenuation": quantiles(atten_ratio),
+            "path_len_scale_stored_fresh": [stored_scale, r.syn_path_len_scale],
+            "dt_ms": r.lif.dt,
+        })
+    }
+
+    #[test]
+    #[ignore = "experiment; run with --ignored --nocapture (release build)"]
+    fn stale_route_length_experiment() {
+        let path = std::env::var("NM_STALE_EXP_LOAD").expect("NM_STALE_EXP_LOAD");
+        let json = std::fs::read_to_string(path).expect("read NM_STALE_EXP_LOAD");
+        let steps = knob("NM_STALE_EXP_STEPS", 2000);
+
+        // The routes as loaded, quantised as the first step does.
+        let mut probe = load(&json);
+        probe.recompute_route_steps();
+        let at_load = drift_after_rebuild(&mut probe);
+        drop(probe);
+
+        // Growth frozen: only the loaded routes can differ.
+        let mut frozen = load(&json);
+        frozen.net.growth_enabled = false;
+        frozen.net.morpho_growth_enabled = false;
+        let bench_frozen = bench(&mut frozen, steps);
+        drop(frozen);
+
+        // Growth as saved.
+        let mut grown = load(&json);
+        grown.set_morpho_async(false);
+        let (neurons, synapses) = (grown.total_neurons(), grown.morph.synapses.len());
+        crate::obs::Metrics::global().drain();
+        let started = std::time::Instant::now();
+        let bench_growing = bench(&mut grown, steps);
+        let seconds = started.elapsed().as_secs_f64();
+        let (rebuilds, rebuild_ms) = crate::obs::Metrics::global()
+            .drain()
+            .into_iter()
+            .find(|(name, _, _)| *name == "morphology/rebuild_syn_maps")
+            .map_or((0, 0.0), |(_, hits, total)| {
+                (hits, total.as_secs_f64() * 1.0e3)
+            });
+        let after_run = drift_after_rebuild(&mut grown);
+
+        let report = serde_json::json!({
+            "steps": steps,
+            "at_load": at_load,
+            "frozen": bench_frozen,
+            "growing": {
+                "bench": bench_growing, "seconds": seconds,
+                "neurons": [neurons, grown.total_neurons()],
+                "synapses": [synapses, grown.morph.synapses.len()],
+                "route_rebuilds": rebuilds, "route_rebuild_ms": rebuild_ms,
+                "after_run": after_run,
+            },
+        });
+        println!(
+            "STALE_ROUTE_EXPERIMENT {}",
             serde_json::to_string_pretty(&report).unwrap()
         );
     }

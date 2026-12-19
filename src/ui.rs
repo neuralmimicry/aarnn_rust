@@ -2662,6 +2662,7 @@ enum ImportKind {
     NeuroML,
     PyNN,
     Nir,
+    Sonata,
 }
 
 #[cfg(feature = "ui")]
@@ -10000,6 +10001,7 @@ impl App {
             ImportKind::NeuroML => "NeuroML",
             ImportKind::PyNN => "PyNN",
             ImportKind::Nir => "NIR",
+            ImportKind::Sonata => "SONATA",
             ImportKind::Standard => "Network",
         };
         match self.view_source.clone() {
@@ -10186,6 +10188,7 @@ impl App {
             ImportKind::NeuroML => "NeuroML",
             ImportKind::PyNN => "PyNN",
             ImportKind::Nir => "NIR",
+            ImportKind::Sonata => "SONATA",
             ImportKind::Standard => "Network",
         };
         let layer_sizes: Vec<usize> = (0..net_guard.runner.net.num_hidden_layers)
@@ -17433,6 +17436,7 @@ impl eframe::App for App {
                             ImportKind::NeuroML => "NeuroML",
                             ImportKind::PyNN => "PyNN",
                             ImportKind::Nir => "NIR",
+                            ImportKind::Sonata => "SONATA",
                             ImportKind::Standard => "Network",
                         };
                         if let Some(e) = error {
@@ -17708,6 +17712,7 @@ impl eframe::App for App {
                                 ImportKind::NeuroML => "NeuroML",
                                 ImportKind::PyNN => "PyNN",
                                 ImportKind::Nir => "NIR",
+                                ImportKind::Sonata => "SONATA",
                                 ImportKind::Standard => "Network",
                             };
                             let summary = format!(
@@ -17748,6 +17753,7 @@ impl eframe::App for App {
                             ImportKind::NeuroML => "NeuroML",
                             ImportKind::PyNN => "PyNN",
                             ImportKind::Nir => "NIR",
+                            ImportKind::Sonata => "SONATA",
                             ImportKind::Standard => "Network",
                         };
                         let details = if pending.stderr.trim().is_empty() {
@@ -22839,6 +22845,36 @@ impl eframe::App for App {
                                             json,
                                             stdout,
                                             stderr,
+                                            error,
+                                        });
+                                    });
+                                }
+                            }
+                            if ui.button("Import SONATA…").on_hover_text("Import a SONATA circuit (circuit_config.json: Open Brain Institute / Blue Brain / Allen) as an AARNN network; every SONATA property is kept on the network and exports back").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().add_filter("SONATA circuit config", &["json"]).pick_file() {
+                                    let tx = self.tool_task_tx.clone();
+                                    self.status = format!("Importing SONATA circuit {}", path.display());
+                                    // Reading and mapping run on this worker thread; the
+                                    // running network only receives the finished snapshot.
+                                    std::thread::spawn(move || {
+                                        let mut req = crate::sonata::SonataImportRequest::default();
+                                        req.map.fidelity = crate::sonata::FidelityRequest::Auto {
+                                            budget: crate::sonata::local_budget(),
+                                        };
+                                        let (json, stdout, error) = match crate::sonata::convert(&path, &req) {
+                                            Ok(c) => (
+                                                Some(c.snapshot_json),
+                                                crate::sonata::report_summary(&c.report),
+                                                None,
+                                            ),
+                                            Err(e) => (None, String::new(), Some(format!("{:#}", e))),
+                                        };
+                                        let _ = tx.send(ToolTaskResult::ToolImport {
+                                            kind: ImportKind::Sonata,
+                                            path,
+                                            json,
+                                            stdout,
+                                            stderr: String::new(),
                                             error,
                                         });
                                     });

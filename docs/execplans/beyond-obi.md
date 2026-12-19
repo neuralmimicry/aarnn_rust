@@ -78,11 +78,13 @@ Where this plan proposes behaviour the specification does not cover, the item is
 **Scope**
 - the parity matrix (§6.1) and its gap closure;
 - six differentiator programmes (§6.2): embodiment hub, real hardware, immersion, closed-loop science, scale, agentic;
+- lessons from atlasbrain.org (§6.3): recommendations R2–R19, placed into the phases of §8, with the licence constraints they bring;
 - a phased roadmap with PRs, acceptance tests and owner decisions (§8);
 - the immersion screen design (§7.4).
 
 **Non-goals**
 - Calling, scraping or mirroring OBI services or data.
+- Using atlasbrain.org's code, films, renders, voice, design system, study archives or adapted data. Like OBI, it is a reference for ideas only (§6.3).
 - Re-implementing OBI's account, billing, course/LTI or admin systems. Accounts, credits and admin belong to the estate's Customers, Billing, NMC and Conductor.
 - Claiming biological adequacy from deterministic digests. Every science feature states its reference, units and error measure (`.agent/PLANS.md`, "Validation evidence").
 - Simplifying biology to hit parity faster. Growth stays on and depth tiers are a runtime choice, never data loss.
@@ -330,6 +332,262 @@ Each programme lists features, what to build on, and honest gaps.
 - **AE has no plugin packaging planned.**
 - **Embodiment execution is deferred to AE P3.**
 
+### 6.3 Lessons from atlasbrain.org
+
+**Source.** The public atlasbrain.org mouse explorer (`https://atlasbrain.org/mouse/`, Hiber GmbH) and its research note "From a scent to a step" (v3.1, 17 Dec 2026). The site describes itself as "prepared for noncommercial research and education".
+- Studied on 17 Dec 2026 from the public pages, nine public videos with their captions, and the note. AARNN was read at `origin/main` `44aa516d` and `origin/feat/neuro-explorer` `4d1ced83`.
+- The study report lives in the session cache and is not committed, as with the OBI map. Its recommendation numbers R1–R19 are kept here so each entry traces back to it.
+
+**What it offers.** A film-led science explainer: a narrated film that descends from a mouse to one ion channel and back, a 3D explorer, one-question interactive pages and the note, all sharing chapters and data.
+- The lesson is its discipline. Every figure states the sample size, the uncertainty, whether it was measured, calculated or drawn, and each source's licence.
+- Its body is display-only and its controller is fixed, so AARNN already leads on embodiment and learning by experience (E1–E4, S1). The lessons are about presentation, provenance, instruments and validation design.
+
+**atlasbrain rule.** The same as the OBI rule: ideas only. aarnn_rust never calls, scrapes or mirrors atlasbrain.org, and never uses its code, films, renders, music, voice, design system or study archives (§6.3.4). None of its numbers carry over to AARNN networks without rerunning.
+
+**R1** (path-length axonal delay; AARNN's grown arbors used a straight line after the axon hillock) is in progress in PRs #176 and #177, both open and not yet merged, and is not re-planned here.
+
+**Placement.** R2–R19 go into the existing phases (§8). Where an R-item widens an existing PR, that PR carries the R-number. Where nothing fits, the phase gets a new PR number. R19 waits for owner decision D5.
+
+#### 6.3.1 Summary
+
+- **Value** is H, M or L. **Effort** is S (≤ 3 agent-days), M (≤ 2 weeks) or L (more), as estimated in the study.
+- **Lands in**: desktop = `src/ui.rs`, `src/ui/*`; web = `web_ui/*`, `src/bin/web_ui.rs`; Brain Studio = the public website's `src/brainStudio.jsx` (repo `neuralmimicry.ai-website`, its own review); core = simulator core; importer; validation.
+- **NE (letter)** refers to the feature names in `docs/execplans/neuro-explorer.md` on `feat/neuro-explorer` (not yet on main).
+- **Plan item** is the §8 PR that carries the work; **new** marks a PR number added for it.
+
+| R | Recommendation | Lands in | Value / effort | Extends | Plan item | Beyond OBI |
+|---|---|---|---|---|---|---|
+| R2 | Provenance and licence chips, plus evidence badges, on every view and video | desktop, web, showcase video | H / S | #5, D3, §10 | **B7** new | Yes |
+| R3 | Research drawer per view; "Copy this view" links that include time | desktop, web | H / S–M | #5, #39, S4, S5 | **B8** new | Yes |
+| R4 | Spike sonification | web, desktop, Brain Studio | M–H / S | I4, S4 | E6 | Yes |
+| R5 | Narrated showcase films, made on-prem | Brain Studio, `showcase_video.py` | H / M | #43, S1, F5 | **F9** new | Yes (CX) |
+| R6 | Virtual instruments on live embodied runs | web, desktop, core | H / M | #23, #30, B3, S5 | E7 | Yes (closes #30 and goes past it) |
+| R7 | Embodied benchmark protocol modelled on their navigation study | validation | H / M | S3, S4, D11 | E3 | Yes |
+| R8 | Guided tour, scale ladder and a region palette with function labels | web, desktop | H / M | #1, #41, S1, S4, NE (i) | B1 (palette), F8 (tour) | Yes |
+| R9 | Forecast benchmark on public recordings (bits per spike) | validation, importer (NWB) | H / M–L | #8, C1, C3 | **C7** new | Yes |
+| R10 | Test the resonance hypothesis: do grid and heading codes emerge? | core, validation | H / L | S1, R6, R7 | **E8** new | Yes |
+| R11 | Morphology views: straight line, along the axon, unfold; total cable length | desktop, web (NE) | M / S | #6, NE (c), R1 | **C8** new | Partly |
+| R12 | Diameter-dependent conduction and "change one assumption" sweeps | core, campaigns | M / M | #21, B2, NE (h), R1 | **C9** new | Partly |
+| R13 | Commercial-safe import corpora: SEU morphologies, a MICrONS subset | importer | M / M | #7, #31, #34 | C1 | Parity |
+| R14 | Guess-and-reveal learning cards and a classroom mode | Brain Studio, web Learn tab | M / M | #45, F7, R4 | F7 | Yes |
+| R15 | A "Checks" panel per result | validation, desktop, web | M / S | #32, S5, F5 | **B9** new | Yes |
+| R16 | Print theme, EN/DE, captions, reduced motion, phone layouts | web, Brain Studio | M / S–M | §7.4, R5 | **F10** new | Partly |
+| R17 | Precomputed-first loading and fork-preserving level of detail | web, desktop | M / S–M | §7.1, A4, #25 | **B10** new | Partly |
+| R18 | "Draw a current" and a spike-coincidence score against a recording | desktop, web (NE (d), (g)) | M / S–M | #13, #14, C3 | C3 | Partly |
+| R19 | A mouse embodiment: body plus regional brain | core, importer | H / L, licence-gated | E3, #1 | gated on D5 | Yes |
+
+#### 6.3.2 Entries
+
+Each entry gives its value / effort and plan item in brackets, then what it is, where it lands, what it extends, and its acceptance check. Acceptance checks are proposed here and refined in each PR; they follow §8's rules (bounded, deterministic, recorded fixtures, no sleeps).
+
+**R2 Provenance and licence chips with evidence badges** (H / S; B7)
+- **What:** every panel, plot and exported frame carries a one-line credit, `source · dataset/version · licence · adapted?`, and one evidence badge:
+  - **recorded** (a dataset);
+  - **simulated** (with depth tier and seed);
+  - **estimated** (e.g. the D3 efference copy);
+  - **illustrative** (a rendered body, a transform).
+  - Clicking it opens the source and the method. A hosted or commercial build refuses content whose licence is noncommercial and says "licence restricts hosted use".
+- **Where:** a new `src/provenance.rs` holding the sidecar licence objects that NE's library already reads; desktop panels in `src/ui.rs` and NE; web `web_ui/app.js`, `web_ui/physics-view.js` and NE's `web_ui/neuro-explorer.js`; overlays in `scripts/qa/showcase_video.py`.
+- **Extends:** #5 (provenance on detail pages) to every view; D3's estimate labels from the binding check to every panel; §10's honest-claims rule, made visible.
+- **Acceptance:** a fixture panel set renders one chip and exactly one badge per view and per exported frame. A fixture with a noncommercial sidecar is refused in a hosted-build test and renders in a local build.
+
+**R3 Research drawer and links that include time** (H / S–M; B8)
+- **What:** a "Research mode" toggle opens a drawer for the current view:
+  - a plain-English method paragraph;
+  - key numbers: neurons, synapses, depth tier, dt, playback speed, seed, digests;
+  - data CSV, source links, "Open in Analytics", "Copy this view".
+  - View state goes in the URL: network digest, run id, time, camera, layer, selection and depth. The desktop copies a web link that opens the same state.
+- **Where:** `web_ui/app.js` and `web_ui/shell.js` (state ⇄ URL); `src/bin/web_ui.rs` (a route that resolves a run and a time); `src/ui.rs` (drawer, "Copy link").
+- **Extends:** #5 detail tabs (B6) and #39 runs; screens S4 and S5 (§7.4).
+- **Acceptance:** view state → URL → view state round-trips exactly on a recorded-run fixture. A link copied on the desktop opens the same run, time and selection in the web UI. The drawer's CSV matches the plotted values.
+
+**R4 Spike sonification** (M–H / S; E6)
+- **What:** a "Listen" toggle in the co-view and the raster.
+  - Selected neurons click at each spike. A population plays as rate-mapped grains, or as notes with pitch by region. Motor channels pan left or right by body side.
+  - Replays label the time dilation ("N× slower"). Captions describe the sound.
+- **Where:** web WebAudio from the `/aer/stream` events (`web_ui/aer-transport.js`, new `web_ui/sonify.js`); desktop `cpal` or `rodio` behind an optional `audio` feature (pure Rust); a Brain Studio demo, e.g. hearing the hexapod's motor neurons as it walks.
+- **Extends:** I4, which covers what the robot hears, to what its neurons do; S4.
+- **Acceptance:** on a recorded fixture, the click count in a window equals the selected neurons' spike count. Dilation is labelled in replay. The default build is unchanged without `audio`, and audio never runs on the UI or simulation thread.
+
+**R5 Narrated showcase films, made on-prem** (H / M; F9)
+- **What:** chaptered films made from AARNN runs.
+  - Each chapter has an eyebrow naming the evidence type, and a title card.
+  - Corner inset charts are locked to the frame clock: a motor channel trace, DA/5-HT gauges, a simulation-time clock, and "N× slower" when dilated.
+  - The R2 chip is in frame.
+  - The camera moves continuously from body to network to neuron to synapse, with no hard cuts, using the AARNN 3D view and the Biological Detail View.
+  - Outputs: a 60 s cut with burnt-in captions; a full cut with EN/DE VTT that also describes sounds; wide and phone crops; chapter and seek thumbnails for the website.
+- **Where:** extend `scripts/qa/showcase_video.py`, or a Rust successor ("prefer Rust"). Brain Studio landing: a muted teaser loop, then the 1-minute film, then "Open a living demo".
+  - Narration uses local Piper through nmstt `/synthesize` and is disclosed as an AI voice. Captions come from nmstt `/transcribe` and are checked by hand. No external TTS.
+- **Extends:** #43 reports and showcases; S1 and F8 living demos; F5 auto-reports with video.
+- **Acceptance:** a film built from a recorded run has a chapter list, inset charts whose values match the run at sampled frames, the R2 chip, both cuts and both caption languages. The pipeline's only speech endpoints are the estate's nmstt.
+
+**R6 Virtual instruments on live embodied runs** (H / M; E7)
+- **What:** an Instruments panel in the co-view (S4) and in results (S5) that reads one run several ways:
+  - spikes: a raster, or a Neuropixels-style probe placed in 3D;
+  - calcium: spikes convolved with an exponential kernel, 360 ms by default, set per indicator;
+  - an LFP/ECoG/EEG proxy: excitatory minus inhibitory population current, smoothed separately, with a dipole projection over neurons at their real 3D positions;
+  - BOLD (a gamma HRF peaking near 5 s, with an undershoot) and HbO;
+  - body speed and contact events.
+  - Every trace is labelled "transform, relative units" unless a forward model is calibrated.
+- **Where:** a new `src/instruments.rs` (pure functions over spike events and positions); `src/viz.rs`; `web_ui/physics-view.js` and the co-view; NE (s) result viewers.
+- **Extends:** #30 (electrodes and LFP, "miss") and #23 (results viewers); B3. E7 is built as this panel.
+- **Acceptance:** each transform matches its analytic kernel on an impulse-train fixture. A recorded embodied fixture renders every instrument on one clock with the body speed. Every uncalibrated trace carries the "relative units" label. Calibration, if wanted, can use the IBL Brainwide Map (CC BY 4.0).
+
+**R7 Embodied benchmark protocol** (H / M; E3)
+- **What:** their navigation study, used as the template for the S4 suite and the D11 proposal:
+  - matched seeds across conditions, with identical targets and random draws;
+  - a perturbation window: remove landmarks or vision, or add a scent or sonar cue;
+  - two outcome families: an internal estimate decoded from AARNN activity (position or heading error), and goal attainment (food reached, falls);
+  - a contiguous seed block fixed in advance;
+  - paired bootstrap CIs (20,000 resamples);
+  - written predictions tested on a fresh seed block, with a multiplicity adjustment.
+  - AARNN adds arms that atlasbrain cannot run, because its controller is fixed: **naive against experienced** (learning by experience, growth on) and **growth on against off**.
+- **Where:** AE `crates/aarnn-experiment` (`Scan<T>` coupled over seeds × conditions; `BehaviourMetric`); `scripts/qa/forage_openloop.py` and `growth_learning_nao.py`; a paired-bootstrap tool (Rust preferred). Apply it to fly food steering, NAO or hexapod foraging, and C. elegans chemotaxis.
+- **Extends:** S3 metrics, the S4 suite, E3 and D11; §10's embodied-claims rule.
+- **Acceptance:** a spec expands to matched seed × condition runs whose per-seed target and noise digests agree across conditions. The bootstrap reproduces a known CI on synthetic paired data. The preregistration file is written before the seed block runs.
+
+**R8 Guided tour, scale ladder and region palette** (H / M; B1, F8)
+- **What:**
+  - **Tour mode** for living demos. Chapters walk body → region → circuit → neuron → synapse on a live run. The tour pauses when the user touches anything, resumes when idle, and steps with previous and next. The status reads tour, paused or exploring.
+  - **A scale ladder**, one picker row: Body → Region → Circuit → Neuron → Synapse → Channel → Instruments.
+    - Each rung opens the matching AARNN view on the **same run and clock**: engine view, region activity, network 3D, Biological Detail View or NE cable, synapse kernels, and the HH tier.
+    - Each rung shows the depth tier actually simulated. Rungs not executed are greyed with the reason, e.g. "Channel: planned (D1)".
+    - This is AARNN's answer to a pre-rendered descent: a live brain.
+  - **"Find a region"**: a command palette (Ctrl/Cmd-K) searching name, code and function, e.g. "Mushroom body — learning odours". A live count card per region (neurons, synapses, rate sparkline) whose bars select the region in 3D.
+- **Where:** `web_ui/app.js`, `web_ui/shell.js`; the `src/ui.rs` top bar; atlas data from NE (i) `atlas.rs`.
+  - Fly neuropil names from BANC and the male CNS (CC BY 4.0, already on qc01); JRC2018 templates only after their licence is verified (D5).
+  - Mouse CCF region names are facts, but CCF meshes and volumes stay out of hosted builds (§6.3.3).
+- **Extends:** #1's "exceeds" column (function labels, live activity on regions). B1 gets the palette and the count card; F8 and S1 get the tour; S4 gets the ladder.
+- **Acceptance:** with a fake clock, the tour pauses on input and resumes after the idle timeout. Every rung opens at the same run time. The palette finds fixture regions by name, code and function. Count-card values equal NE analytics for the same snapshot.
+
+**R9 Forecast benchmark on public recordings** (H / M–L; C7)
+- **What:** a validation suite that drives AARNN populations with the recordings' task statistics and scores them:
+  - next-100 ms spike-count forecasts in bits per spike over a constant-rate forecast, averaged units → sessions → animals, with an animal-level bootstrap;
+  - place maps on a 4 cm lattice, with sequential decoding error;
+  - head-direction tuning.
+  - The key comparison is recorded history alone against history plus AARNN-learned temporal weights, reporting the weight on the last 100 ms. atlasbrain's LIF-derived weights scored −0.077 bits per spike, which its note attributes to missing burst clustering. Active dendrites, STP and neuromodulated transmission are AARNN's candidates to do better. The result is reported whatever it is.
+- **Where:** the C1 NWB reader (SI already parses HDF5); a new `crates/aarnn-validate`, with a `scripts/qa/` prototype first if that is faster; AMES fidelity for single cells.
+- **Data:** DANDI 001701, Gerlei et al. 2020 (Edinburgh DataShare) and the IBL Brainwide Map, all CC BY 4.0. Not Allen Cell Types.
+- **Extends:** #8 (ephys, "miss"), C1 and C3. It validates network dynamics against behaving animals, where OBI validates single-cell traces.
+- **Acceptance:** the scorer returns the analytic value on a synthetic Poisson fixture and 0 for the constant-rate model itself. The dataset manifest is checked against commercial-use sidecars before a run.
+
+**R10 Test the resonance hypothesis: emergent grid and heading codes** (H / L; E8)
+- **Why:** atlasbrain hand-wired its periodic spatial codes and heading signal. The owner's hypothesis is that phase interplay of overlapping 3D assemblies drives learning, and oscillatory-interference models of grid cells are a phase-interplay account.
+- **What:**
+  - In embodied foraging (fly, hexapod, NAO; growth on; learning by experience), record hidden-neuron rate maps against body position and heading.
+  - Compute gridness (six-fold rotational autocorrelation), head-direction mean vector length and spatial information, against shuffled-spike controls.
+  - Test whether such assemblies **emerge**, and whether their phase relations predict navigation error, in R7's paired design.
+  - Compare the tuning statistics with Gerlei et al. 2020 (CC BY 4.0).
+- **Where:** analysis in `src/instruments.rs` (or a `scripts/qa/` prototype); embodiment traces from `adapters/mujoco` and `adapters/webots`. Plasticity rules stay unchanged.
+- **Extends:** S1, R6, R7.
+- **Acceptance:** planted fixtures (a hexagonal rate map, a head-direction cell) are detected and their shuffles are not. The experiment is preregistered under R7 before it runs. A negative result is reported as such.
+
+**R11 Morphology distance views** (M / S; C8)
+- **What:** in the NE (c) morphology viewer:
+  - "straight line" and "along the axon" distance overlays from the soma to any tip;
+  - an animated unfold (dendrogram) view;
+  - total cable length;
+  - a "Which tip first?" reveal from AARNN's own simulated arrivals.
+- **Where:** NE `src/neuro_explorer/morph.rs` and `measure.rs`, `src/ui/neuro_explorer.rs`, `web_ui/neuro-explorer.js`. Data: AARNN-grown arbors and the SEU morphologies (R13).
+- **Extends:** #6. The reveal depends on R1.
+- **Acceptance:** on a fixture arbor, both distances per tip and the total cable length match an independent computation. The reveal reads arrival times from a run made after R1 merges.
+
+**R12 Diameter-dependent conduction and one-assumption sweeps** (M / M; C9)
+- **What:**
+  - Each `AxonSeg` gets a diameter, from growth or from the SWC radius.
+  - Unmyelinated velocity scales with √d. Myelinated segments use internode and node structure. Shallow depth tiers fall back to today's `MyelinationProfile` gain.
+  - A campaign preset sweeps distal axon width (0.45 / 0.60 / 0.75 µm) and reports the per-cell median arrival change and any cell that stops responding, as their sweep did.
+- **Where:** `src/morphology.rs`, `src/runner.rs` (`recompute_route_steps`), `src/aarnn/transmission.rs`, NE `campaign.rs`.
+- **Extends:** #21 and B2 scans, NE (h); builds on R1's path lengths.
+- **Acceptance:** at equal path length, a wider unmyelinated segment arrives earlier. Diameter survives SWC import and export unchanged. The preset lists non-responding cells instead of assigning them a time.
+
+**R13 Commercial-safe import corpora** (M / M; C1)
+- **What:** the SEU single-neuron reconstructions (Apache 2.0) become the reference corpus for SWC import, morphometrics and R1 validation. A MICrONS subset (CC BY 4.0; cell graph plus synapses) becomes the EM → circuit fixture beside BANC. Licence sidecars are kept and feed R2.
+- **Where:** SI `crates/aarnn-sonata`, `crates/aarnn-connectome-import`, NE `src/neuro_explorer/library.rs`.
+- **Extends:** #7, #31, #34; C1.
+- **Acceptance:** both corpora import from their primary records, with LICENSE, NOTICE and attribution in the sidecar. No file in the corpus comes from atlasbrain's adapted bundles.
+
+**R14 Guess-and-reveal learning cards** (M / M; F7)
+- **What:** one-question cards for the Learn tab and the website:
+  - "Which tip first?" on an AARNN neuron;
+  - "Will this neuron fire?" with a current slider;
+  - "Hear the motor neuron: is the hexapod turning left or right?" (R4);
+  - "Will the fly reach the food with its antennae masked?"
+  - Each has practice, five rounds, a score, "What am I seeing?", a method link, save, play with a friend, and an offline classroom bundle. Every reveal uses real AARNN data.
+- **Where:** new `web_ui/learn.js`; Brain Studio.
+- **Extends:** #45, F7.
+- **Acceptance:** each reveal's answer is computed from a recorded AARNN run fixture, not a constant. The classroom bundle works offline.
+
+**R15 Checks panel per result** (M / S; B9)
+- **What:** every result shows its numerical checks, for example:
+  - how far halving dt moved arrival times;
+  - whether replay frames match the recorded trace digest, byte for byte;
+  - a sealed control's event count;
+  - conservation counts.
+  - AARNN already computes `io_digest` and `model_digest`; this surfaces them.
+- **Where:** the AE result schema in `crates/aarnn-experiment`; S5 results; F5 reports; co-view replay.
+- **Extends:** #32 (validation reports); §10.
+- **Acceptance:** a fixture result shows all its checks. A fixture with one altered replay frame shows the digest check failing.
+
+**R16 Accessibility and editions** (M / S–M; F10)
+- **What:** a monochrome, colour-blind-safe, print-friendly theme for papers and posters; EN/DE string tables; captions and sound captions; `prefers-reduced-motion` and Save-Data respected (no autoplay); phone-cropped videos.
+- **Where:** `web_ui/style.css`, `web_ui/app.js`, Brain Studio.
+- **Extends:** every §7.4 screen; R5's films.
+- **Acceptance:** a test finds no missing EN/DE keys. With reduced motion or Save-Data set, nothing autoplays. Every published video has captions.
+
+**R17 Precomputed-first loading and fork-preserving detail** (M / S–M; B10)
+- **What:**
+  - Opening a network or run shows its last saved snapshot or replay at once ("Showing saved activity while the network starts…"), then switches to live. This makes §7.1's non-blocking rule visible.
+  - Large web arbors are simplified, but every fork and ending is kept.
+  - Empty states are written as sentences.
+- **Where:** `web_ui/webgl-world.js`, `web_ui/visualization-policy.js`, `src/ui.rs`.
+- **Extends:** §7.1, the A4 non-blocking work, #25.
+- **Acceptance:** on a fixture arbor, simplification reduces the vertex count while branch-point and terminal counts stay equal. Opening a large network shows the saved state without stalling another network's step cadence (the Phase A non-blocking test).
+
+**R18 "Draw a current" and spike coincidence** (M / S–M; C3)
+- **What:** in NE (d) single-neuron simulation and (g) e-model validation:
+  - draw a stimulus waveform by dragging;
+  - a per-channel conductance slider;
+  - recording against model rasters, with a coincidence score 2 × matches / (n₁ + n₂) at 10 and 20 ms;
+  - a recording-against-recording line when repeats exist, as the honest baseline.
+- **Where:** NE single-neuron and validation panels, desktop and web.
+- **Data:** commercially usable NWB, such as CC BY 4.0 DANDI sets, checked per dataset. Not Allen Cell Types.
+- **Extends:** #13, #14; C3.
+- **Acceptance:** a drawn waveform, resampled to the solver dt, replays to the same digest. The score matches a hand-computed fixture at both tolerances.
+
+**R19 Mouse embodiment** (H / L; gated on D5)
+- **What:** a mouse body in MuJoCo, driven by a regional AARNN mouse network with growth on.
+  - Body from the Ramalingasetty et al. 2021 musculoskeletal model (CC BY 4.0 as stated; verify the repository's own licence).
+  - Organ context from the Rosenhain micro-CT (CC0) and SPARC (CC BY 4.0).
+- **Licence gate:** the parcellation must have a commercial licence. CCFv3 and the Allen connectivity data do not (§6.3.3). The D5 options are written Allen permission, the Blue Brain Atlas after legal review, or a parcellation built from CC BY sources.
+- **Extends:** the E3 network × body matrix; #1 for the mouse.
+- **Acceptance (once D5 clears):** the mouse body record passes the E1 binding check with label-matched I/O per device. Every data source in the build has a commercial-use sidecar.
+
+#### 6.3.3 Licence constraints
+
+NeuralMimicry sells a hosted brain service, so data licences decide what can ship. The Allen Institute Terms of Use treat building its content into anything designed for sale, or using it to provide a commercial service to a third party, as commercial use.
+- The licences below are as stated on atlasbrain's credits pages. Only DANDI was checked at source; the SEU licence could not be confirmed on Zenodo.
+- Verify each licence at its source, and record it in the dataset's sidecar, before any commercial use.
+
+| Class | Sources | Rule |
+|---|---|---|
+| **Not in commercial builds** | Allen Mouse Brain CCFv3; Allen Mouse Brain Connectivity Atlas and the Knox voxel model; Allen Cell Types database (all under the Allen Institute Terms of Use, noncommercial); Allen Brain Cell Atlas MERFISH (CC BY-NC 4.0) | Never in hosted or commercial builds, fixtures, validation or demos, unless the Allen Institute agrees in writing. A customer may load such files locally under their own terms (D5). |
+| **Legal review first** | Blue Brain Atlas 1.1.0 | Stated as CC BY 4.0, but built on the CCFv3 annotation. Get legal advice on whether the CCF terms carry through. |
+| **Share-alike** | CC BY-SA 4.0 data, e.g. the NYU MRH diffusion-MRI tractography and the MotilA microglia time-lapse | Usable, but derived data must be released under CC BY-SA. Prefer CC BY originals. |
+| **Usable with attribution** | MICrONS (CC BY 4.0); SEU reconstructions (Apache 2.0; keep LICENSE and NOTICE); DANDI 001701 (CC BY 4.0, checked); Gerlei et al. 2020 (CC BY 4.0); IBL Brainwide Map (CC BY 4.0); SPARC (CC BY 4.0); Rosenhain micro-CT (CC0); wwPDB (CC0) | Commercial use is fine with attribution, recorded in the sidecar and shown by R2. |
+| **Verify first** | MouseLight "AA" tracings and Kirst et al. TubeMap (no licence stated); the Ramalingasetty model repository; JRC2018 templates (D5) | Not used until the licence is confirmed at source. |
+| **Never** | atlasbrain's own code, films, renders and study archives (no licence stated); its adapted derivatives (BICCN adaptations redistributed as CC BY-SA, derived atlas material with noncommercial conditions) | Not downloaded and not used. Originals come from primary sources only. |
+
+R19 is gated on this table through D5.
+
+#### 6.3.4 Not to copy
+
+- **Their code, films, renders, music, voice and design system.** Rebuild the ideas natively, in Rust and AARNN's web UI, under NeuralMimicry's brand. Do not clone their look.
+- **Their simplifications as AARNN defaults**: tens of millions of noisy LIF units exchanging regional activity every 5 ms; hand-wired grid and heading codes; a prescribed fusion-pore shape; uncalibrated EEG and BOLD; a walking rig that does not take the model's commands. These conflict with §7.1 biomimicry, and their own forecast result (R9) shows the cost. If AARNN offers instrument transforms (R6), it labels them as they did.
+- **A film-first landing inside the app.** The desktop and web apps open on a living demo (R8, F8). Films belong on the website, one click away.
+- **An external AI voice.** Use local Piper through nmstt, and disclose that the voice is AI (R5).
+- **Their numbers.** Copy the discipline (sample, CI, measured against drawn), not the results. Nothing transfers to AARNN without rerunning.
+
 ## 7. Architecture and safety constraints
 
 ### 7.1 Rules every milestone obeys
@@ -455,6 +713,16 @@ OBI's flow is: page per verb → configure form → generate → launch → view
 - The web keeps a WebGL fallback.
 - **[spec gap: VR]**
 
+**Frame grammar (proposed, from §6.3)**
+- Every screen uses one fixed frame, so a newcomer always knows what they are looking at:
+  - evidence type, title and a one-line function;
+  - a stat card and a live mini-chart with a playhead;
+  - the R2 credit line and evidence badge, and a link to the underlying evidence;
+  - a layer picker, a scale bar wherever geometry is metric, and the transport.
+- S1 opens in tour mode (R8).
+- S4 gains Listen (R4), Instruments (R6) and the scale ladder (R8).
+- S4, S5 and S6 gain the Research drawer and "Copy this view" (R3). S5 gains Checks (R15).
+
 ## 8. Milestones (phased roadmap)
 
 **General notes:**
@@ -487,42 +755,51 @@ Parity rows #3, #6, #14, #24, #34, plus non-blocking.
 
 ### Phase B: Explore and Simulate parity (P1)
 
-Parity rows #1, #2, #4, #5, #15, #19–#23, #25, #32, #33, #36–#39.
+Parity rows #1, #2, #4, #5, #15, #19–#23, #25, #32, #33, #36–#39. From §6.3: R2, R3, R8 (palette), R15, R17.
 
 **PRs**
-- B1 region browser and atlases from local files, with a composition panel.
+- B1 region browser and atlases from local files, with a composition panel; plus the R8 region palette with function labels and live count cards.
 - B2 unified job and campaign runner: Explorer jobs plus AE scans, grid/coupled, estimate, **cancel**, logs.
 - B3 results viewers: PSTH, ISI, correlation, PCA; virtual-electrode LFP later in E.
 - B4 Runs tab and workflow launcher with categories, a shared picker, and "start workflow" actions that explain why they are disabled.
 - B5 campaign-compare plots.
 - B6 lineage tree and detail tabs.
+- B7 provenance and licence chips with evidence badges on every view and exported frame (R2).
+- B8 Research drawer and "Copy this view" links that include time (R3).
+- B9 a Checks panel per result (R15).
+- B10 precomputed-first loading and fork-preserving level of detail (R17).
 
 **Acceptance**
 - A golden fixture network reproduces the expected composition and pathway-matrix numbers.
 - Scan expansion counts: grid `N = a × b`; coupled with unequal lengths is rejected.
 - A cancel test: a running campaign is cancelled within 1 s and leaves no orphan job.
 - Viewer data from a recorded run fixture matches offline numbers in `scripts/aarnn_biomimicry_metrics.py`.
+- B7–B10 and the B1 palette: the R2, R3, R8, R15 and R17 checks in §6.3.2.
 
 **Owner decisions**
-- D5: which atlases and licences to ship, e.g. JRC2018 for the fly and CCF for the mouse, local only.
+- D5: which atlases and licences to ship, e.g. JRC2018 for the fly and CCF for the mouse, local only. §6.3.3 constrains it: CCFv3 and other Allen terms data cannot ship in commercial builds, and the Blue Brain Atlas needs legal review first. R19 waits on it.
 
 ### Phase C: Build and biophysics parity (P1)
 
-Parity rows #8–#13, #16, #17, #26, #28, #29.
+Parity rows #8–#13, #16, #17, #26, #28, #29. From §6.3: R9, R11, R12, R13, R18.
 
 **PRs**
-- C1 SWC/ASC/H5 and NWB import, plus the ephys viewer and e-features (eFEL names).
+- C1 SWC/ASC/H5 and NWB import, plus the ephys viewer and e-features (eFEL names); with the R13 reference corpora (SEU morphologies, a MICrONS subset).
 - C2 ion channels: NMODL → executable channel kinetics as a new depth tier, then V-clamp protocols, an activation/inactivation viewer and HH fitting.
-- C3 e-model extraction, optimisation and validation using the AMES optimiser and fidelity evaluator against **recorded** data.
+- C3 e-model extraction, optimisation and validation using the AMES optimiser and fidelity evaluator against **recorded** data; with the R18 drawn stimulus and spike-coincidence score.
 - C4 synaptome builder: formula and exclusions, **or** grown synapses; synaptome sim.
 - C5 GUI for extract by neuron set and for customise with lesions.
 - C6 per-pathway synaptic physiology tables, neuromodulated.
+- C7 forecast benchmark on public recordings, after C1's NWB reader (R9).
+- C8 morphology distance views and unfold (R11), after R1 merges.
+- C9 per-segment diameter and conduction, with the axon-width sweep preset (R12), after R1 merges.
 
 **Acceptance**
 - A fixture SWC round trip with morphometrics matching NeuroM reference values within tolerance (reference values to be recorded).
 - An NWB fixture parses and its e-features match eFEL reference outputs for one trace.
 - A HH channel under V-clamp reproduces published steady-state curves within stated error, with the reference recorded in the PR.
 - E-model held-out fidelity passes against AMES `AcceptanceThresholds`.
+- C7–C9 and the R13 and R18 parts of C1 and C3: the R9, R11, R12, R13 and R18 checks in §6.3.2.
 
 **Owner decisions**
 - **D1 (decided 17 Dec)**: run NMODL/HH kinetics inside AARNN as a new deepest tier. Stored-only channel data is not enough.
@@ -539,6 +816,7 @@ Programmes E1–E4, H1–H3, S3, S5, I1.
 - D5 Freenove bridge (HB, in flight), hardware console (S7) and twin overlay.
 - D6 sim-to-real gait metrics.
 - D7 versioned controller registry.
+- R19 (mouse embodiment, §6.3) joins this phase as an E3 network × body case only after D5 clears.
 
 **Acceptance**
 - The binding check rejects digest, clock and name mismatches; unit tests exist in `aer.rs` style.
@@ -554,16 +832,17 @@ Programmes E1–E4, H1–H3, S3, S5, I1.
 
 ### Phase E: Immersion and closed-loop science
 
-Programmes I2–I5, S1, S2, S4, S6, plus parity row #30.
+Programmes I2–I5, S1, S2, S4, S6, plus parity row #30. From §6.3: R4, R6, R7, R10.
 
 **PRs**
 - E1 interactive world intents (food, obstacle, push, NPC teacher) in MuJoCo and Webots.
 - E2 live reward/punish and neuromodulator controls.
-- E3 embodied benchmark suite with preregistration.
+- E3 embodied benchmark suite with preregistration, using the R7 protocol (matched seeds, perturbation window, paired bootstrap, naive against experienced, growth on against off).
 - E4 embodied GA/ES on the cluster.
 - E5 the `nmview` stream plus a Rust reference viewer, then Unreal as a viewer (physics-viewers M1+).
-- E6 sound: the acoustics proxy to the user, then Webots fork devices.
-- E7 virtual electrodes and LFP on embodied runs.
+- E6 sound: the acoustics proxy to the user, then Webots fork devices; plus spike sonification (R4).
+- E7 virtual electrodes and LFP on embodied runs, built as the R6 Instruments panel.
+- E8 resonance-hypothesis test for emergent grid and heading codes (R10), after E3 and E7.
 
 **Acceptance**
 - A world intent is perceptible only through sensory channels: a test asserts no direct controller write.
@@ -571,14 +850,15 @@ Programmes I2–I5, S1, S2, S4, S6, plus parity row #30.
 - A benchmark run publishes ≥5 seeds with growth on and off, shuffled-I/O controls and confidence intervals.
 - A GA run over 2 bodies × 2 environments improves fitness over its random baseline at a preregistered threshold.
 - The viewer stream replays deterministically from a recorded fixture.
+- E3 and E6–E8: the R4, R6, R7 and R10 checks in §6.3.2.
 
 **Owner decisions**
 - **D7**: VR target (OpenXR headset) and Unreal viewer scope.
-- **D11**: preregistration standard: seeds, statistics, stop rules.
+- **D11**: preregistration standard: seeds, statistics, stop rules. R7 (§6.3) is the proposed starting point.
 
 ### Phase F: Agentic, reports, logbook, learn (P2 parity and beyond)
 
-Parity rows #41–#45; programmes A1–A5.
+Parity rows #41–#45; programmes A1–A5. From §6.3: R5, R8 (tour), R14, R16.
 
 **PRs**
 - F1 AE P2 chat via Gail (desktop and web panels).
@@ -587,14 +867,17 @@ Parity rows #41–#45; programmes A1–A5.
 - F4 the Assistant dock with propose-with-diff on all schema forms.
 - F5 auto-reports with video.
 - F6 logbook.
-- F7 Learn tab with guided tutorials that drive live demos, plus a glossary per biomimicry.
-- F8 Home "living demos".
+- F7 Learn tab with guided tutorials that drive live demos, plus a glossary per biomimicry; with guess-and-reveal cards and a classroom mode (R14).
+- F8 Home "living demos", opening in tour mode with the scale ladder (R8).
+- F9 narrated showcase films for the Brain Studio website, made on-prem (R5).
+- F10 accessibility and editions: print theme, EN/DE, captions, reduced motion, phone layouts (R16).
 
 **Acceptance**
 - An MCP protocol test covers list, draft, validate, estimate, submit, cancel and results.
 - Chat with a mock Gail: a plain-English prompt becomes a valid spec, the user confirms, and the run starts.
 - A tool not permitted for chat is refused.
 - A report generated from a recorded run contains video, metrics and lineage.
+- F7–F10: the R5, R8, R14 and R16 checks in §6.3.2.
 
 **Owner decisions**
 - **D8**: customer exposure of chat and MCP (AE P4, after a security review).
@@ -630,7 +913,9 @@ Programmes C1–C3, H4, H5.
   - 29 body records;
   - the Explorer tab list.
 - [x] `2026-12-17 16:45Z` This plan written (docs-only PR from branch `docs/beyond-obi`).
+- [x] `2026-12-18 04:25Z` atlasbrain.org study (17 Dec: public pages, videos and research note) folded in: §6.3 with R2–R19, their placement in §8, licence classes in §6.3.3, frame grammar in §7.4. Docs only, branch `docs/atlasbrain-recommendations`.
 - [ ] Owner review of decisions D1–D12 (§14).
+- [ ] Owner settles D5 against §6.3.3 before any atlas, mouse data or R19 work ships.
 - [ ] Phase A PRs land (A1–A4); then re-run the §6.1 audit and update the counts.
 
 ## 10. Validation and acceptance
@@ -640,6 +925,7 @@ Programmes C1–C3, H4, H5.
 - **Science features** must state reference data, units, parameter provenance, error measure and limitations (`.agent/PLANS.md`).
 - **Embodied claims need** preregistered metrics, ≥5 seeds, controls (growth off, shuffled I/O, knockouts) and confidence intervals. One video is a demonstration, not evidence.
 - **Hardware claims need** bench logs: arm/disarm, e-stop latency, watchdog trips. Walking trials need recorded telemetry in the Runs log.
+- **Licence gate.** Any dataset used in a hosted or commercial build, including its fixtures, validation and demos, carries a sidecar whose licence permits commercial use (§6.3.3). R2 shows it on screen.
 
 ## 11. Rollout, compatibility and rollback
 
@@ -659,6 +945,9 @@ Programmes C1–C3, H4, H5.
 | The GUI blocks or stalls the shared brain. | Non-blocking work (Phase A) is a prerequisite. Read-only locks one chunk at a time, as NE already does. |
 | In-flight branches conflict (`src/ui.rs`, `Cargo.toml`, `web_ui.rs`). | Merge order SI → NE → AE, with rebases noted in each PR. |
 | Biological over-claiming. | Every science screen shows depth tier, reference and limitations. |
+| Third-party data with noncommercial or share-alike terms enters a commercial build. | §6.3.3 licence classes; licence sidecars on every import (R13); R2 refuses noncommercial content in hosted builds; D5 before any atlas ships. |
+| Instrument transforms (EEG, BOLD) are read as measurements. | Labelled "transform, relative units" unless a forward model is calibrated (R6); evidence badges (R2). |
+| Borrowed presentation ideas drift into copying a third party's content or look. | Ideas only (§6.3.4): NeuralMimicry's own brand, no atlasbrain assets, code or archives. |
 
 ## 13. Surprises & Discoveries
 
@@ -669,6 +958,8 @@ Programmes C1–C3, H4, H5.
 - **neuro-explorer already started an Embody planner** (`src/neuro_explorer/embody.rs`, uncommitted). Its I/O fit compares channel *counts*. The E1 binding check should extend it to label-matched coverage rather than build a second planner.
 - **`fix/transport-limits` does not exist yet.** `feat/freenove-hexapod-bridge` was still empty at 16:45Z.
 - **OBI itself lacks job cancel and cross-simulation aggregation.** These are cheap ways to exceed it.
+- **A large LIF brain model forecast recorded spikes worse than a constant rate.** In the atlasbrain.org note, temporal weights learned from its 71.76 M-unit LIF simulation scored −0.077 bits per spike on recorded entorhinal units (positive in 0 of 15 mice), against 0.954 for each unit's own history. The note attributes this to missing burst clustering. R9 turns it into a measurable test for AARNN's dynamics.
+- **Several standard mouse datasets cannot be used commercially.** CCFv3, the Allen connectivity and cell-types data, and the Allen Brain Cell Atlas MERFISH data are noncommercial. This constrains D5 and gates the mouse body (R19).
 
 ## 14. Decision Log
 
@@ -676,6 +967,16 @@ Programmes C1–C3, H4, H5.
 - Decision: Embodiment, Evolve and Hardware become workflow categories next to Build, Simulate and Analyse. OBI's configure → generate → launch → results flow is kept, so users can move between the two platforms easily.
 - Scope: product structure only. No semantics change.
 - Evidence: the OBI journey map, and the owner's 17 Dec goal.
+
+**Taken here (D-BO-002, 18 Dec)**
+- Decision: fold the atlasbrain.org study's recommendations R2–R19 into this plan as §6.3, keeping the study's R-numbers, and schedule each one in an existing phase (§8).
+  - Seven widen existing PRs: R4 (E6), R6 (E7), R7 (E3), R8 (B1 and F8), R13 (C1), R14 (F7), R18 (C3).
+  - Ten get new PR numbers: B7–B10, C7–C9, E8, F9, F10.
+  - R19 waits for D5.
+  - R1 is handled by PRs #176 and #177 and is not planned here.
+- Scope: plan structure and scheduling only; no new phase or workflow category, no semantics change. The §6.3.3 licence classes constrain D5.
+- Evidence: the atlasbrain.org study of 17 Dec 2026 (public pages, videos and research note).
+- Alternatives considered: a separate phase for the lessons (rejected, because most items widen existing PRs and would duplicate them); merging every item silently into existing PRs (rejected, because it loses traceability to the study).
 
 **Owner decisions taken (17 Dec)**
 
@@ -692,11 +993,11 @@ Programmes C1–C3, H4, H5.
 | ID | Question |
 |---|---|
 | D4 | Fold the Connectome Explorer into the main desktop/web shell, or keep it a separate loopback app? |
-| D5 | Which atlases (fly, mouse, others) and licences to ship as local files. |
+| D5 | Which atlases (fly, mouse, others) and licences to ship as local files. §6.3.3 constrains it: Allen terms and CC BY-NC data stay out of commercial builds, and the Blue Brain Atlas needs legal review. It also gates R19. |
 | D7 | VR target and Unreal viewer scope; Unity/Unreal stay viewers (owner, 15 Dec). |
 | D8 | When to expose chat and MCP to customers (after the AE P4 security review). |
 | D10 | Where pinned trained controllers are stored. |
-| D11 | Preregistration standard for embodied benchmarks. |
+| D11 | Preregistration standard for embodied benchmarks. R7 (§6.3) is the proposed starting point. |
 | D12 | Show estimates as compute time/memory or as estate tokens? No payments without review. |
 
 ## 15. Outcomes & Retrospective

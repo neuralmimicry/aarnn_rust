@@ -9,12 +9,13 @@ version = "0.1.74"
 edition = "2024"
 
 [workspace]
-members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "crates/aarnn-ames-web", "adapters/mujoco", "adapters/webots", "crates/nm-gpu", "crates/aarnn-body-freenove"]
+members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-sonata", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "crates/aarnn-ames-web", "adapters/mujoco", "adapters/webots", "crates/nm-gpu", "crates/aarnn-body-freenove"]
 default-members = ["."]
 resolver = "2"
 
 [dependencies]
 aarnn-aer-legacy = { path = "crates/aarnn-aer-legacy" }
+aarnn-sonata = { path = "crates/aarnn-sonata" }
 aarnn-fpaa-orchestrator = { path = "crates/aarnn-fpaa-orchestrator", optional = true }
 libm = "0.2"
 nm-gpu = { path = "crates/nm-gpu", optional = true }
@@ -28,7 +29,11 @@ plotters = { version = "0.3", optional = true }
 plotters-svg = { version = "0.3", optional = true }
 plotters-bitmap = { version = "0.3", optional = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+# float_roundtrip: a number parses back to the exact f64 that was written.
+# Snapshots, warm copies and backups are JSON and must restore bit-identical;
+# without it about one value in several hundred comes back 1 ULP off. Do not
+# rely on another crate in the build turning it on.
+serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
 thiserror = "2.0"
 anyhow = "1.0"
 aarnn-biox6-exporter = { path = "aarnn_biox6_exporter" }
