@@ -565,6 +565,9 @@ node.
     refuses the file. Dense output is byte for byte as before.
   - `format_version` is 1 when a snapshot holds CSR and absent otherwise. A newer format is
     refused at import.
+  - Checked against main's `runner_step_bench` (19 Dec): it refuses a CSR snapshot from this
+    branch with ``missing field `data` ``. Files written before the fix carry `data: []` and
+    still load there as all-zero matrices.
 - Finding 3: a built network whose sparse or auto request is ignored (routed morphology) now
   records `weight_storage = dense`, so its own snapshot re-imports.
 - Finding 4: `apply_config` refuses a configuration that turns on routed morphology for a
@@ -573,8 +576,11 @@ node.
   removes the lowest-scored `1 - keep_fraction` of the synapses and rescales the rest by a
   distance and region gain. The profiles that turn it on are C. elegans 0.74, Drosophila
   0.78, hexapod 0.80 and zebrafish 0.78; profile backfill turns it on for a snapshot that does
-  not name it. The complete fly snapshots name it off. Sparse layers skip it. The decision
-  for connectome imports in both storages is open with the owner.
+  not name it. The complete fly snapshots name it off. Decided:
+  - Sparse storage is refused at import, with the reason, when rewiring would run (flag on, no
+    runtime state, parameters that change synapses). Designed networks that rewire stay dense.
+  - Connectome imports are never rewired, in either storage: `fix/connectome-no-import-rewiring`
+    (off `main`) adds a provenance marker to the labels and skips rewiring for it.
 
 ## Stacking
 
