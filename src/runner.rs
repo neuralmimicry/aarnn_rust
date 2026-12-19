@@ -10125,6 +10125,10 @@ impl Runner {
         // Update config first to ensure dimensions agree
         self.net = snap.net;
         self.layer_range = snap.layer_range.map(|(s, e)| s..e);
+        // The imported network has its own myelin history: a rebuild must
+        // not carry the previous network's axon levels over by index, and
+        // its onset is still to come unless its runtime state says so.
+        self.myelin_onset_done = false;
         // Replace weights
         self.w_in = nd_from_mat_owned(std::mem::take(&mut snap.w_in))?;
         self.w_hh_fwd = std::mem::take(&mut snap.w_hh_fwd)
@@ -42268,6 +42272,42 @@ mod myelin_model_tests {
             ((r.syn_ax_len[si] / ax_v * scale + r.syn_den_len[si] / den_v + latency) / dt - 1.0e-6)
                 .ceil() as usize;
         assert_eq!(fast_steps, expected);
+    }
+
+    /// A network imported over one that has already myelinated starts with
+    /// its own onset, not with the previous network's levels.
+    #[test]
+    fn an_imported_network_gets_its_own_myelin_onset() {
+        let model = Some(MyelinModel::PerSegment);
+        let mut r = chain(model);
+        r.ensure_segment_myelin_state();
+        assert!(r.myelin_onset_done);
+        let m = &mut r.morph;
+        for axon in m.axons.iter_mut().flatten() {
+            for seg in &mut axon.segments {
+                seg.myelin = 0.9;
+            }
+        }
+
+        let json = chain_json(&chain_net(model, crate::config::ClumpingDesign::None));
+        r.import_network_json(&json).expect("import chain again");
+        r.net.myelin_model = model;
+        assert!(!r.myelin_onset_done);
+        r.ensure_segment_myelin_state();
+        assert!(r.myelin_onset_done);
+        let mut segments = 0;
+        for axon in r.morph.axons.iter().flatten() {
+            for seg in &axon.segments {
+                let want = if seg.is_axon_initial_segment() {
+                    0.0
+                } else {
+                    0.35
+                };
+                assert_eq!(seg.myelin, want);
+                segments += 1;
+            }
+        }
+        assert!(segments > 0);
     }
 
     #[test]
