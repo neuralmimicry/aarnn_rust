@@ -76,7 +76,7 @@ The explorer does not download data and needs no credentials. A real-data study 
 
 ### Scale limits (measured, not assumed)
 
-- **Import.** The importer is sparse and streaming-friendly (budgets checked before allocation).
+- **Import.** The sparse importer reads the document as a stream and checks its budgets per neuron and edge while reading. The complete BANC release (1.47 GB, 188,508 neurons, 13,620,865 edges) imports in 3 min at a 2.96 GB peak RSS ([data-formats.md](data-formats.md)).
 - **Execution.** Execution uses the legacy runner's dense single-layer matrices, which need about 8 bytes × H² for H hidden cells. At H = 140 000 that is about 157 GB per matrix, so a whole-brain FlyWire import is structural-only on this backend. Executing at that scale needs a sparse canonical backend (`StableShardExecutor`), whose trace seam does not exist yet. This is reported as an unsupported capability rather than replaced by a substitute model.
 - **Circuit-scale work.** Circuit-scale extracts of thousands of cells are executable.
 
