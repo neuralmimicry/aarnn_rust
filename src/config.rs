@@ -444,10 +444,14 @@ pub struct AarnnBioParams {
     pub homeostasis_gain: f64,
     /// GABA-A / glycine reversal potential (mV) of Izhikevich-type cells.
     /// None (default): inhibition is a current, as before. Some(E): a net
-    /// inhibitory synaptic input is a conductance g = -I / (v_rest - E)
-    /// (so at rest it carries the same current) and g (E - v) is integrated
+    /// inhibitory chemical synaptic input is a conductance
+    /// g = -I / (V_ref - E), with V_ref the cell type's intrinsic rest (so
+    /// at rest it carries the same current), and g (E - v) is integrated
     /// semi-implicitly: inhibition shunts the membrane towards E and never
-    /// past it. With current-based inhibition, forward Euler of a large
+    /// past it. Only the synaptic drive: tonic, electrical (gap junction)
+    /// and dendritic currents and the adaptive-threshold offset stay
+    /// currents. Graded cells use `graded_e_inh_mv` instead. With
+    /// current-based inhibition, forward Euler of a large
     /// inhibitory transient overshoots below the quadratic's lower root,
     /// where the membrane catapults back up into a spike, so strongly
     /// inhibited cells fired and inhibitory loops acted as excitatory ones.

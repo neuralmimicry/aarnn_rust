@@ -4022,6 +4022,71 @@ impl Runner {
         Array1::<f64>::zeros(if split { n } else { 0 })
     }
 
+    /// Whether the net integration runs conductance-based inhibition for
+    /// some cell type (`AarnnBioParams::inhibitory_reversal_mv`).
+    fn net_inhibitory_reversal_configured(&self) -> bool {
+        matches!(self.neuron_model, NeuronModel::Aarnn)
+            && !self.synaptic_split()
+            && (self.net.aarnn_bio.inhibitory_reversal_mv.is_some()
+                || (cfg!(feature = "growth3d")
+                    && self
+                        .net
+                        .neuron_types
+                        .iter()
+                        .any(|t| t.bio_params.inhibitory_reversal_mv.is_some())))
+    }
+
+    /// The net integration's conductance-based inhibition: a spiking cell
+    /// whose type sets `inhibitory_reversal_mv` and whose net chemical
+    /// synaptic input `curr (+ extra)` is inhibitory this step gets it as
+    /// its inhibitory channel in `syn`, integrated as a GABA-A conductance
+    /// towards that reversal (see `SynapticChannels`); `curr` and `extra`
+    /// are cleared there. Called after the synaptic stage and the
+    /// neuromodulated transmission and before any other input is added, so
+    /// electrical coupling, dendritic and tonic currents and the
+    /// adaptive-threshold offset stay currents, as under separate
+    /// integration. `population` is a hidden layer, or None for the
+    /// output. Graded cells keep their own (conductance) input model. No-op
+    /// under separate integration and when no cell type sets a reversal;
+    /// `syn` stays empty when no cell's input is inhibitory.
+    fn net_inhibitory_channels(
+        &self,
+        population: Option<usize>,
+        curr: &mut Array1<f64>,
+        mut extra: Option<&mut Array1<f64>>,
+        syn: &mut Vec<crate::aarnn::dynamics::SynapticChannels>,
+    ) {
+        if !syn.is_empty() || !self.net_inhibitory_reversal_configured() {
+            return;
+        }
+        let mut channels = Vec::new();
+        for j in 0..curr.len() {
+            let bio = match population {
+                Some(l) => self.hidden_bio_params(l, j),
+                None => self.output_bio_params(j),
+            };
+            if bio.graded_enabled || bio.inhibitory_reversal_mv.is_none() {
+                continue;
+            }
+            let extra_j = extra.as_ref().and_then(|b| b.get(j)).copied();
+            let s = curr[j] + extra_j.unwrap_or(0.0);
+            if s < 0.0 {
+                if channels.is_empty() {
+                    channels =
+                        vec![crate::aarnn::dynamics::SynapticChannels::default(); curr.len()];
+                }
+                channels[j].inh = -s;
+                curr[j] = 0.0;
+                if let Some(b) = extra.as_deref_mut().and_then(|b| b.get_mut(j)) {
+                    *b = 0.0;
+                }
+            }
+        }
+        if !channels.is_empty() {
+            *syn = channels;
+        }
+    }
+
     /// The synaptic stage of one population under separate integration:
     /// the receptor channels of every cell from its excitatory (`exc`) and
     /// inhibitory (`inh`, negative sums) step input, through the
@@ -16955,6 +17020,7 @@ impl Runner {
                 self.neuromod_drive_sum += sum;
                 self.neuromod_drive_cells += num_hidden_0_neurons;
             }
+            self.net_inhibitory_channels(Some(0), &mut i_h0, None, &mut syn_h0);
             self.apply_connectome_gap_currents(0, &mut i_h0);
             if is_aarnn && num_hidden_0_neurons > 1 {
                 observe_time!("Runner::step/i_h0/gap_junction");
@@ -19371,6 +19437,7 @@ impl Runner {
                     self.neuromod_drive_sum += sum;
                     self.neuromod_drive_cells += num_current_hidden_neurons;
                 }
+                self.net_inhibitory_channels(Some(l), &mut i_f, Some(&mut i_b), &mut syn_l);
                 self.apply_connectome_gap_currents(l, &mut i_f);
                 if is_aarnn && num_current_hidden_neurons > 1 {
                     let g_gap = self.net.aarnn_gap_junction_strength.max(0.0) as f64;
@@ -19397,7 +19464,7 @@ impl Runner {
                         self.last_i_f
                             .resize(num_hidden_layers.max(1), Array1::<f64>::zeros(0));
                     }
-                    self.last_i_f[l] = if ei_split {
+                    self.last_i_f[l] = if !syn_l.is_empty() {
                         Self::displayed_input_current(&i_f, &syn_l, &self.v_h[l])
                     } else {
                         i_f.clone()
@@ -20795,6 +20862,7 @@ impl Runner {
             self.neuromod_drive_sum += sum;
             self.neuromod_drive_cells += num_output_neurons;
         }
+        self.net_inhibitory_channels(None, &mut i_o, None, &mut syn_o);
         // Morphology-driven compact profiles (e.g. C. elegans / insect robots) can
         // produce very small post-filter output currents despite active hidden
         // spiking, especially when output fan-in is sparse. Apply a bounded gain
@@ -20846,7 +20914,7 @@ impl Runner {
         Self::sanitize_synaptic_channels(&mut syn_o);
         #[cfg(any(feature = "ui", feature = "growth3d"))]
         {
-            self.last_i_o = Some(if ei_split {
+            self.last_i_o = Some(if !syn_o.is_empty() {
                 Self::displayed_input_current(&i_o, &syn_o, &self.v_o)
             } else {
                 i_o.clone()

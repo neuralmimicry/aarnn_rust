@@ -342,3 +342,49 @@ fn every_entry_point_refuses_reversals_without_driving_force() {
     r.apply_config(bad);
     assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
 }
+
+/// The net integration's conductance-based inhibition acts on synaptic
+/// inhibition only. With `inhibitory_reversal_mv = -75` a tonic current of
+/// -116 mV/ms holds every cell exactly where it holds it without the
+/// reversal (a current, far below -75 mV), not shunted to -75 mV; and a
+/// strong inhibitory synapse onto a tonically driven cell, which as a
+/// current drives it far below the reversal, holds it near -75 mV (the
+/// recovery variable's after-hyperpolarisation can still take it a little
+/// lower, as a K+ current below E_Cl does).
+#[test]
+fn net_reversal_shunts_only_synaptic_inhibition() {
+    let none = [0i8; 2];
+    let run = |rev: Option<f64>, tonic: f64, w_inh: f64| {
+        let mut r = paired_runner(1, SynapticIntegration::Net);
+        r.net.aarnn_bio.inhibitory_reversal_mv = rev;
+        r.net.aarnn_bio.tonic_current = tonic;
+        #[cfg(feature = "growth3d")]
+        r.sync_bio_from_topo();
+        r.w_hh_rec[0][(2, 0)] = 0.0;
+        r.w_hh_rec[0][(2, 1)] = w_inh;
+        let mut v_min = f64::MAX;
+        for _ in 0..400 {
+            r.step(Some(&none));
+            v_min = v_min.min(r.v_h[0][2]);
+        }
+        (
+            r.v_h.iter().flat_map(|l| l.to_vec()).collect::<Vec<_>>(),
+            v_min,
+        )
+    };
+    let (legacy, _) = run(None, -116.0, 0.0);
+    let (with_reversal, _) = run(Some(-75.0), -116.0, 0.0);
+    assert_eq!(legacy, with_reversal, "a tonic current is not shunted");
+    assert!(
+        with_reversal.iter().all(|v| *v < -90.0),
+        "{with_reversal:?}"
+    );
+    let (_, current_min) = run(None, 20.0, -60.0);
+    let (_, shunted_min) = run(Some(-75.0), 20.0, -60.0);
+    eprintln!("current-based min {current_min:.2} mV, conductance-based min {shunted_min:.2} mV");
+    assert!(
+        current_min < -85.0,
+        "current-based inhibition: {current_min}"
+    );
+    assert!(shunted_min > -78.0, "conductance-based: {shunted_min}");
+}
