@@ -1,7 +1,7 @@
 # ExecPlan: morphology slimming (synapse record, myelin per axon segment)
 
-Status: Phase A implemented on branch `feat/morphology-slimming` (off `origin/main` 06bb6590),
-18 Dec 2026. Phase B is a plan only; it waits for `feat/sparse-recurrent-weights`.
+Status: Phase A implemented on branch `feat/morphology-slimming` (started off `origin/main`
+06bb6590 on 18 Dec 2026, rebased onto d068d34b on 19 Dec). Phase B is a plan only; it waits for `feat/sparse-recurrent-weights`.
 See "Progress and plan changes" for what was measured and what changed from this plan.
 
 ## Problem
@@ -629,6 +629,22 @@ divided by the synapse count.
     generator (`fastrand::Rng::new()`) and the first sensory weight (`fastrand::f64()`) are
     entropy-seeded too. Seeding `Runner::new` would need a new seed input.
 
+### Final parity and tests (19 Dec, rebased onto main d068d34b)
+
+The base build is main d068d34b, with the head probe (less its `site_census` line, which main
+does not have). The head runs with `NM_MYELIN_MODEL=per_synapse_legacy`. Digests are FNV-1a
+64, base = head in every row.
+
+| Run | Spikes | State | Delays | Route steps |
+|---|---|---|---|---|
+| 2x48 hidden, morphology and growth on, 2,000 steps | `2388235cdaf22adc` | `71f898bd87d0dee6` | `f328ac08e986c2b6` | 9 of 9 same |
+| NAO body, 500 steps | `0fb6b6c31c1eb87a` | `bb2810feebdb03a8` | `9beb0a80b9222488` | 4,758 of 4,758 same |
+| NAO, stage 13 Human, 500 steps | `5c55e5175e95bcd0` | `7d12fd2d40443bff` | `a27e24084d603ce7` | 4,757 of 4,757 same; attenuation ratio 1.0000 |
+
+Tests on the rebased head (`UCX_VFS_ENABLE=n`): lib 1,258 passed, 5 ignored; integration 33
+binaries, 200 passed; `web_ui` 71; `aarnn-sonata` 26; `phase0_baseline` passed; doc tests and
+clippy (`--all-features --lib --bins`) clean.
+
 ### Myelin migration error
 
 The error is each bouton's axonal delay under the migrated per-segment myelin minus its delay
@@ -706,6 +722,8 @@ or the slack seen above (up to 2x on the record) comes back.
   the automatic point-only budget stays 50,000; a requested reconstruction follows the
   memory headroom, up to 1.25 M connections (measured on the male CNS), and is recorded in
   the snapshot.
+- [x] 19 Dec: rebased onto d068d34b (#179, #180); `per_synapse_legacy` parity against it on
+  NAO and the default network (above).
 - [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
 - [ ] Segment slimming (72 B to 48 B): a follow-up.
 
