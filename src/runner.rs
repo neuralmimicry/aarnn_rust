@@ -10340,8 +10340,11 @@ impl Runner {
             self.clear_cl_buffers();
             self.cl_stp_ok = self.device_stp_allowed();
         }
+        // The morphology is built once, by the reset below: a build here
+        // (as before) was replaced by that one, from the same topology and
+        // weights (from_weights reads neither the old arbor nor a RNG).
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        {
+        let reset_builds_morphology = {
             let rt_policy = realtime_ipc_policy();
             let morpho_synapse_upper_bound = self.w_in.len()
                 + self.w_out.len()
@@ -10352,6 +10355,7 @@ impl Runner {
                 && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
             if has_snapshot_morphology {
                 nm_log!("[info] Import morphology rebuild skipped; restoring persisted morphology");
+                false
             } else if rt_policy.disable_morpho || rt_force_morpho_off {
                 nm_log!(
                     "[info] Import morphology rebuild skipped for realtime IPC \
@@ -10359,10 +10363,11 @@ impl Runner {
                     morpho_synapse_upper_bound,
                     rt_policy.morpho_safe_max_synapses
                 );
+                false
             } else {
-                self.rebuild_morphology();
+                true
             }
-        }
+        };
         // Sanitize feedback map to match outputs
         if self.feedback_map.len() != self.net.num_output_neurons {
             self.feedback_map = vec![-1; self.net.num_output_neurons];
@@ -10380,6 +10385,18 @@ impl Runner {
         // Clear all runtime state after structural update
         #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
         let topology_kept = self.reset_with_morphology_rebuild(!has_snapshot_morphology);
+        // The reset sizes the output history before its build, and the
+        // build resizes it only when the history length changes; the
+        // import-time build used to set that length first. Size it for
+        // the built routes, as it was then.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if reset_builds_morphology {
+            Self::normalize_i8_history(
+                &mut self.spk_hist_o,
+                self.net.num_output_neurons,
+                self.hist_len,
+            );
+        }
         #[cfg(feature = "growth3d")]
         // reset clears dynamic values but does not rebuild per-neuron biology;
         // restore it from the authoritative imported topology before applying
