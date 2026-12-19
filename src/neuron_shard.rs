@@ -1648,6 +1648,27 @@ mod tests {
         }
     }
 
+    /// Separate excitatory / inhibitory synaptic integration (each shard
+    /// accumulates its cells' inhibitory input apart and integrates the
+    /// channels as conductances) shards bit-identically at depths 0 and 3,
+    /// in one- and three-layer networks.
+    #[test]
+    fn neuron_shards_reproduce_separate_synaptic_integration() {
+        for (depth, layers) in [(0usize, 1usize), (3, 1), (3, 3)] {
+            for (name, f) in CASES {
+                if f.biological_io && layers == 1 {
+                    continue;
+                }
+                let json = crate::layer_shard::tests::separate_integration(&snapshot_with_layers(
+                    f, depth, layers,
+                ));
+                for count in [2usize, 3] {
+                    assert_group_matches(name, &json, count, 120, |step, _| sensory_frame(step));
+                }
+            }
+        }
+    }
+
     /// The same cell partition applies to every layer of a deeper network.
     #[test]
     fn neuron_shards_reproduce_multi_layer_networks() {

@@ -234,11 +234,18 @@ impl RunnerEngine {
     }
 
     pub fn new(spec: EngineSpec) -> anyhow::Result<Self> {
+        let neuron_model = spec.neuron_model()?;
+        // Refused here as an error; `Runner::new` would panic on it.
+        if matches!(neuron_model, NeuronModel::Aarnn) {
+            if let Some(msg) = crate::runner::synaptic_reversal_refusal(&spec.net) {
+                anyhow::bail!("[synaptic] {msg}");
+            }
+        }
         let mut runner = Runner::new(
             spec.lif.clone(),
             spec.stdp.clone(),
             spec.net.clone(),
-            spec.neuron_model()?,
+            neuron_model,
             spec.learning()?,
         );
         if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {

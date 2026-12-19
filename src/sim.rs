@@ -607,6 +607,32 @@ pub fn run_snn(
     neuron_model: NeuronModel,
     learning: Learning,
 ) -> SimOut {
+    // This batch path integrates only the net E-I sum as a current, with
+    // the RS preset for every AARNN cell; refuse the separate channels and
+    // conductance-based inhibition loudly rather than run them as the net
+    // current-based form.
+    assert!(
+        !(matches!(neuron_model, NeuronModel::Aarnn)
+            && cfg.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate),
+        "aarnn_synaptic_integration = separate is not implemented by the batch \
+         simulator (sim::run_snn); step the network with the Runner instead"
+    );
+    let reversal_set = match neuron_model {
+        NeuronModel::Aarnn => {
+            cfg.aarnn_bio.inhibitory_reversal_mv.is_some()
+                || cfg
+                    .neuron_types
+                    .iter()
+                    .any(|t| t.bio_params.inhibitory_reversal_mv.is_some())
+        }
+        NeuronModel::Izh(p) => p.inh_reversal_mv.is_some(),
+        _ => false,
+    };
+    assert!(
+        !reversal_set,
+        "inhibitory_reversal_mv (conductance-based inhibition) is not implemented by the \
+         batch simulator (sim::run_snn); step the network with the Runner instead"
+    );
     let izh_params = match neuron_model {
         NeuronModel::Izh(p) => Some(p),
         NeuronModel::Aarnn => Some(IzhikevichParams::from_preset("RS", lif.dt)),
