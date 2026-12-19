@@ -73,10 +73,6 @@ nokhwa = { version = "0.10", optional = true, default-features = false, features
 ibverbs = { version = "0.9", optional = true }
 mpi = { version = ">=0.8.1", optional = true }
 
-[dev-dependencies]
-# Paused-clock tests (tokio::time::pause / start_paused); no new crates.
-tokio = { version = "1", features = ["test-util"] }
-
 [build-dependencies]
 tonic-build = "0.14"
 tonic-prost-build = "0.14"
@@ -85,6 +81,8 @@ tonic-prost-build = "0.14"
 # Router tests send requests through the production `build_app` in-process
 # (`ServiceExt::oneshot`); already in the tree through axum and tonic.
 tower = { version = "0.5", features = ["util"] }
+# Paused-clock tests (tokio::time::pause / start_paused); no new crates.
+tokio = { version = "1", features = ["test-util"] }
 
 [dependencies.eframe]
 version = "0.34"
