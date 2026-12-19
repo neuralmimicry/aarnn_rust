@@ -7110,6 +7110,14 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         node_stalls.run_stall_monitor(shutdown_rx_stalls).await;
     });
 
+    // Orchestrator: judge silent workers on a timer, not in every heartbeat
+    // (returns at once on a worker; F02).
+    let node_eviction = node.clone();
+    let shutdown_rx_eviction = shutdown_rx.clone();
+    tokio::spawn(async move {
+        node_eviction.run_eviction_judge(shutdown_rx_eviction).await;
+    });
+
     // Orchestrator capacity policy (NM_AUTOSCALE=1; returns at once when off
     // or on a worker): other node, new node and FPAA before any depth cut.
     let node_capacity = node.clone();
@@ -7198,6 +7206,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             // carrying an acknowledgement is lost, the orchestrator can
             // safely receive the identical digest-bound result again.
             let mut command_results: Vec<NetworkCommandResult> = Vec::new();
+            // The last full cluster view the orchestrator sent, applied again
+            // when a heartbeat response says it is unchanged (F02).
+            let mut view_copy = crate::distributed::HeartbeatViewCopy::default();
             let mut pending_commands: std::collections::VecDeque<NetworkCommand> =
                 std::collections::VecDeque::new();
             let mut in_flight_loads = std::collections::HashSet::new();
@@ -7417,6 +7428,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         stable_executor_capabilities,
                         command_results: command_results.clone(),
                         load_payload_fetch: true,
+                        known_view_generation: view_copy.known_generation(),
                     };
                     let mut heartbeat_request = tonic::Request::new(hb_req);
                     if let Err(error) = crate::node_auth::attach_node_metadata(
@@ -7456,7 +7468,17 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 };
                                 node_inner.state.write().await.aarnn_depth_hold = Some(hold);
                             }
-                            if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
+                            // An "unchanged" response is completed from the
+                            // copy; one naming a view this worker does not
+                            // hold leaves its view as it is (the next
+                            // heartbeat asks for the whole view).
+                            let view_known = view_copy.resolve(&mut resp);
+                            if !view_known {
+                                nm_err!(
+                                    "[warn] Heartbeat response names cluster view {} that this worker does not hold; keeping its view",
+                                    resp.view_generation
+                                );
+                            } else if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
                                 let mut state = node_inner.state.write().await;
                                 if !resp.peers.is_empty() {
                                     let now = std::time::Instant::now();
