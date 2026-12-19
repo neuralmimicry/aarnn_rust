@@ -301,87 +301,500 @@ fn aabb_overlap(a0: &Point3, a1: &Point3, b0: &Point3, b1: &Point3, pad: f32) ->
     !(ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0 || az1 < bz0 || bz1 < az0)
 }
 
-/// Uniform-grid broad phase for `aabb_overlap(.., pad)` between synapse
-/// segments. `candidates` returns, in ascending index order, a superset of
-/// every segment whose padded box overlaps the query's padded box, so a loop
-/// over the candidates sees exactly the overlapping segments in the same order
-/// as a loop over all segments that skips non-overlapping ones. Segments whose
-/// box spans more than `MAX_CELLS` cells are kept in a list every query scans.
-struct SegmentBoxGrid {
-    cell: f32,
-    pad: f32,
-    cells: HashMap<(i32, i32, i32), Vec<u32>>,
-    large: Vec<u32>,
+/// The synapses the uniqueness pass (`from_weights` with
+/// `enforce_unique_geometry`) acts on for each synapse, found without the
+/// pairwise scan.
+///
+/// The pass acts on `j` for `i` when the segments' boxes, padded by `eps`,
+/// overlap and the segments are closer than `eps` (`seg_seg_min_dist_sq`)
+/// or nearly colinear (`near_colinear_overlap`). Both tests read only the
+/// original sites, so the set of such `j` and their distances do not depend
+/// on the order in which the pass visits them. [`UniquenessIndex::conflicts`]
+/// returns them in ascending `j`, the order of the pairwise scan, so the
+/// pass gives the same bits.
+///
+/// Two indexes each hold a superset of one clause:
+///
+/// - Near. A computed `seg_seg_min_dist_sq < eps²` means two points of the
+///   segments lie closer than `near` (`eps` plus a bound on the f32
+///   rounding). Their midpoint lies within `near / 2` of both segments, so
+///   the segments share a cell when each is entered into every cell that
+///   its `near / 2` neighbourhood touches. A segment touches cells along
+///   its length, not across its bounding box.
+/// - Colinear. `near_colinear_overlap` needs directions within
+///   acos(0.995) of each other (either sense), `j` at least 5 % as long as
+///   `i`, and overlapping padded boxes. Segments are binned by direction
+///   (a cube map) and by padded-box size (a loose grid per level, entered
+///   at the cell of the box's low corner). A query visits the
+///   neighbouring direction bins, the levels that can hold long enough
+///   segments, and the cells whose boxes can reach its own.
+///
+/// Cost is about the local density, not the number of synapses.
+#[cfg(feature = "parallel")]
+struct UniquenessIndex {
+    segments: Vec<(Point3, Point3)>,
+    eps: f32,
+    eps2: f32,
+    near: CellLists,
+    near_radius: f64,
+    near_cell: f64,
+    colinear: CellLists,
+    colinear_level0: f64,
+    colinear_levels: u32,
+    /// Neighbouring direction bins (either sense) of each bin.
+    dir_neighbours: Vec<Vec<u16>>,
+    /// Segments with a non-finite coordinate, which neither index holds
+    /// (`near_colinear_overlap` can still accept them): every query scans
+    /// them, and they scan everything.
+    wild: Vec<u32>,
 }
 
-impl SegmentBoxGrid {
-    const MAX_CELLS: i64 = 64;
+/// Grid cells to the ascending segment indices entered there.
+#[cfg(feature = "parallel")]
+struct CellLists {
+    ranges: FastHashMap<u64, (u32, u32)>,
+    items: Vec<u32>,
+}
 
-    fn cell_range(&self, a0: &Point3, a1: &Point3) -> [(i32, i32); 3] {
-        let axis = |lo: f32, hi: f32| {
-            (
-                ((lo - self.pad) / self.cell).floor() as i32,
-                ((hi + self.pad) / self.cell).floor() as i32,
-            )
-        };
-        [
-            axis(a0.x.min(a1.x), a0.x.max(a1.x)),
-            axis(a0.y.min(a1.y), a0.y.max(a1.y)),
-            axis(a0.z.min(a1.z), a0.z.max(a1.z)),
-        ]
-    }
-
-    fn span(range: &[(i32, i32); 3]) -> i64 {
-        range
-            .iter()
-            .map(|(lo, hi)| (*hi as i64 - *lo as i64 + 1).max(1))
-            .product()
-    }
-
-    fn build(segments: &[(Point3, Point3)], cell: f32, pad: f32) -> Self {
-        let mut grid = Self {
-            cell: cell.max(1.0e-6),
-            pad,
-            cells: HashMap::new(),
-            large: Vec::new(),
-        };
-        for (index, (a0, a1)) in segments.iter().enumerate() {
-            let range = grid.cell_range(a0, a1);
-            if Self::span(&range) > Self::MAX_CELLS {
-                grid.large.push(index as u32);
-                continue;
+#[cfg(feature = "parallel")]
+impl CellLists {
+    fn build(mut pairs: Vec<(u64, u32)>) -> Self {
+        pairs.par_sort_unstable();
+        pairs.dedup();
+        let mut ranges = FastHashMap::default();
+        let mut start = 0usize;
+        while start < pairs.len() {
+            let key = pairs[start].0;
+            let mut end = start + 1;
+            while end < pairs.len() && pairs[end].0 == key {
+                end += 1;
             }
+            ranges.insert(key, (start as u32, end as u32));
+            start = end;
+        }
+        let items = pairs.into_iter().map(|(_, j)| j).collect();
+        Self { ranges, items }
+    }
+
+    fn get(&self, key: u64) -> &[u32] {
+        match self.ranges.get(&key) {
+            Some(&(start, end)) => &self.items[start as usize..end as usize],
+            None => &[],
+        }
+    }
+}
+
+/// A grid cell (16 bits per axis, wrapping: far cells may share a key,
+/// which only adds candidates) under `tag`, mixed for the identity hasher.
+#[cfg(feature = "parallel")]
+fn grid_key(tag: u64, x: i64, y: i64, z: i64) -> u64 {
+    let packed = (tag << 48)
+        ^ (((x as u64) & 0xffff) << 32)
+        ^ (((y as u64) & 0xffff) << 16)
+        ^ ((z as u64) & 0xffff);
+    let h = packed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 29)
+}
+
+#[cfg(feature = "parallel")]
+const UNIQUENESS_DIR_BINS: usize = 8;
+
+/// The cube-map direction bin of `d` (not normalised; non-zero).
+#[cfg(feature = "parallel")]
+fn uniqueness_dir_bin(d: [f64; 3]) -> usize {
+    let (ax, ay, az) = (d[0].abs(), d[1].abs(), d[2].abs());
+    let (face, u, v) = if ax >= ay && ax >= az {
+        (usize::from(d[0] < 0.0), d[1] / ax, d[2] / ax)
+    } else if ay >= az {
+        (2 + usize::from(d[1] < 0.0), d[0] / ay, d[2] / ay)
+    } else {
+        (4 + usize::from(d[2] < 0.0), d[0] / az, d[1] / az)
+    };
+    let g = UNIQUENESS_DIR_BINS as f64;
+    let cell = |w: f64| (((w + 1.0) * 0.5 * g).floor() as i64).clamp(0, g as i64 - 1) as usize;
+    (face * UNIQUENESS_DIR_BINS + cell(u)) * UNIQUENESS_DIR_BINS + cell(v)
+}
+
+/// Bin centre (unit) and angular radius: the largest angle to a corner,
+/// which bounds every direction of the (convex, gnomonic) cell.
+#[cfg(feature = "parallel")]
+fn uniqueness_dir_bin_shape(bin: usize) -> ([f64; 3], f64) {
+    let g = UNIQUENESS_DIR_BINS;
+    let face = bin / (g * g);
+    let (iu, iv) = ((bin / g) % g, bin % g);
+    let on_face = |u: f64, v: f64| -> [f64; 3] {
+        let s = if face % 2 == 0 { 1.0 } else { -1.0 };
+        let p = match face / 2 {
+            0 => [s, u, v],
+            1 => [u, s, v],
+            _ => [u, v, s],
+        };
+        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        [p[0] / n, p[1] / n, p[2] / n]
+    };
+    let edge = |i: usize| -1.0 + 2.0 * i as f64 / g as f64;
+    let mid = |i: usize| -1.0 + 2.0 * (i as f64 + 0.5) / g as f64;
+    let centre = on_face(mid(iu), mid(iv));
+    let mut radius: f64 = 0.0;
+    for (a, b) in [(iu, iv), (iu + 1, iv), (iu, iv + 1), (iu + 1, iv + 1)] {
+        let c = on_face(edge(a), edge(b));
+        let dot = (c[0] * centre[0] + c[1] * centre[1] + c[2] * centre[2]).clamp(-1.0, 1.0);
+        radius = radius.max(dot.acos());
+    }
+    (centre, radius)
+}
+
+#[cfg(feature = "parallel")]
+impl UniquenessIndex {
+    /// `acos(0.995)` (`near_colinear_overlap`) plus a margin for its f32
+    /// rounding.
+    const COLINEAR_ANGLE: f64 = 0.100_167_421_161_559_8 + 0.01;
+    /// `near_colinear_overlap` needs a projected overlap above 5 % of the
+    /// query's length, so the other segment is at least that long.
+    const COLINEAR_MIN_LENGTH_RATIO: f64 = 0.049;
+
+    fn build(segments: Vec<(Point3, Point3)>, eps: f32) -> Self {
+        let max_abs = segments
+            .par_iter()
+            .map(|(a, b)| {
+                [a.x, a.y, a.z, b.x, b.y, b.z]
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f64, |m, v| m.max((*v as f64).abs()))
+            })
+            .reduce(|| 0.0, f64::max);
+        // A computed distance below `eps` leaves the true distance below
+        // `near`: the f32 rounding of `seg_seg_min_dist_sq` is a few ulps of
+        // the coordinates (see `uniqueness_index_finds_every_conflict`).
+        let near = eps as f64 * (1.0 + 1.0e-4) + 2.0e-5 * (1.0 + max_abs);
+        let near_radius = near * 0.5;
+        let near_cell = near * 2.0;
+
+        let mut index = Self {
+            segments,
+            eps,
+            eps2: eps * eps,
+            near: CellLists::build(Vec::new()),
+            near_radius,
+            near_cell,
+            colinear: CellLists::build(Vec::new()),
+            colinear_level0: 0.0,
+            colinear_levels: 0,
+            dir_neighbours: Vec::new(),
+            wild: Vec::new(),
+        };
+        index.wild = (0..index.segments.len())
+            .filter(|&i| !Self::finite(&index.segments[i]))
+            .map(|i| i as u32)
+            .collect();
+        let near_pairs: Vec<(u64, u32)> = (0..index.segments.len())
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                let mut keys = Vec::new();
+                index.near_cells(i, &mut keys);
+                keys.into_iter().map(move |k| (k, i as u32))
+            })
+            .collect();
+        index.near = CellLists::build(near_pairs);
+
+        // Loose grid for the colinear clause: level 0 holds padded boxes up
+        // to the median extent.
+        let mut extents: Vec<f64> = index
+            .segments
+            .par_iter()
+            .map(|(a, b)| Self::padded_extent(a, b, eps))
+            .filter(|e| e.is_finite())
+            .collect();
+        let level0 = if extents.is_empty() {
+            1.0
+        } else {
+            let mid = extents.len() / 2;
+            let (_, median, _) = extents.select_nth_unstable_by(mid, f64::total_cmp);
+            median.max(2.0 * eps as f64).max(1.0e-9)
+        };
+        let largest = extents.iter().copied().fold(0.0f64, f64::max);
+        let mut levels = 1u32;
+        while levels < 48 && level0 * 2f64.powi(levels as i32 - 1) < largest {
+            levels += 1;
+        }
+        index.colinear_level0 = level0;
+        index.colinear_levels = levels;
+        let colinear_pairs: Vec<(u64, u32)> = (0..index.segments.len())
+            .into_par_iter()
+            .filter_map(|i| index.colinear_key(i).map(|k| (k, i as u32)))
+            .collect();
+        index.colinear = CellLists::build(colinear_pairs);
+
+        let bins = 6 * UNIQUENESS_DIR_BINS * UNIQUENESS_DIR_BINS;
+        let shapes: Vec<([f64; 3], f64)> = (0..bins).map(uniqueness_dir_bin_shape).collect();
+        index.dir_neighbours = shapes
+            .iter()
+            .map(|(c, r)| {
+                (0..bins)
+                    .filter(|&b| {
+                        let (d, rb) = shapes[b];
+                        let dot = (c[0] * d[0] + c[1] * d[1] + c[2] * d[2]).abs().min(1.0);
+                        dot.acos() <= r + rb + Self::COLINEAR_ANGLE
+                    })
+                    .map(|b| b as u16)
+                    .collect()
+            })
+            .collect();
+        index
+    }
+
+    fn finite((a, b): &(Point3, Point3)) -> bool {
+        [a.x, a.y, a.z, b.x, b.y, b.z].iter().all(|v| v.is_finite())
+    }
+
+    /// The box `aabb_overlap` uses, per axis `(lo, hi)`, as f32 then f64.
+    fn padded_box(a: &Point3, b: &Point3, pad: f32) -> [(f64, f64); 3] {
+        let axis = |p: f32, q: f32| ((p.min(q) - pad) as f64, (p.max(q) + pad) as f64);
+        [axis(a.x, b.x), axis(a.y, b.y), axis(a.z, b.z)]
+    }
+
+    fn padded_extent(a: &Point3, b: &Point3, pad: f32) -> f64 {
+        Self::padded_box(a, b, pad)
+            .iter()
+            .map(|(lo, hi)| hi - lo)
+            .fold(0.0f64, f64::max)
+    }
+
+    /// Every near-grid cell within `near_radius` of segment `i`, covering
+    /// the segment piece by piece (each piece at most one cell long).
+    fn near_cells(&self, i: usize, keys: &mut Vec<u64>) {
+        let (a, b) = self.segments[i];
+        let p = [a.x as f64, a.y as f64, a.z as f64];
+        let q = [b.x as f64, b.y as f64, b.z as f64];
+        if p.iter().chain(q.iter()).any(|v| !v.is_finite()) {
+            return; // never closer than eps to anything
+        }
+        let c = self.near_cell;
+        let span = (0..3).map(|k| (q[k] - p[k]).abs()).fold(0.0f64, f64::max);
+        let pieces = ((span / c).ceil() as usize).clamp(1, 1 << 20);
+        // Rounding of the piece ends and of the cell division.
+        let r = self.near_radius * (1.0 + 1.0e-9) + 1.0e-12 * (1.0 + p[0].abs().max(q[0].abs()));
+        let at = |t: f64| [0, 1, 2].map(|k| p[k] + (q[k] - p[k]) * t);
+        keys.clear();
+        for s in 0..pieces {
+            let e0 = at(s as f64 / pieces as f64);
+            let e1 = at((s + 1) as f64 / pieces as f64);
+            let range = [0, 1, 2].map(|k| {
+                let lo = e0[k].min(e1[k]) - r;
+                let hi = e0[k].max(e1[k]) + r;
+                ((lo / c).floor() as i64, (hi / c).floor() as i64)
+            });
             for x in range[0].0..=range[0].1 {
                 for y in range[1].0..=range[1].1 {
                     for z in range[2].0..=range[2].1 {
-                        grid.cells.entry((x, y, z)).or_default().push(index as u32);
+                        keys.push(grid_key(0, x, y, z));
                     }
                 }
             }
         }
-        grid
+        keys.sort_unstable();
+        keys.dedup();
     }
 
-    /// `None` = the query box is too large for the grid: scan everything.
-    fn candidates(&self, a0: &Point3, a1: &Point3) -> Option<Vec<u32>> {
-        let range = self.cell_range(a0, a1);
-        if Self::span(&range) > Self::MAX_CELLS {
+    /// `(u, |u|²)` as `near_colinear_overlap` computes them, if non-degenerate.
+    fn colinear_direction(a: &Point3, b: &Point3) -> Option<[f64; 3]> {
+        let (ux, uy, uz) = (b.x - a.x, b.y - a.y, b.z - a.z);
+        let du2 = ux * ux + uy * uy + uz * uz;
+        if du2 < 1e-12 || !du2.is_finite() {
+            return None; // `near_colinear_overlap` is false either way
+        }
+        Some([ux as f64, uy as f64, uz as f64])
+    }
+
+    fn colinear_level(&self, extent: f64) -> u32 {
+        let mut level = 0u32;
+        while level + 1 < self.colinear_levels
+            && self.colinear_level0 * 2f64.powi(level as i32) < extent
+        {
+            level += 1;
+        }
+        level
+    }
+
+    fn colinear_tag(bin: usize, level: u32) -> u64 {
+        1 + bin as u64 + 512 * level as u64
+    }
+
+    fn colinear_key(&self, i: usize) -> Option<u64> {
+        if !Self::finite(&self.segments[i]) {
             return None;
         }
-        let mut out = self.large.clone();
-        for x in range[0].0..=range[0].1 {
-            for y in range[1].0..=range[1].1 {
-                for z in range[2].0..=range[2].1 {
-                    if let Some(items) = self.cells.get(&(x, y, z)) {
-                        out.extend_from_slice(items);
+        let (a, b) = &self.segments[i];
+        let d = Self::colinear_direction(a, b)?;
+        let bx = Self::padded_box(a, b, self.eps);
+        let extent = bx.iter().map(|(lo, hi)| hi - lo).fold(0.0f64, f64::max);
+        let level = self.colinear_level(extent);
+        let c = self.colinear_level0 * 2f64.powi(level as i32);
+        let cell = |v: f64| (v / c).floor() as i64;
+        Some(grid_key(
+            Self::colinear_tag(uniqueness_dir_bin(d), level),
+            cell(bx[0].0),
+            cell(bx[1].0),
+            cell(bx[2].0),
+        ))
+    }
+
+    /// The `j` the uniqueness pass acts on for synapse `i`, ascending, with
+    /// `seg_seg_min_dist_sq` of the original segments.
+    fn conflicts(&self, i: usize, found: &mut Vec<(u32, f32)>, keys: &mut Vec<u64>) {
+        found.clear();
+        let (a0, a1) = self.segments[i];
+        let consider = |j: u32, found: &mut Vec<(u32, f32)>| {
+            let ju = j as usize;
+            if ju == i {
+                return;
+            }
+            let (b0, b1) = self.segments[ju];
+            if !aabb_overlap(&a0, &a1, &b0, &b1, self.eps) {
+                return;
+            }
+            let dist2 = seg_seg_min_dist_sq(a0, a1, b0, b1);
+            if dist2 < self.eps2 || near_colinear_overlap(a0, a1, b0, b1) {
+                found.push((j, dist2));
+            }
+        };
+
+        if !Self::finite(&self.segments[i]) {
+            for j in 0..self.segments.len() as u32 {
+                consider(j, found);
+            }
+            return; // ascending and unique already
+        }
+        for &j in &self.wild {
+            consider(j, found);
+        }
+        self.near_cells(i, keys);
+        for &key in keys.iter() {
+            for &j in self.near.get(key) {
+                consider(j, found);
+            }
+        }
+
+        if let Some(d) = Self::colinear_direction(&a0, &a1) {
+            let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let bx = Self::padded_box(&a0, &a1, self.eps);
+            let bin = uniqueness_dir_bin(d);
+            for level in 0..self.colinear_levels {
+                let c = self.colinear_level0 * 2f64.powi(level as i32);
+                // A box at this level spans at most `c` per axis, so the
+                // segment is at most sqrt(3) c long.
+                if 3f64.sqrt() * c * (1.0 + 1.0e-6) < Self::COLINEAR_MIN_LENGTH_RATIO * length {
+                    continue;
+                }
+                // Low corners that can reach this box: [lo - c, hi].
+                let range = bx.map(|(lo, hi)| {
+                    (
+                        ((lo - c) / c - 1.0e-6).floor() as i64,
+                        (hi / c + 1.0e-6).floor() as i64,
+                    )
+                });
+                for &nb in &self.dir_neighbours[bin] {
+                    let tag = Self::colinear_tag(nb as usize, level);
+                    for x in range[0].0..=range[0].1 {
+                        for y in range[1].0..=range[1].1 {
+                            for z in range[2].0..=range[2].1 {
+                                for &j in self.colinear.get(grid_key(tag, x, y, z)) {
+                                    consider(j, found);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        found.sort_unstable_by_key(|&(j, _)| j);
+        found.dedup_by_key(|&mut (j, _)| j);
     }
+}
+
+/// The uniqueness pass (`from_weights`, `enforce_unique_geometry`) on the
+/// parallel path: each synapse against the synapses `conflicts` names for
+/// it (ascending, with their `seg_seg_min_dist_sq`), reading the sites of
+/// `others`, the synapses before the pass. A conflicting synapse's post
+/// site moves by a growing jitter until it clears, or is marked bent.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn enforce_unique_synapse_segments<C, J>(
+    synapses: &mut [Synapse],
+    others: &[Synapse],
+    conflicts: C,
+    eps2: f32,
+    max_tries: usize,
+    synapse_offset: f32,
+    use_mid_bends: bool,
+    jitter2: &J,
+) where
+    C: Fn(usize, &mut Vec<(u32, f32)>, &mut Vec<u64>) + Sync,
+    J: Fn(u64) -> (f32, f32) + Sync,
+{
+    synapses.par_iter_mut().enumerate().for_each_init(
+        || (Vec::new(), Vec::new()),
+        |(found, keys), (i, syn_i)| {
+            let a0 = syn_i.pre_site;
+            let a1 = syn_i.post_site;
+            conflicts(i, found, keys);
+            for &(j, dist2) in found.iter() {
+                let j = j as usize;
+                let b0 = others[j].pre_site;
+                let b1 = others[j].post_site;
+                let seed = ((syn_i.pre_id() as u64) << 20)
+                    ^ (syn_i.post_id() as u64)
+                    ^ (i as u64)
+                    ^ 0x55AACC55;
+                let (jx, jy) = jitter2(seed);
+                let mut fixed = false;
+                for t in 1..=max_tries {
+                    let dz = jy * (synapse_offset * 0.25) * (t as f32 / max_tries as f32);
+                    let dx = jx * (synapse_offset * 0.12) * (t as f32 / max_tries as f32);
+                    let dy = jy * (synapse_offset * 0.12) * (t as f32 / max_tries as f32);
+                    let mut new_post = syn_i.post_site;
+                    new_post.z = (new_post.z + dz).clamp(-1.0, 1.0);
+                    new_post.x = (new_post.x + dx).clamp(-1.0, 1.0);
+                    new_post.y = (new_post.y + dy).clamp(-1.0, 1.0);
+                    let nd2 = seg_seg_min_dist_sq(a0, new_post, b0, b1);
+                    if nd2 >= eps2 {
+                        syn_i.post_site = new_post;
+                        fixed = true;
+                        break;
+                    }
+                }
+                if !fixed && use_mid_bends {
+                    let seed2 = ((others[j].pre_id() as u64) << 20)
+                        ^ (others[j].post_id() as u64)
+                        ^ (j as u64)
+                        ^ 0xAA55AA55;
+                    let (jx2, jy2) = jitter2(seed2);
+                    let mid = Point3 {
+                        x: (a0.x + a1.x) * 0.5 + jx2 * synapse_offset * 0.25,
+                        y: (a0.y + a1.y) * 0.5 + jy2 * synapse_offset * 0.25,
+                        z: (a0.z + a1.z) * 0.5 + jy * synapse_offset * 0.2,
+                    };
+                    // Accept the bend if it improves separation against j.
+                    let nd1 = seg_seg_min_dist_sq(a0, mid, b0, b1)
+                        .min(seg_seg_min_dist_sq(mid, a1, b0, b1));
+                    if nd1 > dist2 {
+                        syn_i.set_bent(true);
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// `from_weights`' site jitter (a copy for the pass tests).
+#[cfg(all(test, feature = "parallel"))]
+fn site_jitter2(seed: u64) -> (f32, f32) {
+    let mut x = seed.wrapping_mul(0x9E3779B185EBCA87);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    let a = ((x as u128).wrapping_mul(48271) % 10_000) as f32 / 5000.0 - 1.0;
+    let b = ((x as u128).wrapping_mul(69621) % 10_000) as f32 / 5000.0 - 1.0;
+    (a.max(-1.0).min(1.0), b.max(-1.0).min(1.0))
 }
 
 /// Uniform-grid neighbours of points closer than `radius` (cell = radius):
@@ -3984,86 +4397,27 @@ impl Morphology {
                 // Each worker reads an immutable base. Reading the vector via
                 // a raw pointer while par_iter_mut updates it was a data race.
                 let other_syns = m.synapses.clone();
-                // Broad phase: only segments whose padded boxes overlap can
-                // pass `aabb_overlap` below; visiting them in ascending order
-                // gives the same result as the full pairwise scan (which cost
-                // hours for ~700k synapses).
-                let segments: Vec<(Point3, Point3)> = other_syns
-                    .iter()
-                    .map(|syn| (syn.pre_site, syn.post_site))
-                    .collect();
-                let grid = SegmentBoxGrid::build(&segments, (eps * 4.0).max(1.0 / 64.0), eps);
-                m.synapses
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(i, syn_i)| {
-                        let a0 = syn_i.pre_site;
-                        let a1 = syn_i.post_site;
-                        let candidates: Vec<usize> = match grid.candidates(&a0, &a1) {
-                            Some(list) => list.into_iter().map(|j| j as usize).collect(),
-                            None => (0..n_syn).collect(),
-                        };
-
-                        for j in candidates {
-                            if i == j {
-                                continue;
-                            }
-                            let b0 = other_syns[j].pre_site;
-                            let b1 = other_syns[j].post_site;
-
-                            if !aabb_overlap(&a0, &a1, &b0, &b1, eps) {
-                                continue;
-                            }
-                            let dist2 = seg_seg_min_dist_sq(a0, a1, b0, b1);
-                            if dist2 < eps2 || near_colinear_overlap(a0, a1, b0, b1) {
-                                let seed = ((syn_i.pre_id() as u64) << 20)
-                                    ^ (syn_i.post_id() as u64)
-                                    ^ (i as u64)
-                                    ^ 0x55AACC55;
-                                let (jx, jy) = jitter2(seed);
-                                let mut fixed = false;
-                                for t in 1..=max_tries {
-                                    let dz = jy
-                                        * (synapse_offset * 0.25)
-                                        * (t as f32 / max_tries as f32);
-                                    let dx = jx
-                                        * (synapse_offset * 0.12)
-                                        * (t as f32 / max_tries as f32);
-                                    let dy = jy
-                                        * (synapse_offset * 0.12)
-                                        * (t as f32 / max_tries as f32);
-                                    let mut new_post = syn_i.post_site;
-                                    new_post.z = (new_post.z + dz).clamp(-1.0, 1.0);
-                                    new_post.x = (new_post.x + dx).clamp(-1.0, 1.0);
-                                    new_post.y = (new_post.y + dy).clamp(-1.0, 1.0);
-                                    let nd2 = seg_seg_min_dist_sq(a0, new_post, b0, b1);
-                                    if nd2 >= eps2 {
-                                        syn_i.post_site = new_post;
-                                        fixed = true;
-                                        break;
-                                    }
-                                }
-                                if !fixed && use_mid_bends {
-                                    let seed2 = ((other_syns[j].pre_id() as u64) << 20)
-                                        ^ (other_syns[j].post_id() as u64)
-                                        ^ (j as u64)
-                                        ^ 0xAA55AA55;
-                                    let (jx2, jy2) = jitter2(seed2);
-                                    let mid = Point3 {
-                                        x: (a0.x + a1.x) * 0.5 + jx2 * synapse_offset * 0.25,
-                                        y: (a0.y + a1.y) * 0.5 + jy2 * synapse_offset * 0.25,
-                                        z: (a0.z + a1.z) * 0.5 + jy * synapse_offset * 0.2,
-                                    };
-                                    // accept bend if it improves separation against segment j
-                                    let nd1 = seg_seg_min_dist_sq(a0, mid, b0, b1)
-                                        .min(seg_seg_min_dist_sq(mid, a1, b0, b1));
-                                    if nd1 > dist2 {
-                                        syn_i.set_bent(true);
-                                    }
-                                }
-                            }
-                        }
-                    });
+                // Broad phase: only the synapses the pass acts on, in the
+                // ascending order of the full pairwise scan (which cost hours
+                // for ~700k synapses, and a box grid still hung on a
+                // complete fly brain's packing).
+                let index = UniquenessIndex::build(
+                    other_syns
+                        .iter()
+                        .map(|syn| (syn.pre_site, syn.post_site))
+                        .collect(),
+                    eps,
+                );
+                enforce_unique_synapse_segments(
+                    &mut m.synapses,
+                    &other_syns,
+                    |i, found, keys| index.conflicts(i, found, keys),
+                    eps2,
+                    max_tries,
+                    synapse_offset,
+                    use_mid_bends,
+                    &jitter2,
+                );
             }
 
             #[cfg(not(feature = "parallel"))]
@@ -9421,9 +9775,248 @@ mod tests {
         ((*state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     }
 
-    /// The broad-phase grids must return every index the full pairwise scan
-    /// would accept, in ascending order, so the loops over them in
-    /// `from_weights` give exactly the full-scan results.
+    /// The pairwise scan the uniqueness pass used to run (the old box grid
+    /// only skipped `j` whose padded boxes cannot overlap).
+    #[cfg(feature = "parallel")]
+    fn pairwise_conflicts(
+        segments: &[(Point3, Point3)],
+        eps: f32,
+        i: usize,
+        found: &mut Vec<(u32, f32)>,
+    ) {
+        found.clear();
+        let (a0, a1) = segments[i];
+        for (j, &(b0, b1)) in segments.iter().enumerate() {
+            if j == i || !aabb_overlap(&a0, &a1, &b0, &b1, eps) {
+                continue;
+            }
+            let dist2 = seg_seg_min_dist_sq(a0, a1, b0, b1);
+            if dist2 < eps * eps || near_colinear_overlap(a0, a1, b0, b1) {
+                found.push((j as u32, dist2));
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    fn uniqueness_segment_sets() -> Vec<(&'static str, Vec<(Point3, Point3)>)> {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut lcg = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let p = |x: f32, y: f32, z: f32| Point3 { x, y, z };
+        let mut sets = Vec::new();
+
+        // A complete fly's packing: thousands of short contacts in a box a
+        // few eps across (BANC puts 13.6 M of them in ~6e-4 cubic units).
+        let mut dense = Vec::new();
+        for _ in 0..3000 {
+            let a = p(
+                0.02 * lcg() - 0.05,
+                0.02 * lcg() - 0.25,
+                0.01 * lcg() - 0.92,
+            );
+            let len = 0.0044 * (0.5 + 0.5 * lcg());
+            dense.push((
+                a,
+                p(
+                    a.x + len * lcg(),
+                    a.y + len * lcg(),
+                    a.z + len * lcg() * 0.5,
+                ),
+            ));
+        }
+        // Coincident and zero-length contacts, and broken ones.
+        for k in 0..60 {
+            let (a, b) = dense[k * 7];
+            dense.push((a, b));
+            dense.push((a, a));
+        }
+        let (a, b) = dense[3];
+        dense.push((p(f32::NAN, a.y, a.z), b));
+        dense.push((a, p(b.x, f32::INFINITY, b.z)));
+        sets.push(("dense", dense));
+
+        // Mostly short, some spanning the volume, some on cell boundaries.
+        let mut mixed = Vec::new();
+        for k in 0..1200 {
+            let a = p(lcg(), lcg(), lcg());
+            let len = if k % 40 == 0 { 1.2 } else { 0.02 };
+            let b = p(
+                (a.x + len * lcg()).clamp(-1.0, 1.0),
+                (a.y + len * lcg()).clamp(-1.0, 1.0),
+                (a.z + len * lcg()).clamp(-1.0, 1.0),
+            );
+            let a = if k % 97 == 0 {
+                p(0.0625, -0.125, 0.0)
+            } else {
+                a
+            };
+            mixed.push((a, b));
+        }
+        sets.push(("mixed", mixed));
+
+        // Bundles of long, nearly parallel tracts (colinear without being
+        // close), with angles on both sides of acos(0.995), plus short
+        // pieces lying along them.
+        let mut bundles = Vec::new();
+        for k in 0..400 {
+            let dir = if k % 2 == 0 {
+                p(0.6, 0.5, 0.62)
+            } else {
+                p(-0.1, 0.9, -0.42)
+            };
+            let tilt = 0.12 * lcg();
+            let off = p(0.3 * lcg(), 0.3 * lcg(), 0.3 * lcg());
+            let len = if k % 5 == 0 { 0.03 } else { 0.9 };
+            let a = p(
+                off.x - 0.4 * dir.x,
+                off.y - 0.4 * dir.y,
+                off.z - 0.4 * dir.z,
+            );
+            let b = p(
+                a.x + len * (dir.x + tilt),
+                a.y + len * (dir.y - tilt),
+                a.z + len * dir.z,
+            );
+            bundles.push((a, b));
+        }
+        sets.push(("bundles", bundles));
+        sets
+    }
+
+    /// The index finds exactly the pairwise scan's conflicts, in its order
+    /// and with its distances, so the uniqueness pass gives the same bits.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn uniqueness_index_finds_every_conflict() {
+        for (name, segments) in uniqueness_segment_sets() {
+            for &eps in &[1.0e-4f32, 0.0015, 0.004, 0.03] {
+                let index = UniquenessIndex::build(segments.clone(), eps);
+                let (mut expected, mut found, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+                let mut conflicts = 0usize;
+                let mut colinear_only = 0usize;
+                for i in 0..segments.len() {
+                    pairwise_conflicts(&segments, eps, i, &mut expected);
+                    index.conflicts(i, &mut found, &mut keys);
+                    let bits = |v: &Vec<(u32, f32)>| {
+                        v.iter().map(|&(j, d)| (j, d.to_bits())).collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        bits(&found),
+                        bits(&expected),
+                        "{name}, eps {eps}, segment {i}"
+                    );
+                    conflicts += expected.len();
+                    colinear_only += expected.iter().filter(|&&(_, d)| d >= eps * eps).count();
+                }
+                if name != "mixed" || eps >= 0.004 {
+                    assert!(conflicts > 0, "{name}, eps {eps}: no conflicts exercised");
+                }
+                if name == "bundles" {
+                    assert!(colinear_only > 0, "eps {eps}: no colinear-only conflicts");
+                }
+            }
+        }
+    }
+
+    /// `from_weights` with the index gives the same synapses as the
+    /// pairwise pass on the same pre-pass geometry.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn uniqueness_pass_matches_the_pairwise_scan() {
+        let mut config = crate::config::NetworkConfig::default();
+        config.num_hidden_layers = 2;
+        config.num_hidden_per_layer_initial = 14;
+        config.num_sensory_neurons = 0;
+        config.num_output_neurons = 0;
+        config.relax_iters = 0;
+        let topo = (0..2)
+            .map(|layer| {
+                (0..14)
+                    .map(|index| crate::topology::Node3D {
+                        x: layer as f32 * 0.02,
+                        y: index as f32 * 0.0007,
+                        z: (index % 3) as f32 * 0.0004,
+                        layer,
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let dense = |n: usize, seed: u64| {
+            let mut w = ndarray::Array2::<f64>::zeros((n, n));
+            for (k, v) in w.iter_mut().enumerate() {
+                if (k as u64).wrapping_mul(seed) % 5 != 0 {
+                    *v = 0.3;
+                }
+            }
+            w
+        };
+        let fwd = vec![dense(14, 7)];
+        let bwd = vec![dense(14, 11)];
+        let rec = vec![dense(14, 13), dense(14, 17)];
+        let build = |enforce: bool| {
+            let mut c = config.clone();
+            c.enforce_unique_geometry = enforce;
+            Morphology::from_weights(
+                &topo,
+                &Vec::new(),
+                &Vec::new(),
+                &ndarray::Array2::zeros((14, 0)),
+                &fwd,
+                &bwd,
+                &rec,
+                &ndarray::Array2::zeros((0, 14)),
+                &c,
+                true,
+            )
+        };
+        let indexed = build(true);
+        let mut expected = build(false).synapses;
+        assert!(
+            expected.len() > 128,
+            "the pass needs more than 128 synapses"
+        );
+        let others = expected.clone();
+        let segments: Vec<(Point3, Point3)> =
+            others.iter().map(|s| (s.pre_site, s.post_site)).collect();
+        let eps = config.seg_eps.max(1e-4);
+        let mut touched = 0usize;
+        {
+            let mut probe = Vec::new();
+            for i in 0..segments.len() {
+                pairwise_conflicts(&segments, eps, i, &mut probe);
+                touched += usize::from(!probe.is_empty());
+            }
+        }
+        assert!(touched > 0, "no conflicts in the test network");
+        enforce_unique_synapse_segments(
+            &mut expected,
+            &others,
+            |i, found, _keys| pairwise_conflicts(&segments, eps, i, found),
+            eps * eps,
+            config.max_reroute_tries.max(1),
+            config.synapse_offset,
+            config.use_mid_bends,
+            &site_jitter2,
+        );
+        assert_eq!(indexed.synapses.len(), expected.len());
+        for (k, (a, b)) in indexed.synapses.iter().zip(&expected).enumerate() {
+            assert!(
+                site_codec::same_bits(a.pre_site, b.pre_site)
+                    && site_codec::same_bits(a.post_site, b.post_site)
+                    && a.bent() == b.bent(),
+                "synapse {k}: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    /// The relaxation's point grid must return every index the full
+    /// pairwise scan would accept, in ascending order, so the loops over
+    /// them in `from_weights` give exactly the full-scan results.
     #[test]
     fn synapse_grids_cover_every_pair_the_full_scan_accepts() {
         let mut state = 7u64;
@@ -9451,30 +10044,6 @@ mod tests {
                 a
             };
             segments.push((a, b));
-        }
-        for &eps in &[1.0e-4f32, 0.004, 0.03] {
-            let grid = SegmentBoxGrid::build(&segments, (eps * 4.0).max(1.0 / 64.0), eps);
-            for (i, (a0, a1)) in segments.iter().enumerate() {
-                let brute: Vec<u32> = (0..segments.len())
-                    .filter(|&j| {
-                        j != i && aabb_overlap(a0, a1, &segments[j].0, &segments[j].1, eps)
-                    })
-                    .map(|j| j as u32)
-                    .collect();
-                let Some(cands) = grid.candidates(a0, a1) else {
-                    continue;
-                };
-                assert!(
-                    cands.windows(2).all(|w| w[0] < w[1]),
-                    "ascending and unique"
-                );
-                for j in &brute {
-                    assert!(
-                        cands.binary_search(j).is_ok(),
-                        "segment {i}: missed {j} (eps {eps})"
-                    );
-                }
-            }
         }
         let points: Vec<Point3> = segments.iter().map(|s| s.0).collect();
         for &radius in &[0.0001f32, 0.002, 0.05] {
