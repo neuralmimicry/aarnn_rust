@@ -1947,12 +1947,14 @@ fn align_startup_snapshot(
     // consuming or reseeding the process-wide random stream.
     let snapshot_seed = decoded.rng_seed;
     let seed = snapshot_seed.unwrap_or_else(|| stable_snapshot_seed(&snapshot_json));
-    let mut runner = crate::runner::Runner::new(
+    let loads_sparse = decoded.loads_sparse();
+    let mut runner = crate::runner::Runner::for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         decoded.net,
         neuron_model,
         learning,
+        loads_sparse,
     );
     if snapshot_seed.is_none() {
         // Import may reset runtime arrays before restoring the optional seed.
@@ -3768,12 +3770,14 @@ fn handle_axon_delay_model_command(
         LearningRule::Oja => sim::Learning::Oja,
         LearningRule::Aarnn => sim::Learning::Aarnn,
     };
-    let mut runner = Runner::new(
+    let loads_sparse = snapshot.loads_sparse();
+    let mut runner = Runner::for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         snapshot.net.clone(),
         neuron_model,
         learning,
+        loads_sparse,
     );
     runner.import_snapshot(snapshot)?;
     let change = runner.set_axon_delay_model(model);
@@ -6601,13 +6605,19 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         largest.join(", ")
                     );
                 }
-                let preload_config_fingerprint = preload_raw_fingerprint.map(|raw| {
-                    crate::distributed::ConfigFingerprint::preloaded(
-                        raw,
-                        &cfg,
-                        preload_snapshot_hash,
-                    )
-                });
+                // A sparse preload that did not import keeps the import
+                // shell (`crate::node_preload::import_into_new_runner`), not
+                // this network: no fingerprint, so the orchestrator's
+                // `LoadNetwork` of it is applied.
+                let preload_config_fingerprint = preload_raw_fingerprint
+                    .filter(|_| !runner.is_import_shell())
+                    .map(|raw| {
+                        crate::distributed::ConfigFingerprint::preloaded(
+                            raw,
+                            &cfg,
+                            preload_snapshot_hash,
+                        )
+                    });
 
                 // Ensure robot/runtime I/O contract comes from the active config,
                 // even when startup snapshots carry stale S/O dimensions.

@@ -1107,6 +1107,13 @@ pub struct SnapshotMetadata {
     /// imported (`PresenceCounts`), counted from their non-zero entries
     /// while the decoder skips them; `None` when it carries none.
     pub presence_bytes: Option<u64>,
+    /// The matrices that may load sparse (`w_in`, `w_hh_rec`, `w_out`):
+    /// shape and CSR entries ([`SnapshotMetadata::loads_sparse`]).
+    pub w_in: SnapshotMatrixMetadata,
+    pub w_hh_rec: Vec<SnapshotMatrixMetadata>,
+    pub w_out: SnapshotMatrixMetadata,
+    /// Bytes the JSON decoder holds for the presence matrices given as CSR.
+    pub presence_csr_decoded_bytes: u64,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1118,6 +1125,7 @@ struct SnapshotMetadataRaw {
     t_ms: f64,
     w_in: SnapshotMatrixMetadata,
     w_hh_fwd: Vec<SnapshotMatrixMetadata>,
+    w_hh_rec: Vec<SnapshotMatrixMetadata>,
     w_out: SnapshotMatrixMetadata,
     w_gap: Vec<SnapshotMatrixMetadata>,
     w_gap_out: Vec<SnapshotMatrixMetadata>,
@@ -1128,12 +1136,7 @@ struct SnapshotMetadataRaw {
     p_out: Option<SnapshotPresenceMetadata>,
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-struct SnapshotMatrixMetadata {
-    rows: usize,
-    cols: usize,
-}
+pub use sparse::SnapshotMatrixMetadata;
 
 /// A serialized presence matrix reduced to the heap bytes its rows take in
 /// a runner ([`PresenceCounts::row_bytes`]). The counters are counted, not
@@ -1142,6 +1145,8 @@ struct SnapshotMatrixMetadata {
 #[derive(Default)]
 struct SnapshotPresenceMetadata {
     bytes: u64,
+    /// Bytes the JSON decoder holds for it when it is CSR (else 0).
+    decoded_csr: u64,
 }
 
 impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
@@ -1194,17 +1199,29 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let (mut rows, mut cols) = (None::<usize>, None::<usize>);
                 let mut counts: Option<(Vec<usize>, bool)> = None;
+                let mut csr: Option<sparse::CsrOffsets> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "rows" => rows = Some(map.next_value()?),
                         "cols" => cols = Some(map.next_value()?),
                         "data" => counts = Some(map.next_value_seed(RowCounts { cols })?),
+                        "csr" => csr = map.next_value()?,
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
                 let (rows, cols) = (rows.unwrap_or(0), cols.unwrap_or(0));
+                if let Some(csr) = csr {
+                    // CSR counters: the import keeps each row in its
+                    // smaller form (`PresenceCounts::from_csr`).
+                    let bytes = csr
+                        .row_entries(rows)
+                        .map(|n| PresenceCounts::row_bytes(cols, n as usize) as u64)
+                        .sum();
+                    let decoded_csr = sparse::decoded_csr_bytes(rows as u64, csr.entries(), 4);
+                    return Ok(SnapshotPresenceMetadata { bytes, decoded_csr });
+                }
                 let (per_row, by_row) = counts.unwrap_or((Vec::new(), true));
                 let bytes = if by_row {
                     // Rows the import pads with zeros cost a header only.
@@ -1221,6 +1238,7 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
                 };
                 Ok(SnapshotPresenceMetadata {
                     bytes: bytes as u64,
+                    decoded_csr: 0,
                 })
             }
         }
@@ -1263,7 +1281,8 @@ pub fn decode_snapshot_metadata_from_path(
 /// snapshot's metadata alone ([`estimate_runner_memory`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunnerMemoryEstimate {
-    /// Live heap of the loaded runner.
+    /// Live heap of the loaded runner (of a network that loads sparse, once
+    /// it runs: it then holds a fifth more than just after its import).
     pub steady: u64,
     /// High-water mark of the load: the decoded snapshot, the runner built
     /// from its configuration and the import's rebuild, on top of which
@@ -1292,6 +1311,28 @@ impl RunnerMemoryEstimate {
 const ESTIMATE_BYTES_PER_CELL: u64 = 4096;
 /// Configuration, caches and allocator overhead of any runner.
 const ESTIMATE_BASE_BYTES: u64 = 64 << 20;
+/// Per hidden-layer cell of a network that loads sparse (a connectome, with
+/// no routed morphology): BANC and the male CNS held about 580 bytes a cell
+/// besides their weights, presence and `ESTIMATE_BASE_BYTES` after a few
+/// steps (`examples/mem_audit.rs`, 19 Dec 2026).
+const ESTIMATE_BYTES_PER_CELL_SPARSE: u64 = 640;
+/// Per synapse of a matrix that loads sparse, besides its rows, presence
+/// counters and ledger entry: what a running network adds (built during the
+/// import and again by its first steps) and the ledger's spare capacity;
+/// 8.1 bytes fitted on BANC and the male CNS.
+const ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING: u64 = 9;
+/// Pretty JSON of one synapse of a sparse matrix in a full snapshot: its
+/// CSR index and weight lines, its presence index and counter lines, and
+/// its share of the rest (67 bytes fitted on BANC and the male CNS).
+const ESTIMATE_PRETTY_BYTES_PER_SPARSE_SYNAPSE: u64 = 68;
+/// Pretty JSON of one cell's runtime state in a full snapshot of a network
+/// that loads sparse (1,130 bytes fitted on BANC and the male CNS).
+const ESTIMATE_PRETTY_BYTES_PER_CELL_SPARSE: u64 = 1152;
+/// The snapshot copy of one cell's runtime state of a network that loads
+/// sparse (510 bytes fitted on BANC and the male CNS).
+const ESTIMATE_COPY_BYTES_PER_CELL_SPARSE: u64 = 512;
+/// Pretty JSON of one CSR offset line (`indptr`).
+const ESTIMATE_PRETTY_BYTES_PER_CSR_OFFSET: u64 = 16;
 
 /// Shapes `(rows, cols)` of the dense weight matrices a runner holds for
 /// this snapshot, and its hidden-layer sizes.
@@ -1338,34 +1379,60 @@ fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>
 ///
 /// - steady: the dense f64 weight matrices (input, forward and backward
 ///   between layers, recurrent, output, and electrical ones if the snapshot
-///   has them), the connection-presence counters as the import stores them
-///   (counted from the snapshot, [`SnapshotMetadata::presence_bytes`]), the
-///   presence ledger (one bit per synapse slot), and per-cell state;
+///   has them) or, for a matrix that loads sparse
+///   ([`SnapshotMetadata::loads_sparse`]), its rows (a header each and 12
+///   bytes a synapse), the connection-presence counters as the import
+///   stores them (counted from the snapshot,
+///   [`SnapshotMetadata::presence_bytes`]), the presence ledger (one bit
+///   per dense synapse slot, four bytes per sparse synapse), per-cell state
+///   and, for a network that loads sparse, what running it adds per
+///   synapse;
 /// - import peak: the decoded snapshot (the JSON decoder holds every matrix
-///   in a vector grown by doubling), the runner built from the snapshot's
-///   configuration before the import replaces its matrices, and the
-///   loaded runner's structures besides the weights (which reuse the
-///   decoded buffers);
-/// - export peak: steady plus the snapshot copy (weights and dense presence
-///   counters) and its pretty JSON text, in a buffer grown by doubling (at
-///   least the payload, if that was pretty, and at least 20 bytes a cell).
+///   in a vector grown by doubling, a CSR matrix in three), the runner built
+///   from the snapshot's configuration before the import replaces its
+///   matrices (an import shell for a sparse snapshot), and the loaded
+///   runner's structures besides the dense weights (which reuse the decoded
+///   buffers; a decoded CSR matrix is released as its rows are built);
+/// - export peak: steady plus the snapshot copy (weights and presence
+///   counters, dense or CSR) and its pretty JSON text, in a buffer grown by
+///   doubling (at least the payload, if that was pretty, and at least 20
+///   bytes a dense cell).
 ///
 /// On the shared brain's 2.6 GB snapshot (11 Dec 2026), against a counting
 /// allocator (`examples/mem_audit.rs`): steady +11.0 %, import peak
-/// +10.8 %, export peak +1.4 %.
+/// +10.8 %, export peak +1.4 %. A snapshot that loads dense has the same
+/// estimate as before sparse storage.
 pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> RunnerMemoryEstimate {
     let (shapes, sizes) = snapshot_weight_shapes(meta);
+    // The matrices of `shapes` that load sparse; the others are dense.
+    let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
+    let dense_shapes = || {
+        shapes
+            .iter()
+            .zip(&loads)
+            .filter(|(_, load)| load.is_none())
+            .map(|(&shape, _)| shape)
+    };
+    let sparse_shapes = || {
+        shapes
+            .iter()
+            .zip(&loads)
+            .filter_map(|(&(r, c), load)| load.map(|load| ((r, c), load)))
+    };
     let gap_cells: u64 = meta
         .gap_weight_shapes
         .iter()
         .map(|&(r, c)| (r as u64).saturating_mul(c as u64))
         .sum();
-    let cells: u64 = shapes
-        .iter()
-        .map(|&(r, c)| r.saturating_mul(c))
+    let cells: u64 = dense_shapes()
+        .map(|(r, c)| r.saturating_mul(c))
         .sum::<u64>()
         .saturating_add(gap_cells);
-    let weights = cells.saturating_mul(8);
+    let dense_weights = cells.saturating_mul(8);
+    let sparse_weights: u64 = sparse_shapes()
+        .map(|((r, _), load)| sparse::sparse_rows_bytes(r, load.entries))
+        .sum();
+    let weights = dense_weights.saturating_add(sparse_weights);
     let row_header = std::mem::size_of::<PresenceCounts>() as u64;
     let presence = meta.presence_bytes.unwrap_or_else(|| {
         shapes
@@ -1373,64 +1440,141 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
             .map(|&(r, c)| r.saturating_mul(PresenceCounts::row_bytes(c as usize, 0) as u64))
             .sum::<u64>()
     }) + row_header.saturating_mul(shapes.len() as u64);
-    let ledger: u64 = shapes
-        .iter()
-        .map(|&(r, c)| {
+    let ledger: u64 = dense_shapes()
+        .map(|(r, c)| {
             r.saturating_mul(c.div_ceil(64).saturating_add(1))
                 .saturating_mul(8)
         })
-        .sum();
+        .sum::<u64>()
+        .saturating_add(
+            sparse_shapes()
+                .map(|((r, _), load)| sparse::sparse_track_bytes(r, load.entries))
+                .sum::<u64>(),
+        );
     let cells_hidden: u64 = sizes.iter().sum();
+    let loads_sparse = meta.loads_sparse();
+    let per_cell = match loads_sparse {
+        true => ESTIMATE_BYTES_PER_CELL_SPARSE,
+        false => ESTIMATE_BYTES_PER_CELL,
+    };
+    let sparse_entries: u64 = sparse_shapes().map(|(_, load)| load.entries).sum();
     let steady = weights
         .saturating_add(presence)
         .saturating_add(ledger)
-        .saturating_add(cells_hidden.saturating_mul(ESTIMATE_BYTES_PER_CELL))
+        .saturating_add(cells_hidden.saturating_mul(per_cell))
+        .saturating_add(sparse_entries.saturating_mul(ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING))
         .saturating_add(ESTIMATE_BASE_BYTES);
 
-    // The decoded snapshot: each matrix in a vector grown by doubling.
+    // The decoded snapshot: each matrix in a vector grown by doubling (a
+    // CSR matrix in three).
     let decoded_matrix = |cells: u64, bytes: u64| cells.next_power_of_two().saturating_mul(bytes);
-    let decoded_weights: u64 = shapes
-        .iter()
-        .map(|&(r, c)| decoded_matrix(r.saturating_mul(c), 8))
+    // A CSR matrix that loads sparse decodes into three vectors (and its
+    // presence CSR into two); a matrix that loads sparse from dense `data`
+    // decodes dense.
+    let presence_csr = meta.presence_csr_decoded_bytes;
+    let decoded_csr: u64 = sparse_shapes()
+        .filter(|(_, load)| load.csr)
+        .map(|((r, _), load)| sparse::decoded_csr_bytes(r, load.entries, 8))
         .sum::<u64>()
+        .saturating_add(if loads_sparse { presence_csr } else { 0 });
+    let decoded_weights: u64 = dense_shapes()
+        .map(|(r, c)| decoded_matrix(r.saturating_mul(c), 8))
+        .sum::<u64>()
+        .saturating_add(
+            sparse_shapes()
+                .filter(|(_, load)| !load.csr)
+                .map(|((r, c), _)| decoded_matrix(r.saturating_mul(c), 8))
+                .sum::<u64>(),
+        )
         .saturating_add(
             meta.gap_weight_shapes
                 .iter()
                 .map(|&(r, c)| decoded_matrix((r as u64).saturating_mul(c as u64), 8))
                 .sum::<u64>(),
         );
-    let decoded_presence: u64 = if meta.presence_bytes.is_some() {
-        shapes
-            .iter()
-            .map(|&(r, c)| decoded_matrix(r.saturating_mul(c), 4))
+    let decoded_dense_presence: u64 = if meta.presence_bytes.is_some() {
+        dense_shapes()
+            .map(|(r, c)| decoded_matrix(r.saturating_mul(c), 4))
             .sum()
     } else {
         0
     };
+    let decoded_presence =
+        decoded_dense_presence.saturating_add(if loads_sparse { 0 } else { presence_csr });
     // The runner `LoadNetwork` builds from the configuration before the
-    // import: dense weights at the configured initial layer size.
+    // import: dense weights at the configured initial layer size, or an
+    // import shell (the default network: one cell; counted as one cell per
+    // layer) for a snapshot that loads sparse (`Runner::for_snapshot_import`).
     let initial = {
-        let n = meta.net.num_hidden_per_layer_initial as u64;
+        let n = if meta.loads_sparse() {
+            1
+        } else {
+            meta.net.num_hidden_per_layer_initial as u64
+        };
         let layers = meta.net.num_hidden_layers.max(1) as u64;
         let square = n.saturating_mul(n);
         square
             .saturating_mul(layers.saturating_add(2 * layers.saturating_sub(1)))
             .saturating_mul(8)
     };
-    // The import moves the decoded weight buffers into the runner (their
-    // spare capacity is dropped), so at its high-water mark the decoded
-    // snapshot, the configured runner and the runner's other structures
-    // are live together.
-    let import_peak = decoded_weights
-        .saturating_add(decoded_presence)
+    // The import moves the decoded dense weight buffers into the runner
+    // (their spare capacity is dropped), so at its high-water mark the
+    // decoded snapshot, the configured runner and the runner's other
+    // structures are live together. A decoded CSR matrix is released as
+    // its rows are built (BANC and the male CNS peaked at their running
+    // size, `ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING`), so it counts
+    // only while the whole snapshot is decoded, before the import.
+    let decoded_dense = decoded_weights.saturating_add(decoded_presence);
+    let import_peak = decoded_dense
         .saturating_add(initial)
-        .saturating_add(steady.saturating_sub(weights));
-    // The export: a copy of the weights and dense presence counters, and
-    // the pretty JSON text in a buffer grown by doubling. Pretty JSON costs
-    // at least 20 bytes a cell (`      0.0,` and `      0,` lines).
-    let pretty_text = payload_bytes.max(cells.saturating_mul(20));
+        .saturating_add(steady.saturating_sub(dense_weights))
+        .max(
+            decoded_dense
+                .saturating_add(decoded_csr)
+                .saturating_add(initial),
+        );
+    // The export: a copy of the weights and presence counters (dense, or
+    // CSR for a sparse matrix), and the pretty JSON text in a buffer grown
+    // by doubling. Pretty JSON costs at least 20 bytes a dense cell
+    // (`      0.0,` and `      0,` lines) and
+    // `ESTIMATE_PRETTY_BYTES_PER_SPARSE_SYNAPSE` a sparse synapse.
+    let sparse_copy: u64 = sparse_shapes()
+        .map(|((r, _), load)| {
+            let offsets = r.saturating_add(1).saturating_mul(8);
+            // Weights (index and value), presence (index and counter), and
+            // their share of the rest (22.7 bytes a synapse fitted on BANC
+            // and the male CNS).
+            offsets
+                .saturating_mul(2)
+                .saturating_add(load.entries.saturating_mul(24))
+        })
+        .sum();
+    // A network that loads sparse is small beside its synapses, so its
+    // cells' runtime state counts in the copy and the text.
+    let (cell_copy, cell_text) = match loads_sparse {
+        true => (
+            cells_hidden.saturating_mul(ESTIMATE_COPY_BYTES_PER_CELL_SPARSE),
+            cells_hidden.saturating_mul(ESTIMATE_PRETTY_BYTES_PER_CELL_SPARSE),
+        ),
+        false => (0, 0),
+    };
+    let sparse_text: u64 = sparse_shapes()
+        .map(|((r, _), load)| {
+            load.entries
+                .saturating_mul(ESTIMATE_PRETTY_BYTES_PER_SPARSE_SYNAPSE)
+                .saturating_add(r.saturating_mul(2 * ESTIMATE_PRETTY_BYTES_PER_CSR_OFFSET))
+        })
+        .sum();
+    let pretty_text = payload_bytes.max(
+        cells
+            .saturating_mul(20)
+            .saturating_add(sparse_text)
+            .saturating_add(cell_text),
+    );
     let export_peak = steady
-        .saturating_add(weights)
+        .saturating_add(dense_weights)
+        .saturating_add(sparse_copy)
+        .saturating_add(cell_copy)
         .saturating_add(cells.saturating_sub(gap_cells).saturating_mul(4))
         .saturating_add(pretty_text.next_power_of_two());
     RunnerMemoryEstimate {
@@ -1617,6 +1761,18 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
             .any(Option::is_some)
             .then(|| parts.iter().flatten().sum::<u64>())
     };
+    let presence_csr_decoded_bytes = raw
+        .p_in
+        .iter()
+        .chain(raw.p_out.iter())
+        .chain(
+            [&raw.p_fwd, &raw.p_bwd, &raw.p_rec]
+                .into_iter()
+                .flatten()
+                .flatten(),
+        )
+        .map(|m| m.decoded_csr)
+        .sum();
     Ok(SnapshotMetadata {
         net,
         t: raw.t,
@@ -1637,6 +1793,10 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
             .map(|m| (m.rows, m.cols))
             .collect(),
         presence_bytes,
+        w_in: raw.w_in,
+        w_hh_rec: raw.w_hh_rec,
+        w_out: raw.w_out,
+        presence_csr_decoded_bytes,
     })
 }
 
