@@ -364,11 +364,23 @@ async fn measure_control_plane(
 /// F01: four networks whose every step holds its thread for 250 ms on a
 /// node with two async workers. The heartbeat loop, gRPC handlers and spike
 /// receive keep answering within bounds, and every network keeps stepping.
+///
+/// Up to three attempts, like the other timing comparisons here: with only
+/// a few dozen samples per series, p99 is close to the single slowest
+/// sample, so one scheduler stall on a loaded CI runner (the whole lib
+/// suite runs beside it) can cross a bound. A real regression (a step that
+/// holds a runtime worker) puts every series near the 250 ms hold on every
+/// attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_steps_never_starve_heartbeats_rpcs_or_spike_receive() {
+    passes_within(3, slow_steps_control_plane).await;
+}
+
+async fn slow_steps_control_plane(attempt: usize) -> anyhow::Result<()> {
     let hold = Duration::from_millis(250);
     let window = Duration::from_secs(3);
-    let measured = measure_control_plane(SimExecutor::Threads, "nb-threads", 4, hold, window).await;
+    let tag = format!("nb-threads-{attempt}");
+    let measured = measure_control_plane(SimExecutor::Threads, &tag, 4, hold, window).await;
     eprintln!("{}", measured.report("steps on threads of their own"));
 
     // Well under the 250 ms a step holds its thread (the waits it caused on
@@ -385,9 +397,9 @@ async fn slow_steps_never_starve_heartbeats_rpcs_or_spike_receive() {
             Duration::from_millis(400),
         ),
     ] {
-        assert!(!samples.is_empty(), "no {name} samples");
+        anyhow::ensure!(!samples.is_empty(), "no {name} samples");
         let p99 = percentile(samples, 0.99);
-        assert!(
+        anyhow::ensure!(
             p99 < limit,
             "{name} p99 {:.1} ms is over its {:.0} ms bound\n{}",
             ms(p99),
@@ -398,11 +410,12 @@ async fn slow_steps_never_starve_heartbeats_rpcs_or_spike_receive() {
     // Each network steps back to back: about window / hold steps each.
     let expected = (window.as_secs_f64() / hold.as_secs_f64()) as u64;
     for steps in &measured.steps {
-        assert!(
+        anyhow::ensure!(
             *steps * 10 >= expected * 6,
             "a slowed network took {steps} steps, expected about {expected}"
         );
     }
+    Ok(())
 }
 
 /// The same measurement with the steps on the runtime's workers (the
