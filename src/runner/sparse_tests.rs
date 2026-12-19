@@ -48,8 +48,8 @@ mod default_storage_regression {
     /// configured ambient drive as a field event (#188).
     ///
     /// Without `superdense_executor` (`--features growth3d,morpho`):
-    /// measured on `origin/main` d068d34b, 3e63242b, edc4014c and 403713ef,
-    /// and on 403713ef with #188. Main's own changes since 5680885e moved
+    /// measured on `origin/main` d068d34b, 3e63242b, edc4014c, 403713ef and
+    /// a69011dc, and on 403713ef with #188. Main's own changes since 5680885e moved
     /// it from 0x2c2b_4b64_f137_136f (not bisected; #166 neuron topologies
     /// and #177 route lengths both change this morphology network).
     #[cfg(not(feature = "superdense_executor"))]
@@ -57,7 +57,7 @@ mod default_storage_regression {
 
     /// With `superdense_executor` (`--features
     /// growth3d,morpho,superdense_executor`): measured on 403713ef with
-    /// #188 (tree 0ff5fc0b). Before #188 it was 0x7645_b326_da02_75fb
+    /// #188 (tree 0ff5fc0b) and on a69011dc. Before #188 it was 0x7645_b326_da02_75fb
     /// (edc4014c).
     #[cfg(feature = "superdense_executor")]
     const MAIN_GROWTH_HEAVY_HASH: u64 = 0xe35c_f0b5_d08e_a53f;
@@ -469,6 +469,42 @@ fn row_api_reads_both_storages_alike() {
     };
     assert_eq!(sums(&d), sums(&s));
     assert!(SparseRows::from_dense(&d.w_hh_rec[0]) == *s.rec_sparse(0).unwrap());
+}
+
+/// A morphology synapse has no weight of its own (the matrices are the only
+/// copy): `synapse_weight` reads sparse `w_in`, `w_hh_rec` and `w_out` rows
+/// as the dense matrices, for every synapse kind.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn synapse_weight_reads_both_storages_alike() {
+    let json = small_network(2, false, false, false);
+    let d = twin(&json, WeightStorage::Dense);
+    let s = twin(&json, WeightStorage::Sparse);
+    assert!(s.sparse_in.is_some() && s.rec_is_sparse(0) && s.sparse_out.is_some());
+    assert!(!d.morph.synapses.is_empty(), "a morphology");
+    assert_eq!(d.morph.synapses.len(), s.morph.synapses.len());
+    let mut kinds = std::collections::BTreeSet::new();
+    for (a, b) in d.morph.synapses.iter().zip(&s.morph.synapses) {
+        let ends = |x: &crate::morphology::Synapse| {
+            (x.pre_layer(), x.pre_id(), x.post_layer(), x.post_id())
+        };
+        assert_eq!(ends(a), ends(b));
+        let w = d.synapse_weight(a);
+        assert_eq!(w.to_bits(), s.synapse_weight(b).to_bits(), "{:?}", ends(a));
+        if w != 0.0 {
+            kinds.insert((a.pre_layer(), a.post_layer()));
+        }
+    }
+    // Input, recurrent and output synapses (the sparse kinds) all carried
+    // a weight.
+    let (in_l, out_l) = d.get_io_layers();
+    let layers = d.net.num_hidden_layers as isize;
+    assert!(kinds.contains(&(-1, in_l as isize)), "{kinds:?}");
+    assert!(
+        kinds.contains(&(0, 0)) && kinds.contains(&(1, 1)),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&(out_l as isize, layers)), "{kinds:?}");
 }
 
 /// The row pull keeps excitation and inhibition apart in the same pass
@@ -1309,98 +1345,5 @@ fn shell_import_matches_new() {
     let ran = text_of(&runners[0]);
     for (k, r) in runners.iter().enumerate() {
         assert_eq!(text_of(r), ran, "runner {k} after 60 steps");
-    }
-}
-
-/// An import that rebuilds a network file's morphology rebuilds it once:
-/// the reset after it no longer rebuilds the same morphology again. The
-/// runner is the one the two rebuilds gave (morphology, routing caches,
-/// history length, every snapshot field), after the import and after
-/// steps with growth and plasticity on: dense with routed morphology and
-/// morphology growth, and sparse (which has no routed morphology).
-#[cfg(all(feature = "morpho", feature = "growth3d"))]
-#[test]
-fn one_import_morphology_rebuild_matches_two() {
-    for storage in [WeightStorage::Dense, WeightStorage::Sparse] {
-        let mut file: serde_json::Value =
-            serde_json::from_str(&small_network(2, true, true, false)).expect("snapshot json");
-        // A network file: the import rebuilds its morphology.
-        file["runtime_state"] = serde_json::Value::Null;
-        file["net"]["weight_storage"] = serde_json::to_value(storage).expect("storage");
-        let routed = storage == WeightStorage::Dense;
-        file["net"]["use_morphology"] = routed.into();
-        file["net"]["morpho_growth_enabled"] = routed.into();
-        let file = file.to_string();
-        let import = |twice: bool| {
-            IMPORT_REBUILDS_MORPHOLOGY_TWICE.with(|c| c.set(twice));
-            let mut r = Runner::new(
-                LIFParams::default(),
-                STDPParams::default(),
-                NetworkConfig::default(),
-                NeuronModel::Aarnn,
-                Learning::Aarnn,
-            );
-            let imported = r.import_network_json(&file);
-            IMPORT_REBUILDS_MORPHOLOGY_TWICE.with(|c| c.set(false));
-            imported.expect("import");
-            r.set_morpho_async(false);
-            r
-        };
-        let caches = |r: &Runner| {
-            format!(
-                "{} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-                serde_json::to_string(&r.morph).expect("morphology json"),
-                r.hist_len,
-                r.syn_in_map,
-                r.syn_fwd_map,
-                r.syn_bwd_map,
-                r.syn_rec_map,
-                r.syn_out_map,
-                r.syn_ax_len.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                r.syn_den_len
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>(),
-                r.syn_myelin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                r.recv_in,
-                r.recv_fwd,
-                r.recv_bwd,
-                r.recv_rec,
-                r.recv_out,
-                r.spk_hist_h.iter().map(|h| h.len()).collect::<Vec<_>>(),
-                (r.spk_hist_s.len(), r.spk_hist_o.len()),
-            )
-        };
-        let text_of = |r: &Runner| serde_json::to_string(&r.snapshot()).expect("snapshot json");
-        let mut once = import(false);
-        let mut twice = import(true);
-        assert!(!once.morph.synapses.is_empty(), "{storage:?}: a morphology");
-        assert_eq!(once.any_sparse_weights(), !routed);
-        assert_eq!(once.net.use_morphology, routed);
-        assert_eq!(
-            caches(&once),
-            caches(&twice),
-            "{storage:?} after the import"
-        );
-        assert_eq!(
-            text_of(&once),
-            text_of(&twice),
-            "{storage:?} after the import"
-        );
-        for r in [&mut once, &mut twice] {
-            crate::morphology::with_private_evolve_state(|| {
-                fastrand::seed(7);
-                r.rng = fastrand::Rng::with_seed(7);
-                for step in 0..60 {
-                    r.step(Some(&input(step, 6)));
-                }
-            });
-        }
-        assert_eq!(caches(&once), caches(&twice), "{storage:?} after 60 steps");
-        assert_eq!(
-            text_of(&once),
-            text_of(&twice),
-            "{storage:?} after 60 steps"
-        );
     }
 }

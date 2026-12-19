@@ -478,6 +478,17 @@ message Resources {
   // workers: no load grace.
   uint32 loads_running = 59;
   uint64 load_bytes_running = 60;
+  // Outbound spike queues of this node's network workers (free-running
+  // mode: one queue and sender task per peer, NM_SPIKE_OUT_QUEUE), since
+  // the node started: batches replaced by a newer batch of the same layer
+  // before a slow peer took them, batches a full queue refused, batches of
+  // the workers' own output no transport delivered (every mode; the
+  // orchestrator's relays are not included), and the batches queued now.
+  // Absent (zero) from older nodes.
+  uint64 spike_out_superseded_total = 61;
+  uint64 spike_out_refused_total = 62;
+  uint64 spike_out_failed_total = 63;
+  uint64 spike_out_queued = 64;
 }
 message HeartbeatRequest {
   string node_id = 1;
@@ -492,6 +503,12 @@ message HeartbeatRequest {
   // The worker can fetch LoadNetwork payloads with FetchLoadPayload, so the
   // orchestrator may deliver large load commands by reference.
   bool load_payload_fetch = 7;
+  // The view_generation of the last full cluster view (peers and
+  // network_peers) this worker applied; 0 or absent: none. An orchestrator
+  // that still has that view answers with view_unchanged instead of
+  // sending it again. Older workers never send it and always get the whole
+  // view.
+  uint64 known_view_generation = 8;
 }
 
 message HeartbeatResponse {
@@ -510,6 +527,15 @@ message HeartbeatResponse {
   // aarnn_depth_permit_networks. False: only the networks listed above.
   bool aarnn_depth_hold_all = 6;
   repeated string aarnn_depth_permit_networks = 7;
+  // A hash of the cluster view (peers, network_peers) this response is
+  // about; 0 or absent (an older orchestrator, or the view cache off): no
+  // generation, apply the response as it comes.
+  uint64 view_generation = 8;
+  // The worker already holds view view_generation (it sent it as
+  // known_view_generation): peers and network_peers are left empty and the
+  // worker applies its copy again. Only sent to a worker that sent a
+  // matching known_view_generation, so older workers never see it.
+  bool view_unchanged = 9;
 }
 
 message NetworkPeerList {

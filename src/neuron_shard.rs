@@ -1777,6 +1777,42 @@ mod tests {
         }
     }
 
+    /// A readout cell coupled only to an output cell (a neuron-muscle
+    /// junction) sits on another shard than the output row it couples to:
+    /// the joint solve on every shard reads its membrane, so it is exported.
+    #[test]
+    fn output_cell_junctions_shard_bit_identically() {
+        let mut snap: serde_json::Value =
+            serde_json::from_str(&snapshot_with_layers(PLAIN, 0, 1)).unwrap();
+        let (outputs, cells) = (
+            snap["w_out"]["rows"].as_u64().unwrap() as usize,
+            snap["w_out"]["cols"].as_u64().unwrap() as usize,
+        );
+        // Last readout cell (shard 1 of 2) to output 0 (shard 0), output 0
+        // to output 1; no junction inside the readout layer.
+        let mut ho = vec![0.0; outputs * cells];
+        ho[cells - 1] = 0.6;
+        let mut oo = vec![0.0; outputs * outputs];
+        oo[1] = 0.3;
+        oo[outputs] = 0.3;
+        snap["w_gap"] = serde_json::json!([]);
+        snap["w_gap_out"] = serde_json::json!([
+            {"rows": outputs, "cols": cells, "data": ho},
+            {"rows": outputs, "cols": outputs, "data": oo},
+        ]);
+        let json = snap.to_string();
+        let r = runner_from(&json);
+        let coupled = r.gap_coupled_cells(0);
+        assert!(
+            coupled[cells - 1],
+            "a muscle-coupled readout cell is coupled"
+        );
+        assert_eq!(coupled.iter().filter(|c| **c).count(), 1);
+        assert_group_matches("output-cell junctions", &json, 2, 300, |step, _| {
+            sensory_frame(step)
+        });
+    }
+
     #[test]
     fn follower_failure_is_reported_not_hidden() {
         let json = snapshot_with_layers(PLAIN, 0, 1);

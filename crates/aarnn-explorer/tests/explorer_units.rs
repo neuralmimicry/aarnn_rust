@@ -70,6 +70,235 @@ fn import_preserves_large_ids_and_rejects_bad_inputs() {
 }
 
 #[test]
+fn a_network_too_big_for_the_dense_snapshot_imports_complete_and_structural() {
+    // 33,000 extra hidden cells need ~17 GB of dense matrices: the import
+    // keeps every neuron and declines the dense compile, with the reason.
+    let mut doc = demo_circuit(DemoWeights::default()).sparse();
+    let neurons = doc["neurons"].as_array_mut().unwrap();
+    let hidden = neurons
+        .iter()
+        .find(|n| n["role"] == "hidden")
+        .unwrap()
+        .clone();
+    let before = neurons.len();
+    for k in 0..33_000 {
+        let mut n = hidden.clone();
+        n["id"] = format!("extra_{k}").into();
+        neurons.push(n);
+    }
+    let (t, snap) = model::from_sparse(
+        &doc.to_string(),
+        model::IMPORT_MAX_NEURONS,
+        model::IMPORT_MAX_EDGES,
+    )
+    .unwrap();
+    assert!(snap.is_none());
+    assert_eq!(t.capability, model::Capability::StructuralOnly);
+    assert_eq!(t.neurons.len(), before + 33_000);
+    assert!(model::dense_snapshot_bytes(&t) > model::DENSE_SNAPSHOT_MAX_BYTES);
+    assert!(
+        t.limitations
+            .iter()
+            .any(|l| l.contains("not compiled to a native snapshot"))
+    );
+}
+
+/// Review A1: the budgets stop the reader while it reads (a neuron or an
+/// edge past the budget), whatever the order of the document's fields.
+#[test]
+fn import_budgets_stop_the_reader_while_it_reads() {
+    let doc = demo_circuit(DemoWeights::default()).sparse();
+    let n = doc["neurons"].as_array().unwrap().len();
+    let e = doc["edges"].as_array().unwrap().len();
+    for raw in [doc.to_string(), neurons_first(&doc)] {
+        assert!(model::from_sparse(&raw, n, e).is_ok());
+        for (mn, me) in [(n - 1, e), (n, e - 1)] {
+            let err = model::read_sparse(raw.as_bytes(), mn, me).err().unwrap();
+            assert!(
+                matches!(err, aarnn_explorer::error::ExplorerError::Budget(_)),
+                "{err}"
+            );
+            assert!(err.to_string().contains("stopped while reading"), "{err}");
+        }
+    }
+}
+
+/// The document with its fields in writer order (neurons before edges,
+/// as `aarnn-connectome-import` streams it).
+fn neurons_first(doc: &serde_json::Value) -> String {
+    let mut s = String::from("{");
+    for (i, k) in ["schema", "dataset", "units", "dynamics", "neurons", "edges"]
+        .iter()
+        .enumerate()
+    {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("\"{k}\":{}", doc[*k]));
+    }
+    s.push('}');
+    s
+}
+
+/// Field order does not change the import: edges read before their
+/// neurons resolve to the same synapses.
+#[test]
+fn field_order_does_not_change_the_import() {
+    let doc = demo_circuit(DemoWeights::default()).sparse();
+    let (a, sa) = model::from_sparse(&doc.to_string(), 1000, 10000).unwrap();
+    let (b, sb) = model::from_sparse(&neurons_first(&doc), 1000, 10000).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(sa, sb);
+}
+
+/// Review A2: the compiled snapshot is streamed straight from sorted rows,
+/// byte for byte what serialising its JSON value gives, with the weights a
+/// dense accumulation gives, and its topology is what `from_native` reads
+/// back from the written bytes.
+#[test]
+fn the_streamed_snapshot_is_the_dense_snapshot() {
+    let mut doc = demo_circuit(DemoWeights::default()).sparse();
+    // A duplicated edge (summed) and an electrical synapse.
+    let first = doc["edges"][0].clone();
+    doc["edges"].as_array_mut().unwrap().push(first);
+    let hidden: Vec<String> = doc["neurons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["role"] == "hidden")
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    doc["edges"].as_array_mut().unwrap().push(serde_json::json!(
+        {"pre": hidden[0], "post": hidden[1], "weight": 0.5, "class": "electrical"}
+    ));
+    let imp = model::read_sparse(doc.to_string().as_bytes(), 1000, 10000).unwrap();
+    let snap = imp.snapshot.as_ref().unwrap();
+    let mut bytes = Vec::new();
+    snap.write_json(&mut bytes).unwrap();
+    let value = snap.to_value().unwrap();
+    let expected = value.to_string();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    if let Some(i) = text.bytes().zip(expected.bytes()).position(|(a, b)| a != b) {
+        let at = |s: &str| s[i.saturating_sub(60)..(i + 60).min(s.len())].to_string();
+        panic!(
+            "streamed bytes differ at {i}: {:?} vs {:?}",
+            at(&text),
+            at(&expected)
+        );
+    }
+    assert_eq!(text.len(), expected.len());
+    let (back, _) = model::from_native(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(back.synapses, imp.topology.synapses);
+    assert_eq!(snap.topology().unwrap(), back);
+    // Dense accumulation of the declared synapses, in their order.
+    let (declared, _) = {
+        let mut s = doc.clone();
+        s["dynamics"] = serde_json::Value::Null;
+        model::from_sparse(&s.to_string(), 1000, 10000).unwrap()
+    };
+    let h = declared.count(model::Role::Hidden);
+    let mut w_rec = vec![0.0f64; h * h];
+    for syn in &declared.synapses {
+        let (a, b) = (
+            &declared.neurons[syn.pre as usize],
+            &declared.neurons[syn.post as usize],
+        );
+        if syn.class == model::SynClass::Chemical
+            && a.role == model::Role::Hidden
+            && b.role == model::Role::Hidden
+        {
+            w_rec[b.dense as usize * h + a.dense as usize] += syn.weight;
+        }
+    }
+    let data: Vec<f64> = value["w_hh_rec"][0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect();
+    assert_eq!(data.len(), h * h);
+    for (x, y) in data.iter().zip(&w_rec) {
+        assert_eq!(x.to_bits(), y.to_bits());
+    }
+    assert_eq!(value["w_gap"][0]["rows"], h);
+}
+
+/// Review A4: modulatory edges are kept in the topology with their
+/// transmitter tag on the cell, and left out of the fast weight matrices.
+#[test]
+fn modulatory_edges_are_kept_and_not_compiled_as_fast_synapses() {
+    let mut doc = demo_circuit(DemoWeights::default()).sparse();
+    let hidden: Vec<String> = doc["neurons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["role"] == "hidden")
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    for n in doc["neurons"].as_array_mut().unwrap() {
+        if n["id"] == hidden[0].as_str() {
+            n["transmitter"] = "dopamine".into();
+        }
+    }
+    let (plain, plain_snap) = model::from_sparse(&doc.to_string(), 1000, 10000).unwrap();
+    doc["edges"].as_array_mut().unwrap().push(serde_json::json!(
+        {"pre": hidden[0], "post": hidden[1], "weight": 3.0, "class": "modulatory", "transmitter": "dopamine"}
+    ));
+    let (t, snap) = model::from_sparse(&doc.to_string(), 1000, 10000).unwrap();
+    assert_eq!(t.capability, model::Capability::DeclaredColdStart);
+    let m: Vec<&model::Synapse> = t
+        .synapses
+        .iter()
+        .filter(|s| s.class == model::SynClass::Modulatory)
+        .collect();
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].id, format!("{}->{}:mod", hidden[0], hidden[1]));
+    assert_eq!(t.synapses.len(), plain.synapses.len() + 1);
+    // The fast matrices are unchanged by the modulatory edge.
+    assert_eq!(snap.unwrap()["w_hh_rec"], plain_snap.unwrap()["w_hh_rec"]);
+    let cell = &t.neurons[t.index_of(&hidden[0]).unwrap() as usize];
+    assert_eq!(cell.transmitter.as_deref(), Some("dopamine"));
+    assert!(
+        t.limitations
+            .iter()
+            .any(|l| l.contains("1 modulatory synapses"))
+    );
+    assert_eq!(t.summary()["modulatory"], 1);
+}
+
+/// Review A1: objects are written and read back streamed; a corrupt object
+/// is refused, never parsed into a value.
+#[test]
+fn store_streams_objects_both_ways() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Project::init(&dir.path().join("p"), "streams").unwrap();
+    let v = serde_json::json!({"a": [1, 2, 3], "b": "x"});
+    let h = p.put_json(&v).unwrap();
+    // Same bytes as before streaming (to_string_pretty).
+    assert_eq!(
+        p.get(&h).unwrap(),
+        serde_json::to_string_pretty(&v).unwrap().into_bytes()
+    );
+    let back: serde_json::Value = p.get_json_streamed(&h).unwrap();
+    assert_eq!(back, v);
+    let src = dir.path().join("src.bin");
+    std::fs::write(&src, b"{\"k\": 7}").unwrap();
+    let fh = p.put_file(&src).unwrap();
+    assert_eq!(fh, sha256_file(&src).unwrap());
+    assert_eq!(p.put_file(&src).unwrap(), fh, "idempotent");
+    // Corrupt the stored object in place: the streamed read refuses it.
+    let path = p.object_file(&fh).unwrap();
+    let mut perm = std::fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    std::fs::set_permissions(&path, perm).unwrap();
+    std::fs::write(&path, b"{\"k\": 8}").unwrap();
+    let err = p.get_json_streamed::<serde_json::Value>(&fh).unwrap_err();
+    assert!(err.to_string().contains("checksum mismatch"), "{err}");
+    assert!(p.put_file(&src).is_err(), "a corrupt object is reported");
+}
+
+#[test]
 fn observation_does_not_change_outputs_and_replay_is_exact() {
     let (_, snap) = demo_circuit(DemoWeights::default()).compile().unwrap();
     let task = suite()
@@ -371,4 +600,43 @@ fn mixed_spiking_and_graded_events_are_sorted() {
         gnat::METHOD_GRADED,
     )
     .expect("analysis accepts a mixed trace");
+}
+
+/// Review A1 on real data. Set `AARNN_EXPLORER_BIG_SOURCE=<project dir>:<source>`
+/// for a project holding an import whose topology object is past the store's
+/// whole-object read (a complete BANC import is 2.6 GB) and run with
+/// `--ignored`: the topology is read back by the streamed path, its hash
+/// verified, and its counts match the source record.
+#[test]
+#[ignore = "needs AARNN_EXPLORER_BIG_SOURCE (a large real import)"]
+fn a_large_imported_topology_reads_back() {
+    let spec = std::env::var("AARNN_EXPLORER_BIG_SOURCE").expect("AARNN_EXPLORER_BIG_SOURCE");
+    let (dir, source) = spec.split_once(':').expect("<project dir>:<source>");
+    let p = Project::open(Path::new(dir)).unwrap();
+    let rec: serde_json::Value = p
+        .get_json(
+            &p.lookup(aarnn_explorer::store::RecordKind::Source, source)
+                .unwrap(),
+        )
+        .unwrap();
+    let h = rec["topology_object"].as_str().unwrap();
+    let len = std::fs::metadata(p.object_file(h).unwrap()).unwrap().len();
+    assert!(len > aarnn_explorer::store::MAX_OBJECT_BYTES, "{len} bytes");
+    let t: model::Topology = p.get_json(h).unwrap();
+    let s = &rec["summary"];
+    assert_eq!(
+        t.count(model::Role::Hidden) as u64,
+        s["hidden"].as_u64().unwrap()
+    );
+    let modulatory = t
+        .synapses
+        .iter()
+        .filter(|x| x.class == model::SynClass::Modulatory)
+        .count();
+    assert_eq!(modulatory as u64, s["modulatory"].as_u64().unwrap());
+    eprintln!(
+        "{len} bytes: {} neurons, {} synapses ({modulatory} modulatory)",
+        t.neurons.len(),
+        t.synapses.len()
+    );
 }
