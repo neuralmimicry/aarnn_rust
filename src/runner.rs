@@ -385,16 +385,53 @@ fn vec_from_history_frames(history: &VecDeque<Array1<i8>>) -> Vec<Vec<i8>> {
     history.iter().map(vec_from_arr1_i8).collect()
 }
 
+/// Most connections a point-only reconstruction routes on import. The
+/// routing is serial and close to linear in connections: 0.72 M (BANC) took
+/// 111 s and 1.23 M (male CNS) 270 s, less than the full-scan version took
+/// for 48 k connections (573 s, the Seung lab zebrafish) under the old
+/// 50 000 budget. See [`point_reconstruction_budget`].
+#[cfg(feature = "growth3d")]
+const POINT_RECONSTRUCTION_MAX_CONNECTIONS: usize = 1_250_000;
+/// Connections always allowed, whatever the memory: the old fixed budget.
+#[cfg(feature = "growth3d")]
+const POINT_RECONSTRUCTION_MIN_CONNECTIONS: usize = 50_000;
+/// Memory a routed connection is assumed to take (its routes, its share of
+/// the route index, the stored anatomy). Measured: 0.27 KB (male CNS) to
+/// 0.4 KB (NAO Core).
+#[cfg(feature = "growth3d")]
+const POINT_RECONSTRUCTION_BYTES_PER_CONNECTION: u64 = 1024;
+/// The reconstruction may use 1/n of the memory headroom.
+#[cfg(feature = "growth3d")]
+const POINT_RECONSTRUCTION_HEADROOM_DIVISOR: u64 = 8;
+
+/// Connections the point-only reconstruction may route, for a memory
+/// headroom (`None`: unknown) less `reserve_bytes`: an eighth of what is
+/// left at [`POINT_RECONSTRUCTION_BYTES_PER_CONNECTION`], between
+/// [`POINT_RECONSTRUCTION_MIN_CONNECTIONS`] and
+/// [`POINT_RECONSTRUCTION_MAX_CONNECTIONS`].
+///
+/// The reconstruction is per-connection anatomical detail, kept for display
+/// and export (the dynamics never read it), like a deeper morphological
+/// tier: a larger import keeps every neuron and synapse and goes without
+/// the derived anatomy. More cores do not raise the budget, because each
+/// route reserves volume for the next and the routing is serial.
+#[cfg(feature = "growth3d")]
+fn point_reconstruction_budget(headroom_bytes: Option<u64>, reserve_bytes: u64) -> usize {
+    let memory_cap = headroom_bytes.map_or(usize::MAX, |headroom| {
+        let share = headroom.saturating_sub(reserve_bytes) / POINT_RECONSTRUCTION_HEADROOM_DIVISOR;
+        usize::try_from(share / POINT_RECONSTRUCTION_BYTES_PER_CONNECTION).unwrap_or(usize::MAX)
+    });
+    memory_cap.clamp(
+        POINT_RECONSTRUCTION_MIN_CONNECTIONS,
+        POINT_RECONSTRUCTION_MAX_CONNECTIONS,
+    )
+}
+
 /// Long-term plasticity proposals for one weight matrix (rows = target
 /// cells). Only existing synapses (non-zero) onto cells that learn get a
 /// proposal: absent synapses cannot be created by plasticity and innate
 /// cells keep their weights. `terms(row, col)` returns
 /// `(pre, post, pre_trace, post_trace)`.
-/// Largest point-only connectome (connections) whose anatomy is
-/// reconstructed on import by default; `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`
-/// overrides it (0 = no limit).
-const POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS: usize = 50_000;
-
 fn matrix_plasticity_proposals(
     mat: &Array2<f64>,
     row_learns: impl Fn(usize) -> bool,
@@ -12269,15 +12306,20 @@ impl Runner {
         };
         let mut count = 0usize;
         visit_edges(&mut |_, _, _| count += 1)?;
-        // Route checks against every routed path and soma scale with the
-        // number of connections squared: a 915k-connection FAFB import spent
-        // hours here and never reached the simulator. Above the budget the
-        // import stays executable without derived anatomy (the error path
-        // below logs it), as for any other unavailable reconstruction.
+        // Above the budget (from this machine's memory headroom, see
+        // `point_reconstruction_budget`) the import stays executable without
+        // derived anatomy (the error path below logs it), as for any other
+        // unavailable reconstruction. `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`
+        // overrides it (0 = no limit).
         let budget = std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS);
+            .unwrap_or_else(|| {
+                point_reconstruction_budget(
+                    crate::monitor::resource_sample().headroom_bytes,
+                    crate::monitor::memory_reserve_bytes(),
+                )
+            });
         if budget > 0 && count > budget {
             return Err(
                 crate::morphology_contract::MorphologyError::ReconstructionBudgetExceeded {
@@ -42540,6 +42582,33 @@ mod myelin_model_tests {
         r.set_myelin_model(MyelinModel::PerSynapseLegacy);
         assert_eq!(r.syn_myelin.len(), r.morph.synapses.len());
         assert!(r.syn_ax_time_scale.is_empty());
+    }
+}
+
+/// The point-only reconstruction budget follows the memory headroom.
+#[cfg(all(test, feature = "growth3d"))]
+mod point_reconstruction_budget_tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_is_an_eighth_of_the_headroom_between_its_bounds() {
+        let gb = 1u64 << 30;
+        // Unknown or ample headroom: the time cap.
+        assert_eq!(
+            point_reconstruction_budget(None, gb),
+            POINT_RECONSTRUCTION_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            point_reconstruction_budget(Some(64 * gb), gb),
+            POINT_RECONSTRUCTION_MAX_CONNECTIONS
+        );
+        // 5 GB less a 1 GB reserve: 512 MB at 1 KB a connection.
+        assert_eq!(point_reconstruction_budget(Some(5 * gb), gb), 524_288);
+        // Short of memory (even below the reserve): the old fixed budget.
+        assert_eq!(
+            point_reconstruction_budget(Some(gb / 2), gb),
+            POINT_RECONSTRUCTION_MIN_CONNECTIONS
+        );
     }
 }
 
