@@ -641,7 +641,13 @@ impl Runner {
     /// Check an imported network's sparse layers against the features they
     /// support.
     pub(super) fn check_sparse_import(&self) -> anyhow::Result<()> {
-        if self.any_sparse_weights() && self.net.use_morphology {
+        self.check_sparse_config(&self.net)
+    }
+
+    /// Check this runner's sparse layers against the features `net` turns
+    /// on (an import, or a configuration applied at run time).
+    pub(super) fn check_sparse_config(&self, net: &NetworkConfig) -> anyhow::Result<()> {
+        if self.any_sparse_weights() && net.use_morphology {
             anyhow::bail!(
                 "sparse recurrent weights do not support routed morphology yet \
                  (use_morphology = true); import with weight_storage = \"dense\" \
