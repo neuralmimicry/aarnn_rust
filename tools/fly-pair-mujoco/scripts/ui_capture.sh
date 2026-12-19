@@ -11,8 +11,9 @@ NET=$1; IN=$2; OUT=$3; MAXF=${4:-}; TO=${5:-43200}
 W=${W:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
 UI=${UI:-${CARGO_TARGET_DIR:-$W/target}/release/aarnn_rust}
 rm -rf "$OUT"; mkdir -p "$OUT/frames"
-mkdir -p "$W/target/flyshow/uicwd"
-cd "$W/target/flyshow/uicwd" || exit 1
+UICWD=${UICWD:-$W/target/flyshow/uicwd}
+mkdir -p "$UICWD"
+cd "$UICWD" || exit 1
 {
   echo "gpu before: $(nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader) apps=[$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader | tr '\n' ' ')]"
   echo "rc_watchdog before: $(journalctl -k --since '-24h' --no-pager 2>/dev/null | grep -i -c 'RC watchdog')"
@@ -27,7 +28,7 @@ env -u WAYLAND_DISPLAY DISPLAY=${DISPLAY_NUM:-:93} __GLX_VENDOR_LIBRARY_NAME=mes
   NM_UI_REPLAY_INPUT="$IN" NM_UI_REPLAY_CAPTURE_DIR="$OUT/frames" NM_UI_REPLAY_EVERY=10 \
   NM_UI_REPLAY_WARMUP_FRAMES=${WARMUP:-60} ${MAXF:+NM_UI_REPLAY_MAX_FRAMES=$MAXF} \
   NM_DISABLE_OPENCL=1 RAYON_NUM_THREADS=${THREADS:-8} NM_AUTO_AARNN_DEPTH=0 \
-  systemd-run --user --scope -q -p MemoryMax=20G nice -n 10 timeout "$TO" \
+  systemd-run --user --scope -q -p MemoryMax=${MEM:-20G} nice -n 10 timeout "$TO" \
   "$UI" --ui --network "$NET" > "$OUT/ui.log" 2>&1
 rc=$?
 {
