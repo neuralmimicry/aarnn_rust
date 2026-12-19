@@ -1,7 +1,8 @@
 # ExecPlan: morphology slimming (synapse record, myelin per axon segment)
 
 Status: Phase A implemented on branch `feat/morphology-slimming` (started off `origin/main`
-06bb6590 on 18 Dec 2026, rebased onto edc4014c on 19 Dec). Phase B is a plan only; it waits for `feat/sparse-recurrent-weights`.
+06bb6590 on 18 Dec 2026, rebased onto edc4014c and merged with 403713ef on 19 Dec). Phase B
+is a plan only; it waits for `feat/sparse-recurrent-weights`.
 See "Progress and plan changes" for what was measured and what changed from this plan.
 
 ## Problem
@@ -481,6 +482,9 @@ and skipped the new network's onset.
 
 ### Point-only reconstruction
 
+This section and the next describe this branch's own router. #173 replaced the router on main
+with another indexed one, and the merge takes #173's (see "Merged with #173" below).
+
 `reconstruct_point_only_connectome` ran under a 50,000-connection budget. 43,690 connections
 took more than 7 minutes. These were the quadratic parts:
 
@@ -545,6 +549,46 @@ Other variants gave the same snapshots and similar numbers: the arena at 2 reach
 own 254 MB), and splitting the reach between the entry and the query at 4 reaches (NAO Core
 own 21 MB, male CNS 267 s). 8 reaches without a split is the simplest.
 
+#### Merged with #173 (19 Dec)
+
+#173 (merged as 403713ef) replaced the same quadratic router on main with a uniform-grid
+broad phase and fixed 64-connection batches. Each batch is planned in parallel against a
+frozen index, then committed in order, with progress and cancel hooks. The merge takes #173's
+router and `morphology_contract.rs` whole. This branch's grids, the `CellLists` arena and the
+8-reach cells are gone, and so is their test. What stays on top: the budget (below), its
+error message, and one morphology build per import.
+
+Both routers were measured before this branch's was dropped, on the same laptop in one
+sitting. The runs used `runner_step_bench --steps 1 --warmup 0` without a snapshot write,
+under `MemoryMax=12G`; "own" is the peak less the same import with the reconstruction
+skipped. Each build's stored reconstruction was hashed (`--write-snapshot`, then sha256 of
+`procedural_reconstruction`), and the two builds agree on both networks (NAO Core
+`ce9902c5c6211bc1`, zebrafish `93ab3f8e829cf884`).
+
+| Network (connections) | Threads | This branch's router | #173's router |
+|---|---|---|---|
+| NAO Core (33 k) | 4 | import 16.0 s, own 12 MB | import 32.9 s, own 12 MB |
+| NAO Core | 16 | 20.3 s | 31.9 s |
+| zebrafish (about 48 k) | 4 | 9.5 s, own 20 MB | 31.9 s, own 21 MB |
+| zebrafish | 16 | 11.9 s | 33.1 s |
+| male CNS bio (1.23 M) | 16 | 306 s, own 336 MB (an earlier run, same day) | 705 s, own 371 MB (load 45 to 74) |
+
+The load average was 22 to 32 on 16 cores for the NAO Core and zebrafish rows.
+
+- Memory: #173's cells are about one route segment long (at least 8 × (radius + clearance)),
+  and its index already holds NAO Core in 12 MB, the same as the arena. The arena's gain
+  (491 MB to 13 MB) was over this branch's own 2-reach `Vec` cells, so porting it into #173's
+  router saves nothing. It is not ported.
+- Time: #173's `morph/reconstruct/routes` is 30.0 s of NAO Core's 32.6 s import. On this
+  loaded laptop it used about 2 of 16 cores (203 % CPU at 16 threads). This branch's serial
+  router was 1.6 to 3 times faster. A faster broad phase inside #173's batches is a follow-up,
+  not part of this change.
+- The cap: the male CNS routed under #173's router at 0.30 KB of own memory per connection,
+  inside the 1 KB per connection that the requested budget assumes. So the 1,250,000 cap
+  stays. Routing took 674 s of the 705 s import, on a laptop with a load of 45 to 74. That is
+  the cost of a requested reconstruction, off the step loop; the automatic budget stays
+  50,000.
+
 An import still reconstructs at most 50,000 connections automatically, on every machine
 (decided 19 Dec). The three reasons:
 
@@ -552,7 +596,8 @@ An import still reconstructs at most 50,000 connections automatically, on every 
   shard and transfer: about 460 bytes of JSON per connection (NAO Core: 45.4 MB to 59.1 MB),
   so about +330 MB for BANC bio and +560 MB for male CNS.
 - A snapshot's contents must not depend on the memory headroom of the machine that imported it.
-- Routing the male CNS adds 270 s to its import, which goes against the non-blocking rule.
+- Routing the male CNS adds 270 s (this branch's router) to 674 s (#173's, under load) to its
+  import, which goes against the non-blocking rule.
 
 A larger reconstruction runs only when it is requested:
 
@@ -561,8 +606,9 @@ A larger reconstruction runs only when it is requested:
   MCP (no action built yet), synchronous and serial, so it runs off the step loop. Its budget
   comes from `point_reconstruction_budget`:
   - at most 1,250,000 connections. The male CNS (1,228,346 connections, about that value;
-    under `heavy-slot` and `MemoryMax=12G`) routed in 270 s and imported in 306 s, against
-    29 s without the reconstruction. The old worst case, the zebrafish at the old budget,
+    under `heavy-slot` and `MemoryMax=12G`) routed in 270 s and imported in 306 s with this
+    branch's router, against 29 s without the reconstruction; with #173's router it imported
+    in 705 s under a heavy load, at 371 MB of own memory (see "Merged with #173"). The old worst case, the zebrafish at the old budget,
     took 573 s. Time per connection was 0.15 to 0.3 ms on all four networks, a little
     super-linear between BANC and male CNS;
   - at most an eighth of the memory headroom (the tighter of the cgroup limit and MemAvailable,
@@ -575,15 +621,15 @@ A larger reconstruction runs only when it is requested:
   anatomy is stale or missing; a valid stored reconstruction is reused. The environment
   variable still wins. A network imported next does not inherit another network's request.
 
-More cores do not raise the budget, because each route reserves volume for the next and the
-routing is serial. The reconstruction is per-connection detail for display and export, like
+More cores do not raise the budget. Each route reserves volume for the next; #173 plans a
+batch in parallel but commits it in order, and on this laptop it used about two cores. The reconstruction is per-connection detail for display and export, like
 a deeper morphological tier: a network above the budget keeps every neuron and synapse and
 goes without the derived anatomy.
 
-Tests: `point_only_reconstruction_grid_matches_the_full_scans` reconstructs a dense
-90-neuron, 700-connection network with both broad phases. That network has rejected routes,
-self-connections and soma repairs. The two reconstructions must compare equal, and their
-JSON must match. `point_reconstruction_budget_tests` checks the resource budget's bounds,
+Tests: #173's `indexed_batched_reconstruction_matches_the_sequential_reference`,
+`reconstruction_is_identical_for_every_thread_count` and the progress and cancel test cover
+the router (this branch's `point_only_reconstruction_grid_matches_the_full_scans` went with
+its router). `point_reconstruction_budget_tests` checks the resource budget's bounds,
 the order of the requests (environment, recorded, automatic), and that a requested budget
 is recorded, kept by a reload with or without the stored anatomy, and not inherited by the
 next network.
@@ -680,6 +726,18 @@ the digests above. The NAO state digests are `a43736f8de590200` (body) and
 and the NAO file has none. #183 and the provenance skip act only on connectome imports, and
 none of these runs is one.
 
+Against 403713ef (#173, after the merge), every row is again the same on both sides, with
+the digests of the 3e63242b run.
+
+Tests on the merged head (`UCX_VFS_ENABLE=n`): lib 1,278 passed and 5 ignored, with one
+failure under a load of about 70 on 16 cores:
+`distributed::nonblocking_tests::slow_steps_never_starve_heartbeats_rpcs_or_spike_receive`
+(snapshot rpc p99 570 ms against its 400 ms bound). Alone it passed three times out of
+three (snapshot rpc p99 61 to 106 ms). The test is load-sensitive on main too, and this
+branch does not touch the distributed code. Integration: 33 binaries, 200 passed. `web_ui`
+71, `aarnn-sonata` 26, `phase0_baseline`, doc tests and clippy (`--all-features --lib
+--bins`) all passed.
+
 Tests on the head rebased onto d068d34b (`UCX_VFS_ENABLE=n`): lib 1,258 passed, 5 ignored; integration 33
 binaries, 200 passed; `web_ui` 71; `aarnn-sonata` 26; `phase0_baseline` passed; doc tests and
 clippy (`--all-features --lib --bins`) clean.
@@ -760,13 +818,18 @@ or the slack seen above (up to 2x on the record) comes back.
 - [ ] Contacts on real neurites (BANC synapse coordinates or skeletons): a follow-up; the data
   fetch is the user's decision.
 - [x] 19 Dec: a layer move keeps the plasticity-modified weight (test); an import builds its
-  morphology once (hash-checked); the route index takes 13 MB instead of 491 MB on NAO Core;
+  morphology once (hash-checked); the route index took 13 MB instead of 491 MB on NAO Core (this branch's router, since replaced by #173's, which takes 12 MB);
   the automatic point-only budget stays 50,000; a requested reconstruction follows the
   memory headroom, up to 1.25 M connections (measured on the male CNS), and is recorded in
   the snapshot.
 - [x] 19 Dec: rebased onto d068d34b (#179, #180), then 3e63242b (#181) and edc4014c (#183);
   `per_synapse_legacy` parity against d068d34b and 3e63242b on NAO and the default network
   (above).
+- [x] 19 Dec: merged main 403713ef (#173). #173's router replaces this branch's; both were
+  measured first (see "Merged with #173"). Parity against 403713ef: the same digests as
+  against 3e63242b in every row.
+- [ ] A faster broad phase inside #173's router (this branch's was 1.6 to 3 times faster on
+  NAO Core and the zebrafish): a follow-up.
 - [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
 - [ ] Segment slimming (72 B to 48 B): a follow-up.
 
