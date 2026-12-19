@@ -2549,6 +2549,10 @@ pub struct Runner {
     layer_field_source: Option<Box<dyn LayerFieldSource>>,
     /// Events from the source that failed validation or application.
     layer_field_rejections: u64,
+    /// Ticks whose configured ambient drive a direct step could not apply
+    /// (`admit_configured_ambient`).
+    #[cfg(feature = "superdense_executor")]
+    ambient_field_rejections: u64,
     /// A morphology/network layer-count mismatch was logged (once per runner).
     morph_layer_mismatch_warned: bool,
     pub perceptual_field_drive: f64,
@@ -8548,6 +8552,8 @@ impl Runner {
             layer_rhythms: Vec::new(),
             layer_field_source: None,
             layer_field_rejections: 0,
+            #[cfg(feature = "superdense_executor")]
+            ambient_field_rejections: 0,
             morph_layer_mismatch_warned: false,
             perceptual_field_drive: 0.0,
             perceptual_mean_error: 0.0,
@@ -12605,6 +12611,11 @@ impl Runner {
     pub fn step(&mut self, s_t_external: Option<&[i8]>) -> StepOut {
         let current_tick = self.t;
         let start_ms = self.t_ms;
+        // The executor admits the configured ambient drive before each
+        // tick's spike decision; a direct step has none, so it admits it
+        // here, before the attached source's events as under the executor.
+        #[cfg(feature = "superdense_executor")]
+        self.admit_configured_ambient(current_tick as u64);
         self.admit_layer_field_source_events(current_tick as u64, start_ms);
         // A direct step has no executor to publish the global neuromodulator
         // and resonance fields, so the kernel updates them itself, as in a
@@ -12646,6 +12657,37 @@ impl Runner {
     /// Events from the attached source that were invalid or not applicable.
     pub fn layer_field_rejections(&self) -> u64 {
         self.layer_field_rejections
+    }
+
+    /// Apply the configured ambient drive at `tick` as the superdense
+    /// executor does before every AARNN tick
+    /// ([`crate::superdense::configured_ambient_event`]): the kernel of a
+    /// build with `superdense_executor` takes its ambient drive only from
+    /// `ambient_field_drive`, which only field events set, so without it a
+    /// direct step (the `run_continuous` CLI, the desktop UI, the bridge,
+    /// GA evaluation) never received the configured ambient. An event that
+    /// fails validation (a non-finite or out-of-range level) is skipped and
+    /// logged, where the executor fails the step.
+    #[cfg(feature = "superdense_executor")]
+    fn admit_configured_ambient(&mut self, tick: u64) {
+        let applied = crate::superdense::configured_ambient_event(self, tick)
+            .map_err(|error| error.to_string())
+            .and_then(|event| match event {
+                Some(event) => self
+                    .apply_field_event(&event)
+                    .map_err(|error| error.to_string()),
+                None => Ok(()),
+            });
+        if let Err(error) = applied {
+            self.ambient_field_rejections = self.ambient_field_rejections.saturating_add(1);
+            if self.ambient_field_rejections.is_power_of_two() {
+                crate::nm_err!(
+                    "[fields] configured ambient drive not applied at tick {tick}: {error} \
+                     ({} so far)",
+                    self.ambient_field_rejections
+                );
+            }
+        }
     }
 
     fn admit_layer_field_source_events(&mut self, tick: u64, t_ms: f64) {
@@ -15389,9 +15431,12 @@ impl Runner {
                 }
             }
 
-            // AARNN ambient drive is a global field. The opt-in executor
-            // admits it explicitly at this tag; the legacy path retains its
-            // historical configuration-plus-field behaviour.
+            // AARNN ambient drive is a global field. With the superdense
+            // executor the configured level arrives as an `AmbientDrive`
+            // field event at this tag, which the executor admits and a
+            // direct step admits itself (`admit_configured_ambient`); the
+            // legacy path retains its historical configuration-plus-field
+            // behaviour.
             #[cfg(feature = "superdense_executor")]
             let ambient = self.ambient_field_drive * dt_f32;
             #[cfg(not(feature = "superdense_executor"))]
@@ -40731,3 +40776,8 @@ mod axon_delay_model_tests {
         );
     }
 }
+
+/// The configured ambient drive on direct steps and on the superdense
+/// executor path.
+#[cfg(all(test, feature = "growth3d", feature = "morpho"))]
+mod superdense_ambient_tests;
