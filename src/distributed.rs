@@ -3018,6 +3018,15 @@ pub(crate) struct SpikeRouteState {
     delivered: HashMap<String, Vec<crate::layer_shard::RemoteLayerRead>>,
     /// Why routing last fell back to broadcast (logged once per reason).
     fallback_logged: Option<&'static str>,
+    /// Spike targets and when they were resolved; queued mode reuses them
+    /// for [`spike_targets_refresh`].
+    targets: Option<(std::time::Instant, Vec<(String, String)>)>,
+    /// Routing configuration and placement roles, likewise.
+    roles_cache: Option<(
+        std::time::Instant,
+        SpikeRoutingConfig,
+        HashMap<String, LayerRange>,
+    )>,
 }
 
 impl SpikeRouteState {
@@ -3051,13 +3060,188 @@ const ROUTED_WAIT_REFRESH: Duration = Duration::from_millis(250);
 const SPIKE_ROUTE_TICK: Duration = Duration::from_secs(1);
 
 /// Outbound spike traffic of this node, for heartbeats.
+///
+/// It also keeps the counters of the per-peer output queues
+/// ([`RelayLane::Output`]): plain atomics and a small mutex of its own, so the
+/// spike path never takes the cluster lock to count a drop.
 #[derive(Default)]
 pub(crate) struct SpikeOutMeter {
     bytes: std::sync::atomic::AtomicU64,
     last_sample: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+    /// Wait for every peer after each output (the behaviour before the
+    /// per-peer queues), instead of queueing (`NM_SPIKE_OUT_QUEUE=0`).
+    awaited: std::sync::atomic::AtomicBool,
+    /// Queued batches replaced by a newer batch of the same layer before they
+    /// were sent (or older than the one queued), so never sent.
+    superseded: std::sync::atomic::AtomicU64,
+    /// Batches a full output queue refused.
+    refused: std::sync::atomic::AtomicU64,
+    /// Worker output batches (queued or awaited, causal included) that no
+    /// transport delivered.
+    failed: std::sync::atomic::AtomicU64,
+    /// Orchestrator relays (source and shadow lanes) that no transport
+    /// delivered; counted apart, as they are not this node's own output.
+    relay_failed: std::sync::atomic::AtomicU64,
+    /// Per-peer counts, with when each peer last had traffic; a peer idle
+    /// past the eviction window is pruned ([`Self::prune_idle_peers`]).
+    peers: std::sync::Mutex<HashMap<String, (SpikePeerOut, std::time::Instant)>>,
+}
+
+/// This node's own spike output to one peer (worker output only, not the
+/// orchestrator's relays), since the peer was first sent to or since it was
+/// last pruned for idling past the eviction window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpikePeerOut {
+    /// Batches put in the peer's output queue.
+    pub(crate) queued: u64,
+    /// Batches taken from the queue and handed to a transport.
+    pub(crate) sent: u64,
+    pub(crate) superseded: u64,
+    pub(crate) refused: u64,
+    /// Batches no transport delivered, queued or awaited (lock-step and
+    /// causal modes, `NM_SPIKE_OUT_QUEUE=0`).
+    pub(crate) failed: u64,
+}
+
+/// Whether worker spike output goes through the per-peer queues: free-running
+/// mode only. Lock-step workers wait for each peer's boundary, and the live
+/// causal transport carries every boundary with its own acknowledgement, so
+/// both keep the awaited delivery.
+fn spike_out_queue_mode(meter: &SpikeOutMeter) -> bool {
+    !meter.awaited.load(std::sync::atomic::Ordering::Relaxed)
+        && !shard_lockstep_enabled()
+        && !live_causal_transport_enabled()
+}
+
+/// How long a routing output task reuses the spike targets (and placement
+/// roles) it resolved, so it does not read the cluster state for every
+/// output (`NM_SPIKE_TARGETS_REFRESH_MS`, 0: every output). Queued mode only.
+fn spike_targets_refresh() -> Duration {
+    static REFRESH: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *REFRESH.get_or_init(|| {
+        std::env::var("NM_SPIKE_TARGETS_REFRESH_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(Duration::from_millis(250), |ms| {
+                Duration::from_millis(ms.min(10_000))
+            })
+    })
+}
+
+/// How long a stopping node, or a retired network, waits for its output
+/// queues to send what they hold (`NM_SPIKE_OUT_FLUSH_MS`, default twice
+/// the burst send timeout: one send in flight and one more round).
+fn spike_out_flush_timeout() -> Duration {
+    std::env::var("NM_SPIKE_OUT_FLUSH_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or_else(
+            || spike_burst_timeout() * 2,
+            |ms| Duration::from_millis(ms.min(30_000)),
+        )
 }
 
 impl SpikeOutMeter {
+    fn from_env() -> Self {
+        let meter = Self::default();
+        if env_flag("NM_SPIKE_OUT_QUEUE") == Some(false) {
+            meter
+                .awaited
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        meter
+    }
+
+    fn peer(&self, key: &str, update: impl FnOnce(&mut SpikePeerOut)) {
+        let now = std::time::Instant::now();
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((peer, seen)) = peers.get_mut(key) {
+            update(peer);
+            *seen = now;
+        } else {
+            let mut peer = SpikePeerOut::default();
+            update(&mut peer);
+            peers.insert(key.to_owned(), (peer, now));
+        }
+    }
+
+    /// Forget the peers with no traffic for `idle` (the eviction window), so
+    /// the per-peer counts do not grow with every node ever sent to. The
+    /// node totals are kept.
+    fn prune_idle_peers(&self, idle: Duration) -> usize {
+        let now = std::time::Instant::now();
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = peers.len();
+        peers.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < idle);
+        before - peers.len()
+    }
+
+    /// Count the outcomes of queueing batches for peer `key`.
+    fn record_queued(&self, key: &str, queued: u64, superseded: u64, refused: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if superseded > 0 {
+            self.superseded.fetch_add(superseded, Relaxed);
+        }
+        if refused > 0 {
+            self.refused.fetch_add(refused, Relaxed);
+        }
+        self.peer(key, |peer| {
+            peer.queued = peer.queued.saturating_add(queued);
+            peer.superseded = peer.superseded.saturating_add(superseded);
+            peer.refused = peer.refused.saturating_add(refused);
+        });
+    }
+
+    fn record_sent(&self, key: &str, batches: &[SpikeBatch]) {
+        self.record(batches, 1);
+        self.peer(key, |peer| {
+            peer.sent = peer.sent.saturating_add(batches.len() as u64)
+        });
+    }
+
+    /// Batches to `key` sent on `lane` that no transport delivered: this
+    /// node's own output per peer, the orchestrator's relays apart.
+    fn record_failed(&self, lane: RelayLane, key: &str, count: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if lane != RelayLane::Output {
+            self.relay_failed.fetch_add(count, Relaxed);
+            return;
+        }
+        self.failed.fetch_add(count, Relaxed);
+        self.peer(key, |peer| peer.failed = peer.failed.saturating_add(count));
+    }
+
+    pub(crate) fn superseded_total(&self) -> u64 {
+        self.superseded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn refused_total(&self) -> u64 {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn failed_total(&self) -> u64 {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn relay_failed_total(&self) -> u64 {
+        self.relay_failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn peer_counts(&self) -> HashMap<String, SpikePeerOut> {
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(key, (peer, _))| (key.clone(), *peer))
+            .collect()
+    }
+
     fn record(&self, batches: &[SpikeBatch], targets: usize) {
         if targets == 0 {
             return;
@@ -9007,26 +9191,51 @@ struct StagedRemoteLayers {
     refused: u64,
 }
 
+/// What staging one batch did to its channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageOutcome {
+    /// The channel had nothing staged.
+    Staged,
+    /// It replaced the channel's older staged batch, which is never sent.
+    Superseded,
+    /// It is older than the channel's staged batch and was dropped.
+    Stale,
+    /// The channel cap refused it.
+    Refused,
+}
+
 impl StagedRemoteLayers {
     /// Stage `batch` as the newest state of its channel. A batch older than
     /// the one already staged for its channel is dropped, as admission would
     /// drop it after the staged one. Returns false only when the channel cap
     /// refused it.
     fn stage(&mut self, batch: SpikeBatch) -> bool {
+        self.stage_counted(batch) != StageOutcome::Refused
+    }
+
+    /// [`Self::stage`], saying what it did.
+    fn stage_counted(&mut self, batch: SpikeBatch) -> StageOutcome {
         let key = (batch.is_backward, batch.layer_index);
-        match self.batches.get(&key) {
-            Some((_, staged)) if batch.step_index < staged.step_index => return true,
-            Some(_) => {}
+        let outcome = match self.batches.get(&key) {
+            Some((_, staged)) if batch.step_index < staged.step_index => {
+                return StageOutcome::Stale;
+            }
+            Some(_) => StageOutcome::Superseded,
             None if self.batches.len() >= MAX_STAGED_REMOTE_LAYER_CHANNELS => {
                 self.refused += 1;
-                return false;
+                return StageOutcome::Refused;
             }
-            None => {}
-        }
+            None => StageOutcome::Staged,
+        };
         let arrival = self.next_arrival;
         self.next_arrival = self.next_arrival.wrapping_add(1);
         self.batches.insert(key, (arrival, batch));
-        true
+        outcome
+    }
+
+    /// Batches staged now.
+    fn len(&self) -> usize {
+        self.batches.len()
     }
 
     fn take_in_arrival_order(&mut self) -> Vec<SpikeBatch> {
@@ -9065,14 +9274,17 @@ struct SpikeRelayTarget {
     draining: bool,
 }
 
-/// Which relay queues of the orchestrator carry a batch: the source
-/// networks' own relays, or shadow-feed copies (`crate::shadow_feed`). Each
-/// lane has its own per-target queues and drain tasks, so shadow copies never
-/// wait ahead of, or delay, a source network's relays.
+/// Which per-target queues carry a batch: the orchestrator's relays of the
+/// source networks, its shadow-feed copies (`crate::shadow_feed`), or the
+/// node's own network workers' output (free-running mode). Each lane has its
+/// own per-target queues and drain tasks, so shadow copies never wait ahead
+/// of, or delay, a source network's relays, and a slow or dead peer delays
+/// only its own queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelayLane {
     Source,
     Shadow,
+    Output,
 }
 
 impl RelayLane {
@@ -9080,6 +9292,7 @@ impl RelayLane {
         match self {
             Self::Source => "spike",
             Self::Shadow => "shadow-feed spike",
+            Self::Output => "worker output spike",
         }
     }
 }
@@ -12726,7 +12939,6 @@ pub struct NodeState {
     pub is_orchestrator: bool,
     spike_streams: HashMap<String, SpikeStreamHandle>,
     spike_stream_backoff: HashMap<String, std::time::Instant>,
-    spike_drop_counts: HashMap<String, u64>,
     /// Serialises durable outbox reservation and acknowledgement of each
     /// causal batch. A sender must not append the same peer concurrently.
     causal_send_guard: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -13552,11 +13764,6 @@ impl NodeState {
             }
         }
     }
-
-    fn record_spike_drop(&mut self, key: &str, count: u64) {
-        let entry = self.spike_drop_counts.entry(key.to_string()).or_insert(0);
-        *entry = entry.saturating_add(count);
-    }
 }
 
 #[derive(Clone)]
@@ -13589,8 +13796,14 @@ pub struct DistributedNode {
     spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// Relayed batches refused by a full per-target queue.
     spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
-    /// Spike batch bytes this node's network workers sent to peers.
+    /// Spike batch bytes this node's network workers sent to peers, and the
+    /// counters of their output queues.
     spike_out: Arc<SpikeOutMeter>,
+    /// The output queues of this node's network workers, one per peer node
+    /// (free-running mode, [`RelayLane::Output`]): each peer has its own
+    /// drain task, so a slow or dead peer never delays a step or another
+    /// peer.
+    spike_output_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// The orchestrator's shadow feeds (`crate::shadow_feed`): copies of
     /// source networks' external sensory input for networks whose outputs
     /// drive nothing. Empty unless configured.
@@ -14107,7 +14320,6 @@ impl DistributedNode {
                 is_orchestrator,
                 spike_streams: HashMap::new(),
                 spike_stream_backoff: HashMap::new(),
-                spike_drop_counts: HashMap::new(),
                 causal_send_guard: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 spike_transport_stats: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(feature = "openmpi")]
@@ -14154,7 +14366,8 @@ impl DistributedNode {
             load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            spike_out: Arc::new(SpikeOutMeter::default()),
+            spike_out: Arc::new(SpikeOutMeter::from_env()),
+            spike_output_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shadow_feeds: Arc::new(std::sync::RwLock::new(
                 crate::shadow_feed::ShadowFeeds::default(),
             )),
@@ -17659,6 +17872,10 @@ impl DistributedNode {
             spike_out_bytes_per_s: self.spike_out.rate_since_last_sample(),
             loads_running,
             load_bytes_running,
+            spike_out_superseded_total: self.spike_out.superseded_total(),
+            spike_out_refused_total: self.spike_out.refused_total(),
+            spike_out_failed_total: self.spike_out.failed_total(),
+            spike_out_queued: self.spike_output_queued_now(),
         }
     }
 
@@ -18179,18 +18396,187 @@ impl DistributedNode {
             .await;
     }
 
-    /// The relay queues and drop counter of `lane`.
+    /// The per-target queues and refused-batch counter of `lane`.
     fn relay_lane(
         &self,
         lane: RelayLane,
     ) -> (
         &Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
-        &Arc<std::sync::atomic::AtomicU64>,
+        &std::sync::atomic::AtomicU64,
     ) {
         match lane {
             RelayLane::Source => (&self.spike_relay_queues, &self.spike_relays_dropped),
             RelayLane::Shadow => (&self.shadow_relay_queues, &self.shadow_relays_dropped),
+            RelayLane::Output => (&self.spike_output_queues, &self.spike_out.refused),
         }
+    }
+
+    /// Queue a network worker's output `batches` for peer `key` and start
+    /// the peer's drain task if it is idle; never waits. Only the newest
+    /// batch per layer and direction is kept, as the receiver's mailbox
+    /// keeps only the newest: when the peer falls behind, the older batch is
+    /// dropped and counted as superseded, and the step goes on.
+    fn queue_worker_spike_output(
+        &self,
+        network_id: &str,
+        key: String,
+        address: String,
+        batches: Vec<SpikeBatch>,
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+        let queued = batches.len() as u64;
+        let (mut superseded, mut refused) = (0u64, 0u64);
+        let start_drain = {
+            let mut queues = self
+                .spike_output_queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let target = queues.entry(key.clone()).or_default();
+            target.address = address;
+            let staged = target.networks.entry(network_id.to_owned()).or_default();
+            for batch in batches {
+                match staged.stage_counted(batch) {
+                    StageOutcome::Staged => {}
+                    StageOutcome::Superseded | StageOutcome::Stale => superseded += 1,
+                    StageOutcome::Refused => refused += 1,
+                }
+            }
+            !std::mem::replace(&mut target.draining, true)
+        };
+        self.spike_out
+            .record_queued(&key, queued, superseded, refused);
+        if refused > 0 {
+            let total = self.spike_out.refused_total();
+            if total.is_power_of_two() {
+                nm_err!(
+                    "[warn] dropped {} {} batches beyond the {} channel bound of a peer queue",
+                    total,
+                    RelayLane::Output.label(),
+                    MAX_STAGED_REMOTE_LAYER_CHANNELS
+                );
+            }
+        }
+        if start_drain {
+            let node = self.clone();
+            tokio::spawn(async move { node.drain_spike_relay(RelayLane::Output, key).await });
+        }
+    }
+
+    /// Log, once per step-watch window, what each peer's output queue did
+    /// in it (peers with no traffic are not logged).
+    fn spawn_spike_out_logger(&self, node_id: String, mut shutdown: watch::Receiver<bool>) {
+        let node = self.clone();
+        let every = crate::step_watch::window();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            let mut last: HashMap<String, SpikePeerOut> = HashMap::new();
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        node.spike_out.prune_idle_peers(peer_evict_after());
+                        let now = node.spike_out.peer_counts();
+                        let mut peers = now.keys().cloned().collect::<Vec<_>>();
+                        peers.sort();
+                        let queued_now = node.spike_output_queued_now();
+                        let mode = if spike_out_queue_mode(&node.spike_out) {
+                            "queued"
+                        } else {
+                            "awaited"
+                        };
+                        for peer in peers {
+                            let current = now[&peer];
+                            let before = last.get(&peer).copied().unwrap_or_default();
+                            if current == before {
+                                continue;
+                            }
+                            nm_log!(
+                                "[spike-out] node={} peer={} mode={} window_s={:.1} queued={} sent={} superseded={} refused={} failed={} queued_now_all_peers={}",
+                                node_id,
+                                peer,
+                                mode,
+                                every.as_secs_f64(),
+                                current.queued.saturating_sub(before.queued),
+                                current.sent.saturating_sub(before.sent),
+                                current.superseded.saturating_sub(before.superseded),
+                                current.refused.saturating_sub(before.refused),
+                                current.failed.saturating_sub(before.failed),
+                                queued_now
+                            );
+                        }
+                        last = now;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Wait until the per-peer output queues have sent what they hold, up to
+    /// `budget`: those of `network_id` until none of its batches is left
+    /// queued, or (`None`) all of them until every drain task has ended, so
+    /// its last send is done too. Returns the batches still queued and the
+    /// peers still being sent to (`None` only; a send in flight to a dead
+    /// peer holds its drain task until the send's own timeout).
+    ///
+    /// A worker's output task only queues, so a stopping node calls this
+    /// before it exits (the batches would be lost with the process), and a
+    /// retired or replaced network before its replacement starts (whose
+    /// first steps would otherwise read as older than the batches left).
+    async fn flush_spike_output_queues(
+        &self,
+        network_id: Option<&str>,
+        budget: Duration,
+    ) -> (u64, usize) {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let (peers, queued) = {
+                let queues = self
+                    .spike_output_queues
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match network_id {
+                    None => (
+                        queues.len(),
+                        queues
+                            .values()
+                            .flat_map(|target| target.networks.values())
+                            .map(|staged| staged.len() as u64)
+                            .sum(),
+                    ),
+                    Some(network_id) => {
+                        let queued = queues
+                            .values()
+                            .filter_map(|target| target.networks.get(network_id))
+                            .map(|staged| staged.len() as u64)
+                            .sum::<u64>();
+                        (0, queued)
+                    }
+                }
+            };
+            if (peers == 0 && queued == 0) || tokio::time::Instant::now() >= deadline {
+                return (queued, peers);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Batches waiting in the worker output queues now.
+    fn spike_output_queued_now(&self) -> u64 {
+        self.spike_output_queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .flat_map(|target| target.networks.values())
+            .map(|staged| staged.len() as u64)
+            .sum()
     }
 
     /// Queue `batch` on `lane` for every node hosting its network (but
@@ -18267,7 +18653,11 @@ impl DistributedNode {
                 (target.address.clone(), rounds)
             };
             for (network_id, batches) in rounds {
-                self.send_spike_batches_to(
+                if lane == RelayLane::Output {
+                    self.spike_out.record_sent(&key, &batches);
+                }
+                self.send_spike_batches_on(
+                    lane,
                     &network_id,
                     &batches,
                     vec![(key.clone(), address.clone())],
@@ -18629,6 +19019,11 @@ impl DistributedNode {
     /// - every host gets every batch for `NM_SPIKE_ROUTING_SETTLE_MS` after a
     ///   placement change, so hosts still on the old placement keep what
     ///   they read.
+    ///
+    /// In free-running mode ([`spike_out_queue_mode`]) each host's batches
+    /// go to its output queue ([`Self::queue_worker_spike_output`]) and this
+    /// returns at once; otherwise it waits for every host, as lock-step and
+    /// the live causal transport need.
     async fn send_worker_spike_output(
         &self,
         network_id: &str,
@@ -18636,10 +19031,10 @@ impl DistributedNode {
         route: &mut SpikeRouteState,
     ) {
         let WorkerSpikeOutput { batches, reads } = output;
-        let targets = self.spike_targets_for_network(network_id, None).await;
+        let queued = spike_out_queue_mode(&self.spike_out);
+        let targets = self.route_spike_targets(network_id, route, queued).await;
         let Some(model) = reads else {
-            self.spike_out.record(&batches, targets.len());
-            self.send_spike_batches_to(network_id, &batches, targets)
+            self.deliver_worker_spikes(network_id, &batches, targets, queued)
                 .await;
             return;
         };
@@ -18668,13 +19063,12 @@ impl DistributedNode {
                 .iter()
                 .map(|(key, _)| (key.clone(), everything.clone()))
                 .collect();
-            self.spike_out.record(&batches, targets.len());
-            self.send_spike_batches_to(network_id, &batches, targets)
+            self.deliver_worker_spikes(network_id, &batches, targets, queued)
                 .await;
             return;
         }
         route.fallback_logged = None;
-        let (config, roles) = self.spike_route_roles(network_id).await;
+        let (config, roles) = self.route_spike_roles(network_id, route, queued).await;
         let now = std::time::Instant::now();
         if route.observe_roles(spike_peer_roles(&roles), config.settle, now) {
             nm_log!(
@@ -18701,12 +19095,92 @@ impl DistributedNode {
                 sends.push((key, addr, routed));
             }
         }
-        futures_util::future::join_all(sends.into_iter().map(|(key, addr, routed)| async move {
-            self.spike_out.record(&routed, 1);
-            self.send_spike_batches_to(network_id, &routed, vec![(key, addr)])
+        self.deliver_routed_worker_spikes(network_id, sends, queued)
+            .await;
+    }
+
+    /// Send (or, `queued`, queue) the same `batches` to every target.
+    async fn deliver_worker_spikes(
+        &self,
+        network_id: &str,
+        batches: &[SpikeBatch],
+        targets: Vec<(String, String)>,
+        queued: bool,
+    ) {
+        if !queued {
+            self.spike_out.record(batches, targets.len());
+            self.send_spike_batches_to(network_id, batches, targets)
+                .await;
+            return;
+        }
+        for (key, addr) in targets {
+            self.queue_worker_spike_output(network_id, key, addr, batches.to_vec());
+        }
+    }
+
+    /// Send (or, `queued`, queue) each target its own batches.
+    async fn deliver_routed_worker_spikes(
+        &self,
+        network_id: &str,
+        sends: Vec<(String, String, Vec<SpikeBatch>)>,
+        queued: bool,
+    ) {
+        if queued {
+            for (key, addr, batches) in sends {
+                self.queue_worker_spike_output(network_id, key, addr, batches);
+            }
+            return;
+        }
+        futures_util::future::join_all(sends.into_iter().map(|(key, addr, batches)| async move {
+            self.spike_out.record(&batches, 1);
+            self.send_spike_batches_to(network_id, &batches, vec![(key, addr)])
                 .await;
         }))
         .await;
+    }
+
+    /// The network's spike targets. Queued mode reuses the last ones for
+    /// [`spike_targets_refresh`], so an output does not read the cluster
+    /// state; the awaited modes resolve them for every output, as before.
+    async fn route_spike_targets(
+        &self,
+        network_id: &str,
+        route: &mut SpikeRouteState,
+        queued: bool,
+    ) -> Vec<(String, String)> {
+        let refresh = spike_targets_refresh();
+        if queued
+            && let Some((at, targets)) = &route.targets
+            && at.elapsed() < refresh
+        {
+            return targets.clone();
+        }
+        let targets = self.spike_targets_for_network(network_id, None).await;
+        if queued {
+            route.targets = Some((std::time::Instant::now(), targets.clone()));
+        }
+        targets
+    }
+
+    /// [`Self::spike_route_roles`], reused like the targets.
+    async fn route_spike_roles(
+        &self,
+        network_id: &str,
+        route: &mut SpikeRouteState,
+        queued: bool,
+    ) -> (SpikeRoutingConfig, HashMap<String, LayerRange>) {
+        let refresh = spike_targets_refresh();
+        if queued
+            && let Some((at, config, roles)) = &route.roles_cache
+            && at.elapsed() < refresh
+        {
+            return (*config, roles.clone());
+        }
+        let (config, roles) = self.spike_route_roles(network_id).await;
+        if queued {
+            route.roles_cache = Some((std::time::Instant::now(), config, roles.clone()));
+        }
+        (config, roles)
     }
 
     /// Periodic check of a routing output task between steps. When the
@@ -18722,7 +19196,8 @@ impl DistributedNode {
         if model.broadcast_reason.is_some() || live_causal_transport_enabled() {
             return;
         }
-        let (config, roles) = self.spike_route_roles(network_id).await;
+        let queued = spike_out_queue_mode(&self.spike_out);
+        let (config, roles) = self.route_spike_roles(network_id, route, queued).await;
         let now = std::time::Instant::now();
         if !route.observe_roles(spike_peer_roles(&roles), config.settle, now) {
             return;
@@ -18732,7 +19207,7 @@ impl DistributedNode {
             network_id,
             config.settle
         );
-        let targets = self.spike_targets_for_network(network_id, None).await;
+        let targets = self.route_spike_targets(network_id, route, queued).await;
         let mut sends = Vec::new();
         for (key, addr) in targets {
             let delivered = route.delivered.get(&key);
@@ -18758,12 +19233,8 @@ impl DistributedNode {
                 sends.push((key, addr, missing));
             }
         }
-        futures_util::future::join_all(sends.into_iter().map(|(key, addr, missing)| async move {
-            self.spike_out.record(&missing, 1);
-            self.send_spike_batches_to(network_id, &missing, vec![(key, addr)])
-                .await;
-        }))
-        .await;
+        self.deliver_routed_worker_spikes(network_id, sends, queued)
+            .await;
     }
 
     async fn send_spike_batches(
@@ -18782,8 +19253,23 @@ impl DistributedNode {
             .await;
     }
 
+    /// Send this node's own output `batches` to `targets` and wait for
+    /// every send (the awaited delivery).
     async fn send_spike_batches_to(
         &self,
+        network_id: &str,
+        batches: &[SpikeBatch],
+        targets: Vec<(String, String)>,
+    ) {
+        self.send_spike_batches_on(RelayLane::Output, network_id, batches, targets)
+            .await;
+    }
+
+    /// Send `batches` to `targets` and wait for every send; failures are
+    /// counted for `lane` (own output per peer, relays apart).
+    async fn send_spike_batches_on(
+        &self,
+        lane: RelayLane,
         network_id: &str,
         batches: &[SpikeBatch],
         targets: Vec<(String, String)>,
@@ -18812,8 +19298,8 @@ impl DistributedNode {
                         key,
                         error
                     );
-                    let mut state = self.state.write().await;
-                    state.record_spike_drop(&key, batches.len() as u64);
+                    self.spike_out
+                        .record_failed(lane, &key, batches.len() as u64);
                 }
             }
             return;
@@ -19002,8 +19488,8 @@ impl DistributedNode {
                 }
 
                 if !delivered && !remaining.is_empty() {
-                    let mut state = node.state.write().await;
-                    state.record_spike_drop(&key, remaining.len() as u64);
+                    node.spike_out
+                        .record_failed(lane, &key, remaining.len() as u64);
                 }
             }));
         }
@@ -22921,6 +23407,7 @@ impl DistributedNode {
         );
         crate::step_watch::spawn_roller(node_id.clone(), shutdown.clone());
         crate::tokio_watch::ensure_started(&node_id, shutdown.clone());
+        self.spawn_spike_out_logger(node_id.clone(), shutdown.clone());
 
         loop {
             if *shutdown.borrow() {
@@ -23000,6 +23487,8 @@ impl DistributedNode {
                         let _ = handles.worker.await;
                         let _ = handles.output.await;
                         let _ = handles.autosave.await;
+                        self.flush_spike_output_queues(Some(network_id), spike_out_flush_timeout())
+                            .await;
                     }
                 }
                 let (output_tx, mut output_rx) =
@@ -23085,6 +23574,8 @@ impl DistributedNode {
                     let _ = handles.worker.await;
                     let _ = handles.output.await;
                     let _ = handles.autosave.await;
+                    self.flush_spike_output_queues(Some(&network_id), spike_out_flush_timeout())
+                        .await;
                     nm_log!(
                         "[info] Retired simulation worker for network {}",
                         network_id
@@ -23107,6 +23598,20 @@ impl DistributedNode {
             nm_log!(
                 "[info] Stopped simulation worker for network {}",
                 network_id
+            );
+        }
+        // The output tasks only queued the last steps' batches: send them
+        // before the process exits, within a bound (a dead peer's send
+        // never completes).
+        let budget = spike_out_flush_timeout();
+        let (queued, peers) = self.flush_spike_output_queues(None, budget).await;
+        if peers > 0 {
+            nm_err!(
+                "[warn] Node {} stopped with spike output to {} peers unfinished after {} ms ({} batches still queued, plus any send in flight)",
+                node_id,
+                peers,
+                budget.as_millis(),
+                queued
             );
         }
         nm_log!("[info] Node {} simulation supervisor stopped", node_id);
@@ -38782,7 +39287,14 @@ mod tests {
 
         let state = node.state.read().await;
         assert!(!state.spike_streams.contains_key("peer-a"));
-        assert_eq!(state.spike_drop_counts.get("peer-a"), Some(&1));
+        assert_eq!(
+            node.spike_out
+                .peer_counts()
+                .get("peer-a")
+                .map(|peer| peer.failed),
+            Some(1)
+        );
+        assert_eq!(node.spike_out.failed_total(), 1);
         let stats = state
             .lock_spike_transport_stats()
             .get("peer-a")

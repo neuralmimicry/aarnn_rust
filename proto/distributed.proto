@@ -478,6 +478,17 @@ message Resources {
   // workers: no load grace.
   uint32 loads_running = 59;
   uint64 load_bytes_running = 60;
+  // Outbound spike queues of this node's network workers (free-running
+  // mode: one queue and sender task per peer, NM_SPIKE_OUT_QUEUE), since
+  // the node started: batches replaced by a newer batch of the same layer
+  // before a slow peer took them, batches a full queue refused, batches of
+  // the workers' own output no transport delivered (every mode; the
+  // orchestrator's relays are not included), and the batches queued now.
+  // Absent (zero) from older nodes.
+  uint64 spike_out_superseded_total = 61;
+  uint64 spike_out_refused_total = 62;
+  uint64 spike_out_failed_total = 63;
+  uint64 spike_out_queued = 64;
 }
 message HeartbeatRequest {
   string node_id = 1;
