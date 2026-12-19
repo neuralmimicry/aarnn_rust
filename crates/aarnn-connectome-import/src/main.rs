@@ -129,7 +129,8 @@ enum Cmd {
     },
     /// Sign classes and transmitter sources of a whole dataset under a bio
     /// config's transmitter rules: every cell (and, with --edges, every
-    /// edge), no selection.
+    /// edge), no selection; and the positions outside the plausible
+    /// envelope.
     Transmitters {
         #[arg(long)]
         config: PathBuf,
@@ -474,6 +475,7 @@ fn main() -> Result<()> {
                 k => anyhow::bail!("--kind {k:?}: banc or male-cns"),
             };
             let cut = ds.apply_monoamine_min_score(cfg.transmitters.monoamine_min_score);
+            let (envelope, out_of_bounds) = ds.drop_out_of_bounds_positions();
             let es = match edges.as_deref() {
                 None => None,
                 Some(e) if ds.kind == dataset::Kind::Banc => {
@@ -484,6 +486,12 @@ fn main() -> Result<()> {
             let mut summary = bio::transmitter_summary(&cfg, &ds, es.as_ref(), &cut);
             summary["config"] = config.display().to_string().into();
             summary["sources"] = serde_json::to_value(&ds.sources)?;
+            summary["positions"] = serde_json::json!({
+                "rule": aarnn_connectome_import::positions::Envelope::rule(),
+                "envelope_nm": envelope,
+                "measured": ds.neurons.iter().filter(|n| n.position_nm.is_some()).count(),
+                "out_of_bounds": out_of_bounds.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            });
             write_atomic(&out, &serde_json::to_vec_pretty(&summary)?)?;
             if let Some(path) = cells_csv {
                 let mut t =
@@ -509,6 +517,7 @@ fn main() -> Result<()> {
                     "classes": summary["classes"],
                     "monoamine_min_score": summary["monoamine_min_score"],
                     "monoamine_predictions_below_score": summary["monoamine_predictions_below_score"],
+                    "positions_out_of_bounds": summary["positions"]["out_of_bounds"],
                 }))?
             );
         }

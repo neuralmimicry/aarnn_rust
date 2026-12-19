@@ -34,5 +34,6 @@ pub mod feather;
 pub mod fly_motor;
 pub mod inspect;
 pub mod photoreceptors;
+pub mod positions;
 pub mod retention;
 pub mod suite;

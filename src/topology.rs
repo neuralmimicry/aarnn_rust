@@ -140,6 +140,18 @@ pub struct CoordinateFrame {
     /// How the cells without a measured position were placed.
     #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
     pub imputation: String,
+    /// Cells whose source position lay outside the plausible envelope and
+    /// counted as missing (imputed, or left without a position).
+    #[cfg_attr(
+        any(feature = "ui", feature = "growth3d"),
+        serde(default, skip_serializing_if = "is_zero")
+    )]
+    pub out_of_bounds_cells: u64,
+}
+
+#[cfg(any(feature = "ui", feature = "growth3d"))]
+fn is_zero(x: &u64) -> bool {
+    *x == 0
 }
 
 impl CoordinateFrame {

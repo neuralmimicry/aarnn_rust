@@ -67,6 +67,9 @@ pub struct Neuron {
     /// `nt` comes from elsewhere or the prediction is not taken.
     pub nt_predicted: Option<String>,
     pub position_nm: Option<[f64; 3]>,
+    /// A source position outside the plausible envelope
+    /// ([`crate::positions::Envelope`]): `position_nm` is then None.
+    pub position_out_of_bounds_nm: Option<[f64; 3]>,
 }
 
 impl Neuron {
@@ -156,6 +159,30 @@ impl Dataset {
             }
         }
         cut
+    }
+
+    /// Positions outside the plausible envelope of the dataset's measured
+    /// positions ([`crate::positions::Envelope`]) count as missing: the
+    /// position moves to `position_out_of_bounds_nm`. Returns the envelope
+    /// (nm) and the ids moved.
+    pub fn drop_out_of_bounds_positions(
+        &mut self,
+    ) -> (Option<crate::positions::Envelope>, Vec<u64>) {
+        let measured: Vec<[f64; 3]> = self.neurons.iter().filter_map(|n| n.position_nm).collect();
+        let Some(envelope) = crate::positions::Envelope::of(&measured) else {
+            return (None, Vec::new());
+        };
+        let mut moved = Vec::new();
+        for n in &mut self.neurons {
+            if let Some(p) = n.position_nm
+                && !envelope.contains(p)
+            {
+                n.position_out_of_bounds_nm = Some(p);
+                n.position_nm = None;
+                moved.push(n.id);
+            }
+        }
+        (Some(envelope), moved)
     }
 }
 
@@ -348,6 +375,7 @@ pub fn load_banc(meta: &Path) -> Result<Dataset> {
                 nt_score: score[i].filter(|x| x.is_finite()),
                 nt_predicted: norm_nt(ntp[i].clone()),
                 position_nm,
+                position_out_of_bounds_nm: None,
             });
         }
         Ok(())
@@ -498,6 +526,7 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
                 nt_score: None,
                 nt_predicted: None,
                 position_nm: pos,
+                position_out_of_bounds_nm: None,
             });
         }
         Ok(())

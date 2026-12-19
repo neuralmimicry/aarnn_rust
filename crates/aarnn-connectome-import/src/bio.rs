@@ -884,6 +884,10 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> (Vec<[f64; 3]>, Value) {
         .iter()
         .filter(|&&i| ds.neurons[i as usize].position_nm.is_some())
         .count();
+    let out_of_bounds = cells
+        .iter()
+        .filter(|&&i| ds.neurons[i as usize].position_out_of_bounds_nm.is_some())
+        .count();
     let frame = json!({
         "units": "normalised",
         // physical = origin_um + um_per_unit * stored, in the source space.
@@ -897,7 +901,13 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> (Vec<[f64; 3]>, Value) {
         "method": "isotropic: bounding-box centre at the origin, the largest extent over all axes to [-0.95, 0.95]",
         "measured_cells": measured,
         "imputed_cells": cells.len() - measured,
-        "imputation": "centroid of the measured cells of the same super class, plus a deterministic +-5 um jitter from the cell id",
+        "out_of_bounds_cells": out_of_bounds,
+        "imputation": format!(
+            "centroid of the measured cells of the same super class, plus a deterministic +-5 um \
+             jitter from the cell id; the imputed cells include out_of_bounds_cells whose source \
+             position was implausible ({})",
+            crate::positions::Envelope::rule()
+        ),
     });
     (pos, frame)
 }
@@ -1020,6 +1030,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         }
     };
     let monoamines = ds.apply_monoamine_min_score(cfg.transmitters.monoamine_min_score);
+    let (envelope, out_of_bounds) = ds.drop_out_of_bounds_positions();
     let es = match src.kind {
         Kind::Banc => dataset::load_banc_edges(&mut ds, src.edges)?,
         Kind::MaleCns => dataset::load_malecns_edges(&mut ds, src.edges)?,
@@ -1285,6 +1296,11 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
     let mut report = reports(cfg, &ds, &es, &sel, &mats, &input_out, max_total)?;
     report["transmitters"] = transmitter_summary(cfg, &ds, Some(&es), &monoamines);
     report["coordinate_frame"] = coordinate_frame;
+    report["positions"] = json!({
+        "rule": crate::positions::Envelope::rule(),
+        "envelope_nm": envelope,
+        "out_of_bounds": out_of_bounds.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+    });
     let tables = tables(&ds, &sel, &mats, &output_labels, &input_out);
     eprintln!("[bio] done in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(BioOutput {
@@ -1962,5 +1978,52 @@ mod tests {
                 .unwrap()
                 .starts_with("BANC `position`")
         );
+    }
+
+    /// A position far outside the body counts as missing: it is imputed,
+    /// counted in the frame, and does not set the scale.
+    #[test]
+    fn an_implausible_position_is_imputed_not_scaled() {
+        let mut neurons: Vec<Neuron> = (0..2000u64)
+            .map(|i| {
+                let f = i as f64;
+                // A 100 x 60 x 30 um box, in nm.
+                let p = [(f * 37.0) % 100.0, (f * 11.0) % 60.0, (f * 7.0) % 30.0];
+                cell(
+                    i + 1,
+                    "sensory",
+                    Some([p[0] * 1000.0, p[1] * 1000.0, p[2] * 1000.0]),
+                )
+            })
+            .collect();
+        neurons.push(cell(
+            9999,
+            "sensory",
+            Some([90_000.0, 3_800_000.0, 12_000_000.0]),
+        ));
+        let index = neurons
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i as u32))
+            .collect();
+        let mut ds = Dataset {
+            kind: Kind::Banc,
+            neurons,
+            index,
+            sources: Vec::new(),
+        };
+        let (envelope, moved) = ds.drop_out_of_bounds_positions();
+        assert!(envelope.is_some());
+        assert_eq!(moved, [9999]);
+        let far = &ds.neurons[2000];
+        assert!(far.position_nm.is_none() && far.position_out_of_bounds_nm.is_some());
+        let all: Vec<u32> = (0..2001).collect();
+        let (_, frame) = normalise_positions(&ds, &all);
+        assert_eq!(frame["measured_cells"], 2000);
+        assert_eq!(frame["imputed_cells"], 1);
+        assert_eq!(frame["out_of_bounds_cells"], 1);
+        // The box sets the scale: its 99 um x extent is 1.9 units.
+        let upu = frame["um_per_unit"].as_f64().unwrap();
+        assert!(upu < 100.0 / 1.9 + 1.0, "{upu}");
     }
 }

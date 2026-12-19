@@ -715,6 +715,26 @@ pub fn convert(
         PASSIVE_CELLS,
         "non-neurons kept with every synapse as passive graded cells: they never fire an action potential (AARNN has no glia model)",
     );
+    // Positions outside the plausible envelope count as missing
+    // (crate::positions); the cell records the source value as
+    // `position_out_of_bounds_nm`.
+    let envelope = crate::positions::Envelope::of(
+        &meta
+            .cells
+            .iter()
+            .filter_map(|c| c.position_nm)
+            .collect::<Vec<_>>(),
+    );
+    let placed = |c: &Cell| {
+        c.position_nm
+            .filter(|p| envelope.is_none_or(|e| e.contains(*p)))
+    };
+    let out_of_bounds: Vec<String> = meta
+        .cells
+        .iter()
+        .filter(|c| c.position_nm.is_some() && placed(c).is_none())
+        .map(|c| c.id.to_string())
+        .collect();
     // Neurons placed: counted from the document's cells below.
     let mut neurons_j: Vec<Value> = Vec::with_capacity(neurons.len());
     let cell = |id: u64| meta.get(id).context("cell missing from metadata");
@@ -761,7 +781,11 @@ pub fn convert(
             "role": "hidden",
             "type": n.dyn_type,
             "region": c.neuromere.clone().or(c.region.clone()).unwrap_or_default(),
-            "position_kind": if c.position_nm.is_some() { "measured" } else { "unknown" },
+            "position_kind": match (placed(c), c.position_nm) {
+                (Some(_), _) => "measured",
+                (None, Some(_)) => "out_of_bounds",
+                (None, None) => "unknown",
+            },
             "group": n.group.name(),
             "view": n.group.view(),
             "proofread": c.proofread,
@@ -811,8 +835,10 @@ pub fn convert(
                 o["nmj"] = "glutamatergic neuromuscular junction (signs.motor.nmj)".into();
             }
         }
-        if let Some(p) = c.position_nm {
+        if let Some(p) = placed(c) {
             o["position"] = json!(p);
+        } else if let Some(p) = c.position_nm {
+            o["position_out_of_bounds_nm"] = json!(p);
         }
         ledger.placed(
             format!("neurons: {}", c.super_class.as_deref().unwrap_or("(none)")),
@@ -843,7 +869,7 @@ pub fn convert(
             "role": "sensory",
             "type": ELECTRODE_TYPE,
             "region": "electrode",
-            "position_kind": if c.position_nm.is_some() { "inferred" } else { "unknown" },
+            "position_kind": if placed(c).is_some() { "inferred" } else { "unknown" },
             "group": n.group.name(),
             "view": "electrode",
             "stim_of": n.id.to_string(),
@@ -856,7 +882,7 @@ pub fn convert(
             "peripheral_target_type": c.peripheral_target_type,
             "cell_function": c.cell_function,
         });
-        if let Some(p) = c.position_nm {
+        if let Some(p) = placed(c) {
             o["position"] = json!(p);
         }
         neurons_j.push(o);
@@ -875,7 +901,7 @@ pub fn convert(
             "role": "output",
             "type": READOUT_TYPE,
             "region": "readout",
-            "position_kind": if c.position_nm.is_some() { "inferred" } else { "unknown" },
+            "position_kind": if placed(c).is_some() { "inferred" } else { "unknown" },
             "group": "readout",
             "view": "readout",
             "readout_of": m.to_string(),
@@ -886,7 +912,7 @@ pub fn convert(
             "body_part": c.body_part_effector,
             "peripheral_target_type": c.peripheral_target_type,
         });
-        if let Some(p) = c.position_nm {
+        if let Some(p) = placed(c) {
             o["position"] = json!(p);
         }
         neurons_j.push(o);
@@ -1201,6 +1227,11 @@ pub fn convert(
             "predictions_not_used": motor_unused,
         },
         "passive": passive_j,
+        "positions": {
+            "rule": crate::positions::Envelope::rule(),
+            "envelope_nm": envelope,
+            "out_of_bounds": out_of_bounds,
+        },
         "cells_without_class": {
             "definition": "cells with no super_class in the metadata: imported as neurons (context cells) with every synapse",
             "count": unclassed.len(),

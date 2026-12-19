@@ -915,6 +915,11 @@ impl SparseReader {
                 ),
                 method: "source coordinates, not rescaled".into(),
                 measured_cells: measured,
+                out_of_bounds_cells: topo
+                    .neurons
+                    .iter()
+                    .filter(|n| n.position_kind == "out_of_bounds")
+                    .count() as u64,
                 imputation: "none: a neuron without a position has none".into(),
                 ..CoordinateFrame::default()
             });
