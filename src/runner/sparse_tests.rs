@@ -722,3 +722,86 @@ fn parallel_per_cell_passes_match_serial() {
     }
     assert!(spiked > 0, "the comparison saw activity");
 }
+
+// ------------------------------------------------ snapshot format
+
+/// A CSR matrix is written without `data`, so a binary from before CSR
+/// snapshots (whose `Matrix2` needs `data`) refuses the file instead of
+/// loading an all-zero brain. Dense matrices are written as before, and
+/// only a snapshot holding CSR carries `format_version`.
+#[test]
+fn csr_snapshot_matrices_carry_no_data_key() {
+    /// `Matrix2` / `Matrix2U32` as binaries before CSR snapshots read them.
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyMatrix<T> {
+        rows: usize,
+        cols: usize,
+        data: Vec<T>,
+    }
+    let json = small_network(1, false, false, false);
+    let v = serde_json::to_value(twin(&json, WeightStorage::Sparse).snapshot()).unwrap();
+    assert_eq!(v["format_version"], sparse::SNAPSHOT_FORMAT_CSR);
+    let csr = [
+        &v["w_in"],
+        &v["w_hh_rec"][0],
+        &v["w_out"],
+        &v["p_in"],
+        &v["p_rec"][0],
+        &v["p_out"],
+    ];
+    for (k, m) in csr.into_iter().enumerate() {
+        assert!(m.get("csr").is_some(), "matrix {k} is CSR");
+        assert!(m.get("data").is_none(), "matrix {k} has no `data`");
+        let refused = if k < 3 {
+            serde_json::from_value::<LegacyMatrix<f64>>(m.clone()).err()
+        } else {
+            serde_json::from_value::<LegacyMatrix<u32>>(m.clone()).err()
+        };
+        let refused = refused.expect("a legacy reader refuses the matrix");
+        assert!(
+            refused.to_string().contains("missing field `data`"),
+            "{refused}"
+        );
+    }
+    // This binary reads it back as the same sparse network.
+    let mut r = twin(&v.to_string(), WeightStorage::Sparse);
+    assert!(r.sparse_in.is_some() && r.rec_is_sparse(0) && r.sparse_out.is_some());
+    r.step(Some(&input(0, r.net.num_sensory_neurons)));
+
+    // A dense snapshot is unchanged: `data`, no `csr`, no format.
+    let d = serde_json::to_value(twin(&json, WeightStorage::Dense).snapshot()).unwrap();
+    assert!(d.get("format_version").is_none());
+    for m in [&d["w_in"], &d["w_hh_rec"][0], &d["w_out"], &d["p_rec"][0]] {
+        assert!(m["data"].is_array() && m.get("csr").is_none());
+    }
+    let reread: Matrix2 = serde_json::from_value(d["w_hh_rec"][0].clone()).unwrap();
+    assert_eq!(serde_json::to_value(&reread).unwrap(), d["w_hh_rec"][0]);
+
+    // A matrix with neither form, or a newer format, is refused.
+    let bare = serde_json::json!({ "rows": 2, "cols": 2 });
+    let err = serde_json::from_value::<Matrix2>(bare)
+        .err()
+        .expect("refused");
+    assert!(
+        err.to_string().contains("neither `data` nor `csr`"),
+        "{err}"
+    );
+    let mut newer = v.clone();
+    newer["format_version"] = (sparse::SNAPSHOT_FORMAT_VERSION + 1).into();
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    let err = r
+        .import_network_json(&newer.to_string())
+        .err()
+        .expect("refused");
+    assert!(
+        format!("{err:#}").contains("newer than this binary reads"),
+        "{err:#}"
+    );
+}

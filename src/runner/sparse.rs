@@ -18,6 +18,142 @@ use crate::aarnn::sparse::{
 };
 use crate::config::WeightStorage;
 
+// ------------------------------------------------- snapshot wire form
+
+/// Snapshot format written when a matrix is stored as CSR.
+pub(super) const SNAPSHOT_FORMAT_CSR: u32 = 1;
+/// Newest snapshot format this binary reads.
+pub(super) const SNAPSHOT_FORMAT_VERSION: u32 = SNAPSHOT_FORMAT_CSR;
+
+/// The serialized form of [`Matrix2`] and [`Matrix2U32`]: `rows`, `cols`
+/// and `data` or `csr`. A CSR matrix is written without `data`, because
+/// binaries from before CSR snapshots read `data: []` as an all-zero
+/// matrix (an empty brain, silently) and refuse a matrix with no `data`.
+/// Reading needs `data` or `csr`.
+#[derive(Deserialize)]
+pub(crate) struct MatrixWire<T, C> {
+    rows: usize,
+    cols: usize,
+    #[serde(default)]
+    data: Option<Vec<T>>,
+    #[serde(default)]
+    csr: Option<C>,
+}
+
+type MatrixParts<T, C> = (usize, usize, Vec<T>, Option<C>);
+
+fn matrix_parts<T, C>(w: MatrixWire<T, C>) -> Result<MatrixParts<T, C>, String> {
+    if w.data.is_none() && w.csr.is_none() {
+        return Err("snapshot matrix has neither `data` nor `csr`".into());
+    }
+    Ok((w.rows, w.cols, w.data.unwrap_or_default(), w.csr))
+}
+
+impl TryFrom<MatrixWire<f64, Csr<f64>>> for Matrix2 {
+    type Error = String;
+    fn try_from(w: MatrixWire<f64, Csr<f64>>) -> Result<Self, String> {
+        let (rows, cols, data, csr) = matrix_parts(w)?;
+        Ok(Matrix2 {
+            rows,
+            cols,
+            data,
+            csr,
+        })
+    }
+}
+
+impl TryFrom<MatrixWire<u32, Csr<u32>>> for Matrix2U32 {
+    type Error = String;
+    fn try_from(w: MatrixWire<u32, Csr<u32>>) -> Result<Self, String> {
+        let (rows, cols, data, csr) = matrix_parts(w)?;
+        Ok(Matrix2U32 {
+            rows,
+            cols,
+            data,
+            csr,
+        })
+    }
+}
+
+/// Writes `rows`, `cols`, then `data` (a dense matrix: the bytes the
+/// derived form wrote) or `csr` (with `data` left out when it is empty).
+fn serialize_matrix<S: serde::Serializer, T: Serialize, C: Serialize>(
+    s: S,
+    name: &'static str,
+    (rows, cols): (usize, usize),
+    data: &[T],
+    csr: Option<&C>,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut st = s.serialize_struct(name, 3)?;
+    st.serialize_field("rows", &rows)?;
+    st.serialize_field("cols", &cols)?;
+    if csr.is_none() || !data.is_empty() {
+        st.serialize_field("data", data)?;
+    } else {
+        st.skip_field("data")?;
+    }
+    match csr {
+        Some(csr) => st.serialize_field("csr", csr)?,
+        None => st.skip_field("csr")?,
+    }
+    st.end()
+}
+
+impl Serialize for Matrix2 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let shape = (self.rows, self.cols);
+        serialize_matrix(s, "Matrix2", shape, &self.data, self.csr.as_ref())
+    }
+}
+
+impl Serialize for Matrix2U32 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let shape = (self.rows, self.cols);
+        serialize_matrix(s, "Matrix2U32", shape, &self.data, self.csr.as_ref())
+    }
+}
+
+/// `skip_serializing_if` of `Snapshot::format_version`.
+pub(super) fn is_unversioned_format(v: &u32) -> bool {
+    *v == 0
+}
+
+/// The format `snap` is written in: [`SNAPSHOT_FORMAT_CSR`] when any
+/// weight or presence matrix is CSR, else 0.
+pub(super) fn snapshot_format_of(snap: &Snapshot) -> u32 {
+    let w = |m: &Matrix2| m.csr.is_some();
+    let p = |m: &Matrix2U32| m.csr.is_some();
+    let weights = std::iter::once(&snap.w_in)
+        .chain(&snap.w_hh_fwd)
+        .chain(&snap.w_hh_bwd)
+        .chain(&snap.w_hh_rec)
+        .chain(std::iter::once(&snap.w_out))
+        .chain(&snap.w_gap)
+        .any(w);
+    let presence = snap.p_in.iter().any(p)
+        || snap.p_out.iter().any(p)
+        || [&snap.p_fwd, &snap.p_bwd, &snap.p_rec]
+            .into_iter()
+            .flatten()
+            .any(|ms| ms.iter().any(p));
+    if weights || presence {
+        SNAPSHOT_FORMAT_CSR
+    } else {
+        0
+    }
+}
+
+/// Refuses a snapshot in a newer format than this binary reads.
+pub(super) fn check_snapshot_format(version: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        version <= SNAPSHOT_FORMAT_VERSION,
+        "snapshot format {version} is newer than this binary reads \
+         (format {SNAPSHOT_FORMAT_VERSION}); load it with a newer aarnn_rust"
+    );
+    Ok(())
+}
+
 /// Dense slot of a sparse layer: `rows` rows and no columns.
 pub(super) fn sparse_placeholder(rows: usize) -> Array2<f64> {
     Array2::zeros((rows, 0))
