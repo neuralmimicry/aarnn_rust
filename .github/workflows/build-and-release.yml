@@ -298,8 +298,8 @@ jobs:
         # still performs the build, test, release, and smoke-test gates below
         # without duplicating this disk and CPU heavy dependency compile.
         if: matrix.runner_arch != 'ARM64'
-        # Examples and benchmarks are compile-checked by their dedicated
-        # packaging/build jobs; avoid duplicating every test harness here.
+        # Examples and the remaining test targets are type-checked once, by
+        # "Check examples and test targets" below, rather than linted here.
         run: cargo clippy --workspace --exclude aarnn-mujoco --exclude aarnn-webots --all-features --lib --bins
 
       - name: Enforce Gail image tag policy
@@ -307,6 +307,14 @@ jobs:
 
       - name: Check build
         run: cargo check --locked --all-features --lib --bins
+
+      - name: Check examples and test targets
+        # Nothing else compiles the examples (packaging builds bins only) or
+        # the aarnn_rust bin's test target, and the all-features steps hide
+        # code that only breaks without the ui feature. One non-ui feature
+        # set, check only (no codegen), catches both.
+        if: matrix.runner_arch != 'ARM64'
+        run: cargo check --locked --lib --bins --tests --examples --features growth3d,morpho
 
       - name: Run library and web UI tests
         env:
