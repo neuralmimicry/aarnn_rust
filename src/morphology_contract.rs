@@ -1048,8 +1048,9 @@ pub enum MorphologyError {
     Cancelled,
     #[error(
         "point-only reconstruction skipped: {connections} connections exceed the budget of {budget} \
-         (route checks scale with the number of connections squared; set \
-         NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=0 to reconstruct anyway, or store a reconstruction in the snapshot)"
+         (every neuron and synapse is kept; request a larger reconstruction with \
+         Runner::request_point_reconstruction or NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS (0 = no limit), \
+         or store a reconstruction in the snapshot)"
     )]
     ReconstructionBudgetExceeded { connections: usize, budget: usize },
     #[error("schema or primitive validation failed: {0}")]

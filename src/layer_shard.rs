@@ -263,6 +263,9 @@ impl LayerShardGroup {
         }
         for (runner, range) in shards.iter_mut().zip(&ranges) {
             runner.layer_range = Some(range.clone());
+            if let Some(split) = runner.output_junction_split() {
+                return Err(split);
+            }
         }
         let owners: Vec<usize> = (0..shards.len())
             .filter(|&i| shards[i].owns_output_stage())
@@ -682,6 +685,65 @@ pub(crate) mod tests {
         r.set_dt(1.0);
         r.stdp.eta = 0.0;
         r
+    }
+
+    /// Output-cell junctions couple the readout layer and the output stage
+    /// in one implicit solve: a layer split that separates them is refused
+    /// (group bind and import), never run with the junctions switched off.
+    #[test]
+    fn output_junctions_refuse_a_split_output_stage() {
+        let bio = Features {
+            biological_io: true,
+            ..PLAIN
+        };
+        let plain = snapshot_with_layers(bio, 0, 1);
+        let mut snap: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        let (o, h) = (
+            snap["w_out"]["rows"].as_u64().unwrap() as usize,
+            snap["w_out"]["cols"].as_u64().unwrap() as usize,
+        );
+        let mut ho = vec![0.0; o * h];
+        ho[0] = 0.4;
+        snap["w_gap_out"] = serde_json::json!([{"rows": o, "cols": h, "data": ho}]);
+        let json = snap.to_string();
+        let probe = runner_from(&json);
+        // One hidden layer and the biological output stage.
+        assert_eq!(execution_layer_count(&probe), 2);
+        assert!(probe.output_junction_split().is_none(), "unsliced");
+        let split = LayerShardGroup::new(
+            vec![runner_from(&json), runner_from(&json)],
+            vec![0..1, 1..2],
+            BoundaryExchange::Staged,
+        );
+        let error = split.err().expect("a split output stage is refused");
+        assert!(error.contains("w_gap_out"), "{error}");
+        assert!(
+            LayerShardGroup::new(
+                vec![runner_from(&json)],
+                vec![0..2],
+                BoundaryExchange::Staged
+            )
+            .is_ok()
+        );
+        let mut sliced = snap.clone();
+        sliced["layer_range"] = serde_json::json!([0, 1]);
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert!(r.import_network_json(&sliced.to_string()).is_err());
+        // Without output junctions the same split stays valid.
+        assert!(
+            LayerShardGroup::new(
+                vec![runner_from(&plain), runner_from(&plain)],
+                vec![0..1, 1..2],
+                BoundaryExchange::Staged,
+            )
+            .is_ok()
+        );
     }
 
     pub(crate) fn sensory_frame(step: usize) -> Vec<i8> {
