@@ -423,7 +423,7 @@ fn uniqueness_dir_bin_shape(bin: usize) -> ([f64; 3], f64) {
     let face = bin / (g * g);
     let (iu, iv) = ((bin / g) % g, bin % g);
     let on_face = |u: f64, v: f64| -> [f64; 3] {
-        let s = if face % 2 == 0 { 1.0 } else { -1.0 };
+        let s = if face.is_multiple_of(2) { 1.0 } else { -1.0 };
         let p = match face / 2 {
             0 => [s, u, v],
             1 => [u, s, v],

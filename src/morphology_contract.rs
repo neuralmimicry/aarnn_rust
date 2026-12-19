@@ -2346,7 +2346,8 @@ impl OccupiedIndex {
         if self.broadphase == Broadphase::Linear
             || environment.clearance_mm != self.clearance_mm
             || candidates.iter().any(|c| {
-                !(c.radius_mm <= self.max_candidate_radius_mm)
+                c.radius_mm.is_nan()
+                    || c.radius_mm > self.max_candidate_radius_mm
                     || !c.start.is_finite()
                     || !c.end.is_finite()
             })
