@@ -889,3 +889,71 @@ fn apply_config_refuses_morphology_for_sparse_layers() {
     dense.apply_config(cfg);
     assert!(dense.net.use_morphology);
 }
+
+/// Import rewiring has no sparse form (review finding 5): a designed
+/// network the import would rewire (the flag on, no runtime state) is
+/// refused sparse and rewired dense. With runtime state, or with the
+/// identity parameters, the sparse import goes ahead.
+#[cfg(feature = "growth3d")]
+#[test]
+fn sparse_import_refuses_topology_rewiring() {
+    let import = |json: &str, storage: WeightStorage| -> anyhow::Result<Runner> {
+        let mut v: serde_json::Value = serde_json::from_str(json)?;
+        v["net"]["weight_storage"] = serde_json::to_value(storage)?;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(&v.to_string())?;
+        Ok(r)
+    };
+    let synapses = |r: &Runner| -> usize {
+        let weights = all_weights(r);
+        weights
+            .iter()
+            .map(|(_, _, w)| w.iter().filter(|&&b| b != 0).count())
+            .sum()
+    };
+    let mut v: serde_json::Value =
+        serde_json::from_str(&small_network(1, false, false, false)).expect("json");
+    v["runtime_state"] = serde_json::Value::Null;
+    let plain = v.to_string();
+    v["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+    v["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.78.into();
+    v["net"]["aarnn_import_topology_rewire_region_bias"] = 0.24.into();
+    v["net"]["aarnn_distance_attenuation_per_unit"] = 0.2.into();
+    let rewired = v.to_string();
+
+    let err = import(&rewired, WeightStorage::Sparse)
+        .err()
+        .expect("refused");
+    assert!(
+        format!("{err:#}").contains("import topology rewiring"),
+        "{err:#}"
+    );
+    let dense = import(&rewired, WeightStorage::Dense).expect("dense import");
+    let whole = import(&plain, WeightStorage::Dense).expect("dense import");
+    assert!(
+        synapses(&dense) < synapses(&whole),
+        "the dense import rewired"
+    );
+
+    // Identity parameters change nothing: the sparse import goes ahead.
+    v["net"]["aarnn_import_topology_rewire_keep_fraction"] = 1.0.into();
+    v["net"]["aarnn_import_topology_rewire_region_bias"] = 0.0.into();
+    v["net"]["aarnn_distance_attenuation_per_unit"] = 0.0.into();
+    let r = import(&v.to_string(), WeightStorage::Sparse).expect("identity rewiring");
+    assert!(r.rec_is_sparse(0));
+    assert_eq!(synapses(&r), synapses(&whole));
+
+    // A resumed snapshot (runtime state) is never rewired.
+    let mut resumed: serde_json::Value =
+        serde_json::from_str(&small_network(1, false, false, false)).expect("json");
+    resumed["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+    resumed["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.78.into();
+    let r = import(&resumed.to_string(), WeightStorage::Sparse).expect("resumed import");
+    assert!(r.rec_is_sparse(0));
+}
