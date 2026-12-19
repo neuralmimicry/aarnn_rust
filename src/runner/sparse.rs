@@ -319,6 +319,66 @@ pub(super) fn load_recurrent_matrices(
     Ok((dense, sparse))
 }
 
+/// The features `net` turns on that sparse layers (`any_sparse`) cannot run
+/// are refused: routed morphology. Checked before an import or a
+/// configuration changes the runner.
+pub(super) fn check_sparse_net(net: &NetworkConfig, any_sparse: bool) -> anyhow::Result<()> {
+    if any_sparse && net.use_morphology {
+        anyhow::bail!(
+            "sparse recurrent weights do not support routed morphology yet \
+             (use_morphology = true); import with weight_storage = \"dense\" \
+             or use_morphology = false"
+        );
+    }
+    Ok(())
+}
+
+/// Import rewiring (`apply_import_topology_sparse_rewiring`) has no sparse
+/// form: an import with sparse layers that it would change (the flag on and
+/// parameters other than the identity, as that function's early returns
+/// read them, and no runtime state) is refused. Designed networks are small
+/// enough to import dense.
+#[cfg(feature = "growth3d")]
+pub(super) fn check_sparse_rewiring(
+    net: &NetworkConfig,
+    any_sparse: bool,
+    has_runtime_state: bool,
+) -> anyhow::Result<()> {
+    let keep_fraction = net
+        .aarnn_import_topology_rewire_keep_fraction
+        .clamp(0.01, 1.0);
+    let distance_k = net.aarnn_distance_attenuation_per_unit.max(0.0) as f64;
+    let region_bias = net.aarnn_import_topology_rewire_region_bias.clamp(0.0, 1.0) as f64;
+    let identity =
+        keep_fraction >= 0.999 && distance_k <= f64::EPSILON && region_bias <= f64::EPSILON;
+    if has_runtime_state || !any_sparse || !net.aarnn_import_topology_rewire_enabled || identity {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "sparse weight storage does not support import topology rewiring \
+         (aarnn_import_topology_rewire_enabled with keep_fraction={keep_fraction}, \
+         distance attenuation {distance_k}, region_bias {region_bias}, on a snapshot \
+         without runtime state); turn the rewiring off (a connectome keeps every \
+         synapse), or import with weight_storage = \"dense\" to rewire it"
+    )
+}
+
+/// A request for sparse or auto storage next to routed morphology is not
+/// honoured (sparse layers do not support it yet): `net` records dense, so
+/// the network's snapshots re-import, and the log says why.
+pub(super) fn record_dense_for_morphology(net: &mut NetworkConfig, what: &str) {
+    if net.weight_storage.is_dense() || !net.use_morphology {
+        return;
+    }
+    nm_log!(
+        "[weights] weight_storage={:?} ignored for {what}: routed morphology \
+         (use_morphology) needs dense recurrent weights; keeping them dense and \
+         recording weight_storage=dense, so its snapshots re-import",
+        net.weight_storage
+    );
+    net.weight_storage = WeightStorage::Dense;
+}
+
 impl Runner {
     /// Sparse storage of recurrent layer `l`, if it is sparse.
     #[inline]
@@ -613,15 +673,7 @@ impl Runner {
             return;
         }
         if self.net.use_morphology {
-            nm_log!(
-                "[weights] weight_storage={:?} ignored: routed morphology (use_morphology) \
-                 needs dense recurrent weights; keeping them dense and recording \
-                 weight_storage=dense, so this network's snapshots re-import",
-                storage
-            );
-            // A snapshot carries the request on; the import would then make
-            // the matrices sparse and refuse them next to morphology.
-            self.net.weight_storage = WeightStorage::Dense;
+            record_dense_for_morphology(&mut self.net, "this network");
             return;
         }
         let max = u128::from(self.net.weight_storage_dense_max_bytes);
@@ -638,57 +690,10 @@ impl Runner {
         }
     }
 
-    /// Check an imported network's sparse layers against the features they
-    /// support.
-    pub(super) fn check_sparse_import(&self) -> anyhow::Result<()> {
-        self.check_sparse_config(&self.net)
-    }
-
-    /// Import rewiring (`apply_import_topology_sparse_rewiring`) has no
-    /// sparse form: an import with sparse layers that it would change (the
-    /// flag on and parameters other than the identity, as that function's
-    /// early returns read them, and no runtime state) is refused. Designed
-    /// networks are small enough to import dense.
-    #[cfg(feature = "growth3d")]
-    pub(super) fn check_sparse_import_rewiring(
-        &self,
-        has_runtime_state: bool,
-    ) -> anyhow::Result<()> {
-        let net = &self.net;
-        let keep_fraction = net
-            .aarnn_import_topology_rewire_keep_fraction
-            .clamp(0.01, 1.0);
-        let distance_k = net.aarnn_distance_attenuation_per_unit.max(0.0) as f64;
-        let region_bias = net.aarnn_import_topology_rewire_region_bias.clamp(0.0, 1.0) as f64;
-        let identity =
-            keep_fraction >= 0.999 && distance_k <= f64::EPSILON && region_bias <= f64::EPSILON;
-        if has_runtime_state
-            || !self.any_sparse_weights()
-            || !net.aarnn_import_topology_rewire_enabled
-            || identity
-        {
-            return Ok(());
-        }
-        anyhow::bail!(
-            "sparse weight storage does not support import topology rewiring \
-             (aarnn_import_topology_rewire_enabled with keep_fraction={keep_fraction}, \
-             distance attenuation {distance_k}, region_bias {region_bias}, on a snapshot \
-             without runtime state); import with weight_storage = \"dense\" or turn the \
-             rewiring off"
-        )
-    }
-
     /// Check this runner's sparse layers against the features `net` turns
-    /// on (an import, or a configuration applied at run time).
+    /// on (a configuration applied at run time).
     pub(super) fn check_sparse_config(&self, net: &NetworkConfig) -> anyhow::Result<()> {
-        if self.any_sparse_weights() && net.use_morphology {
-            anyhow::bail!(
-                "sparse recurrent weights do not support routed morphology yet \
-                 (use_morphology = true); import with weight_storage = \"dense\" \
-                 or use_morphology = false"
-            );
-        }
-        Ok(())
+        check_sparse_net(net, self.any_sparse_weights())
     }
 
     /// Bytes held by the sparse matrices.

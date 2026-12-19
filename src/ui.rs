@@ -10084,8 +10084,11 @@ impl App {
             if let Some(source) = source {
                 net_guard.runner.attach_layer_field_source(source);
             }
-        } else {
-            net_guard.runner.apply_config(net.clone());
+        } else if !net_guard.runner.apply_config(net.clone()) {
+            return Err(
+                "Configuration refused: this network's sparse weights cannot run it (see the log)"
+                    .to_string(),
+            );
         }
         net_guard.initial_config = net;
         if matches!(&self.view_source, ViewSource::LocalManaged(id) if id == network_id) {
