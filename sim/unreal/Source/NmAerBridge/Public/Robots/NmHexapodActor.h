@@ -31,7 +31,7 @@ public:
     static constexpr int32 NumJoints        = NumLegs * JointsPerLeg; // 18
     static constexpr int32 NumFootContacts  = NumLegs;
     static constexpr int32 NumIMUSensors    = 6;   // 3 accel + 3 gyro
-    static constexpr int32 NumSonarSensors  = 2;   // front + rear
+    static constexpr int32 NumSonarSensors  = 2;   // left + right: the head HC-SR04, both forward
     static constexpr int32 NumCameraChannels= 2;
     static constexpr int32 NumSensors       = NumJoints + NumFootContacts
                                               + NumIMUSensors + NumSonarSensors
@@ -134,9 +134,9 @@ public:
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NmHexapod")
     TArray<TObjectPtr<UStaticMeshComponent>> WireRuns;
 
-    // Max ultrasonic range in cm (UE units = cm)
+    // Max ultrasonic range in cm (UE units = cm): the twin's 3 m HC-SR04 table
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NmHexapod")
-    float MaxSonarRangeCm = 150.f;
+    float MaxSonarRangeCm = 300.f;
 
 protected:
     virtual void BeginPlay() override;
