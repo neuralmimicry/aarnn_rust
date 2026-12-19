@@ -582,6 +582,13 @@ fn emit(
                 "source": "D45: female 7,11-heptacosadiene, male 7-tricosene (Ferveur 2005 Behav Genet \
                            35:279; Toda et al. 2012 J Neurogenet 26:350; Thistle et al. 2012 Cell 149:1140)",
             },
+            "volatiles": {
+                "description": volatile_description(sex),
+                "units": "odour source strength: concentration (mol/L) x 1 mm at r >= 1 mm real (~ 1/r)",
+                "source": "the male's 11-cis-vaccenyl acetate (cVA) for other flies' Or67d/Or65a \
+                           neurons (Kurtovic et al. 2007 Nature 446:542; Ejima et al. 2007 Curr Biol \
+                           17:599); virgin females carry none; strength an estimate",
+            },
             "senses": {
                 "contract": "drosophila_senses_v1",
                 "channels": "docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv",
@@ -627,7 +634,7 @@ fn emit(
             tethered: args.tethered,
             physical_hinge2: args.physical_hinge2,
             vis_scale: lr,
-            description: cuticle_description(sex),
+            description: robot_description(sex),
         },
     );
     let ppath = args
@@ -681,6 +688,25 @@ fn cuticle_description(sex: Sex) -> &'static str {
     match sex {
         Sex::Female => "nm_substances: chc_711hd=1",
         Sex::Male => "nm_substances: chc_7t=1",
+    }
+}
+
+/// Volatiles the body gives off, as an odour source for other flies' olfactory neurons: the
+/// male's cVA (Or67d/Or65a); a virgin female none. The strength is an estimate.
+fn volatile_description(sex: Sex) -> &'static str {
+    match sex {
+        Sex::Female => "",
+        Sex::Male => "nm_odours: cva=5e-6",
+    }
+}
+
+/// The Robot description of the PROTO: the cuticle, then the volatiles (';'-separated
+/// sections, fly_senses.hpp). The MuJoCo body keeps the cuticle only: the fly-pair arena
+/// places the male's cVA source at his abdomen.
+fn robot_description(sex: Sex) -> &'static str {
+    match sex {
+        Sex::Female => "nm_substances: chc_711hd=1",
+        Sex::Male => "nm_substances: chc_7t=1; nm_odours: cva=5e-6",
     }
 }
 
@@ -966,6 +992,12 @@ fn proto_header(
         touch.join(" "),
         cams.join(" ")
     ));
+    if !volatile_description(sex).is_empty() {
+        h.push_str(
+            "Volatiles: the description's nm_odours section is the odour the body gives off for\n\
+             other flies' olfactory neurons (the male's cVA, for Or67d/Or65a).\n",
+        );
+    }
     h
 }
 

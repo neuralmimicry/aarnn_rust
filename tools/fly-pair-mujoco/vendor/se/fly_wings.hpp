@@ -42,11 +42,59 @@
 // deg to the robot frame; mid-stroke angle of attack 45 deg (literature value not
 // verified in this work; see the ExecPlan).
 //
+// Song mechanics (set_song(true); off by default, so the fleet keeps the flight-only wing).
+// Song and flight use most of the same wing muscles in distinct configurations, are
+// exclusive, and the flight command overrides song (O'Sullivan et al. 2018 Curr Biol
+// 28:2705): at flight power both wings take the flight envelope above, unchanged. Below
+// it each wing is its own side's: nothing here decides to sing, every quantity follows that
+// side's muscle activations.
+//   - Extension: the basalar muscles (b1, b2) promote the wing out of its folded rest, the
+//     third axillary muscles (iii1, iii3, iii4) fold it back (model inference, after the
+//     classical roles of the insect wing-base muscles; Melis 2023 has iii1 in unfolding and
+//     folding). The extension relaxes to that balance (tau 30 ms out, 50 ms back: estimates).
+//   - The extended wing on its hinge is a damped resonator (second order, exact for a
+//     forcing held over each step): its resonance is 240 Hz for the male, the median
+//     intrapulse frequency of D. melanogaster (range 150-350 Hz), which, unlike the sine
+//     and flight frequencies, IFM myosin mutations leave unchanged (Chakravorty et al. 2014
+//     PLoS One 9:e90077), so it is set by the passive thorax and hinge (the female's is
+//     Froude-scaled). The tension muscles stiffen it as in flight (ps1 is required for a
+//     feature of pulse song: Shirangi et al. 2013 Cell Rep 5:678), and Q = 2, so a free
+//     ring loses 80 % per cycle (wild-type pulses are mostly monocyclic: Yokokura et al.
+//     1995 Jpn J Genet 70:103; Q is an estimate).
+//   - Pulses: each direct steering muscle holds the extended wing at a static stroke and
+//     deviation offset in proportion to its force (its kFlightMuscles reversal shifts times
+//     a compliance, an estimate). A phasic muscle's force is its twitch: it follows each
+//     spike within a wing stroke and decays quickly (b2 spikes give all-or-none changes
+//     within one stroke, while b1 is graded and tonic: Tu & Dickinson 1996 J Comp Physiol A
+//     178:813; rise 1 ms and decay 4 ms real, estimates within that bound). A tonic
+//     muscle's force is its graded activation, so a tonic b1 holds the extended wing quiet.
+//     A phasic twitch moves the equilibrium faster than the hinge can follow and the wing
+//     rings at the damped resonance. The activation of the flight path (fly_muscles.hpp)
+//     still sets extension, sine gating and tension. Pulses and their intervals are therefore
+//     those of the motoneuron twitches (the thoracic dPR1/vPR6/vMS11 pattern generator
+//     times them: von Philipsborn et al. 2011 Neuron 69:509), their carrier and cycles per
+//     pulse those of the hinge. The indirect flight muscle units also fire before each
+//     pulse (Ewing 1977, in Chakravorty et al. 2014), but how their slow Ca2+-activated
+//     tension makes a one-cycle pulse is unresolved, so they do not excite the hinge here.
+//   - Sine: a sustained oscillation of the extended wing at 150 Hz, powered by the
+//     indirect flight muscles below flight power (they are neurally active in song, small-
+//     amplitude vibration with a smaller stretch-activation role than flight: Chakravorty
+//     et al. 2014 PLoS One 9:e90077) and gated by hg1, whose motoneuron is required for
+//     sine song (Shirangi et al. 2013; TN1A drives it, Shirangi et al. 2016 Dev Cell
+//     37:533). Its frequency is myogenic (IFM myosin mutations raise it: Chakravorty et al.
+//     2014; 150 Hz is the male's, the female's Froude-scaled), and its amplitude follows
+//     hg1 activation x power with the time constant of a Q = 2 ring at that frequency.
+//   - A folded wing is disengaged from the thorax: no offset, ring or sine moves it.
+//   - A song wing does not rotate at its reversals: it is a flat plate at the mid-stroke
+//     angle of attack, so it sounds along the plate normal, the sine and the ring as two
+//     carriers (fly_song_field.hpp); its aerodynamic force is neglected.
+//
 // Webots-free; fly_body_io.hpp applies the forces and the kinematic wing pose.
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <string>
 #include <vector>
 
 #include "fly_body.hpp"
@@ -104,6 +152,17 @@ struct WingEnvelope {
   double rotation_cycles = 0.0;
   double downstroke_fraction = 0.538;
   double rotation_sharpness = 2.5;
+  // Song mechanics (FlyWingMuscles::set_song): `vibration` marks a wing below flight power
+  // (folded, extended or vibrating), without reversal rotation. `extension`: 0 folded, 1
+  // extended 90 deg from the body axis (1 in flight). The sine: half amplitude ventral_rad
+  // (= dorsal_rad) of the stroke at frequency_hz; the hinge's free ring: amplitude
+  // ring_rad of the plate-normal motion at ring_hz; offset_*: the wing's present
+  // displacement from its rest pose by the steering muscles and the ring. `powered`: the
+  // sine or the ring above the vibration floor.
+  bool vibration = false;
+  double extension = 0.0;
+  double ring_rad = 0.0, ring_hz = 0.0;
+  double offset_stroke_rad = 0.0, offset_deviation_rad = 0.0;
 };
 
 // Cycle-averaged force and moment of one wing, model units, robot frame.
@@ -193,7 +252,7 @@ inline WingForce wing_force(const WingEnvelope &w, bool right, const HoverKinema
                             int phases = 32, int strip_step = 4,
                             const MotorBody &fly = kMotorBodies[0]) {
   WingForce out;
-  if (!w.powered || w.frequency_hz <= 0.0)
+  if (!w.powered || w.frequency_hz <= 0.0 || w.vibration)
     return out;
   const double s = kBodyScale;
   const double model_frequency = w.frequency_hz / time_stretch();
@@ -293,6 +352,83 @@ inline WingPose wing_pose(const WingEnvelope &w, bool right, const HoverKinemati
   return pose;
 }
 
+// Kinematic pose of a wing that is not in flight (folded, extended or vibrating; song
+// mechanics): the joint angles move from the folded rest (`folded`: the stroke, deviation
+// and pitch DOF neutrals) to the extended pose (stroke 0, 90 deg from the body axis; no
+// deviation; pronated to the mid-stroke angle of attack) by w.extension, are displaced by
+// the steering offsets and the ring, and the stroke carries the sine at cycle fraction t.
+inline WingPose folded_wing_pose(bool right) {
+  const char *side = right ? "rw_" : "lw_";
+  return {kDofs[dof_index(std::string(side) + "stroke")].neutral_rad,
+          kDofs[dof_index(std::string(side) + "deviation")].neutral_rad,
+          kDofs[dof_index(std::string(side) + "pitch")].neutral_rad};
+}
+inline WingPose rest_pose(const WingEnvelope &w, const WingPose &folded, double t) {
+  const double e = std::clamp(w.extension, 0.0, 1.0);
+  WingPose pose;
+  pose.stroke = folded.stroke * (1.0 - e) + w.offset_stroke_rad;
+  pose.deviation = folded.deviation * (1.0 - e) + w.offset_deviation_rad;
+  pose.pitch_offset = folded.pitch_offset + e * (0.5 * kPi - w.aoa_down_rad - folded.pitch_offset);
+  if (w.vibration && w.ventral_rad > 0.0)
+    pose.stroke += w.ventral_rad * std::sin(2.0 * kPi * t);
+  return pose;
+}
+
+// Song roles of the wing muscle classes (see the song mechanics at the top): extension
+// (+ promotes, - folds); the static stroke and deviation offset of an extended wing per
+// unit activation, before the compliance (the class's mean reversal shift in
+// kFlightMuscles: (ventral - dorsal) / 2 forward, (ventral + dorsal) / 2 up, rad); and the
+// hg1 gate of the sine.
+struct SongRole {
+  double extend = 0.0, stroke_rad = 0.0, deviation_rad = 0.0, sustain = 0.0;
+};
+inline const std::array<SongRole, kFlightMuscles.size()> &song_roles() {
+  static const std::array<SongRole, kFlightMuscles.size()> roles = [] {
+    std::array<SongRole, kFlightMuscles.size()> r{};
+    for (std::size_t c = 0; c < kFlightMuscles.size(); ++c) {
+      const auto &m = kFlightMuscles[c];
+      const std::string name = m.name;
+      if (name == "b1" || name == "b2")
+        r[c].extend = 1.0;
+      else if (name == "iii1" || name == "iii3" || name == "iii4")
+        r[c].extend = -1.0;
+      if (m.group == FlightGroup::steering) {
+        r[c].stroke_rad = 0.5 * (m.d_amp_ventral_deg - m.d_amp_dorsal_deg) * kPi / 180.0;
+        r[c].deviation_rad = 0.5 * (m.d_dev_ventral_deg + m.d_dev_dorsal_deg) * kPi / 180.0;
+      }
+      if (name == "hg1")
+        r[c].sustain = 1.0;
+    }
+    return r;
+  }();
+  return roles;
+}
+
+// One axis of the extended wing's hinge resonator: displacement x = g + y about the
+// equilibrium g set by the muscles, velocity v (rad, rad/s real).
+struct HingeResonator {
+  double y = 0.0, v = 0.0, g = 0.0;
+  double x() const { return g + y; }
+  // Move the equilibrium to g_new (x continuous) and advance dt_s of free damped motion
+  // (exact for g held over the step; underdamped, zeta < 1).
+  void step(double g_new, double omega0, double zeta, double dt_s) {
+    y -= g_new - g;
+    g = g_new;
+    const double wd = omega0 * std::sqrt(1.0 - zeta * zeta),
+                 decay = std::exp(-zeta * omega0 * dt_s);
+    const double c = std::cos(wd * dt_s), s = std::sin(wd * dt_s);
+    const double y1 = decay * (y * c + (v + zeta * omega0 * y) / wd * s);
+    const double v1 = decay * (v * c - (omega0 * omega0 * y + zeta * omega0 * v) / wd * s);
+    y = y1;
+    v = v1;
+  }
+};
+// Amplitude of the free ring of a resonator state (y, v) about its equilibrium.
+inline double ring_amplitude(double y, double v, double omega0, double zeta) {
+  const double wd = omega0 * std::sqrt(1.0 - zeta * zeta);
+  return std::hypot(y, (v + zeta * omega0 * y) / wd);
+}
+
 // Flight muscles of both wings: activation dynamics and the stroke envelope.
 class FlyWingMuscles {
  public:
@@ -306,6 +442,11 @@ class FlyWingMuscles {
   void set_sex(bool male) {
     male_ = male;
     hover_ = hover_kinematics(male);
+    // Froude-similar bodies: the resonance goes as 1 / sqrt(length), like the beat
+    const double froude =
+        std::sqrt(kMotorBodies[1].length_ratio / kMotorBodies[male ? 1 : 0].length_ratio);
+    song_hz_ = kSongResonanceHz * froude;
+    pulse_hz_ = kPulseResonanceHz * froude;
   }
   bool male() const { return male_; }
 
@@ -322,7 +463,34 @@ class FlyWingMuscles {
     power_ = 0.0;
     phase_ = 0.0;
     flying_ = false;
+    reset_song();
   }
+
+  // Song mechanics on or off (see the top of this file); off by default.
+  void set_song(bool on) {
+    song_ = on;
+    reset_song();
+  }
+  bool song() const { return song_; }
+  double extension(bool right) const { return extension_[right ? 1 : 0]; }
+  // Sine half amplitude and hinge ring amplitude (plate normal) of a wing below flight
+  // power (rad); the plate-normal displacement of the ring about its equilibrium.
+  double sine(bool right) const { return sine_[right ? 1 : 0]; }
+  double ring(bool right) const {
+    const auto s = static_cast<std::size_t>(right ? 1 : 0);
+    return ring_amplitude(normal_y(s), normal_v(s), ring_omega0_[s], zeta());
+  }
+  double ring_displacement(bool right) const { return normal_y(right ? 1 : 0); }
+  bool vibrating() const {
+    if (flying_ || !song_)
+      return false;
+    for (bool right : {false, true})
+      if (sine(right) > kVibrationFloorRad || ring(right) > kVibrationFloorRad)
+        return true;
+    return false;
+  }
+  // Cycle fraction of the sine of a wing (song); flight uses phase().
+  double song_phase(bool right) const { return song_phase_[right ? 1 : 0]; }
 
   std::size_t channels() const { return channels_.size(); }
   const HoverKinematics &hover() const { return hover_; }
@@ -367,6 +535,7 @@ class FlyWingMuscles {
         if (kFlightMuscles[c].group == FlightGroup::power)
           continue;
         const double u = count[side][c] ? drive[side][c] / count[side][c] : 0.0;
+        drive[side][c] = u;
         activation_[side][c] = activation_step(activation_[side][c], u, dt_model_ms, fast);
       }
     // power: the Ca2+-limited power of the asynchronous muscles, shared by both wings
@@ -376,9 +545,11 @@ class FlyWingMuscles {
       flying_ = true;
     else if (flying_ && power_ < kPowerOff)
       flying_ = false;
-    const WingEnvelope left = envelope(false);
+    const WingEnvelope left = flight_envelope(false);
     phase_ += dt_model_ms * 1e-3 * left.frequency_hz / time_stretch();
     phase_ -= std::floor(phase_);
+    if (song_)
+      song_step(drive, dt_model_ms);
   }
 
   // Mechanical power relative to hover (Gordon & Dickinson 2006: linear in MN rate,
@@ -388,7 +559,13 @@ class FlyWingMuscles {
     return rel(20.0 * power_) / rel(20.0 * hover_.power_excitation);
   }
 
+  // The flight envelope at flight power; below it the song mechanics' envelope (when on),
+  // else a folded, unpowered wing.
   WingEnvelope envelope(bool right) const {
+    return flying_ || !song_ ? flight_envelope(right) : song_envelope(right);
+  }
+
+  WingEnvelope flight_envelope(bool right) const {
     WingEnvelope w;
     w.downstroke_fraction = hover_.downstroke_fraction;
     w.rotation_sharpness = hover_.rotation_sharpness;
@@ -426,11 +603,42 @@ class FlyWingMuscles {
     w.aoa_down_rad = std::clamp(deg(hover_.aoa_mid_deg + aoa_d), deg(5.0), deg(85.0));
     w.aoa_up_rad = std::clamp(deg(hover_.aoa_mid_deg + aoa_u), deg(5.0), deg(85.0));
     w.rotation_cycles = rot;
+    w.extension = 1.0;
+    return w;
+  }
+
+  // A wing below flight power, from its own side's muscles (song mechanics).
+  WingEnvelope song_envelope(bool right) const {
+    const auto s = static_cast<std::size_t>(right ? 1 : 0);
+    WingEnvelope w;
+    w.vibration = true;
+    w.extension = extension_[s];
+    w.downstroke_fraction = 0.5;
+    w.aoa_down_rad = w.aoa_up_rad = deg(hover_.aoa_mid_deg);
+    w.offset_stroke_rad = hinge_[s][0].x();
+    w.offset_deviation_rad = hinge_[s][1].x();
+    w.ventral_rad = w.dorsal_rad = sine_[s];
+    w.frequency_hz = omega0_[s] / (2.0 * kPi);
+    w.ring_rad = ring(right);
+    w.ring_hz = ring_omega0_[s] / (2.0 * kPi) * std::sqrt(1.0 - zeta() * zeta());
+    w.powered = w.ventral_rad > kVibrationFloorRad || w.ring_rad > kVibrationFloorRad;
     return w;
   }
 
   static constexpr double kPowerOn = 0.05;   // ~1 Hz power MN firing starts the beat
   static constexpr double kPowerOff = 0.03;
+  // Song mechanics constants (estimates unless cited at the top of this file).
+  static constexpr double kSongResonanceHz = 150.0;          // the male's sine carrier
+  static constexpr double kPulseResonanceHz = 240.0;         // the male's hinge (pulses)
+  static constexpr double kTwitchRiseMs = 1.0;               // real ms, steering force
+  static constexpr double kTwitchDecayMs = 4.0;              // real ms
+  static constexpr double kExtendTauMs = 30.0;               // real ms
+  static constexpr double kFoldTauMs = 50.0;                 // real ms
+  static constexpr double kSongQ = 2.0;                      // a free ring loses 80 % per cycle
+  static constexpr double kSongCompliance = 4.0;             // offset per flight reversal shift
+  static constexpr double kSineAmpRad = 15.0 * kPi / 180.0;  // full hg1 x power
+  static constexpr double kVibrationFloorRad = 0.1 * kPi / 180.0;
+  static constexpr double zeta() { return 0.5 / kSongQ; }
 
  private:
   struct Channel {
@@ -445,6 +653,84 @@ class FlyWingMuscles {
   double power_ = 0.0;
   double phase_ = 0.0;
   bool flying_ = false;
+  // song mechanics
+  bool song_ = false;
+  double song_hz_ =
+      kSongResonanceHz * std::sqrt(kMotorBodies[1].length_ratio / kMotorBodies[0].length_ratio);
+  double pulse_hz_ =
+      kPulseResonanceHz * std::sqrt(kMotorBodies[1].length_ratio / kMotorBodies[0].length_ratio);
+  std::array<double, 2> extension_{}, sine_{}, omega0_{}, ring_omega0_{}, song_phase_{};
+  std::array<std::array<double, kFlightMuscles.size()>, 2> twitch_{};  // phasic force
+  std::array<std::array<HingeResonator, 2>, 2> hinge_{};  // [side][stroke, deviation]
+
+  void reset_song() {
+    extension_ = {};
+    sine_ = {};
+    omega0_.fill(2.0 * kPi * song_hz_);
+    ring_omega0_.fill(2.0 * kPi * pulse_hz_);
+    song_phase_ = {};
+    hinge_ = {};
+    for (auto &side : twitch_)
+      side.fill(0.0);
+  }
+  // The ring along the plate normal (the stroke at the mid-stroke angle of attack and the
+  // deviation, the axes of fly_song_field.hpp's vibrating wing).
+  double normal_y(std::size_t s) const {
+    const double a = deg(hover_.aoa_mid_deg);
+    return hinge_[s][1].y * std::cos(a) - hinge_[s][0].y * std::sin(a);
+  }
+  double normal_v(std::size_t s) const {
+    const double a = deg(hover_.aoa_mid_deg);
+    return hinge_[s][1].v * std::cos(a) - hinge_[s][0].v * std::sin(a);
+  }
+
+  // One step of each wing's extension, hinge resonator and sine (song mechanics).
+  // drive: each side's mean excitation per flight class this step.
+  void song_step(const std::array<std::array<double, kFlightMuscles.size()>, 2> &drive,
+                 double dt_model_ms) {
+    const double dt_s = std::max(0.0, dt_model_ms) * 1e-3 / time_stretch();
+    const auto &roles = song_roles();
+    for (std::size_t s = 0; s < 2; ++s) {
+      double extend = 0.0, stroke = 0.0, deviation = 0.0, sustain = 0.0, tension = 0.0;
+      for (std::size_t c = 0; c < kFlightMuscles.size(); ++c) {
+        const double a = activation_[s][c];
+        const bool phasic =
+            kFlightMuscles[c].group != FlightGroup::power && !kFlightMuscles[c].tonic;
+        if (phasic)
+          twitch_[s][c] = activation_step(twitch_[s][c], drive[s][c], dt_model_ms,
+                                          {kTwitchRiseMs, kTwitchDecayMs});
+        const double f = phasic ? twitch_[s][c] : a;  // the force at the hinge
+        extend += roles[c].extend * a;
+        stroke += roles[c].stroke_rad * f;
+        deviation += roles[c].deviation_rad * f;
+        sustain += roles[c].sustain * a;
+        tension += a * kFlightMuscles[c].d_frequency_frac;
+      }
+      const double target = std::clamp(extend, 0.0, 1.0);
+      const double tau_s = (target > extension_[s] ? kExtendTauMs : kFoldTauMs) * 1e-3;
+      extension_[s] = target + (extension_[s] - target) * std::exp(-dt_s / tau_s);
+      if (flying_) {  // the flight command overrides song
+        sine_[s] = 0.0;
+        hinge_[s] = {};
+        continue;
+      }
+      const double e = extension_[s];
+      const double engaged = e * e * (3.0 - 2.0 * e);  // a folded wing is disengaged
+      const double stiffening = std::max(0.5, 1.0 + tension);
+      const double omega0 = 2.0 * kPi * song_hz_ * stiffening;
+      const double hinge_omega0 = 2.0 * kPi * pulse_hz_ * stiffening;
+      omega0_[s] = omega0;
+      ring_omega0_[s] = hinge_omega0;
+      hinge_[s][0].step(engaged * kSongCompliance * stroke, hinge_omega0, zeta(), dt_s);
+      hinge_[s][1].step(engaged * kSongCompliance * deviation, hinge_omega0, zeta(), dt_s);
+      const double target_sine = kSineAmpRad * engaged * std::clamp(sustain, 0.0, 1.0) *
+                                 std::clamp(power_ / kPowerOn, 0.0, 1.0);
+      const double ring_s = 1.0 / (zeta() * omega0);  // a Q = 2 ring's amplitude time
+      sine_[s] = target_sine + (sine_[s] - target_sine) * std::exp(-dt_s / ring_s);
+      song_phase_[s] += dt_s * omega0 / (2.0 * kPi);
+      song_phase_[s] -= std::floor(song_phase_[s]);
+    }
+  }
 };
 
 }  // namespace nm_webots::fly

@@ -106,10 +106,14 @@ enum Odour : int {
   kMethylAcetate,
   kPropylAcetate,
   kCo2Gas,
+  // 11-cis-vaccenyl acetate, the male pheromone (Or67d at1, Or65a at4; Kurtovic et al. 2007
+  // Nature 446:542; Ejima et al. 2007 Curr Biol 17:599): on the male's cuticle and
+  // anogenital region, absent from virgin females
+  kCva,
   kOdourCount
 };
 inline constexpr std::array<const char *, kOdourCount> kOdourNames{
-    {"ethyl_acetate", "diacetyl", "methyl_acetate", "propyl_acetate", "co2"}};
+    {"ethyl_acetate", "diacetyl", "methyl_acetate", "propyl_acetate", "co2", "cva"}};
 
 struct SubstanceTable {
   std::array<double, kSubstanceCount> c{};
@@ -283,6 +287,9 @@ inline std::vector<std::string> all_sense_labels(bool male) {
 // stated). Leg order lf lm lh rf rm rh (Leg); side 0 = left, 1 = right.
 enum LegSegment : int { kCoxa, kFemur, kTibia, kTarsus1, kTarsusDistal, kLegSegments };
 
+// Carriers of near-field sound per arista (FlySenseInput::sound_mm_s).
+inline constexpr int kSoundCarriers = 2;
+
 struct FlySenseInput {
   double dt_model_ms = 8.0;
   // joints, kDofs order: anatomical angle (rad), velocity (real rad/s), muscle torque (model)
@@ -318,6 +325,12 @@ struct FlySenseInput {
   std::array<OdourTable, 2> antenna_odour{};
   std::array<OdourTable, 2> palp_odour{};
   std::array<double, 2> humidity{0.5, 0.5};
+  // near-field sound at each arista from another animal's beating wings, per carrier
+  // (kSoundCarriers: a wingbeat's fundamental and its second harmonic): particle-velocity
+  // amplitude along that antenna's push direction (real mm/s) and frequency (real Hz);
+  // 0 = silence. The own wingbeat stays in beating/wing_power (jo_rate).
+  std::array<std::array<double, kSoundCarriers>, 2> sound_mm_s{};
+  std::array<std::array<double, kSoundCarriers>, 2> sound_hz{};
   // compound eyes: linear RGB (0..1) per ommatidium (3 x that eye's ommatidium count, the
   // compiled kOmmatidiumCount unless set_eye_ommatidia gave a lattice), new frame flag
   std::array<const float *, 2> eye_rgb{};
@@ -758,6 +771,41 @@ inline AntennaGeometry antenna_geometry(int side) {
     p = {p[0], -p[1], p[2]};
   }
   return {a, p};
+}
+
+// Near-field sound in Johnston's organ. The funiculus and arista rotate together about the
+// funiculus axis (Göpfert & Robert 2002 J Exp Biol 205:1199), so the receiver takes the
+// particle velocity along antenna_geometry().push. Zones A and B take sound and vibration,
+// C and E static deflection, D both (Matsuo et al. 2014 Front Physiol 5:179). Bands
+// (log-Gaussian in octaves): A broad, maximal over 100-1,200 Hz (Ishikawa et al. 2017 Front
+// Neural Circuits 11:46); B low, centred on the sine-song carrier (~150 Hz); D low (its
+// tuning is unknown). The amplitude scale puts the A/B low-threshold member at 0.5 mm/s and
+// the high-threshold member at 1.5 mm/s at the best frequency (constants not measured
+// here: low confidence; the receiver compresses loud song, Göpfert & Robert 2002, and song
+// at the female's antenna is loud, Morley et al. 2018 J Acoust Soc Am 144:734).
+inline constexpr double kJoSoundPerMmS = 0.4;
+inline double jo_band_gain(char zone, double hz) {
+  if (!(hz > 0.0))
+    return 0.0;
+  double centre = 0.0, sigma_oct = 1.0;
+  switch (zone) {
+    case 'a':
+      centre = 350.0;
+      sigma_oct = 1.3;
+      break;
+    case 'b':
+      centre = 150.0;
+      sigma_oct = 1.0;
+      break;
+    case 'd':
+      centre = 100.0;
+      sigma_oct = 1.2;
+      break;
+    default:
+      return 0.0;
+  }
+  const double oct = std::log2(hz / centre) / sigma_oct;
+  return std::exp(-0.5 * oct * oct);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1318,6 +1366,15 @@ class FlySenses {
         ch.odour = kCo2Gas;
         base = 0.5;
         ch.r_spont = 2.0;
+      } else if (rec == "or67d") {
+        // at1: the sensitive cVA channel (Kurtovic et al. 2007; Benton et al. 2007)
+        ch.odour = kCva;
+        base = 1e-6;
+      } else if (rec == "or65a") {
+        // at4: cVA only at high doses (Ejima et al. 2007; Liu et al. 2011), 30x less
+        // sensitive than Or67d here (constant not measured: low confidence)
+        ch.odour = kCva;
+        base = 3e-5;
       } else {  // or42a (palp): ethyl and propyl acetate
         ch.odour = kEthylAcetate;
         base = 1e-6;
@@ -1637,7 +1694,8 @@ class FlySenses {
   // Johnston's organ (Kamikouchi et al. 2009 Nature 458:165; Yorozu et al. 2009 Nature
   // 458:201): static funiculus deflection from gravity on the arista and air relative to
   // the head (zones C/E opposite directions, F large), vibration from the own wingbeat
-  // airflow (A high band, B and D low band; there is no sound field yet, D47).
+  // airflow (A high band, B and D low band), and near-field sound from another animal's
+  // wings (sound_mm_s, sound_hz) weighted by the zone's frequency band (jo_band_gain).
   double jo_rate(const SenseChannel &ch, const FlySenseInput &in) const {
     const auto &geo = antenna_[static_cast<std::size_t>(ch.side)];
     double air[3] = {in.air_head[0], in.air_head[1], in.air_head[2]};
@@ -1651,13 +1709,20 @@ class FlySenses {
     // deflection (deg): about 1 deg for gravity across the lever, 4 deg per m/s of air
     const double theta = 1.0 * g + 4.0 * a;
     const double vib = in.beating ? std::clamp(in.wing_power, 0.0, 1.0) : 0.0;
+    const auto side = static_cast<std::size_t>(ch.side);
+    const auto heard = [&](char zone) {
+      double x = 0.0;
+      for (std::size_t k = 0; k < static_cast<std::size_t>(kSoundCarriers); ++k)
+        x += jo_band_gain(zone, in.sound_hz[side][k]) * std::max(0.0, in.sound_mm_s[side][k]);
+      return kJoSoundPerMmS * x;
+    };
     double x = 0.0;
     switch (ch.axis) {
       case 'a':
-        x = vib;
+        x = vib + heard('a');
         break;
       case 'b':
-        x = 0.3 * vib;
+        x = 0.3 * vib + heard('b');
         break;
       case 'c':
         x = theta;
@@ -1666,7 +1731,7 @@ class FlySenses {
         x = -theta;
         break;
       case 'd':
-        x = 0.3 * vib + 0.2 * std::abs(theta);
+        x = 0.3 * vib + 0.2 * std::abs(theta) + heard('d');
         break;
       default:
         x = std::abs(theta);

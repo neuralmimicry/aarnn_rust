@@ -41,6 +41,8 @@
 # Eye cameras (NeuroMechFly v2 poses; ommatidium axes in body_spec.json): l_eye_cam r_eye_cam
 # Cuticle: the description field is the body's surface chemistry for other flies'
 # taste neurons (nm_substances, D45).
+# Volatiles: the description's nm_odours section is the odour the body gives off for
+# other flies' olfactory neurons (the male's cVA, for Or67d/Or65a).
 
 PROTO DrosophilaMelanogasterMale [
   field SFVec3f    translation     0 0 0.0083082
@@ -49,7 +51,7 @@ PROTO DrosophilaMelanogasterMale [
   field SFString   controller      "<none>"
   field MFString   controllerArgs  [ ]
   field SFString   customData      ""
-  field SFString   description     "nm_substances: chc_7t=1"
+  field SFString   description     "nm_substances: chc_7t=1; nm_odours: cva=5e-6"
   field SFBool     supervisor      TRUE
   field SFBool     synchronization TRUE
   field MFNode     extensionSlot   [ ]

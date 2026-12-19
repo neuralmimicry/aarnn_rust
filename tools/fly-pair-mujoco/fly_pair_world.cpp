@@ -46,6 +46,7 @@
 #include "fly_muscles.hpp"
 #include "fly_proboscis.hpp"
 #include "fly_senses.hpp"
+#include "fly_song_field.hpp"
 #include "fly_wings.hpp"
 #include "fly_mn_rate_drive.hpp"
 #include "fly_compound_eye.hpp"
@@ -121,6 +122,10 @@ struct Fly {
   const SubstanceTable *cuticle_ptr = nullptr;  // own cuticle entry in body_surface
   // physics steps with any contact on the other fly, and with its cuticle on a tarsus or lobe
   std::uint64_t touch_other_steps = 0, tarsal_taste_other_steps = 0, lobe_taste_other_steps = 0;
+  // hearing (fly_song_field.hpp): loudest near-field particle velocity of the other fly's
+  // wings at either arista (real mm/s), and steps with it above JO-A/B's low threshold
+  double heard_max_mm_s = 0.0;
+  std::uint64_t heard_steps = 0;
   // model indices
   int root = -1, head = -1, rostrum = -1, abdomen = -1;
   int free_qpos = -1, free_qvel = -1;
@@ -145,6 +150,27 @@ struct Fly {
 struct Surface {
   SubstanceTable table;
 };
+
+// world_diag fields of one fly's hearing (the other fly's wing near field at each arista,
+// mm/s and Hz per carrier) and the cVA it smells (dilution-equivalent at each antenna)
+struct HearingDiag {
+  const Fly &f;
+};
+std::ostream &operator<<(std::ostream &o, const HearingDiag &h) {
+  const FlySenseInput &in = h.f.in;
+  const auto cva = static_cast<std::size_t>(kCva);
+  // [side][carrier]: the wingbeat fundamental, then its second harmonic
+  auto pairs = [&o](const std::array<std::array<double, kSoundCarriers>, 2> &v) {
+    o << "[[" << v[0][0] << "," << v[0][1] << "],[" << v[1][0] << "," << v[1][1] << "]]";
+  };
+  o << ",\"hearing\":{\"mm_s\":";
+  pairs(in.sound_mm_s);
+  o << ",\"hz\":";
+  pairs(in.sound_hz);
+  return o << ",\"max_mm_s\":" << h.f.heard_max_mm_s << ",\"steps\":" << h.f.heard_steps
+           << "},\"cva\":[" << in.antenna_odour[0].c[cva] << "," << in.antenna_odour[1].c[cva]
+           << "]";
+}
 
 struct OdourSource {
   int body = -1;
@@ -254,6 +280,7 @@ class World {
     f.ommatidia = {lattice.count(0), lattice.count(1)};
     std::cerr << "[world] " << prefix << " eye lattice: " << lattice.source << ", "
               << lattice.count(0) << " + " << lattice.count(1) << " ommatidia" << std::endl;
+    f.wings.set_song(true);  // each wing extends and vibrates from its own side's MNs
     f.senses.configure(f.sens_labels, male);
     if (pr_io == PhotoreceptorIo::graded)
       std::cerr << "[world] " << prefix << " photoreceptors graded: " << f.senses.graded_count()
@@ -445,10 +472,11 @@ class World {
       const int s = dof_index(p + "stroke"), dv = dof_index(p + "deviation"),
                 pitch = dof_index(p + "pitch");
       const WingEnvelope env = f.wings.envelope(right);
-      if (!env.powered) {  // folded over the abdomen at rest
-        set_kinematic(s, f, kDofs[s].neutral_rad);
-        set_kinematic(dv, f, kDofs[dv].neutral_rad);
-        set_kinematic(pitch, f, kDofs[pitch].neutral_rad);
+      if (!env.powered || env.vibration) {  // folded, extended or vibrating (song mechanics)
+        const WingPose pose = rest_pose(env, folded_wing_pose(right), f.wings.song_phase(right));
+        set_kinematic(s, f, pose.stroke);
+        set_kinematic(dv, f, pose.deviation);
+        set_kinematic(pitch, f, pose.pitch_offset);
         continue;
       }
       const WingPose pose = wing_pose(env, right, f.wings.hover(), t);
@@ -524,6 +552,7 @@ class World {
       f.tata_prev[static_cast<std::size_t>(i)] = v;
     }
     contacts(f, other);
+    hearing(f, other);
     motion(f, dt_ms);
     flight(f);
     chemistry_fields(f);
@@ -531,6 +560,60 @@ class World {
     in.pump = pump(f);
     f.started = true;
     f.senses.update(in);
+  }
+
+  // Near-field sound of beating and vibrating wings at this fly's aristae
+  // (fly_song_field.hpp): the particle velocity along each receiver's rotation direction
+  // (antenna_geometry push) and its carrier. The sources are the other fly's wings in
+  // flight or song, and the fly's own wings in song (the own flight beat is the existing
+  // JO vibration term); silent unless a wing motor beats or vibrates a wing.
+  void hearing(Fly &f, const Fly &other) {
+    FlySenseInput &in = f.in;
+    std::array<WingSound, 4> src{};
+    bool any = false;
+    for (int who = 0; who < 2; ++who) {
+      const Fly &g = who == 0 ? other : f;
+      const mjtNum *ro = d->xmat + 9 * g.root, *po = d->xpos + 3 * g.root;
+      const Vec3 origin{po[0] * 1e3 / kBodyScale, po[1] * 1e3 / kBodyScale,
+                        po[2] * 1e3 / kBodyScale};
+      const double r_g[9] = {ro[0], ro[1], ro[2], ro[3], ro[4], ro[5], ro[6], ro[7], ro[8]};
+      for (int side = 0; side < 2; ++side) {
+        const bool right = side == 1;
+        const WingEnvelope env = g.wings.envelope(right);
+        if (who == 1 && !env.vibration)
+          continue;
+        const WingSound s = wing_sound(env, right, g.wings.hover(), motor_body(g.male));
+        if (!s.any())
+          continue;
+        src[static_cast<std::size_t>(2 * who + side)] = transformed(s, r_g, origin);
+        any = true;
+      }
+    }
+    if (!any)
+      return;
+    const mjtNum *rh = d->xmat + 9 * f.head, *ph = d->xpos + 3 * f.head;
+    const double lr = sense_body(f.male).length_ratio;
+    double loudest = 0.0;
+    for (int side = 0; side < 2; ++side) {
+      const auto si = static_cast<std::size_t>(side);
+      const double local[3] = {0.48 * lr, (side == 0 ? 0.09 : -0.09) * lr, 0.04 * lr};
+      const AntennaGeometry geo = antenna_geometry(side);
+      Vec3 at{0, 0, 0}, push{0, 0, 0};
+      for (int i = 0; i < 3; ++i) {
+        const auto ii = static_cast<std::size_t>(i);
+        at[ii] = ph[i] * 1e3 / kBodyScale;
+        for (int j = 0; j < 3; ++j) {
+          at[ii] += rh[3 * i + j] * local[j];
+          push[ii] += rh[3 * i + j] * geo.push[static_cast<std::size_t>(j)];
+        }
+      }
+      hear(src, at, push, in.sound_mm_s[si], in.sound_hz[si]);
+      for (double u : in.sound_mm_s[si])
+        loudest = std::max(loudest, u);
+    }
+    f.heard_max_mm_s = std::max(f.heard_max_mm_s, loudest);
+    if (loudest >= 0.5)
+      ++f.heard_steps;
   }
 
   void contacts(Fly &f, const Fly &other) {
@@ -679,7 +762,7 @@ class World {
       return std::sqrt(dx * dx + dy * dy + dz * dz) / kBodyScale * 1e3;
     };
     for (const auto &src : odours) {
-      const mjtNum *ps = d->xpos + 3 * src.body;
+      const mjtNum *ps = d->xipos + 3 * src.body;  // emitted about the body's centre of mass
       for (int side = 0; side < 2; ++side) {
         const double ra = std::max(1.0, real_mm(antenna[static_cast<std::size_t>(side)], ps));
         const double rp = std::max(1.0, real_mm(palp[static_cast<std::size_t>(side)], ps));
@@ -1078,7 +1161,7 @@ int main(int argc, char **argv) {
     for (int s = 0; s < sub; ++s) {
       w.step();
       for (int f = 0; f < 2; ++f)
-        if (w.fly[f].wings.flying())
+        if (w.fly[f].wings.flying() || w.fly[f].wings.vibrating())
           for (int i : wing_qpos[f])
             wing_steps[f].push_back(w.d->qpos[i]);
     }
@@ -1115,7 +1198,8 @@ int main(int argc, char **argv) {
              << ",\"frames_seeing_other\":[" << fl.eye.frames_seeing_other(0) << ","
              << fl.eye.frames_seeing_other(1) << "],\"other_ommatidia_mean\":[" << fl.eye.other_mean(0)
              << "," << fl.eye.other_mean(1) << "],\"other_ommatidia_max\":[" << fl.eye.other_max(0) << ","
-             << fl.eye.other_max(1) << "]}}";
+             << fl.eye.other_max(1) << "]}"
+             << HearingDiag{fl} << "}";
       }
       diag << "}\n";
       diag.flush();
