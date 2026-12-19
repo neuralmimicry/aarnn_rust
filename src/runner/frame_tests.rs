@@ -109,3 +109,141 @@ fn designed_nao_network_is_bit_identical() {
     // ... and the value before coordinate frames reached the runner.
     assert_eq!(hash, NAO_HASH);
 }
+
+fn small_runner() -> Runner {
+    let mut net = NetworkConfig::default();
+    net.growth_enabled = true;
+    Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        net,
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    )
+}
+
+fn frame(um_per_unit: f64) -> crate::topology::CoordinateFrame {
+    crate::topology::CoordinateFrame {
+        units: "normalised".into(),
+        um_per_unit,
+        ..Default::default()
+    }
+}
+
+fn units() -> crate::config::PhysicalUnits {
+    crate::config::PhysicalUnits {
+        volume_transmission_radius_um: Some(10.0),
+        gap_junction_radius_um: Some(2.0),
+        spawn_radius_um: Some(5.0),
+        min_node_sep_um: Some(3.0),
+        axon_contact_dist_um: Some(1.0),
+        aarnn_velocity_m_per_s: Some(1.0),
+        axon_velocity_m_per_s: Some(2.0),
+        dend_velocity_m_per_s: Some(0.5),
+    }
+}
+
+/// The spatial fields the physical units replace.
+fn spatial(net: &NetworkConfig) -> [f32; 8] {
+    [
+        net.volume_transmission_radius,
+        net.aarnn_gap_junction_radius,
+        net.spawn_radius,
+        net.min_node_sep,
+        net.axon_contact_dist,
+        net.aarnn_velocity,
+        net.axon_velocity,
+        net.dend_velocity,
+    ]
+}
+
+/// Physical units are written into the normalised fields through the
+/// topology's frame (length / um_per_unit, velocity x 1000 / um_per_unit),
+/// on load and on a configuration change, and are ignored without a frame.
+#[test]
+fn physical_units_act_only_with_a_coordinate_frame() {
+    // No frame: the snapshot loads with its normalised values.
+    let mut r = small_runner();
+    let legacy = spatial(&r.net);
+    r.net.physical_units = Some(units());
+    let json = serde_json::to_string(&r.snapshot()).expect("snapshot");
+    let loaded = runner_from_snapshot(&json, None);
+    assert_eq!(spatial(&loaded.net), legacy);
+    assert_eq!(loaded.net.physical_units, Some(units()));
+    // A frame of 500 um per stored unit.
+    let mut r = small_runner();
+    r.net.physical_units = Some(units());
+    r.topo.coordinate_frame = Some(frame(500.0));
+    let json = serde_json::to_string(&r.snapshot()).expect("snapshot");
+    let loaded = runner_from_snapshot(&json, None);
+    let want = [
+        10.0 / 500.0,
+        2.0 / 500.0,
+        5.0 / 500.0,
+        3.0 / 500.0,
+        1.0 / 500.0,
+        1.0 * 1000.0 / 500.0,
+        2.0 * 1000.0 / 500.0,
+        0.5 * 1000.0 / 500.0,
+    ];
+    for (k, (got, want)) in spatial(&loaded.net).iter().zip(want).enumerate() {
+        assert!(
+            (f64::from(*got) - want).abs() < 1e-7,
+            "field {k}: {got} vs {want}"
+        );
+    }
+    // A configuration applied to the running network is resolved too, and
+    // a value left out keeps its normalised field.
+    let mut r = loaded;
+    let mut cfg = r.net.clone();
+    cfg.physical_units = Some(crate::config::PhysicalUnits {
+        volume_transmission_radius_um: Some(20.0),
+        ..Default::default()
+    });
+    cfg.spawn_radius = 0.123;
+    r.apply_config(cfg);
+    assert!((f64::from(r.net.volume_transmission_radius) - 20.0 / 500.0).abs() < 1e-7);
+    assert_eq!(r.net.spawn_radius, 0.123);
+    // Without a frame, applying physical units changes nothing.
+    let mut r = small_runner();
+    let mut cfg = r.net.clone();
+    cfg.physical_units = Some(units());
+    r.apply_config(cfg);
+    assert_eq!(spatial(&r.net), legacy);
+}
+
+/// With a coordinate frame, the volume-transmission sources are the cells
+/// the neuromodulation classifies (`IN:dopamine`); without one, the legacy
+/// names only.
+#[test]
+fn framed_networks_take_classified_modulatory_cells_as_sources() {
+    let factors = |framed: bool, source_type: &str| {
+        let mut r = small_runner();
+        r.net.volume_transmission_enabled = true;
+        r.net.volume_transmission_radius = 0.1;
+        r.net.volume_transmission_strength = 1.0;
+        r.spawn_neuron_l0(0);
+        r.spawn_neuron_l0(0);
+        for (j, (x, t)) in [(0.0, source_type), (0.02, "IN:ACh"), (0.7, "IN:ACh")]
+            .into_iter()
+            .enumerate()
+        {
+            let n = &mut r.topo.layers[0][j];
+            n.type_name = Some(t.to_string());
+            (n.x, n.y, n.z) = (x, 0.0, 0.0);
+        }
+        if framed {
+            r.topo.coordinate_frame = Some(frame(500.0));
+        }
+        r.neuromod_dopamine = 3.0;
+        r.neuromod_ach = 3.0;
+        r.neuromod_serotonin = 3.0;
+        r.compute_volume_transmission_factors(&[vec![0]])[0][1]
+    };
+    // An explorer-typed dopaminergic cell: a source only with a frame.
+    assert_eq!(factors(false, "IN:dopamine"), 1.0);
+    assert!(factors(true, "IN:dopamine") > 1.0);
+    assert!(factors(true, "Neuromodulatory:serotonin") > 1.0);
+    // A legacy designed name: a source without a frame, as before.
+    assert!(factors(false, "Neuromodulatory") > 1.0);
+}

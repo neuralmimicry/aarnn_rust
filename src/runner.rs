@@ -5541,6 +5541,17 @@ impl Runner {
         n.contains("neuromod") || n.contains("vip")
     }
 
+    /// Write the network's [`crate::config::PhysicalUnits`] into its
+    /// normalised spatial fields through the topology's coordinate frame. A
+    /// topology without a frame (designed and legacy networks) leaves every
+    /// field as it is.
+    #[cfg(feature = "growth3d")]
+    fn resolve_physical_units(&mut self) {
+        if let Some(um_per_unit) = self.topo.coordinate_frame.as_ref().map(|f| f.um_per_unit) {
+            self.net.resolve_physical_units(um_per_unit);
+        }
+    }
+
     #[cfg(feature = "growth3d")]
     #[inline]
     fn hidden_type_name(&self, layer: usize, neuron: usize) -> Option<&str> {
@@ -5625,6 +5636,12 @@ impl Runner {
         if strength <= 0.0 {
             return factors;
         }
+        // A source: with a coordinate frame (a connectome import), any cell
+        // the neuromodulation classifies as modulatory from its type and
+        // region (`IN:dopamine`, `Neuromodulatory:serotonin`, ...); without
+        // one, the legacy names (`neuromod`, `vip`), so designed networks
+        // keep their sources.
+        let framed = self.topo.coordinate_frame.is_some();
         let mut sources: Vec<SpatialPoint3> = Vec::new();
         for l in 0..self.net.num_hidden_layers {
             let nodes = if let Some(nodes) = self.topo.layers.get(l) {
@@ -5637,7 +5654,16 @@ impl Runner {
                     continue;
                 }
                 if let Some(tn) = nodes[j].type_name.as_deref() {
-                    if !Self::is_neuromod_type_name(tn) {
+                    let source = if framed {
+                        crate::aarnn::neuromodulation::classify_modulatory_cell(
+                            tn,
+                            nodes[j].region_name.as_deref().unwrap_or(""),
+                        )
+                        .is_some()
+                    } else {
+                        Self::is_neuromod_type_name(tn)
+                    };
+                    if !source {
                         continue;
                     }
                 } else {
@@ -8965,6 +8991,8 @@ impl Runner {
         ));
         // Apply config and reset runner keeping current weights/topology
         self.net = cfg;
+        #[cfg(feature = "growth3d")]
+        self.resolve_physical_units();
         // Rebuild morphology and histories as parameters may affect AARNN
         self.reset();
         Ok(())
@@ -9950,6 +9978,9 @@ impl Runner {
                     self.net.aarnn_laminar_axis = AarnnLaminarAxis::LegacyX;
                 }
                 self.canonicalise_region_names();
+                // Before the morphology is rebuilt: it reads the spacing,
+                // contact distance and velocities.
+                self.resolve_physical_units();
             } else {
                 self.rebuild_default_topology();
             }
@@ -10248,6 +10279,8 @@ impl Runner {
         }
 
         self.net = new_net;
+        #[cfg(feature = "growth3d")]
+        self.resolve_physical_units();
 
         // We generally don't allow changing num_hidden_layers at runtime via config apply
         // without a full reset, as it requires complex re-partitioning.
@@ -11971,7 +12004,15 @@ impl Runner {
         };
         let mut config = ReconstructionConfig::default();
         config.seed = seed.max(1);
-        config.conduction_velocity_m_per_s = self.net.aarnn_velocity.max(1.0e-6) as f64;
+        // In m/s: a physical velocity when the network states one (the
+        // resolved `aarnn_velocity` is in stored units per ms).
+        config.conduction_velocity_m_per_s = self
+            .net
+            .physical_units
+            .as_ref()
+            .and_then(|p| p.aarnn_velocity_m_per_s)
+            .unwrap_or(self.net.aarnn_velocity)
+            .max(1.0e-6) as f64;
         let source_positions = connectome
             .neurons
             .iter()

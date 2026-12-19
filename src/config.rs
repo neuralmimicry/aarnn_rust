@@ -3092,6 +3092,120 @@ impl PlasticCellMask {
 /// Default `NetworkConfig::aarnn_output_min_rate_hz`.
 pub const OUTPUT_MIN_RATE_HZ_DEFAULT: f32 = 0.0;
 
+/// Physical spatial parameters of a network with a coordinate frame
+/// ([`NetworkConfig::physical_units`]). Each value left out keeps its
+/// normalised-unit field. Lengths are micrometres in the frame's source
+/// space; velocities are m/s (1 m/s = 1 mm/ms).
+///
+/// PROVISIONAL values: docs/connectome-explorer/data-formats.md
+/// ("Physical units") gives the literature behind the ranges, e.g. 5-20 um
+/// for a fly monoamine's volume transmission and about 0.1-3 m/s for fly
+/// axonal conduction; neither is measured directly for the insect.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhysicalUnits {
+    /// `volume_transmission_radius`, um.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_transmission_radius_um: Option<f32>,
+    /// `aarnn_gap_junction_radius`, um.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_junction_radius_um: Option<f32>,
+    /// `spawn_radius` (a newborn cell's distance from its parent), um.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_radius_um: Option<f32>,
+    /// `min_node_sep` (closest soma spacing in a layer), um.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_node_sep_um: Option<f32>,
+    /// `axon_contact_dist` (bouton-to-axon contact for a new synapse), um.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axon_contact_dist_um: Option<f32>,
+    /// `aarnn_velocity`, m/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aarnn_velocity_m_per_s: Option<f32>,
+    /// `axon_velocity`, m/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axon_velocity_m_per_s: Option<f32>,
+    /// `dend_velocity`, m/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dend_velocity_m_per_s: Option<f32>,
+}
+
+impl NetworkConfig {
+    /// Write [`NetworkConfig::physical_units`] into the normalised-unit
+    /// fields, through a coordinate frame of `um_per_unit` micrometres per
+    /// stored unit: a length becomes `um / um_per_unit` units and a velocity
+    /// `m_per_s * 1000 / um_per_unit` units per ms. Only the runner calls
+    /// this, and only for a topology with a frame. A non-finite or negative
+    /// value (or a zero velocity) is skipped. Returns the fields it set.
+    pub fn resolve_physical_units(&mut self, um_per_unit: f64) -> Vec<&'static str> {
+        let mut set = Vec::new();
+        let Some(p) = self.physical_units.clone() else {
+            return set;
+        };
+        if !(um_per_unit.is_finite() && um_per_unit > 0.0) {
+            return set;
+        }
+        let length = |um: Option<f32>| {
+            um.filter(|x| x.is_finite() && *x >= 0.0)
+                .map(|x| (f64::from(x) / um_per_unit) as f32)
+        };
+        let speed = |m_per_s: Option<f32>| {
+            m_per_s
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .map(|x| (f64::from(x) * 1000.0 / um_per_unit) as f32)
+        };
+        let fields: [(&'static str, Option<f32>, &mut f32); 8] = [
+            (
+                "volume_transmission_radius",
+                length(p.volume_transmission_radius_um),
+                &mut self.volume_transmission_radius,
+            ),
+            (
+                "aarnn_gap_junction_radius",
+                length(p.gap_junction_radius_um),
+                &mut self.aarnn_gap_junction_radius,
+            ),
+            (
+                "spawn_radius",
+                length(p.spawn_radius_um),
+                &mut self.spawn_radius,
+            ),
+            (
+                "min_node_sep",
+                length(p.min_node_sep_um),
+                &mut self.min_node_sep,
+            ),
+            (
+                "axon_contact_dist",
+                length(p.axon_contact_dist_um),
+                &mut self.axon_contact_dist,
+            ),
+            (
+                "aarnn_velocity",
+                speed(p.aarnn_velocity_m_per_s),
+                &mut self.aarnn_velocity,
+            ),
+            (
+                "axon_velocity",
+                speed(p.axon_velocity_m_per_s),
+                &mut self.axon_velocity,
+            ),
+            (
+                "dend_velocity",
+                speed(p.dend_velocity_m_per_s),
+                &mut self.dend_velocity,
+            ),
+        ];
+        for (name, value, field) in fields {
+            if let Some(v) = value {
+                *field = v;
+                set.push(name);
+            }
+        }
+        set
+    }
+}
+
 /// Configuration for the entire neural network and its simulation environment.
 ///
 /// This struct covers everything from layer sizes and connection probabilities to
@@ -3282,6 +3396,16 @@ pub struct NetworkConfig {
     /// running network keeps the network's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axon_delay_model: Option<AxonDelayModel>,
+    /// Lengths in micrometres and conduction velocities in m/s for a
+    /// network whose topology records a coordinate frame (a connectome
+    /// import: [`crate::topology::CoordinateFrame`]). With a frame, each
+    /// value set here replaces its normalised-unit field when the runner
+    /// loads the network or takes a configuration
+    /// ([`NetworkConfig::resolve_physical_units`]); without one it is
+    /// ignored, so designed and legacy networks run as before. Absent from
+    /// the document when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_units: Option<PhysicalUnits>,
 
     // --- Geometry & Physics Constraints ---
     /// If true, the system ensures neurons and segments do not occupy the same 3D space.
@@ -3822,6 +3946,7 @@ impl Default for NetworkConfig {
             bouton_latency_ms: 0.5,
             bouton_jitter_ms: 0.1,
             axon_delay_model: None,
+            physical_units: None,
             // Geometry defaults (conservative; normalized scene units ~ [-1,1])
             enforce_unique_geometry: true,
             min_node_sep: 0.02,
