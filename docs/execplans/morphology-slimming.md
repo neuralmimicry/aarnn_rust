@@ -419,9 +419,28 @@ A lazy or skipped build therefore needs these fixed first. The safe condition wo
 `use_morphology` and `morpho_growth_enabled` false, with a build whenever either is turned
 on.
 
-Not done (follow-up): an import without a saved morphology builds it twice, at the import
-(`rebuild_morphology`) and again in `reset_with_morphology_rebuild`. Nothing reads it in
-between.
+An import without a saved morphology used to build it twice: at the import
+(`rebuild_morphology`) and again in `reset_with_morphology_rebuild`. Nothing read the first
+one, and `from_weights` reads neither the old arbor nor a random generator, so the import now
+leaves the build to the reset (19 Dec). The first build had also set the history length before
+the reset sized the output history, and the build resizes that history only when the length
+changes, so the import now sizes it after the reset. A gdb count of `rebuild_morphology`
+calls for one import gave 3 before (`Runner::new`, the import, the reset) and 2 after.
+
+Hash check: `runner_step_bench --steps 1 --warmup 0 --write-snapshot`, the committed head
+(a741265d) against the working tree, sha256 of the written snapshot (first 16 hex digits):
+
+| Network | Myelin model | Before | After |
+|---|---|---|---|
+| NAO Core (`use_morphology` false, point-only reconstruction) | default | `3d9bb898e8296bea` | same |
+| NAO body (`nao_webots_body`, seed 7 added) | default | `0df06899df402c65` | same |
+| NAO, stage 13 Human (seed 7 added) | `per_segment` | `01630bc2d8f35398` | same |
+| NAO, stage 13 Human (seed 7 added) | `per_synapse_legacy` | `d29b4961e283fcda` | same |
+| small stage-13 net | `per_segment` | `2cf4312d78d962a9` | same |
+| small stage-13 net | `per_synapse_legacy` | `9c4afc58dd66f541` | same |
+| Seung lab zebrafish (about 48 k connections, seed 7 added) | default | `2812c8609515704c` | same |
+
+The "after" build also had the route-index changes below; every snapshot is byte-identical.
 
 Fixed alongside: an import now clears `myelin_onset_done`. Otherwise a runner that had
 myelinated a previous network carried that network's axon levels onto the new one by index,
@@ -467,11 +486,65 @@ the streamed version removes. What is left is the cell walk itself. All four sam
 `OccupiedIndex::conflicts` and two in `SomaIndex::hits`: long route segments walk many small
 cells (the cell is twice the clearance reach).
 
-Follow-up, not done: choose the cell from the segment lengths as well. The memory (each
-reserved segment entered into every cell along it) grows by the same factor. `point_only_reconstruction_grid_matches_the_full_scans` reconstructs a dense
+#### Route-index memory and the budget (19 Dec)
+
+The streamed build peaked at 594 MB where the full scans peaked at 202 MB. Almost all of it
+was the route index: each reserved segment was entered into tens of cells, in a `Vec` per
+cell (about 80 bytes for a cell holding one or two segments). Two changes, each with the
+same result, since any cell layout gives the same `any`:
+
+- the cells' lists live in one arena (`CellLists`: each cell's newest entry in the map, each
+  entry its cell's next older one; 8 bytes an entry);
+- the cell is 8 reaches wide instead of 2, so a segment enters far fewer cells.
+
+Measured on the same laptop (about 10 of 16 cores busy with other work), `runner_step_bench
+--steps 1 --warmup 0` without `--write-snapshot`, `RAYON_NUM_THREADS=4`. "Own" is the peak
+less the same import with the reconstruction skipped (`NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1`).
+
+| Network (connections) | Full scans (main) | Streamed, `Vec` cells | Arena, 8-reach cells |
+|---|---|---|---|
+| NAO Core (33 k) | 180 s, own 12 MB | 12 s, own 491 MB (2 reaches) | 11 s, own 13 MB |
+| Seung lab zebrafish (about 48 k) | 573 s, own 16 MB | not run | 9 s, own 21 MB |
+| BANC bio, 12 k cells (718 k) | not run | not run | 111 s, own 230 MB (4 reaches, split) |
+| male CNS bio, 12 k cells (1.23 M) | not run | not run | 270 s, own 336 MB |
+
+Other variants gave the same snapshots and similar numbers: the arena at 2 reaches (NAO Core
+own 254 MB), and splitting the reach between the entry and the query at 4 reaches (NAO Core
+own 21 MB, male CNS 267 s). 8 reaches without a split is the simplest.
+
+The budget, previously a fixed 50,000 connections (the old routing was quadratic), now comes
+from `point_reconstruction_budget`:
+
+- at most 1,250,000 connections. The male CNS import (1,228,346 connections, about the new
+  value; under `heavy-slot` and `MemoryMax=12G`) routed in 270 s and imported in 306 s
+  (29 s without the reconstruction). The old worst case, the zebrafish at the old budget,
+  took 573 s. Time per connection was 0.15 to 0.3 ms on all four networks, a little
+  super-linear between BANC and male CNS;
+- at most an eighth of the memory headroom (the tighter of the cgroup limit and MemAvailable,
+  less `NM_MEM_RESERVE_MB`) at 1 KB per connection, 2.5 to 4 times the measured 0.27 to
+  0.4 KB. On a 12 GB node with 8 GB free that is about 900 k;
+- never below the old 50,000;
+- `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` still overrides it (0 = no limit).
+
+More cores do not raise it: each route reserves volume for the next, so the routing is
+serial. It is per-connection detail for display and export, like a deeper morphological tier:
+a network above the budget keeps every neuron and synapse and goes without the derived
+anatomy.
+
+Cost of the raise, for networks between 50 k and 1.25 M connections without a stored
+reconstruction:
+
+- The first import is slower: BANC bio 22 s to 147 s, male CNS 29 s to 306 s.
+- Their snapshots then carry the reconstruction: about 460 bytes of JSON per connection
+  (NAO Core: 45.4 MB to 59.1 MB). That is about +330 MB for BANC bio and +560 MB for male CNS,
+  on every snapshot written and sent. A later import reuses the stored reconstruction instead
+  of routing again.
+- Peak memory: the "own" column, plus the larger snapshot while it is written.
+
+Tests: `point_only_reconstruction_grid_matches_the_full_scans` reconstructs a dense
 90-neuron, 700-connection network with both broad phases. That network has rejected routes,
 self-connections and soma repairs. The two reconstructions must compare equal, and their
-JSON must match.
+JSON must match. `point_reconstruction_budget_tests` checks the budget's bounds.
 
 ## Test matrix
 
@@ -534,6 +607,15 @@ divided by the synapse count.
   gave 892, 903 and 944 synapses in three base runs with the same arguments, so those runs
   cannot serve as parity evidence. Runs from a network file, and default-config runs with
   `use_morphology = true`, repeat exactly. Two base runs of each gave identical digests.
+  - Cause (19 Dec): `Runner::new` draws the initial weights with
+    `build_network(&net_actual, &mut rand::rng())`, the thread-local generator seeded from
+    entropy. With AARNN and `use_morphology = true` those weights are zeroed straight after
+    (the morphology grows them), so only `use_morphology = false` keeps the random draw. Two
+    runs already differ at step 0, in `w_in`, `w_out`, `w_hh_*` and the morphology built from
+    them; the topology is the same. `RAYON_NUM_THREADS=1` does not change this.
+  - It is not the seedless snapshot import that #181 fixes (`UNSEEDED_SNAPSHOT_RNG_SEED`):
+    that covers `import_snapshot`, and these runs never import. Not fixed in this branch. A
+    fix would draw the initial weights from the runner's seed.
 
 ### Myelin migration error
 
@@ -607,6 +689,10 @@ or the slack seen above (up to 2x on the record) comes back.
 - [x] Import-time morphology on a complete fly: uniqueness index, point-only reconstruction
   grids, the onset fix, and the BANC and NAO Core measurements (above). BANC still does not
   reach its first step with the uniqueness pass on; this needs a decision (see the options).
+- [x] 19 Dec: a layer move keeps the plasticity-modified weight (test); an import builds its
+  morphology once (hash-checked); the route index takes 13 MB instead of 491 MB on NAO Core;
+  the point-only budget follows the memory headroom, up to 1.25 M connections (measured on
+  the male CNS).
 - [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
 - [ ] Segment slimming (72 B to 48 B): a follow-up.
 
@@ -614,7 +700,8 @@ or the slack seen above (up to 2x on the record) comes back.
 
 - `weight` could not be dropped without a behaviour change: its one simulation reader
   restored stale creation weights on a layer move (see "Weight"). The move now keeps live
-  weights. Confirm that this is wanted.
+  weights, as decided on 19 Dec (the old behaviour was a bug), and
+  `a_layer_move_keeps_the_learned_weight` checks it.
 - Sites stay `Point3` in RAM (see "Sites"). The codec exists and is tested, and is used for
   the census only.
 - The stored bend point is gone. It was never drawn, so the picture is unchanged.
