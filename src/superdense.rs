@@ -387,23 +387,7 @@ impl SuperdenseController {
             payload,
         );
         self.executor.admit(event)?;
-        if matches!(runner.neuron_model, crate::sim::NeuronModel::Aarnn) {
-            const FIELD_EVENT_NAMESPACE: u64 = 0x4000_0000_0000_0000;
-            let raw = FIELD_EVENT_NAMESPACE
-                .checked_add(
-                    tick.checked_mul(8)
-                        .ok_or(SuperdenseError::EventIdOverflow)?,
-                )
-                .ok_or(SuperdenseError::EventIdOverflow)?;
-            let ambient = FieldEvent::new(
-                EventId::new(raw).map_err(|_| SuperdenseError::EventIdOverflow)?,
-                tag,
-                FieldScope::WholeBrain,
-                crate::field_events::FieldCadence::Once,
-                FieldReduction::Replace,
-                FieldKind::AmbientDrive,
-                f64::from(runner.net.aarnn_ambient_energy_level.max(0.0)),
-            )?;
+        if let Some(ambient) = configured_ambient_event(runner, tick)? {
             self.executor.admit(ambient.causal_event()?)?;
         }
 
@@ -425,6 +409,38 @@ impl SuperdenseController {
         }
         processor.output.ok_or(SuperdenseError::MissingOutput)
     }
+}
+
+/// The configured ambient drive (`NetworkConfig::aarnn_ambient_energy_level`)
+/// as the whole-brain `AmbientDrive` field event that
+/// [`SuperdenseController::step`] admits before every AARNN tick's spike
+/// decision, at logical tick `tick`; `None` for the other neuron models.
+/// A direct `Runner::step` has no executor and admits the same event itself
+/// (`Runner::admit_configured_ambient`), so both paths of one build drive
+/// the membrane with the configured ambient.
+pub(crate) fn configured_ambient_event(
+    runner: &Runner,
+    tick: u64,
+) -> Result<Option<FieldEvent>, SuperdenseError> {
+    if !matches!(runner.neuron_model, crate::sim::NeuronModel::Aarnn) {
+        return Ok(None);
+    }
+    const FIELD_EVENT_NAMESPACE: u64 = 0x4000_0000_0000_0000;
+    let raw = FIELD_EVENT_NAMESPACE
+        .checked_add(
+            tick.checked_mul(8)
+                .ok_or(SuperdenseError::EventIdOverflow)?,
+        )
+        .ok_or(SuperdenseError::EventIdOverflow)?;
+    Ok(Some(FieldEvent::new(
+        EventId::new(raw).map_err(|_| SuperdenseError::EventIdOverflow)?,
+        LogicalTag::new(tick, 0),
+        FieldScope::WholeBrain,
+        crate::field_events::FieldCadence::Once,
+        FieldReduction::Replace,
+        FieldKind::AmbientDrive,
+        f64::from(runner.net.aarnn_ambient_energy_level.max(0.0)),
+    )?))
 }
 
 impl Default for SuperdenseController {

@@ -189,6 +189,52 @@ pub struct TokenLedgerResponse {
 pub struct WorkspaceDetailResponse {
     pub summary: WorkspaceSummary,
     pub status: EngineStatus,
+    /// The imports being prepared for the workspace (it keeps running the
+    /// current network until an import is swapped in), newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<WorkspaceImportStatus>,
+    /// How the last finished user import ended. An import runs to the end
+    /// even when its request is dropped (a client or proxy timeout), so this
+    /// is where such a client finds the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_import: Option<WorkspaceImportOutcome>,
+}
+
+/// Why a workspace is importing a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceImportKind {
+    /// An import request (`POST .../import`); the only kind
+    /// `POST .../import/cancel` cancels.
+    User,
+    /// Repeat or Reset re-importing the baseline snapshot.
+    Baseline,
+    /// Picking up a snapshot another writer stored.
+    DiskRefresh,
+}
+
+/// An import in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceImportStatus {
+    pub kind: WorkspaceImportKind,
+    #[serde(flatten)]
+    pub progress: crate::runner::ImportProgress,
+}
+
+/// How a user import ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceImportOutcome {
+    /// `installed`, `cancelled` or `failed`.
+    pub result: String,
+    pub finished_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The import job (also its billing request id).
+    #[serde(default)]
+    pub job_id: String,
+    /// Whether the import was charged (and not refunded).
+    #[serde(default)]
+    pub charged: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

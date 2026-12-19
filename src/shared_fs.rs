@@ -110,6 +110,24 @@ pub fn try_acquire_lease(path: &Path) -> anyhow::Result<Option<FileLease>> {
     }
 }
 
+/// [`try_acquire_lease`] for a lease in a directory that must already
+/// exist: it never creates the directory, so a deleted workspace stays
+/// deleted. `Ok(None)` while another holder has the lease; an error of kind
+/// [`std::io::ErrorKind::NotFound`] when the directory is gone.
+pub fn try_acquire_existing_lease(path: &Path) -> std::io::Result<Option<FileLease>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(FileLease { file })),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 pub async fn acquire_lease_with_timeout(
     path: PathBuf,
     timeout: Duration,
