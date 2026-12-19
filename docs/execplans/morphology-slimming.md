@@ -239,24 +239,239 @@ What the sparse branch must expose:
 5. The snapshot: contacts serialised in entry order next to the CSR (`indptr`/`indices`), so
    a load needs no `(pre, post)` lookup.
 
-## SONATA (#166, `feat/sonata-import`, not merged): what it needs at rebase
+## SONATA (#166, merged as b1126f17): per-synapse placement
 
-#166 keeps the afferent/efferent placement in its lossless `CircuitStore` ("m2 (gap)") and
-does not yet write `morphology::Synapse`. When it does:
+The branch is rebased onto b1126f17. That rebase had no textual conflicts. One test helper
+(`axon_path` `random_morphology`) needed main's three new `Soma` fields.
 
-- Build records with `Synapse::from(SynapseSpec { .. })`. Ids above `u32::MAX` or more than
-  254 hidden layers are refused, not truncated.
-- `afferent/efferent_section_id` and `section_pos`: section ids map to segment indices
-  (`u32`), and `section_pos` is an f32 fraction, which is exactly what `site_codec` stores.
-  Keep the SONATA values verbatim in the CircuitStore. Never re-derive them from a decoded
-  site, since the codec's fraction is one that reproduces the xyz, not necessarily SONATA's.
-- `afferent/efferent_segment_id` and `segment_offset` need two more `u32`/`f32` fields per
-  contact if they must live in the record. Today they belong in the CircuitStore side columns.
-- `afferent/efferent_center_{x,y,z}` and `surface_{x,y,z}`: center to `pre_site`/`post_site`
-  (`Point3`, f32, exact if the source is f32; a f64 source loses bits and must stay in the
-  CircuitStore). Surface points have no slot; keep them in the CircuitStore.
-- Do not write `weight`/`p_release`/`delay_ms` onto the record. SONATA `syn_weight`, `delay`,
-  `u_syn` and the rest go to the matrices or the lossless per-synapse columns.
+It was rebased again onto 79beaf17 (#177, route lengths refreshed from the geometry). Two
+conflicts, both in `RuntimeState` restore in `src/runner.rs`, were resolved in favour of
+main: a network that routes through its morphology keeps the rebuilt lengths and steps, and
+only a network without one restores the persisted copies, now as `RouteSteps`. The slimming
+adds `myelin_onset_done` beside them. Route steps do not depend on myelin, which applies at
+delivery, so rebuilding before the myelin state is restored is safe.
+
+What main's import stores per synapse:
+
+- SONATA's own per-synapse columns: `afferent/efferent_section_id`, `section_pos`,
+  `section_type`, `segment_id`, `segment_offset`, `center_{x,y,z}` and `surface_{x,y,z}`.
+  These stay in the lossless `CircuitStore`, as typed HDF5 values with their source dtype,
+  inside `connectome_labels.sonata_store`.
+- The runner's `morphology::Synapse` records. These are procedural: `from_weights` makes one
+  contact per connection, at the midpoint between the two somas. A SONATA connection carries
+  `nsyns` synapses, and the record holds none of their placement.
+
+So the slim record does not duplicate the placement, and the representation stays lossless:
+
+- The snapshot writer and the format-0 migration carry `connectome_labels` through
+  unchanged, typed values included.
+- `sonata::tests::synapse_placement_survives_slim_snapshots_bit_for_bit` checks this. It runs
+  the fixture through import (morphology on), 20 steps, a slim export, a reload and a second
+  export. All 22 placement columns of the fixture match the source datasets: equal dtype,
+  shape and value bits.
+- For the test, the fixture (`crates/aarnn-sonata/src/fixture.rs`) gained the columns it
+  lacked: segment ids and offsets, and centre and surface points, on both sides. The values
+  are deliberately not round in binary.
+
+When a future import writes SONATA contacts into the record (Phase B: several contacts per
+entry):
+
+- Build each contact with `Synapse::from(SynapseSpec { .. })`. Ids above `u32::MAX` and more
+  than 254 hidden layers are refused, not truncated.
+- A section id becomes the segment index (`u32`).
+- `section_pos` is an f32 fraction, which is what `site_codec` stores. Keep SONATA's values
+  verbatim in the store. Never re-derive them from a decoded site: the codec's fraction is one
+  that reproduces the xyz, not necessarily SONATA's.
+- `center_*` maps to `pre_site`/`post_site`. This is exact for an f32 source; an f64 source
+  stays in the store.
+- `segment_id`, `segment_offset` and `surface_*` have no slot in the record. They stay in the
+  store.
+- Do not write SONATA's `syn_weight`, `delay` or `u_syn` onto the record. They belong in the
+  matrices or the store's columns.
+
+## Import-time morphology on a complete fly (added 18 Dec)
+
+A complete BANC import (188,508 cells, 13.6 M connections) never got past
+`Morphology::from_weights(_rows)`. That build runs at import with the `morpho` feature even
+when `use_morphology` is false.
+
+### The uniqueness pass
+
+`enforce_unique_geometry` (on by default) checks each synapse segment against the others.
+The old broad phase was `SegmentBoxGrid`, with cells of `max(4 eps, 1/64)`. A complete fly
+brain normalises into a small corner of the unit cube, so the midpoints of BANC's 13.6 M
+contacts fall into only 159 such cells: 86 k contacts per cell on average and 1.0 M in the
+densest. That makes about 4e5 candidates per query, or 5e12 box tests.
+
+The cause is density, not long segments. Contacts sit at the soma midpoint, at most
+0.0044 (`0.35 synapse_offset`) apart, so their boxes span one or two cells. The `large` list
+that every query scans was essentially empty.
+
+`UniquenessIndex` replaces the grid. The pass acts on `j` when both of these hold:
+
+1. The padded boxes overlap.
+2. Either `seg_seg_min_dist_sq < eps²`, or `near_colinear_overlap` is true.
+
+Both tests read only the sites before the pass, so the set of such `j` does not depend on
+visit order. The index returns exactly that set, ascending and with the same `dist2`, so
+every synapse's sequence of actions is unchanged. It holds two supersets:
+
+- Near. A computed distance below `eps` bounds the true distance by
+  `near = eps (1 + 1e-4) + 2e-5 (1 + max |coordinate|)`, which covers the f32 rounding. The
+  midpoint of the two closest points lies within `near / 2` of both segments. Each segment is
+  therefore entered into every cell within `near / 2` of it, piece by piece along its length
+  (a 3D supercover, not its bounding box), and two segments closer than `near` share a cell.
+  Cells are `2 near` wide.
+- Colinear. `near_colinear_overlap` has no distance bound: two parallel segments with
+  overlapping boxes count, however far apart. It does need directions within
+  acos(0.995) = 5.73°, and `j` at least 5 % as long as `i`.
+  - Segments are binned by direction on a cube map with 8 × 8 cells per face. A query
+    visits the bins within 5.73° + 0.57° of either sense.
+  - Within a bin, segments are binned by padded-box size: a loose grid, one level per
+    doubling, entered at the cell of the box's low corner. A query visits only the levels
+    whose segments can be long enough.
+- Segments with a non-finite coordinate sit in a list that every query scans, and they scan
+  everything. With NaN coordinates `near_colinear_overlap` can return true, and the brute
+  force accepts that.
+
+The candidates, the conflict test and the order are the pairwise scan's, so the result is
+bit-identical. The cost is about the local density. Long segments are handled correctly, but
+the colinear part still visits every box-overlapping parallel segment at the right levels:
+this is box-based, as the predicate is.
+
+#### Measured on the complete BANC import
+
+The measurements ran on the scratch build of `feat/sparse-recurrent-weights` (c67616c3) with
+this index ported, because main cannot load BANC's CSR matrices. They used
+`runner_step_bench --steps 1 --warmup 0` on `banc_v888_complete.snapshot.json`, read-only, under
+`systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0`. The laptop was shared, with a
+load of about 47 on 16 cores. The point-only reconstruction is skipped, because 13.6 M
+connections exceed its 50,000 budget.
+
+| Run | Time to first step | Peak RSS |
+|---|---|---|
+| Uniqueness pass on (the default), with the index | not reached in 60 min (timeout) | 9.46 GB |
+| `enforce_unique_geometry: false` added to the file's `net` | 244 s load, 258 s with the step | 11.1 GB |
+
+So the pass is all of the remaining import time.
+
+An instrumented run of the pass (25 min, then the timeout) built the index in 4.7 s. It then
+processed 1,048,576 of the 13,641,085 contacts in 1,144 s:
+
+- 2.24e9 conflicts: 2,136 per contact on average, and at most 14,652.
+- 45.5e9 near candidates tested (43,400 per contact), and 61 M colinear candidates (58 per contact).
+- At that rate the pass takes about 4 h on this loaded laptop, with about 2.9e10 conflicts in all.
+
+The geometry explains this:
+
+- The contacts sit at soma midpoints, and those occupy 159 cells of 1/64: a mean of 85,666 per
+  cell, and at most 1,015,253.
+- Within ±0.012 per axis, each contact has 1.27 M others on average (p50 1.31 M, p99 2.52 M).
+  That is 1.7e13 box-overlapping pairs, which the old grid tested one by one.
+
+The index removes the box-test blow-up. It cannot remove the conflicts: a bit-identical pass
+must act on every one of them. The near index still tests about 20 candidates per conflict,
+so finer near cells (with more memory) could gain a few times, but not below the 2.9e10
+actions.
+
+Each conflict resolved by the first jitter try moves the contact's post site by the same step,
+so thousands of conflicts move it far from where it started. This follows from the code; it
+was not measured. At this density the pass cannot separate the contacts in any case.
+
+Options (decision needed; none is implemented):
+
+1. Complete imports set `enforce_unique_geometry: false`, as measured above. It is an existing
+   network option.
+2. Bound `near_colinear_overlap` by a distance. This changes results.
+3. Place each contact on its real neurite (from the SONATA or connectome placement) rather than
+   at the soma midpoint. The density problem comes from the midpoint placement.
+
+Tests (`morphology::tests`):
+
+- `uniqueness_index_finds_every_conflict` compares the index with the pairwise scan for every
+  segment. The segment sets are a BANC-like dense packing (with coincident, zero-length, NaN
+  and infinite contacts), mixed short and volume-spanning segments, and bundles of long
+  parallel tracts on both sides of the angle limit. Each set runs at eps 1e-4, 0.0015, 0.004
+  and 0.03. Every `(j, dist2 bits)` list must be equal.
+- `uniqueness_pass_matches_the_pairwise_scan` builds the same network with the pass on, and
+  with the pass off followed by the pairwise pass applied to the result. Every site's bits and
+  every `bent` flag must be equal.
+
+### Skipping the build when `use_morphology` is false
+
+The build is kept, and relies on the index. With `use_morphology == false`:
+
+- **Developmental pruning** counts each hidden cell's boutons from `morph.synapses` and its
+  segments, and it is not gated by `use_morphology`. An empty morphology would delete one
+  cell per pruning interval from `RefinementPruning` on. This is the blocker.
+  `aarnn-connectome-import` works around it for imports by setting the interval to 1e12.
+- **Distributed placement** (`distributed.rs` ~3937) takes soma positions from the saved
+  morphology.
+- **Snapshots** always write `morph: Some(..)`. An empty one saved would make the next load
+  skip the rebuild, even with `use_morphology` turned on.
+- **Turning `use_morphology` on at run time** rebuilds only the synapse maps.
+- **Morpho growth** (`morpho_growth_enabled`, the default) drives `evolve` and the
+  stimuli boost from the first step.
+- **Display**: the Anatomical display, the UI neuron detail and the neuromodulation ATP
+  figure read the morphology.
+
+A lazy or skipped build therefore needs these fixed first. The safe condition would be both
+`use_morphology` and `morpho_growth_enabled` false, with a build whenever either is turned
+on.
+
+Not done (follow-up): an import without a saved morphology builds it twice, at the import
+(`rebuild_morphology`) and again in `reset_with_morphology_rebuild`. Nothing reads it in
+between.
+
+Fixed alongside: an import now clears `myelin_onset_done`. Otherwise a runner that had
+myelinated a previous network carried that network's axon levels onto the new one by index,
+and skipped the new network's onset.
+
+### Point-only reconstruction
+
+`reconstruct_point_only_connectome` ran under a 50,000-connection budget. 43,690 connections
+took more than 7 minutes. These were the quadratic parts:
+
+| Part | Before | After |
+|---|---|---|
+| Soma density | every neuron against every neuron | grid with cell = `density_radius_mm` |
+| Neuron lookup per connection | linear `find` | map to the first index with that id |
+| Foreign soma check per candidate segment | every soma | soma grid, cells within reach of the segment |
+| Reserved-route check | every reserved segment | each reserved segment entered into the cells within `2 r + clearance` of it; a candidate visits the cells along its centre line |
+| `MorphologyState::validate` | paths × elements owner/kind scan | one set of (owner, kind) |
+
+Every check is an `any` or a count, so visit order cannot change it, and each grid holds a
+superset of the exact test. The routing stays serial, because each route reserves volume for
+the next.
+
+The candidate checks now run lazily, in their original order. Previously the own-route and
+foreign-soma checks ran even for a candidate that had already left the environment.
+
+Cells are visited in place, with an early exit on the first hit. They used to be collected,
+sorted and deduplicated first. Cell keys are mixed `u64`s in a map with an identity hasher; a
+shared key only adds candidates. Non-finite geometry falls back to the full scans.
+
+Benchmark: the designed NAO Core import (1,314 cells, 33 k synapses,
+`nao_vision_core.network.json` from the E/I work). It ran `runner_step_bench --write-snapshot`
+with `RAYON_NUM_THREADS=4`, on the same scratch build, with only `morphology_contract.rs`
+changed:
+
+| Build | Import | Peak RSS | Snapshot |
+|---|---|---|---|
+| Full scans (main) | 243 s | 202 MB | reference |
+| Grids | 126 s | 791 MB | byte-identical (sha256 `6bcaee2b…`) |
+| Grids, streamed cells | 35 s | 594 MB | byte-identical |
+
+A gdb sample of the grid build put the time in `segment_cells` sorting and in SipHash, which
+the streamed version removes. What is left is the cell walk itself. All four samples were in
+`OccupiedIndex::conflicts` and two in `SomaIndex::hits`: long route segments walk many small
+cells (the cell is twice the clearance reach).
+
+Follow-up, not done: choose the cell from the segment lengths as well. The memory (each
+reserved segment entered into every cell along it) grows by the same factor. `point_only_reconstruction_grid_matches_the_full_scans` reconstructs a dense
+90-neuron, 700-connection network with both broad phases. That network has rejected routes,
+self-connections and soma repairs. The two reconstructions must compare equal, and their
+JSON must match.
 
 ## Test matrix
 
@@ -388,6 +603,10 @@ or the slack seen above (up to 2x on the record) comes back.
   `RouteSteps` (`u16`), `syn_den_steps` removed, lossless `site_codec`.
 - [x] Versioned snapshot (`morph_format = 1`) and the format-0 fixture from the base build.
 - [x] Measurements and parity (above).
+- [x] Rebased onto b1126f17 (#166 SONATA) and 79beaf17 (#177); SONATA placement test.
+- [x] Import-time morphology on a complete fly: uniqueness index, point-only reconstruction
+  grids, the onset fix, and the BANC and NAO Core measurements (above). BANC still does not
+  reach its first step with the uniqueness pass on; this needs a decision (see the options).
 - [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
 - [ ] Segment slimming (72 B to 48 B): a follow-up.
 
@@ -419,4 +638,15 @@ exactly.
 
 ### Tests
 
-(See below.)
+All runs used `CARGO_TARGET_DIR=<worktree>/target NM_DISABLE_OPENCL=1` through `cargo-slot`,
+on the branch rebased onto 79beaf17.
+
+| Command | Result |
+|---|---|
+| `cargo test --locked --all-features --lib --bin web_ui -- --test-threads=4` | lib: 1253 passed, 1 failed, 5 ignored. The failure was the libm scan of the model path: the index called std `acos` and `powi`. Fixed in "the uniqueness index uses libm" and rerun (below). `web_ui` (`--bin web_ui`, run separately after the fix): 71 passed |
+| `cargo test --locked --all-features --lib -- libm_model_path uniqueness_ synapse_grids_cover anatomy_parallel point_only segment_cells` (after the fix) | 13 passed |
+| `cargo test --locked --all-features --lib -- uniqueness_ synapse_grids_cover anatomy_parallel point_only morphology_slimming_tests myelin_model_tests axon_path sonata::` | 39 passed, 1 ignored (the `axon_path` release experiment) |
+| `cargo test --locked -p aarnn-sonata` | 26 passed |
+| `cargo test --locked --all-features --test phase0_baseline` | passed |
+| `UCX_VFS_ENABLE=n cargo test --locked --all-features --test '*' --no-fail-fast` | 33 binaries, 200 passed. Without `UCX_VFS_ENABLE=n`, the 4 `placement_cli` tests fail on this laptop: UCX (linked through `libmpi`) prints an inotify-limit error to stdout, before the CLI's JSON. That is environmental, and unrelated to this branch |
+| `cargo clippy --all-features --lib --bins` | exit 0. Two warnings in the new code were fixed; the rest predate this branch |
