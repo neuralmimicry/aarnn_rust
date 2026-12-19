@@ -281,6 +281,11 @@ const ROUTE_LEVELS: &[(&str, &str, &str)] = &[
         SERVICE_ACCESS_USE,
     ),
     (
+        "POST",
+        "/api/runtime/workspaces/w1/import/cancel",
+        SERVICE_ACCESS_USE,
+    ),
+    (
         "GET",
         "/api/runtime/workspaces/w1/export",
         SERVICE_ACCESS_OBSERVE,
