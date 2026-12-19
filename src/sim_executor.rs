@@ -476,45 +476,58 @@ mod tests {
         panic!("the loop kept running on its thread after abort");
     }
 
-    /// While thread loops block for long stretches, a runtime task still
-    /// runs on time; on the runtime's workers the same loops hold it back.
+    /// While thread loops block, a runtime task still runs, timers included.
+    ///
+    /// Each loop holds its thread in one blocking step that only a runtime
+    /// task can end, so the task must run while every loop blocks. Run on
+    /// the runtime's two workers instead, four such loops would hold both
+    /// and the task could not run until the loops gave up. No wall-clock
+    /// bound: a loaded machine delays the task but cannot fail the test.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_thread_loops_leave_the_runtime_responsive() {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        const LOOPS: usize = 4;
+        let (blocking_tx, mut blocking_rx) = tokio::sync::mpsc::unbounded_channel();
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut releases = Vec::new();
         let mut loops = Vec::new();
-        for index in 0..4 {
-            let stop = std::sync::Arc::clone(&stop);
+        for index in 0..LOOPS {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            releases.push(release_tx);
+            let blocking_tx = blocking_tx.clone();
+            let released = Arc::clone(&released);
             loops.push(spawn_network_loop(
                 SimExecutor::Threads,
                 &format!("busy-{index}"),
                 async move {
-                    while !stop.load(Ordering::Relaxed) {
-                        // A long CPU-bound step holds its thread.
-                        std::thread::sleep(Duration::from_millis(150));
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    let _ = blocking_tx.send(());
+                    // A long blocking step: it holds the thread until the
+                    // runtime task ends it (or gives up, so a regression
+                    // fails instead of hanging).
+                    if release_rx.recv_timeout(Duration::from_secs(30)).is_ok() {
+                        released.fetch_add(1, Ordering::Relaxed);
                     }
                 },
             ));
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(live_step_threads() >= 4);
-        let probe = tokio::spawn(async {
-            let mut worst = Duration::ZERO;
-            for _ in 0..20 {
-                let asked = std::time::Instant::now();
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                worst = worst.max(asked.elapsed().saturating_sub(Duration::from_millis(10)));
+        drop(blocking_tx);
+        for _ in 0..LOOPS {
+            blocking_rx.recv().await.expect("a loop started");
+        }
+        assert!(live_step_threads() >= LOOPS);
+        let probe = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            for release in releases {
+                let _ = release.send(());
             }
-            worst
         });
-        let worst = probe.await.expect("probe");
-        stop.store(true, Ordering::Relaxed);
+        probe.await.expect("probe");
         for handle in loops {
             handle.await.expect("loop");
         }
-        assert!(
-            worst < Duration::from_millis(50),
-            "a runtime task waited {worst:?} beside blocking step loops"
+        assert_eq!(
+            released.load(Ordering::Relaxed),
+            LOOPS,
+            "a runtime task could not run while the step loops blocked their threads"
         );
     }
 }
