@@ -521,6 +521,73 @@ pub fn write(dir: &Path) -> Result<PathBuf> {
             i64s("afferent_section_id", &[3, 1, 5, 2, 4, 1, 2]),
             f32s("afferent_section_pos", &[0.5, 0.2, 0.9, 0.4, 0.7, 0.1, 0.3]),
             i16s("afferent_section_type", &[3, 3, 4, 3, 4, 1, 3]),
+            // Placement as BBP circuits store it: segment and offset within
+            // the section, the contact's centre on the section's axis and
+            // its point on the membrane (um, float32), for both sides.
+            // Values are not round in binary, so a lossy path shows.
+            i64s("afferent_segment_id", &[0, 2, 7, 1, 3, 0, 4]),
+            f32s(
+                "afferent_segment_offset",
+                &[0.25, 1.7, 0.0, 2.9, 0.3, 0.11, 3.3],
+            ),
+            f32s(
+                "afferent_center_x",
+                &[101.37, -12.5, 33.333, 7.1, -88.06, 0.1, 64.2],
+            ),
+            f32s(
+                "afferent_center_y",
+                &[-20.9, 405.11, 13.7, -3.3, 0.7, 250.05, -9.9],
+            ),
+            f32s(
+                "afferent_center_z",
+                &[5.5, -6.1, 77.77, 1.0e-3, 12.4, -0.3, 8.8],
+            ),
+            f32s(
+                "afferent_surface_x",
+                &[101.62, -12.31, 33.61, 7.35, -87.8, 0.43, 64.49],
+            ),
+            f32s(
+                "afferent_surface_y",
+                &[-20.71, 405.3, 13.92, -3.05, 0.94, 250.3, -9.66],
+            ),
+            f32s(
+                "afferent_surface_z",
+                &[5.71, -5.88, 77.99, 0.21, 12.63, -0.07, 9.03],
+            ),
+            i64s("efferent_section_id", &[1, 1, 2, 1, 3, 2, 1]),
+            f32s(
+                "efferent_section_pos",
+                &[0.61, 0.07, 0.33, 0.95, 0.5, 0.42, 0.18],
+            ),
+            i64s("efferent_segment_id", &[2, 0, 1, 5, 2, 3, 0]),
+            f32s(
+                "efferent_segment_offset",
+                &[0.9, 0.05, 1.25, 0.6, 2.2, 0.77, 0.01],
+            ),
+            f32s(
+                "efferent_center_x",
+                &[101.1, -12.8, 33.1, 6.9, -88.3, -0.2, 63.9],
+            ),
+            f32s(
+                "efferent_center_y",
+                &[-21.2, 404.8, 13.4, -3.6, 0.4, 249.8, -10.2],
+            ),
+            f32s(
+                "efferent_center_z",
+                &[5.3, -6.4, 77.5, -0.2, 12.1, -0.6, 8.5],
+            ),
+            f32s(
+                "efferent_surface_x",
+                &[101.21, -12.69, 33.22, 7.01, -88.19, -0.09, 64.01],
+            ),
+            f32s(
+                "efferent_surface_y",
+                &[-21.09, 404.91, 13.51, -3.49, 0.51, 249.91, -10.09],
+            ),
+            f32s(
+                "efferent_surface_z",
+                &[5.41, -6.29, 77.61, -0.09, 12.21, -0.49, 8.61],
+            ),
             f32s("conductance", &[0.8, 1.4, 0.6, 0.9, 1.1, 2.0, 0.7]),
             f32s("u_syn", &[0.5, 0.25, 0.48, 0.52, 0.3, 0.2, 0.5]),
             f32s(
