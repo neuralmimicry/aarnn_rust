@@ -10094,6 +10094,8 @@ impl Runner {
             self.net.weight_storage_dense_max_bytes,
         )?;
         self.check_sparse_import()?;
+        #[cfg(feature = "growth3d")]
+        self.check_sparse_import_rewiring(snapshot_runtime_state.is_some())?;
         self.w_gap = std::mem::take(&mut snap.w_gap)
             .into_iter()
             .map(nd_from_mat_owned)
