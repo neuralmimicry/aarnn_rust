@@ -261,7 +261,8 @@ fn load(a: &Args) -> Result<Net, String> {
 
 /// Static wiring of the olfactory pathway into and around the KCs.
 fn wiring(n: &Net, driven: &[&str]) -> Value {
-    let rec = &n.runner.w_hh_rec[0];
+    // Either weight storage (a sparse layer's dense slot is a placeholder).
+    let rec = n.runner.rec_rows(0).expect("hidden layer 0");
     let h = rec.nrows().min(n.class.len());
     let mut claws_cells = Vec::new();
     let mut claws_glom = Vec::new();
@@ -273,11 +274,7 @@ fn wiring(n: &Net, driven: &[&str]) -> Value {
     for j in (0..h).filter(|&j| n.class[j] == "KC") {
         let (mut cells, mut gloms, mut pn, mut apl, mut oth) =
             (0usize, BTreeMap::<&str, ()>::new(), 0.0, 0.0, 0.0);
-        for i in 0..h {
-            let w = rec[(j, i)];
-            if w == 0.0 {
-                continue;
-            }
+        for (i, w) in rec.row(j).iter().filter(|(i, _)| *i < h) {
             match n.class[i] {
                 "uPN" => {
                     cells += 1;
@@ -303,28 +300,26 @@ fn wiring(n: &Net, driven: &[&str]) -> Value {
     let mut apl_in: BTreeMap<String, (f64, usize)> = BTreeMap::new();
     let mut apl_out_kc = Vec::new();
     for j in (0..h).filter(|&j| n.class[j] == "APL") {
-        for i in 0..h {
-            let w = rec[(j, i)];
-            if w != 0.0 {
-                let key = format!("{}:{}", n.class[i], if w > 0.0 { "+" } else { "-" });
-                let e = apl_in.entry(key).or_default();
-                e.0 += w;
-                e.1 += 1;
-            }
+        for (i, w) in rec.row(j).iter().filter(|(i, _)| *i < h) {
+            let key = format!("{}:{}", n.class[i], if w > 0.0 { "+" } else { "-" });
+            let e = apl_in.entry(key).or_default();
+            e.0 += w;
+            e.1 += 1;
         }
         for k in (0..h).filter(|&k| n.class[k] == "KC") {
-            if rec[(k, j)] != 0.0 {
-                apl_out_kc.push(rec[(k, j)]);
+            let w = rec.row(k).get(j);
+            if w != 0.0 {
+                apl_out_kc.push(w);
             }
         }
     }
     // Sensory inputs straight onto MB cells (w_in rows are hidden cells).
     let mut direct: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
-    let w_in = &n.runner.w_in;
+    let w_in = n.runner.in_rows();
     if w_in.nrows() >= h {
         for j in 0..h {
             if matches!(n.class[j], "KC" | "APL" | "uPN" | "MBON" | "PAM" | "PPL1") {
-                let s: f64 = w_in.row(j).iter().filter(|w| **w != 0.0).sum();
+                let s: f64 = w_in.row(j).iter().map(|(_, w)| w).sum();
                 if s != 0.0 {
                     let e = direct.entry(n.class[j]).or_default();
                     e.0 += s;
@@ -473,7 +468,7 @@ fn run(n: &mut Net, d: &Drive, steps: usize, dan: f64, rng: &mut SplitMix, w: &m
 /// KC->MBON weights relative to their imported values, split by which KCs
 /// responded to odour A and to odour B, per MBON dopamine source.
 fn site_change(n: &Net, w0: &[f64], kc_a: &[bool], kc_b: &[bool], src: &[&str]) -> Value {
-    let rec = &n.runner.w_hh_rec[0];
+    let rec = n.runner.rec_rows(0).expect("hidden layer 0");
     let h = rec.nrows().min(n.class.len());
     let mut acc: BTreeMap<String, (f64, f64, usize)> = BTreeMap::new();
     let mut idx = 0;
@@ -491,7 +486,7 @@ fn site_change(n: &Net, w0: &[f64], kc_a: &[bool], kc_b: &[bool], src: &[&str]) 
                 _ => "neither",
             };
             let e = acc.entry(format!("{}:{group}", src[j])).or_default();
-            e.0 += rec[(j, i)].abs();
+            e.0 += rec.row(j).get(i).abs();
             e.1 += w_0.abs();
             e.2 += 1;
         }
@@ -537,7 +532,7 @@ fn main() -> Result<(), String> {
         eprintln!("[mb] window {}", report["window"]);
     } else {
         // Dopamine source of each MBON: its strongest modulatory input class.
-        let rec = &n.runner.w_hh_rec[0];
+        let rec = n.runner.rec_rows(0).ok_or("no hidden layer")?;
         let src: Vec<&str> = (0..h.min(n.class.len()))
             .map(|j| {
                 if n.class[j] != "MBON" {
@@ -547,7 +542,7 @@ fn main() -> Result<(), String> {
                 for c in ["PAM", "PPL1", "PPL2"] {
                     let s: f64 = (0..h)
                         .filter(|&i| n.class[i] == c)
-                        .map(|i| rec[(j, i)].abs())
+                        .map(|i| rec.row(j).get(i).abs())
                         .sum();
                     if s > best.1 {
                         best = (c, s);
@@ -559,7 +554,7 @@ fn main() -> Result<(), String> {
         let mut w0 = Vec::new();
         for j in (0..h).filter(|&j| n.class[j] == "MBON") {
             for i in (0..h).filter(|&i| n.class[i] == "KC") {
-                w0.push(rec[(j, i)]);
+                w0.push(rec.row(j).get(i));
             }
         }
         let quiet = |odour| Drive {

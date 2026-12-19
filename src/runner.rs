@@ -39,7 +39,9 @@ use crate::aarnn::dynamics::{
 };
 use crate::aarnn::edge_bounds::{
     DopamineSiteSignals, EdgeReferences, PlasticReferences, apply_dopamine_site_rows,
-    apply_matrix_plasticity_per_edge, homeostatic_scale_rows_per_edge,
+    apply_dopamine_site_sparse_rows, apply_matrix_plasticity_per_edge,
+    apply_sparse_plasticity_per_edge, homeostatic_scale_rows_per_edge,
+    homeostatic_scale_sparse_rows_per_edge,
 };
 use crate::aarnn::maintenance::{
     PRESENCE_EPSILON, PlasticityTerms, PresenceCounts, PresenceTrack, RowDale, RowParallelism,
@@ -16111,9 +16113,16 @@ impl Runner {
                         .map(|t| t.as_mut_slice());
                     if let Some(sm) = sparse {
                         let parallel = crate::aarnn::maintenance::sparse_parallel(par, sm);
-                        crate::aarnn::maintenance::homeostatic_scale_sparse_rows_tracked_par(
-                            sm, e, k, w_max, t, parallel,
-                        );
+                        match refs.filter(|r| r.rows.len() == rows) {
+                            Some(r) => homeostatic_scale_sparse_rows_per_edge(
+                                sm, r, e, k, w_max, &bound, t, parallel,
+                            ),
+                            None => {
+                                crate::aarnn::maintenance::homeostatic_scale_sparse_rows_tracked_par(
+                                    sm, e, k, w_max, t, parallel,
+                                )
+                            }
+                        }
                         return;
                     }
                     let parallel = par.for_matrix(mat);
@@ -16262,14 +16271,15 @@ impl Runner {
         if !self.net.aarnn_plasticity_bound.per_edge() {
             return false;
         }
+        // Shapes in either storage (a sparse matrix's dense slot is a
+        // placeholder without columns).
+        let rec_dims: Vec<(usize, usize)> =
+            (0..self.w_hh_rec.len()).map(|l| self.rec_dim(l)).collect();
+        let fwd_dims: Vec<(usize, usize)> = self.w_hh_fwd.iter().map(Array2::dim).collect();
+        let bwd_dims: Vec<(usize, usize)> = self.w_hh_bwd.iter().map(Array2::dim).collect();
+        let (in_dim, out_dim) = (self.in_dim(), self.out_dim());
         let fits = match self.plastic_refs.as_mut() {
-            Some(r) => r.fit(
-                &self.w_in,
-                &self.w_hh_fwd,
-                &self.w_hh_bwd,
-                &self.w_hh_rec,
-                &self.w_out,
-            ),
+            Some(r) => r.fit_dims(in_dim, &fwd_dims, &bwd_dims, &rec_dims, out_dim),
             None => false,
         };
         if !fits {
@@ -16278,13 +16288,22 @@ impl Runner {
                     "[warn] per-edge plasticity references no longer fit the weight matrices (a matrix shrank outside neuron removal); re-taking them from the current weights"
                 );
             }
-            let refs = PlasticReferences::capture(
-                &self.w_in,
-                &self.w_hh_fwd,
-                &self.w_hh_bwd,
-                &self.w_hh_rec,
-                &self.w_out,
-            );
+            let capture =
+                |dense: &Array2<f64>, sparse: Option<&crate::aarnn::sparse::SparseRows>| {
+                    match sparse {
+                        Some(m) => EdgeReferences::capture_sparse(m),
+                        None => EdgeReferences::capture(dense),
+                    }
+                };
+            let refs = PlasticReferences {
+                w_in: capture(&self.w_in, self.sparse_in.as_ref()),
+                w_hh_fwd: self.w_hh_fwd.iter().map(EdgeReferences::capture).collect(),
+                w_hh_bwd: self.w_hh_bwd.iter().map(EdgeReferences::capture).collect(),
+                w_hh_rec: (0..self.w_hh_rec.len())
+                    .map(|l| capture(&self.w_hh_rec[l], self.rec_sparse(l)))
+                    .collect(),
+                w_out: capture(&self.w_out, self.sparse_out.as_ref()),
+            };
             nm_log!(
                 "[plasticity] per-edge bounds: {} reference efficacies ({:.2} MiB)",
                 refs.entries(),
@@ -16335,10 +16354,16 @@ impl Runner {
             let eta_site = eta * site.eta_factor();
             for (l, act) in act_h.iter().enumerate() {
                 let n = act.len();
-                let Some(mat) = self.w_hh_rec.get_mut(l) else {
-                    continue;
+                // Either storage: a sparse layer learns on its stored
+                // synapses (its dense slot is a placeholder).
+                let (dim, is_sparse) = match self.sparse_rec.get(l).and_then(Option::as_ref) {
+                    Some(m) => (m.dim(), true),
+                    None => match self.w_hh_rec.get(l) {
+                        Some(m) => (m.dim(), false),
+                        None => continue,
+                    },
                 };
-                if mat.nrows() != n || mat.ncols() != n {
+                if dim != (n, n) {
                     continue;
                 }
                 let row_post: Vec<bool> = (0..n).map(|j| site.is_post(l, j)).collect();
@@ -16357,8 +16382,14 @@ impl Runner {
                         continue;
                     }
                     let (mut released, mut efficacy) = (0.0, 0.0);
+                    let weight_of = |d: usize| -> f64 {
+                        match self.sparse_rec.get(l).and_then(Option::as_ref) {
+                            Some(m) => m.rows[j].get(d),
+                            None => self.w_hh_rec[l][(j, d)],
+                        }
+                    };
                     for &d in &modulators {
-                        let w = mat[(j, d)].abs();
+                        let w = weight_of(d).abs();
                         if w > 0.0 {
                             released += w * act[d];
                             efficacy += w;
@@ -16376,7 +16407,6 @@ impl Runner {
                     } else {
                         None
                     };
-                    let parallel = par.for_matrix(mat);
                     let sig = DopamineSiteSignals {
                         row_post: &row_post,
                         col_pre: &col_pre,
@@ -16385,16 +16415,20 @@ impl Runner {
                         dopamine_now: &dopamine_now,
                         dopamine_trace: trace,
                     };
-                    let (changed, moved) = apply_dopamine_site_rows(
-                        mat,
-                        refs,
-                        &sig,
-                        eta_site,
-                        w_min,
-                        w_max,
-                        &self.net.aarnn_plasticity_bound,
-                        parallel,
-                    );
+                    let bound = &self.net.aarnn_plasticity_bound;
+                    let (changed, moved) = if is_sparse {
+                        let mat = self.sparse_rec[l].as_mut().expect("sparse layer");
+                        let parallel = crate::aarnn::maintenance::sparse_parallel(par, mat);
+                        apply_dopamine_site_sparse_rows(
+                            mat, refs, &sig, eta_site, w_min, w_max, bound, parallel,
+                        )
+                    } else {
+                        let mat = &mut self.w_hh_rec[l];
+                        let parallel = par.for_matrix(mat);
+                        apply_dopamine_site_rows(
+                            mat, refs, &sig, eta_site, w_min, w_max, bound, parallel,
+                        )
+                    };
                     let stats = &mut self.dopamine_site_stats[k];
                     stats.0 += changed as u64;
                     stats.1 += moved;
@@ -16785,12 +16819,38 @@ impl Runner {
         };
         if let Some(sm) = sparse {
             // A sparse layer learns on its stored synapses (the device
-            // route is closed to sparse storage).
+            // route is closed to sparse storage), bounded per edge when the
+            // network asks for it, as the dense form below.
             let parallel =
                 crate::aarnn::maintenance::sparse_parallel(self.slow_maintenance.parallel, sm);
-            crate::aarnn::maintenance::apply_sparse_plasticity(
-                sm, &terms, step.rule, step.eta, step.w_min, step.w_max, parallel,
-            );
+            let refs = if self.net.aarnn_plasticity_bound.per_edge() {
+                self.plastic_refs
+                    .as_mut()
+                    .and_then(|r| Self::plastic_refs_of(r, matrix))
+                    .filter(|r| r.rows.len() == sm.nrows())
+            } else {
+                None
+            };
+            match refs {
+                Some(refs) => {
+                    apply_sparse_plasticity_per_edge(
+                        sm,
+                        refs,
+                        &terms,
+                        step.rule,
+                        step.eta,
+                        step.w_min,
+                        step.w_max,
+                        &self.net.aarnn_plasticity_bound,
+                        parallel,
+                    );
+                }
+                None => {
+                    crate::aarnn::maintenance::apply_sparse_plasticity(
+                        sm, &terms, step.rule, step.eta, step.w_min, step.w_max, parallel,
+                    );
+                }
+            }
             return;
         }
         let target = match matrix {

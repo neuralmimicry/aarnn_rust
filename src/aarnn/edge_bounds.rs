@@ -20,13 +20,16 @@
 //!
 //! Every kernel works one weight-matrix row (the synapses onto one cell) at a
 //! time with sequential code per row, so running rows on the Rayon pool
-//! never changes a result.
+//! never changes a result. Each has a dense and a sparse ([`SparseRows`])
+//! form sharing one row kernel over the row's synapses in column order, so
+//! the two storages give bit-identical weights and references.
 
 use ndarray::{Array2, ArrayViewMut1, Axis};
 use serde::{Deserialize, Serialize};
 
-use super::maintenance::PlasticityTerms;
+use super::maintenance::{PlasticityTerms, map_sparse_rows_mut};
 use super::plasticity::{PlasticityRule, SILENT_SYNAPSE_FLOOR, apply_weight_delta, weight_delta};
+use super::sparse::{SparseRow, SparseRows};
 use crate::config::PlasticityBound;
 
 /// Reference efficacies of one weight matrix's existing synapses: per row
@@ -55,6 +58,27 @@ impl EdgeReferences {
                     .collect();
                 // A filtered collect over-allocates by up to 2x; the
                 // references live as long as the network.
+                refs.shrink_to_fit();
+                refs
+            })
+            .collect();
+        Self {
+            cols: mat.ncols(),
+            rows,
+        }
+    }
+
+    /// [`Self::capture`] of a sparse matrix (its stored non-zero synapses).
+    pub fn capture_sparse(mat: &SparseRows) -> Self {
+        let rows = mat
+            .rows
+            .iter()
+            .map(|row| {
+                let mut refs: Vec<(u32, f32)> = row
+                    .iter()
+                    .filter(|(_, w)| w.is_finite())
+                    .map(|(c, w)| (c as u32, w as f32))
+                    .collect();
                 refs.shrink_to_fit();
                 refs
             })
@@ -165,17 +189,35 @@ impl PlasticReferences {
         w_hh_rec: &[Array2<f64>],
         w_out: &Array2<f64>,
     ) -> bool {
-        fn fit_all(refs: &mut Vec<EdgeReferences>, mats: &[Array2<f64>]) -> bool {
-            if refs.len() > mats.len() {
+        let dims = |m: &[Array2<f64>]| m.iter().map(Array2::dim).collect::<Vec<_>>();
+        self.fit_dims(
+            w_in.dim(),
+            &dims(w_hh_fwd),
+            &dims(w_hh_bwd),
+            &dims(w_hh_rec),
+            w_out.dim(),
+        )
+    }
+
+    /// [`Self::fit`] from the matrices' `(rows, cols)`, whatever their
+    /// storage (a sparse matrix's dense slot is a placeholder).
+    pub fn fit_dims(
+        &mut self,
+        w_in: (usize, usize),
+        w_hh_fwd: &[(usize, usize)],
+        w_hh_bwd: &[(usize, usize)],
+        w_hh_rec: &[(usize, usize)],
+        w_out: (usize, usize),
+    ) -> bool {
+        fn fit_all(refs: &mut Vec<EdgeReferences>, dims: &[(usize, usize)]) -> bool {
+            if refs.len() > dims.len() {
                 return false;
             }
-            refs.resize_with(mats.len(), EdgeReferences::default);
-            refs.iter_mut()
-                .zip(mats)
-                .all(|(r, m)| r.fit(m.nrows(), m.ncols()))
+            refs.resize_with(dims.len(), EdgeReferences::default);
+            refs.iter_mut().zip(dims).all(|(r, &(n, m))| r.fit(n, m))
         }
-        self.w_in.fit(w_in.nrows(), w_in.ncols())
-            && self.w_out.fit(w_out.nrows(), w_out.ncols())
+        self.w_in.fit(w_in.0, w_in.1)
+            && self.w_out.fit(w_out.0, w_out.1)
             && fit_all(&mut self.w_hh_fwd, w_hh_fwd)
             && fit_all(&mut self.w_hh_bwd, w_hh_bwd)
             && fit_all(&mut self.w_hh_rec, w_hh_rec)
@@ -317,6 +359,110 @@ where
         .collect()
 }
 
+/// [`map_rows_with_refs`] over the stored rows of a sparse matrix.
+fn map_sparse_rows_with_refs<F, T>(
+    mat: &mut SparseRows,
+    refs: &mut EdgeReferences,
+    parallel: bool,
+    f: F,
+) -> Vec<T>
+where
+    F: Fn(usize, &mut SparseRow, &mut Vec<(u32, f32)>) -> T + Sync + Send,
+    T: Send,
+{
+    debug_assert_eq!(mat.nrows(), refs.rows.len());
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use rayon::prelude::*;
+        return mat
+            .rows
+            .par_iter_mut()
+            .zip(refs.rows.par_iter_mut())
+            .enumerate()
+            .map(|(j, (row, r))| f(j, row, r))
+            .collect();
+    }
+    let _ = parallel;
+    mat.rows
+        .iter_mut()
+        .zip(refs.rows.iter_mut())
+        .enumerate()
+        .map(|(j, (row, r))| f(j, row, r))
+        .collect()
+}
+
+/// The synapses of one stored sparse row as `(column, &mut weight)`,
+/// columns ascending (a dense row's `iter_mut().enumerate()`).
+fn with_sparse_synapses<R>(
+    row: &mut SparseRow,
+    f: impl FnOnce(&mut dyn Iterator<Item = (usize, &mut f64)>) -> R,
+) -> R {
+    row.with_weights_mut(|cols, ws| {
+        let mut it = cols.iter().map(|&c| c as usize).zip(ws.iter_mut());
+        f(&mut it)
+    })
+}
+
+/// One row of the per-edge long-term rule: `synapses` are the row's
+/// `(column, weight)` in column order. Returns the synapses visited.
+#[allow(clippy::too_many_arguments)]
+fn plasticity_row_per_edge<'a>(
+    synapses: &mut dyn Iterator<Item = (usize, &'a mut f64)>,
+    row_refs: &mut Vec<(u32, f32)>,
+    terms: &PlasticityTerms,
+    row: usize,
+    rule: PlasticityRule,
+    eta: f64,
+    w_min: f64,
+    w_max: f64,
+    bound: &PlasticityBound,
+) -> usize {
+    let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+    if terms
+        .row_learns
+        .as_deref()
+        .is_some_and(|learns| !learns.get(row).copied().unwrap_or(false))
+    {
+        return 0;
+    }
+    let col_learns = terms.col_learns.as_deref();
+    let post = at(&terms.post, row);
+    let post_trace = at(&terms.post_trace, row);
+    let mut cursor = 0usize;
+    let mut visited = 0usize;
+    for (col, w) in synapses {
+        let current = *w;
+        if current == 0.0
+            || col_learns.is_some_and(|learns| !learns.get(col).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        visited += 1;
+        let delta = weight_delta(
+            rule,
+            eta,
+            at(&terms.pre, col),
+            post,
+            at(&terms.pre_trace, col),
+            post_trace,
+            current,
+        );
+        if current.is_finite() && delta.is_finite() {
+            *w = step_with_reference(
+                row_refs,
+                &mut cursor,
+                col,
+                current,
+                delta,
+                w_min,
+                w_max,
+                bound,
+            );
+        }
+    }
+    visited
+}
+
 /// [`super::maintenance::apply_matrix_plasticity`] with per-edge bounds:
 /// the same rule and the same visited synapses, each bounded by its own
 /// reference ([`apply_per_edge_delta`]). `refs` must already fit `mat`
@@ -336,56 +482,101 @@ pub fn apply_matrix_plasticity_per_edge(
     if refs.rows.len() != mat.nrows() {
         return 0;
     }
-    let cols = mat.ncols();
-    let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
-    let pre: Vec<f64> = (0..cols).map(|i| at(&terms.pre, i)).collect();
-    let pre_trace: Vec<f64> = (0..cols).map(|i| at(&terms.pre_trace, i)).collect();
-    let col_learns = terms.col_learns.as_deref();
     let visited = map_rows_with_refs(mat, refs, parallel, |row, mut weights, row_refs| {
-        if terms
-            .row_learns
-            .as_deref()
-            .is_some_and(|learns| !learns.get(row).copied().unwrap_or(false))
-        {
-            return 0usize;
-        }
-        let post = at(&terms.post, row);
-        let post_trace = at(&terms.post_trace, row);
-        let mut cursor = 0usize;
-        let mut visited = 0usize;
-        for (col, w) in weights.iter_mut().enumerate() {
-            let current = *w;
-            if current == 0.0
-                || col_learns.is_some_and(|learns| !learns.get(col).copied().unwrap_or(false))
-            {
-                continue;
-            }
-            visited += 1;
-            let delta = weight_delta(
-                rule,
-                eta,
-                pre[col],
-                post,
-                pre_trace[col],
-                post_trace,
-                current,
-            );
-            if current.is_finite() && delta.is_finite() {
-                *w = step_with_reference(
-                    row_refs,
-                    &mut cursor,
-                    col,
-                    current,
-                    delta,
-                    w_min,
-                    w_max,
-                    bound,
-                );
-            }
-        }
-        visited
+        plasticity_row_per_edge(
+            &mut weights.iter_mut().enumerate(),
+            row_refs,
+            terms,
+            row,
+            rule,
+            eta,
+            w_min,
+            w_max,
+            bound,
+        )
     });
     visited.into_iter().sum()
+}
+
+/// [`apply_matrix_plasticity_per_edge`] on a sparse matrix (its stored
+/// synapses; bit-identical to the dense form of the same matrix).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_sparse_plasticity_per_edge(
+    mat: &mut SparseRows,
+    refs: &mut EdgeReferences,
+    terms: &PlasticityTerms,
+    rule: PlasticityRule,
+    eta: f64,
+    w_min: f64,
+    w_max: f64,
+    bound: &PlasticityBound,
+    parallel: bool,
+) -> usize {
+    if refs.rows.len() != mat.nrows() {
+        return 0;
+    }
+    let visited = map_sparse_rows_with_refs(mat, refs, parallel, |row, weights, row_refs| {
+        with_sparse_synapses(weights, |syn| {
+            plasticity_row_per_edge(syn, row_refs, terms, row, rule, eta, w_min, w_max, bound)
+        })
+    });
+    visited.into_iter().sum()
+}
+
+/// One row of the per-edge homeostat: returns the row's summed magnitude
+/// before and after, or `None` when its cell has no rate error.
+fn homeostat_row_per_edge<'a>(
+    synapses: &mut dyn Iterator<Item = (usize, &'a mut f64)>,
+    row_refs: &[(u32, f32)],
+    rate_error: Option<&f64>,
+    k: f64,
+    w_max: f64,
+    bound: &PlasticityBound,
+) -> Option<(f64, f64)> {
+    let e = match rate_error {
+        Some(e) if e.is_finite() && *e != 0.0 => e.clamp(-1.0, 1.0),
+        _ => return None,
+    };
+    let up = libm::exp(k * e);
+    let down = libm::exp(-k * e);
+    let mut before = 0.0;
+    let mut after = 0.0;
+    let mut cursor = 0usize;
+    for (col, w) in synapses {
+        if *w == 0.0 {
+            continue;
+        }
+        let magnitude = w.abs();
+        let scaled = magnitude * if *w > 0.0 { up } else { down };
+        let c = col as u32;
+        while cursor < row_refs.len() && row_refs[cursor].0 < c {
+            cursor += 1;
+        }
+        let (lo, hi) = if cursor < row_refs.len() && row_refs[cursor].0 == c {
+            let r = (row_refs[cursor].1 as f64).abs();
+            let lo = (bound.lo.max(0.0) * r).max(SILENT_SYNAPSE_FLOOR);
+            let hi = (bound.hi * r).max(lo);
+            (lo.min(magnitude), hi.max(magnitude))
+        } else {
+            let hi = w_max.abs().max(magnitude);
+            (SILENT_SYNAPSE_FLOOR.min(hi), hi)
+        };
+        *w = scaled.clamp(lo, hi).copysign(*w);
+        before += magnitude;
+        after += w.abs();
+    }
+    Some((before, after))
+}
+
+fn add_row_totals(sums: Vec<Option<(f64, f64)>>, totals: Option<&mut [(f64, f64)]>) {
+    if let Some(t) = totals {
+        for (j, s) in sums.into_iter().enumerate() {
+            if let (Some((before, after)), Some(t)) = (s, t.get_mut(j)) {
+                t.0 += before;
+                t.1 += after;
+            }
+        }
+    }
 }
 
 /// [`super::maintenance::homeostatic_scale_rows_tracked_par`] with per-edge
@@ -407,48 +598,39 @@ pub fn homeostatic_scale_rows_per_edge(
         return;
     }
     let sums = map_rows_with_refs(mat, refs, parallel, |j, mut row, row_refs| {
-        let e = match rate_error.get(j) {
-            Some(e) if e.is_finite() && *e != 0.0 => e.clamp(-1.0, 1.0),
-            _ => return None,
-        };
-        let up = libm::exp(k * e);
-        let down = libm::exp(-k * e);
-        let mut before = 0.0;
-        let mut after = 0.0;
-        let mut cursor = 0usize;
-        for (col, w) in row.iter_mut().enumerate() {
-            if *w == 0.0 {
-                continue;
-            }
-            let magnitude = w.abs();
-            let scaled = magnitude * if *w > 0.0 { up } else { down };
-            let c = col as u32;
-            while cursor < row_refs.len() && row_refs[cursor].0 < c {
-                cursor += 1;
-            }
-            let (lo, hi) = if cursor < row_refs.len() && row_refs[cursor].0 == c {
-                let r = (row_refs[cursor].1 as f64).abs();
-                let lo = (bound.lo.max(0.0) * r).max(SILENT_SYNAPSE_FLOOR);
-                let hi = (bound.hi * r).max(lo);
-                (lo.min(magnitude), hi.max(magnitude))
-            } else {
-                let hi = w_max.abs().max(magnitude);
-                (SILENT_SYNAPSE_FLOOR.min(hi), hi)
-            };
-            *w = scaled.clamp(lo, hi).copysign(*w);
-            before += magnitude;
-            after += w.abs();
-        }
-        Some((before, after))
+        homeostat_row_per_edge(
+            &mut row.iter_mut().enumerate(),
+            row_refs,
+            rate_error.get(j),
+            k,
+            w_max,
+            bound,
+        )
     });
-    if let Some(t) = totals {
-        for (j, s) in sums.into_iter().enumerate() {
-            if let (Some((before, after)), Some(t)) = (s, t.get_mut(j)) {
-                t.0 += before;
-                t.1 += after;
-            }
-        }
+    add_row_totals(sums, totals);
+}
+
+/// [`homeostatic_scale_rows_per_edge`] on a sparse matrix.
+#[allow(clippy::too_many_arguments)]
+pub fn homeostatic_scale_sparse_rows_per_edge(
+    mat: &mut SparseRows,
+    refs: &mut EdgeReferences,
+    rate_error: &[f64],
+    k: f64,
+    w_max: f64,
+    bound: &PlasticityBound,
+    totals: Option<&mut [(f64, f64)]>,
+    parallel: bool,
+) {
+    if k <= 0.0 || mat.nrows() == 0 || mat.ncols() == 0 || refs.rows.len() != mat.nrows() {
+        return;
     }
+    let sums = map_sparse_rows_with_refs(mat, refs, parallel, |j, row, row_refs| {
+        with_sparse_synapses(row, |syn| {
+            homeostat_row_per_edge(syn, row_refs, rate_error.get(j), k, w_max, bound)
+        })
+    });
+    add_row_totals(sums, totals);
 }
 
 /// Per-cell signals of one dopamine-gated site over one matrix (rows are
@@ -469,6 +651,66 @@ pub struct DopamineSiteSignals<'a> {
     pub dopamine_trace: &'a [f64],
 }
 
+/// One postsynaptic row of the mushroom-body rule. Returns (synapses
+/// changed, summed |change in efficacy|).
+#[allow(clippy::too_many_arguments)]
+fn dopamine_site_row<'a>(
+    synapses: &mut dyn Iterator<Item = (usize, &'a mut f64)>,
+    mut row_refs: Option<&mut Vec<(u32, f32)>>,
+    sig: &DopamineSiteSignals<'_>,
+    row: usize,
+    eta: f64,
+    w_min: f64,
+    w_max: f64,
+    bound: &PlasticityBound,
+) -> (usize, f64) {
+    let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+    let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+    if !flag(sig.row_post, row) {
+        return (0, 0.0);
+    }
+    let da = at(sig.dopamine_now, row);
+    let d_trace = at(sig.dopamine_trace, row);
+    if da == 0.0 && d_trace == 0.0 {
+        return (0, 0.0);
+    }
+    let mut cursor = 0usize;
+    let mut changed = 0usize;
+    let mut moved = 0.0;
+    for (col, w) in synapses {
+        let current = *w;
+        if current == 0.0 || !flag(sig.col_pre, col) {
+            continue;
+        }
+        let term = da * at(sig.pre_eligibility, col) - at(sig.pre_spike, col) * d_trace;
+        if term == 0.0 {
+            continue;
+        }
+        let delta = -eta * term;
+        if !(current.is_finite() && delta.is_finite()) {
+            continue;
+        }
+        let next = match row_refs.as_deref_mut() {
+            Some(r) => {
+                step_with_reference(r, &mut cursor, col, current, delta, w_min, w_max, bound)
+            }
+            None => apply_weight_delta(current, delta, w_min, w_max),
+        };
+        if next != current {
+            changed += 1;
+            moved += (next - current).abs();
+        }
+        *w = next;
+    }
+    (changed, moved)
+}
+
+fn sum_site_rows(per_row: Vec<(usize, f64)>) -> (usize, f64) {
+    per_row
+        .into_iter()
+        .fold((0, 0.0), |(n, s), (dn, ds)| (n + dn, s + ds))
+}
+
 /// The mushroom-body rule of [`crate::config::DopamineGatedSite`] on one
 /// matrix: for every existing synapse from a presynaptic site cell onto a
 /// postsynaptic one, `delta = -eta x (dopamine_now_j x e_i - s_i x
@@ -487,59 +729,64 @@ pub fn apply_dopamine_site_rows(
     bound: &PlasticityBound,
     parallel: bool,
 ) -> (usize, f64) {
-    let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
-    let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
-    let row_kernel = |row: usize,
-                      mut weights: ArrayViewMut1<'_, f64>,
-                      mut row_refs: Option<&mut Vec<(u32, f32)>>|
-     -> (usize, f64) {
-        if !flag(sig.row_post, row) {
-            return (0, 0.0);
-        }
-        let da = at(sig.dopamine_now, row);
-        let d_trace = at(sig.dopamine_trace, row);
-        if da == 0.0 && d_trace == 0.0 {
-            return (0, 0.0);
-        }
-        let mut cursor = 0usize;
-        let mut changed = 0usize;
-        let mut moved = 0.0;
-        for (col, w) in weights.iter_mut().enumerate() {
-            let current = *w;
-            if current == 0.0 || !flag(sig.col_pre, col) {
-                continue;
-            }
-            let term = da * at(sig.pre_eligibility, col) - at(sig.pre_spike, col) * d_trace;
-            if term == 0.0 {
-                continue;
-            }
-            let delta = -eta * term;
-            if !(current.is_finite() && delta.is_finite()) {
-                continue;
-            }
-            let next = match row_refs.as_deref_mut() {
-                Some(r) => {
-                    step_with_reference(r, &mut cursor, col, current, delta, w_min, w_max, bound)
-                }
-                None => apply_weight_delta(current, delta, w_min, w_max),
-            };
-            if next != current {
-                changed += 1;
-                moved += (next - current).abs();
-            }
-            *w = next;
-        }
-        (changed, moved)
-    };
     let per_row: Vec<(usize, f64)> = match refs {
         Some(r) if r.rows.len() == mat.nrows() => {
-            map_rows_with_refs(mat, r, parallel, |j, row, rr| row_kernel(j, row, Some(rr)))
+            map_rows_with_refs(mat, r, parallel, |j, mut row, rr| {
+                dopamine_site_row(
+                    &mut row.iter_mut().enumerate(),
+                    Some(rr),
+                    sig,
+                    j,
+                    eta,
+                    w_min,
+                    w_max,
+                    bound,
+                )
+            })
         }
-        _ => super::maintenance::map_rows_mut(mat, parallel, |j, row| row_kernel(j, row, None)),
+        _ => super::maintenance::map_rows_mut(mat, parallel, |j, mut row| {
+            dopamine_site_row(
+                &mut row.iter_mut().enumerate(),
+                None,
+                sig,
+                j,
+                eta,
+                w_min,
+                w_max,
+                bound,
+            )
+        }),
     };
-    per_row
-        .into_iter()
-        .fold((0, 0.0), |(n, s), (dn, ds)| (n + dn, s + ds))
+    sum_site_rows(per_row)
+}
+
+/// [`apply_dopamine_site_rows`] on a sparse matrix (its stored synapses).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dopamine_site_sparse_rows(
+    mat: &mut SparseRows,
+    refs: Option<&mut EdgeReferences>,
+    sig: &DopamineSiteSignals<'_>,
+    eta: f64,
+    w_min: f64,
+    w_max: f64,
+    bound: &PlasticityBound,
+    parallel: bool,
+) -> (usize, f64) {
+    let per_row: Vec<(usize, f64)> = match refs {
+        Some(r) if r.rows.len() == mat.nrows() => {
+            map_sparse_rows_with_refs(mat, r, parallel, |j, row, rr| {
+                with_sparse_synapses(row, |syn| {
+                    dopamine_site_row(syn, Some(rr), sig, j, eta, w_min, w_max, bound)
+                })
+            })
+        }
+        _ => map_sparse_rows_mut(mat, parallel, |j, row| {
+            with_sparse_synapses(row, |syn| {
+                dopamine_site_row(syn, None, sig, j, eta, w_min, w_max, bound)
+            })
+        }),
+    };
+    sum_site_rows(per_row)
 }
 
 #[cfg(test)]
@@ -906,5 +1153,149 @@ mod tests {
         );
         assert_eq!(n3, 0);
         assert_eq!(m3, base);
+    }
+
+    /// A matrix with strong, weak, inhibitory and absent synapses, its
+    /// learning terms and a dopamine site over it.
+    fn mixed_matrix() -> Array2<f64> {
+        let mut m = Array2::<f64>::zeros((40, 36));
+        for ((r, c), w) in m.indexed_iter_mut() {
+            if (r * 5 + c * 7) % 4 == 0 {
+                *w = ((r * 3 + c) % 13) as f64 * 0.9 - 4.0;
+            }
+        }
+        m
+    }
+
+    fn bits(m: &Array2<f64>) -> Vec<u64> {
+        m.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn sparse_references_match_dense() {
+        let m = mixed_matrix();
+        let sp = SparseRows::from_dense(&m);
+        assert_eq!(
+            EdgeReferences::capture_sparse(&sp),
+            EdgeReferences::capture(&m)
+        );
+        let mut a = PlasticReferences::capture(&m, &[], &[], std::slice::from_ref(&m), &m);
+        let mut b = a.clone();
+        assert!(a.fit(&m, &[], &[], std::slice::from_ref(&m), &m));
+        assert!(b.fit_dims(m.dim(), &[], &[], &[m.dim()], m.dim()));
+        assert_eq!(a, b);
+        assert!(!b.fit_dims((m.nrows() - 1, m.ncols()), &[], &[], &[m.dim()], m.dim()));
+    }
+
+    #[test]
+    fn sparse_per_edge_kernels_are_bit_identical_to_dense() {
+        let base = mixed_matrix();
+        let b = per_edge();
+        let mut terms = terms_for(&base, 0.0, 0.0, 0.0, 0.0);
+        for (i, v) in terms.pre.iter_mut().enumerate() {
+            *v = (i % 3 == 0) as u8 as f64;
+        }
+        for (i, v) in terms.pre_trace.iter_mut().enumerate() {
+            *v = (i % 4) as f64 * 0.2;
+        }
+        for (j, v) in terms.post.iter_mut().enumerate() {
+            *v = (j % 2) as f64;
+        }
+        for (j, v) in terms.post_trace.iter_mut().enumerate() {
+            *v = (j % 5) as f64 * 0.1;
+        }
+        // References taken before a newborn strong synapse appears, so the
+        // "takes its own reference" path runs in both forms.
+        let mut dense = base.clone();
+        let mut refs_d = EdgeReferences::capture(&base);
+        dense[(3, 1)] = 6.5;
+        let mut sparse = SparseRows::from_dense(&dense);
+        let mut refs_s = refs_d.clone();
+        for parallel in [false, true] {
+            for _ in 0..20 {
+                let vd = apply_matrix_plasticity_per_edge(
+                    &mut dense,
+                    &mut refs_d,
+                    &terms,
+                    PlasticityRule::Stdp,
+                    0.02,
+                    0.0,
+                    1.0,
+                    &b,
+                    parallel,
+                );
+                let vs = apply_sparse_plasticity_per_edge(
+                    &mut sparse,
+                    &mut refs_s,
+                    &terms,
+                    PlasticityRule::Stdp,
+                    0.02,
+                    0.0,
+                    1.0,
+                    &b,
+                    parallel,
+                );
+                assert_eq!(vd, vs);
+            }
+            let err: Vec<f64> = (0..base.nrows())
+                .map(|j| (j as f64 - 20.0) / 20.0)
+                .collect();
+            let mut td = vec![(0.0, 0.0); base.nrows()];
+            let mut ts = td.clone();
+            homeostatic_scale_rows_per_edge(
+                &mut dense,
+                &mut refs_d,
+                &err,
+                0.05,
+                1.0,
+                &b,
+                Some(&mut td),
+                parallel,
+            );
+            homeostatic_scale_sparse_rows_per_edge(
+                &mut sparse,
+                &mut refs_s,
+                &err,
+                0.05,
+                1.0,
+                &b,
+                Some(&mut ts),
+                parallel,
+            );
+            assert_eq!(td, ts);
+            let post: Vec<bool> = (0..base.nrows()).map(|j| j % 3 == 0).collect();
+            let pre: Vec<bool> = (0..base.ncols()).map(|i| i % 2 == 0).collect();
+            let spike: Vec<f64> = (0..base.ncols())
+                .map(|i| (i % 5 == 0) as u8 as f64)
+                .collect();
+            let elig: Vec<f64> = (0..base.ncols()).map(|i| (i % 7) as f64 * 0.1).collect();
+            let da: Vec<f64> = (0..base.nrows()).map(|j| (j % 4) as f64 * 0.3).collect();
+            let da_tr: Vec<f64> = (0..base.nrows()).map(|j| (j % 3) as f64 * 0.2).collect();
+            let sig = site_signals(&post, &pre, &spike, &elig, &da, &da_tr);
+            for with_refs in [true, false] {
+                let (rd, rs) = if with_refs {
+                    (Some(&mut refs_d), Some(&mut refs_s))
+                } else {
+                    (None, None)
+                };
+                let d =
+                    apply_dopamine_site_rows(&mut dense, rd, &sig, 0.05, 0.0, 1.0, &b, parallel);
+                let s = apply_dopamine_site_sparse_rows(
+                    &mut sparse,
+                    rs,
+                    &sig,
+                    0.05,
+                    0.0,
+                    1.0,
+                    &b,
+                    parallel,
+                );
+                assert_eq!(d.0, s.0);
+                assert_eq!(d.1.to_bits(), s.1.to_bits());
+            }
+        }
+        assert_eq!(bits(&sparse.to_dense()), bits(&dense));
+        assert_eq!(refs_s, refs_d);
+        assert_eq!(refs_d.get(3, 1), Some(6.5));
     }
 }
