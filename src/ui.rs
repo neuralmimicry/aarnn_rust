@@ -2837,6 +2837,15 @@ struct ReplayCapture {
     /// network, so without this the anatomical stages (4-6) stay locked and
     /// the view falls back to the synthetic layered graph.
     topology_published: bool,
+    /// Graded (non-spiking) sensory channels of the trace (header
+    /// `graded_channels`, e.g. fly photoreceptors): their values are levels
+    /// 0..255 released tonically at `level / 255 * graded_hz` (model Hz)
+    /// through `Runner::set_graded_sensory_rates` on every sub-step, with no
+    /// spike encoding or random floor. Empty for a spike trace.
+    graded: Vec<usize>,
+    graded_hz: f64,
+    /// Spike-equivalent graded events delivered (log).
+    graded_events: f64,
 }
 
 #[cfg(feature = "ui_screenshot")]
@@ -2847,6 +2856,28 @@ impl ReplayCapture {
             std::env::var("NM_UI_REPLAY_CAPTURE_DIR").unwrap_or_else(|_| "ui_replay_frames".into()),
         );
         let text = std::fs::read_to_string(&input).ok()?;
+        // Header: graded channels, if the trace has any.
+        let header = text
+            .lines()
+            .next()
+            .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .unwrap_or_default();
+        let graded: Vec<usize> = header["graded_channels"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64().map(|i| i as usize))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let graded_hz = header["graded_release_hz_at_255"].as_f64().unwrap_or(0.0);
+        if !graded.is_empty() && !(graded_hz > 0.0) {
+            nm_err!(
+                "[ui.replay] {} lists graded channels without graded_release_hz_at_255",
+                input
+            );
+            return None;
+        }
         let mut rows = Vec::new();
         for line in text.lines().skip(1) {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -2899,6 +2930,13 @@ impl ReplayCapture {
             end_ms / 1000.0,
             input
         );
+        if !graded.is_empty() {
+            nm_log!(
+                "[ui.replay] {} graded sensory channels (level / 255 x {:.3} Hz, both sub-steps)",
+                graded.len(),
+                graded_hz
+            );
+        }
         Some(Self {
             rows,
             cursor: 0,
@@ -2938,6 +2976,9 @@ impl ReplayCapture {
             probes_added: false,
             probes_final: false,
             topology_published: false,
+            graded,
+            graded_hz,
+            graded_events: 0.0,
             reselect_at: {
                 let every = env_u64("NM_UI_REPLAY_EVERY", 10).max(1);
                 ((end_ms / (2.0 * every as f64)) as u64 / 4).clamp(75, 300)
@@ -11017,6 +11058,13 @@ impl App {
                 rp.index,
                 rp.dir.display()
             );
+            if !rp.graded.is_empty() {
+                nm_log!(
+                    "[ui.replay] graded sensory events delivered over {} frames: {:.3}",
+                    rp.frame,
+                    rp.graded_events
+                );
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return false;
         }
@@ -11054,6 +11102,9 @@ impl App {
                 }
             }
             let mut cnt_s = vec![0.0f32; n_s];
+            // graded channels: summed depolarisation fraction, frames
+            let mut grad_s = vec![0.0f32; if rp.graded.is_empty() { 0 } else { n_s }];
+            let mut grad_frames = 0.0f32;
             let mut cnt_h: Vec<Vec<f32>> = Vec::new();
             let mut cnt_o: Vec<f32> = Vec::new();
             let mut input_frames: Vec<(u64, Vec<u32>)> = Vec::with_capacity(rp.every as usize);
@@ -11065,11 +11116,44 @@ impl App {
                 if rp.phase.len() != n_s {
                     rp.phase = vec![0.0; n_s];
                 }
+                // Graded channels (fly photoreceptors): tonic release from the
+                // level on both sub-steps, as fly_pair_brains delivers it.
+                let mut is_graded = vec![false; if rp.graded.is_empty() { 0 } else { n_s }];
+                let mut graded_hz = Vec::with_capacity(rp.graded.len());
+                for &i in &rp.graded {
+                    if i < n_s {
+                        is_graded[i] = true;
+                        let level = values.get(i).copied().unwrap_or(0.0).clamp(0.0, 255.0);
+                        if level > 0.0 {
+                            graded_hz.push((i, level / 255.0 * rp.graded_hz));
+                            grad_s[i] += (level / 255.0) as f32;
+                        }
+                    }
+                }
+                let graded_active = !graded_hz.is_empty();
+                grad_frames += 1.0;
+                if !rp.graded.is_empty() {
+                    r.set_graded_sensory_rates(graded_hz);
+                    // Count what the runner accepted (channels it holds in w_in).
+                    let accepted = r.graded_sensory_rates();
+                    if rp.frame == 0 {
+                        nm_log!(
+                            "[ui.replay] runner accepted {} of {} graded channels on frame 0",
+                            accepted.len(),
+                            rp.graded.len()
+                        );
+                    }
+                    rp.graded_events += accepted.iter().map(|&(_, hz)| hz * 0.002).sum::<f64>();
+                }
+                let graded_at = |i: usize| is_graded.get(i).copied().unwrap_or(false);
                 // Embodiment client encoder (as celegans_depth_probe): a
                 // deterministic phase accumulator, input on the first 1 ms
                 // sub-step of each 2 ms frame.
                 let mut frame = vec![0i8; n_s];
                 for i in 0..n_s {
+                    if graded_at(i) {
+                        continue;
+                    }
                     rp.phase[i] += values.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                     if rp.phase[i] >= 1.0 {
                         rp.phase[i] -= 1.0;
@@ -11077,10 +11161,10 @@ impl App {
                     }
                 }
                 if rp.pass_through != Some(true) {
-                    let silent = frame.iter().all(|x| *x == 0);
+                    let silent = !graded_active && frame.iter().all(|x| *x == 0);
                     let floor = if silent { 0.08 } else { 0.01 };
-                    for x in frame.iter_mut() {
-                        if *x == 0 && rand::random::<f64>() < floor {
+                    for (i, x) in frame.iter_mut().enumerate() {
+                        if *x == 0 && !graded_at(i) && rand::random::<f64>() < floor {
                             *x = 1;
                         }
                     }
@@ -11135,8 +11219,9 @@ impl App {
                 (prev * 0.72).max(spike).max(graded.clamp(0.0, 1.0))
             };
             rp.act_s.resize(cnt_s.len(), 0.0);
-            for (a, n) in rp.act_s.iter_mut().zip(cnt_s.iter()) {
-                *a = lit(*a, *n, 0.0);
+            for (i, (a, n)) in rp.act_s.iter_mut().zip(cnt_s.iter()).enumerate() {
+                let g = grad_s.get(i).map_or(0.0, |g| g / grad_frames.max(1.0));
+                *a = lit(*a, *n, g);
             }
             rp.act_h.resize(cnt_h.len(), Vec::new());
             for (li, layer) in cnt_h.iter().enumerate() {

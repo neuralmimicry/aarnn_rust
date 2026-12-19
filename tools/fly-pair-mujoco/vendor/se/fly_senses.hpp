@@ -25,6 +25,11 @@
 // afferent fired. Range-fractionated members (_0, _1, ...; 0 = lowest threshold) carry
 // magnitude, as the receptor populations do.
 //
+// Photoreceptors are the exception when set_photoreceptor_io(PhotoreceptorIo::graded) is
+// chosen (a local change, LOCAL_CHANGES.md): R1-R8 do not spike, so each photoreceptor
+// channel runs a graded phototransduction model (GradedPhotoreceptor) and take() returns its
+// depolarisation as a level 0..255 instead of a spike bit.
+//
 // Frames and determinism: update() runs every basic step on simulated time, so spike counts
 // are a function of the simulation alone. Where take() is called sets the frame: the senses
 // probe takes a frame every 32 ms of simulated time, so its frames, like its counts, repeat
@@ -313,7 +318,8 @@ struct FlySenseInput {
   std::array<OdourTable, 2> antenna_odour{};
   std::array<OdourTable, 2> palp_odour{};
   std::array<double, 2> humidity{0.5, 0.5};
-  // compound eyes: linear RGB (0..1) per ommatidium (3 x kOmmatidiumCount), new frame flag
+  // compound eyes: linear RGB (0..1) per ommatidium (3 x that eye's ommatidium count, the
+  // compiled kOmmatidiumCount unless set_eye_ommatidia gave a lattice), new frame flag
   std::array<const float *, 2> eye_rgb{};
   bool eye_frame = false;
 };
@@ -337,6 +343,145 @@ inline double relax(double state, double target, double dt_s, double tau_s) {
 }
 inline constexpr double kSensePi = 3.14159265358979323846;
 inline constexpr double kDegToRad = kSensePi / 180.0;
+
+// ---------------------------------------------------------------------------------------
+// Graded photoreceptors (LOCAL_CHANGES.md). R1-R8 are non-spiking: light sets a graded
+// membrane potential, and the terminal releases histamine tonically in proportion. The
+// model, in real fly time on its own 0.25 ms clock:
+//   photon absorption: with noise on, each step absorbs a Poisson number of photons at
+//     kPrPhotonsPerS x luminance (luminance 1.0 = the brightest background of Juusola &
+//     Hardie 2001, doi 10.1085/jgp.117.1.3: ~3e6 photons/s, of which the cell detects about
+//     a tenth; its information saturates at ~3e5 absorbed photons/s), so dim light is
+//     discrete quantum events and bright light is smooth (shot noise only: the bumps' own
+//     amplitude and latency variance is not modelled, so this is the noise floor);
+//   Weber-like gain control: the adapting background A follows the absorbed intensity
+//     (tau 0.3 s) and divides it, z = I / A^0.85 (a partial Weber law);
+//   phototransduction delay and band-pass: a pure dead-time d, then a 5-stage first-order
+//     cascade (Fuortes & Hodgkin 1964, doi 10.1113/jphysiol.1964.sp007415) whose peak time
+//     is the measured impulse-response time to peak t_p. For R1-6 both adapt with the
+//     background (Juusola & Hardie 2001): t_p 40 ms at the dimmest background (BG-4) to
+//     20 ms at the brightest (BG0), dead-time ~25 ms to ~10 ms, interpolated in log
+//     intensity; the bright-adapted 3-dB cut-off comes out at their ~25 Hz;
+//   saturation: y = z' / (1 + z') of the filtered signal z', so the adapted plateau rises
+//     from ~20 mV (BG-2) to ~30 mV (BG0) above rest, within the 25-40 mV measured bright;
+//   membrane potential V = -65 mV + 60 mV x y (dark rest -60 to -75 mV, saturating
+//     responses >= 60 mV; Juusola & Hardie 2001).
+// R7/R8: no direct Drosophila measurement of their kinetics was found. R7/R8 input adds
+// slow, low-frequency signal to the motion pathway and its loss makes R1-6 and LMC
+// responses briefer (Wardill et al. 2012, doi 10.1126/science.1215317), so their t_p and
+// dead-time are ASSUMED 1.5x those of R1-6 (kPrInnerSlow; PROVISIONAL). Their smaller
+// rhabdomeres would also absorb fewer photons; that is not modelled either.
+// Absolute light level: the renderer's linear luminance 1.0 stands for BG0 (the arena is
+// lit as daylight; PROVISIONAL, kPrLogBright / kPrPhotonsPerS); below BG-2 the plateau
+// (12 mV at BG-4) is higher than the few mV measured, as the partial Weber law flattens
+// there (a known error). The histamine sign inversion onto the LMCs is the network's
+// (photoreceptor synapses are histaminergic and inhibitory, a histamine-gated chloride
+// channel; Hardie 1989, doi 10.1038/339704a0).
+inline constexpr double kPrStepS = 0.25e-3;   // model clock (real s)
+inline constexpr int kPrStages = 5;           // cascade order
+inline constexpr int kPrRing = 168;           // dead-time line: 1.5 x 25 ms / 0.25 ms + margin
+inline constexpr double kPrTpDimMs = 40.0, kPrTpBrightMs = 20.0;
+inline constexpr double kPrDeadDimMs = 25.0, kPrDeadBrightMs = 10.0;
+inline constexpr double kPrLogDim = -4.0, kPrLogBright = 0.0;  // BG-4, BG0 (log10 luminance)
+inline constexpr double kPrInnerSlow = 1.5;   // R7/R8 vs R1-6 kinetics: PROVISIONAL
+inline constexpr double kPrAdaptTauS = 0.3;
+inline constexpr double kPrWeberExp = 0.85;
+inline constexpr double kPrPhotonsPerS = 3e5;  // absorbed photons/s at luminance 1.0 (BG0)
+inline constexpr double kPrVDarkMv = -65.0, kPrVSpanMv = 60.0;
+
+// Deterministic photon counts (splitmix64 + exact Poisson below a mean of 30, normal above).
+struct PhotonNoise {
+  std::uint64_t state = 0x9e3779b97f4a7c15ull;
+  double uniform() {
+    std::uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    return (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+  }
+  double normal() {
+    const double u1 = uniform(), u2 = uniform();
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+  }
+  double poisson(double mean) {
+    if (mean <= 0.0)
+      return 0.0;
+    if (mean >= 30.0)
+      return std::max(0.0, mean + std::sqrt(mean) * normal());
+    const double l = std::exp(-mean);
+    double p = uniform();
+    int n = 0;
+    while (p > l) {
+      ++n;
+      p *= uniform();
+    }
+    return n;
+  }
+};
+
+struct GradedPhotoreceptor {
+  std::array<float, kPrRing> ring{};
+  int head = 0;
+  std::array<double, kPrStages> g{};
+  double a = 0.0;  // adapting background (luminance units)
+  double y = 0.0;  // normalised depolarisation, 0 = dark rest, 1 = +60 mV
+  double slow = 1.0;
+
+  static double sigma(double a) { return std::pow(std::max(1e-4, a), kPrWeberExp); }
+  // Background position between BG-4 (0) and BG0 (1).
+  static double light_level(double a) {
+    const double l = std::log10(std::max(1e-6, a));
+    return std::clamp((l - kPrLogDim) / (kPrLogBright - kPrLogDim), 0.0, 1.0);
+  }
+  double time_to_peak_ms() const {
+    const double x = light_level(a);
+    return slow * (kPrTpDimMs + (kPrTpBrightMs - kPrTpDimMs) * x);
+  }
+  double dead_time_ms() const {
+    const double x = light_level(a);
+    return slow * (kPrDeadDimMs + (kPrDeadBrightMs - kPrDeadDimMs) * x);
+  }
+  // Steady state under luminance i (the adapted plateau).
+  void prime(double i) {
+    a = i;
+    const double z = i / sigma(a);
+    ring.fill(static_cast<float>(z));
+    g.fill(z);
+    y = z / (1.0 + z);
+  }
+  // One kPrStepS step under luminance i; with `noise`, the absorbed photons are counted.
+  void step(double i, PhotonNoise *noise) {
+    if (noise) {
+      const double n = kPrPhotonsPerS * kPrStepS;
+      i = noise->poisson(std::max(0.0, i) * n) / n;
+    }
+    a = relax(a, i, kPrStepS, kPrAdaptTauS);
+    ring[static_cast<std::size_t>(head)] = static_cast<float>(i / sigma(a));
+    const double d = dead_time_ms() * 1e-3 / kPrStepS;  // steps back
+    const int d0 = std::min(kPrRing - 2, static_cast<int>(d));
+    const double fr = std::min(1.0, d - d0);
+    auto at = [&](int back) {
+      return static_cast<double>(ring[static_cast<std::size_t>((head - back + kPrRing) % kPrRing)]);
+    };
+    const double z = at(d0) * (1.0 - fr) + at(d0 + 1) * fr;
+    head = (head + 1) % kPrRing;
+    const double tau_ms = std::max(0.2, (time_to_peak_ms() - dead_time_ms()) / (kPrStages - 1));
+    const double k = 1.0 - std::exp(-kPrStepS * 1e3 / tau_ms);
+    double in = z;
+    for (double &s : g) {
+      s += k * (in - s);
+      in = s;
+    }
+    const double zf = std::max(0.0, g[kPrStages - 1]);
+    y = zf / (1.0 + zf);
+  }
+  double membrane_mv() const { return kPrVDarkMv + kPrVSpanMv * y; }
+};
+
+// How photoreceptor channels reach the network: `spike` is the original Weber-adapting
+// rate encoder (a phase-accumulator spike train, as every other afferent); `graded`
+// carries each photoreceptor's graded depolarisation (GradedPhotoreceptor) as a level.
+enum class PhotoreceptorIo { spike, graded };
 
 // ---------------------------------------------------------------------------------------
 // Per-sex body constants (fly_sense_tables.hpp, from body_spec*.json and the PROTOs; the
@@ -639,8 +784,56 @@ class FlySenses {
     primed_ = false;
     eye_primed_ = {false, false};
     eye_prime_now_ = {false, false};
-    lum_[0].assign(kOmmatidiumCount * 3, 0.0f);
-    lum_[1].assign(kOmmatidiumCount * 3, 0.0f);
+    if (!eye_custom_)
+      for (auto &p : eye_pale_) {
+        p.resize(static_cast<std::size_t>(kOmmatidiumCount));
+        for (int i = 0; i < kOmmatidiumCount; ++i)
+          p[static_cast<std::size_t>(i)] = kOmmatidia[i].pale ? 1 : 0;
+      }
+    for (std::size_t s = 0; s < 2; ++s)
+      lum_[s].assign(eye_pale_[s].size() * 3, 0.0f);
+    // an eye channel whose ommatidium this fly's eye does not have sees nothing
+    for (auto &ch : channels_)
+      if (ch.organ == Organ::photoreceptor && ch.ommatidium >= 0 && ch.side >= 0 && ch.side < 2 &&
+          static_cast<std::size_t>(ch.ommatidium) >= eye_pale_[static_cast<std::size_t>(ch.side)].size())
+        ch.ommatidium = -1;
+    pr_.clear();
+    pr_index_.assign(channels_.size(), -1);
+    pr_acc_s_ = 0.0;
+    if (pr_io_ == PhotoreceptorIo::graded)
+      for (std::size_t c = 0; c < channels_.size(); ++c)
+        if (channels_[c].organ == Organ::photoreceptor && channels_[c].ommatidium >= 0) {
+          pr_index_[c] = static_cast<int>(pr_.size());
+          pr_.emplace_back();
+          pr_.back().slow = channels_[c].receptor == 0 ? 1.0 : kPrInnerSlow;
+        }
+  }
+
+  // This fly's eye lattice (LOCAL_CHANGES.md): the pale flag of every ommatidium of each eye
+  // (0 left, 1 right); the vector sizes are the ommatidium counts. Set before configure();
+  // without it both eyes are the compiled NeuroMechFly table (kOmmatidia).
+  void set_eye_ommatidia(std::array<std::vector<char>, 2> pale) {
+    eye_pale_ = std::move(pale);
+    eye_custom_ = true;
+  }
+  std::size_t eye_ommatidia(int side) const { return eye_pale_[static_cast<std::size_t>(side)].size(); }
+
+  // Photoreceptor I/O mode; set before configure() (spike by default). Graded mode counts
+  // absorbed photons (shot noise) unless `photon_noise` is false; `seed` sets the counts.
+  void set_photoreceptor_io(PhotoreceptorIo mode, bool photon_noise = true,
+                            std::uint64_t seed = 0x5eedull) {
+    pr_io_ = mode;
+    pr_noise_on_ = photon_noise;
+    pr_noise_.state = seed;
+  }
+  bool photon_noise() const { return pr_noise_on_; }
+  PhotoreceptorIo photoreceptor_io() const { return pr_io_; }
+  // Whether channel i carries a graded level (0..255) in take() rather than a spike bit.
+  bool graded_channel(std::size_t i) const { return i < pr_index_.size() && pr_index_[i] >= 0; }
+  std::size_t graded_count() const { return pr_.size(); }
+  // Graded photoreceptor state of channel i (nullptr for a spiking channel).
+  const GradedPhotoreceptor *photoreceptor(std::size_t i) const {
+    return graded_channel(i) ? &pr_[static_cast<std::size_t>(pr_index_[i])] : nullptr;
   }
 
   std::size_t size() const { return channels_.size(); }
@@ -672,9 +865,9 @@ class FlySenses {
         }
       for (int s = 0; s < 2; ++s)
         if (in.eye_rgb[s])
-          for (int i = 0; i < kOmmatidiumCount; ++i) {
+          for (std::size_t i = 0; i < eye_pale_[static_cast<std::size_t>(s)].size(); ++i) {
             const float *rgb = in.eye_rgb[s] + 3 * i;
-            const bool pale = kOmmatidia[i].pale;
+            const bool pale = eye_pale_[static_cast<std::size_t>(s)][i] != 0;
             // R1-6 Rh1 broadband; R7 UV (pale Rh3 / yellow Rh4): no UV in the renderer, the
             // blue channel stands in; R8 pale Rh5 blue / yellow Rh6 green
             lum_[s][static_cast<std::size_t>(3 * i)] = 0.5f * (rgb[1] + rgb[2]);
@@ -685,7 +878,12 @@ class FlySenses {
     // the first update relaxes every adaptation state to its target (long time step)
     const double dt_adapt = primed_ ? dt : 1e3;
     primed_ = true;
-    for (auto &ch : channels_) {
+    if (!pr_.empty())
+      update_photoreceptors(dt);
+    for (std::size_t c = 0; c < channels_.size(); ++c) {
+      if (pr_index_[c] >= 0)
+        continue;  // graded: no spike train
+      auto &ch = channels_[c];
       const double rate = std::max(0.0, transduce(ch, in, dt_adapt));
       ch.phase += rate * dt;
       if (ch.phase >= 1.0) {
@@ -697,11 +895,17 @@ class FlySenses {
     }
   }
 
-  // Frame values in label order: 1 for each channel that fired since the previous take.
+  // Frame values in label order: 1 for each channel that fired since the previous take; a
+  // graded photoreceptor channel carries its depolarisation as a level 0..255 (0 = dark
+  // rest, 255 = +60 mV), so T must hold 0..255 (unsigned char or wider) in graded mode.
   template <typename T>
   void take(std::vector<T> &out) {
     out.resize(channels_.size());
     for (std::size_t i = 0; i < channels_.size(); ++i) {
+      if (pr_index_[i] >= 0) {
+        out[i] = T(std::lround(255.0 * pr_[static_cast<std::size_t>(pr_index_[i])].y));
+        continue;
+      }
       out[i] = channels_[i].latched ? T(1) : T(0);
       channels_[i].latched = false;
     }
@@ -730,8 +934,34 @@ class FlySenses {
     ch.phase = label_phase(label);
     const auto &index = sense_label_index();
     const auto it = index.find(label);
-    if (it == index.end())
+    if (it == index.end()) {
+      // an eye with more ommatidia than the compiled table (a per-individual lattice,
+      // set_eye_ommatidia): dros_s_eye_{l|r}_{id}_{r16|r7|r8} with id past the table joins
+      // that eye's group; configure() leaves it dark if the eye has no such ommatidium
+      const std::string pre = "dros_s_eye_";
+      if (label.compare(0, pre.size(), pre) != 0 || label.size() < pre.size() + 6)
+        return ch;
+      const char side = label[pre.size()];
+      const std::size_t us = label.find('_', pre.size() + 2);
+      if ((side != 'l' && side != 'r') || label[pre.size() + 1] != '_' || us == std::string::npos)
+        return ch;
+      const std::string digits = label.substr(pre.size() + 2, us - pre.size() - 2);
+      const std::string rec = label.substr(us + 1);
+      if (digits.empty() || digits.size() > 6 ||
+          digits.find_first_not_of("0123456789") != std::string::npos ||
+          (rec != "r16" && rec != "r7" && rec != "r8"))
+        return ch;
+      const std::string group = std::string("eye_") + side + "_" + rec;
+      for (int g = 0; g < kSenseGroupCount; ++g)
+        if (group == kSenseGroups[g].group) {
+          ch.group = g;
+          ch.k = std::stoi(digits);
+          ch.n = std::max(kSenseGroups[g].n_channels, ch.k + 1);
+          classify(ch, kSenseGroups[g].group);
+          return ch;
+        }
       return ch;
+    }
     ch.group = it->second.group;
     ch.k = it->second.k;
     ch.n = it->second.n;
@@ -1444,7 +1674,37 @@ class FlySenses {
     return ch.r_max * above(x, ch.lo);
   }
 
+  // Graded photoreceptors: prime on each eye's first frame, then step on their own clock.
+  void update_photoreceptors(double dt_s) {
+    for (std::size_t c = 0; c < channels_.size(); ++c) {
+      const int p = pr_index_[c];
+      if (p < 0)
+        continue;
+      const auto &ch = channels_[c];
+      if (eye_prime_now_[static_cast<std::size_t>(ch.side)])
+        pr_[static_cast<std::size_t>(p)].prime(pr_intensity(ch));
+    }
+    pr_acc_s_ += dt_s;
+    while (pr_acc_s_ >= kPrStepS) {
+      pr_acc_s_ -= kPrStepS;
+      for (std::size_t c = 0; c < channels_.size(); ++c)
+        if (pr_index_[c] >= 0)
+          pr_[static_cast<std::size_t>(pr_index_[c])].step(pr_intensity(channels_[c]),
+                                                           pr_noise_on_ ? &pr_noise_ : nullptr);
+    }
+  }
+  double pr_intensity(const SenseChannel &ch) const {
+    return lum_[static_cast<std::size_t>(ch.side)]
+               [static_cast<std::size_t>(3 * ch.ommatidium + ch.receptor)];
+  }
+
   bool male_ = false;
+  PhotoreceptorIo pr_io_ = PhotoreceptorIo::spike;
+  bool pr_noise_on_ = true;
+  PhotonNoise pr_noise_;
+  std::vector<GradedPhotoreceptor> pr_;
+  std::vector<int> pr_index_;  // per channel: index into pr_, -1 for a spiking channel
+  double pr_acc_s_ = 0.0;
   // adaptation states start at their steady state: on the first update, and for the
   // photoreceptors on each eye's first frame (no start-up burst)
   bool primed_ = false;
@@ -1452,6 +1712,8 @@ class FlySenses {
   std::vector<SenseChannel> channels_;
   std::vector<std::string> unknown_, absent_;
   std::array<std::vector<float>, 2> lum_;
+  std::array<std::vector<char>, 2> eye_pale_;
+  bool eye_custom_ = false;
   std::array<AntennaGeometry, 2> antenna_{antenna_geometry(0), antenna_geometry(1)};
 };
 

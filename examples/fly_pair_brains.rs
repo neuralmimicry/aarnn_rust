@@ -22,13 +22,27 @@
 //!   --world fly_pair_world --model fly_pair_arena.xml --female-labels f.json \
 //!   --male-labels m.json --out DIR --seconds 60 [--trace-every 1] \
 //!   [--world-arg --eye-trace ...] [--type-log 'L1,L2,Mi1,T4*,LC10a' --type-window-ms 50]
+//!   [--cell-log 'L1,LC11']
 //! ```
+//!
+//! Photoreceptors (`--photoreceptor-io graded`, the default) are non-spiking: the world sends
+//! each one's graded depolarisation as a level 0..255 (0..60 mV above dark rest,
+//! tools/fly-pair-mujoco/vendor/se/LOCAL_CHANGES.md) and the brain releases from it
+//! tonically, `level / 255 x 100 Hz` (real fly time; 35.4 Hz model) spike-equivalent events
+//! through the photoreceptor synapses on both substeps (`Runner::set_graded_sensory_rates`),
+//! with no random floor; the histaminergic synapses onto the lamina monopolar cells are
+//! inhibitory in the network. `spike` keeps the old rate-coded spike trains for comparison.
+//! Eye levels are logged every `--eye-level-every` frames (default 10) to
+//! `<fly>_eye_levels.jsonl`. In `<fly>_sensors.jsonl` those channels carry their level
+//! (0..255) and the header lists them (`graded_channels`, `graded_release_hz_at_255`), so
+//! the UI replay (`NM_UI_REPLAY_INPUT`) drives them graded too; spike channels read 0/1.
 //!
 //! `--world-arg` passes one argument through to the world (repeatable). `--type-log`
 //! writes `<fly>_types.jsonl`: per window, the mean spike rate of every hidden cell group
 //! (connectome cell types from the network's `connectome_labels.hidden_nodes`; a pattern
 //! ending in `*` is a prefix) and, for graded (non-spiking) cells, their mean
-//! spike-equivalent release rate.
+//! spike-equivalent release rate. `--cell-log` writes `<fly>_cells.jsonl`: the same rate
+//! per window for every single cell of the named types (header: their labels).
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -53,7 +67,14 @@ struct Args {
     world_args: Vec<String>,
     type_log: Vec<String>,
     type_window_ms: f64,
+    cell_log: Vec<String>,
+    graded_eyes: bool,
+    eye_level_every: u64,
 }
+
+/// Spike-equivalent release (model Hz) of a photoreceptor at full depolarisation (+60 mV):
+/// 100 Hz real, the old rate encoder's maximum, so the mean drive is unchanged.
+const PHOTORECEPTOR_RELEASE_HZ: f64 = 100.0 / std::f64::consts::SQRT_2 / 2.0;
 
 fn parse() -> Result<Args, String> {
     let mut a = Args {
@@ -71,6 +92,9 @@ fn parse() -> Result<Args, String> {
         world_args: Vec::new(),
         type_log: Vec::new(),
         type_window_ms: 50.0,
+        cell_log: Vec::new(),
+        graded_eyes: true,
+        eye_level_every: 10,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -94,7 +118,24 @@ fn parse() -> Result<Args, String> {
                     .filter(|t| !t.is_empty())
                     .collect()
             }
+            "--cell-log" => {
+                a.cell_log = v()?
+                    .split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            }
             "--type-window-ms" => a.type_window_ms = v()?.parse().map_err(|_| "type-window-ms")?,
+            "--photoreceptor-io" => {
+                a.graded_eyes = match v()?.as_str() {
+                    "graded" => true,
+                    "spike" => false,
+                    o => return Err(format!("--photoreceptor-io: graded or spike, not {o}")),
+                }
+            }
+            "--eye-level-every" => {
+                a.eye_level_every = v()?.parse().map_err(|_| "eye-level-every")?;
+            }
             "--placement" => {
                 for _ in 0..6 {
                     a.placement.push(v()?);
@@ -120,6 +161,94 @@ struct Brain {
     in_total: u64,
     hidden_total: u64,
     types: Option<TypeLog>,
+    cells: Option<CellLog>,
+    /// Graded photoreceptor channels (sensory indices), empty in spike mode.
+    graded: Vec<usize>,
+    is_graded: Vec<bool>,
+    graded_events: f64,
+    eye_levels: Option<BufWriter<std::fs::File>>,
+    eye_level_every: u64,
+}
+
+/// Index of the first pattern (`T4*` = prefix) matching a hidden label's cell type
+/// (`region:type:side:id`).
+fn type_pattern(patterns: &[String], label: &str) -> Option<usize> {
+    let ty = label.split(':').nth(1).unwrap_or("");
+    patterns.iter().position(|p| match p.strip_suffix('*') {
+        Some(pre) => ty.starts_with(pre),
+        None => ty == p,
+    })
+}
+
+/// Per-window rate of every hidden cell of the named types (`--cell-log`): spikes/s,
+/// or the spike-equivalent release rate of a graded cell.
+struct CellLog {
+    idx: Vec<usize>,
+    spikes: Vec<u32>,
+    graded: Vec<f64>,
+    is_graded: Vec<bool>,
+    frames: u64,
+    window_frames: u64,
+    out: BufWriter<std::fs::File>,
+}
+
+impl CellLog {
+    fn new(
+        patterns: &[String],
+        labels: &[String],
+        window_frames: u64,
+        mut out: BufWriter<std::fs::File>,
+    ) -> Self {
+        let idx: Vec<usize> = (0..labels.len())
+            .filter(|&j| type_pattern(patterns, &labels[j]).is_some())
+            .collect();
+        let names: Vec<&str> = idx.iter().map(|&j| labels[j].as_str()).collect();
+        let window_frames = window_frames.max(1);
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::json!({"schema": "fly-pair-cells-v1", "window_ms": window_frames * 2,
+                               "hidden_index": idx, "cells": names})
+        );
+        let n = idx.len();
+        Self {
+            idx,
+            spikes: vec![0; n],
+            graded: vec![0.0; n],
+            is_graded: vec![false; n],
+            frames: 0,
+            window_frames,
+            out,
+        }
+    }
+
+    fn frame(&mut self, t_s: f64, spk: &[Vec<u8>], graded: &[Option<f64>]) {
+        let layer = spk.first().map(|l| l.as_slice()).unwrap_or(&[]);
+        for (k, &j) in self.idx.iter().enumerate() {
+            self.spikes[k] += u32::from(layer.get(j).copied().unwrap_or(0));
+            if let Some(Some(r)) = graded.get(j) {
+                self.graded[k] += r;
+                self.is_graded[k] = true;
+            }
+        }
+        self.frames += 1;
+        if self.frames % self.window_frames == 0 {
+            let w = self.window_frames as f64;
+            let hz: Vec<f64> = (0..self.idx.len())
+                .map(|k| {
+                    let r = if self.is_graded[k] {
+                        self.graded[k] / w
+                    } else {
+                        self.spikes[k] as f64 / (w * 0.002)
+                    };
+                    (r * 100.0).round() / 100.0
+                })
+                .collect();
+            let _ = writeln!(self.out, "{}", serde_json::json!({"time_s": t_s, "hz": hz}));
+            self.spikes.iter_mut().for_each(|x| *x = 0);
+            self.graded.iter_mut().for_each(|x| *x = 0.0);
+        }
+    }
 }
 
 /// Per-window rates of hidden cell groups (`--type-log`).
@@ -144,16 +273,7 @@ impl TypeLog {
         window_frames: u64,
         out: BufWriter<std::fs::File>,
     ) -> Self {
-        let member: Vec<Option<usize>> = labels
-            .iter()
-            .map(|l| {
-                let ty = l.split(':').nth(1).unwrap_or("");
-                patterns.iter().position(|p| match p.strip_suffix('*') {
-                    Some(pre) => ty.starts_with(pre),
-                    None => ty == p,
-                })
-            })
-            .collect();
+        let member: Vec<Option<usize>> = labels.iter().map(|l| type_pattern(patterns, l)).collect();
         let mut cells = vec![0usize; patterns.len()];
         for g in member.iter().flatten() {
             cells[*g] += 1;
@@ -233,28 +353,35 @@ impl Brain {
         seed: u64,
         type_log: &[String],
         type_window_ms: f64,
+        cell_log: &[String],
+        graded_eyes: bool,
+        eye_level_every: u64,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // hidden cell types from the trailing connectome_labels object
-        let hidden_labels: Vec<String> = if type_log.is_empty() {
-            Vec::new()
-        } else {
-            let key = "\"connectome_labels\":";
-            let at = raw.rfind(key).ok_or("network has no connectome_labels")?;
-            let tail = raw[at + key.len()..].trim_end();
-            let tail = tail.strip_suffix('}').unwrap_or(tail);
-            let v: serde_json::Value =
-                serde_json::from_str(tail).map_err(|e| format!("connectome_labels: {e}"))?;
-            v["hidden_nodes"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        // hidden cell types and sensory labels from the trailing connectome_labels object
+        let (hidden_labels, sensory_labels): (Vec<String>, Vec<String>) =
+            if type_log.is_empty() && cell_log.is_empty() && !graded_eyes {
+                (Vec::new(), Vec::new())
+            } else {
+                let key = "\"connectome_labels\":";
+                let at = raw.rfind(key).ok_or("network has no connectome_labels")?;
+                let tail = raw[at + key.len()..].trim_end();
+                let tail = tail.strip_suffix('}').unwrap_or(tail);
+                let v: serde_json::Value =
+                    serde_json::from_str(tail).map_err(|e| format!("connectome_labels: {e}"))?;
+                let names = |key: &str| -> Vec<String> {
+                    v[key]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                (names("hidden_nodes"), names("sensory_nodes"))
+            };
         let mut runner = Runner::new(
             LIFParams::default(),
             STDPParams::default(),
@@ -275,6 +402,23 @@ impl Brain {
             aarnn_rust::spike_io::profiles::SpikeInputEncodingStrategy::Threshold
         );
         let hidden: usize = runner.v_h.iter().map(|v| v.len()).sum();
+        let graded: Vec<usize> = if graded_eyes {
+            if sensory_labels.len() != n_s {
+                return Err(format!(
+                    "{name}: {} sensory labels for {n_s} sensory cells",
+                    sensory_labels.len()
+                ));
+            }
+            (0..n_s)
+                .filter(|&i| sensory_labels[i].starts_with("dros_s_eye_"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut is_graded = vec![false; n_s];
+        for &i in &graded {
+            is_graded[i] = true;
+        }
         let info = serde_json::json!({
             "brain": name,
             "network": path,
@@ -289,6 +433,9 @@ impl Brain {
             "plasticity_enabled": runner.net.aarnn_plasticity_enabled,
             "input_strategy": format!("{:?}", runner.net.spike_io.input_strategy),
             "pass_through": pass_through,
+            "photoreceptor_io": if graded_eyes { "graded" } else { "spike" },
+            "graded_photoreceptors": graded.len(),
+            "photoreceptor_release_hz_model": PHOTORECEPTOR_RELEASE_HZ,
             "neuromod_levels": runner.neuromod_levels(),
         });
         eprintln!("[brains] {info}");
@@ -312,9 +459,33 @@ impl Brain {
                 "network": path,
                 "frame_ms": 2.0,
                 "encoding": "1 = the drosophila_senses_v1 afferent fired since the previous frame",
+                "graded_channels": graded,
+                "graded_release_hz_at_255": PHOTORECEPTOR_RELEASE_HZ,
+                "graded_encoding": "graded channels: photoreceptor depolarisation level 0..255 (0..60 mV above dark rest), released tonically at level / 255 x graded_release_hz_at_255 (model Hz) on every 1 ms substep",
             })
         )
         .map_err(|e| e.to_string())?;
+        let eye_levels = if graded.is_empty() || eye_level_every == 0 {
+            None
+        } else {
+            let mut f = open(format!("{name}_eye_levels.jsonl"))?;
+            let labels: Vec<&str> = graded.iter().map(|&i| sensory_labels[i].as_str()).collect();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "schema": "fly-pair-eye-levels-v1",
+                    "brain": name,
+                    "every_frames": eye_level_every,
+                    "frame_ms": 2.0,
+                    "encoding": "graded photoreceptor depolarisation, 0..255 = 0..60 mV above dark rest",
+                    "sensory_index": graded,
+                    "labels": labels,
+                })
+            )
+            .map_err(|e| e.to_string())?;
+            Some(f)
+        };
         Ok(Self {
             runner,
             n_s,
@@ -338,25 +509,70 @@ impl Brain {
                     open(format!("{name}_types.jsonl"))?,
                 ))
             },
+            cells: if cell_log.is_empty() {
+                None
+            } else {
+                Some(CellLog::new(
+                    cell_log,
+                    &hidden_labels,
+                    (type_window_ms / 2.0).round().max(1.0) as u64,
+                    open(format!("{name}_cells.jsonl"))?,
+                ))
+            },
+            graded,
+            is_graded,
+            graded_events: 0.0,
+            eye_levels,
+            eye_level_every,
         })
     }
 
     /// One 2 ms frame: record and encode the senses, two 1 ms substeps, MN spikes out.
     fn frame(&mut self, k: u64, senses: &[u8]) -> Vec<u8> {
         let t_s = k as f64 * 0.002;
-        let mut row = String::with_capacity(self.n_s * 2 + 40);
+        let mut row = String::with_capacity(self.n_s * 2 + self.graded.len() * 2 + 40);
         row.push_str(&format!("{{\"time_s\":{t_s:.3},\"sensors\":["));
         for (i, v) in senses.iter().enumerate() {
             if i > 0 {
                 row.push(',');
             }
-            row.push(if *v != 0 { '1' } else { '0' });
+            if self.is_graded[i] {
+                row.push_str(&v.to_string());
+            } else {
+                row.push(if *v != 0 { '1' } else { '0' });
+            }
         }
         row.push_str("]}\n");
         let _ = self.trace.write_all(row.as_bytes());
+        // graded photoreceptors: tonic release from the depolarisation level, both substeps
+        let mut graded_hz = Vec::with_capacity(self.graded.len());
+        for &i in &self.graded {
+            let level = senses.get(i).copied().unwrap_or(0);
+            if level > 0 {
+                graded_hz.push((i, f64::from(level) / 255.0 * PHOTORECEPTOR_RELEASE_HZ));
+            }
+        }
+        if let Some(f) = self.eye_levels.as_mut()
+            && k % self.eye_level_every == 0
+        {
+            let levels: Vec<u8> = self
+                .graded
+                .iter()
+                .map(|&i| senses.get(i).copied().unwrap_or(0))
+                .collect();
+            let _ = writeln!(f, "{{\"time_s\":{t_s:.3},\"levels\":{levels:?}}}");
+        }
+        self.graded_events += graded_hz.iter().map(|&(_, hz)| hz * 0.002).sum::<f64>();
+        let graded_active = !graded_hz.is_empty();
+        if !self.graded.is_empty() {
+            self.runner.set_graded_sensory_rates(graded_hz);
+        }
         // embodiment client encoder: deterministic phase accumulator
         let mut input = vec![0i8; self.n_s];
         for i in 0..self.n_s {
+            if self.is_graded[i] {
+                continue;
+            }
             let v = if senses.get(i).copied().unwrap_or(0) != 0 {
                 1.0
             } else {
@@ -368,12 +584,13 @@ impl Brain {
                 input[i] = 1;
             }
         }
-        // profile encoder floor on binary inputs (as the UI replay)
+        // profile encoder floor on binary inputs (as the UI replay); graded photoreceptors
+        // carry no spikes and get none
         if !self.pass_through {
-            let silent = input.iter().all(|x| *x == 0);
+            let silent = !graded_active && input.iter().all(|x| *x == 0);
             let floor = if silent { 0.08 } else { 0.01 };
-            for x in input.iter_mut() {
-                if *x == 0 && self.rng.f64() < floor {
+            for (i, x) in input.iter_mut().enumerate() {
+                if *x == 0 && !self.is_graded[i] && self.rng.f64() < floor {
                     *x = 1;
                 }
             }
@@ -394,7 +611,7 @@ impl Brain {
             for layer in &s.spk_h {
                 self.hidden_total += layer.iter().filter(|x| **x != 0).count() as u64;
             }
-            if self.types.is_some() {
+            if self.types.is_some() || self.cells.is_some() {
                 if spk_frame.is_empty() {
                     spk_frame = s
                         .spk_h
@@ -410,9 +627,14 @@ impl Brain {
                 }
             }
         }
-        if let Some(tl) = self.types.as_mut() {
+        if self.types.is_some() || self.cells.is_some() {
             let graded = self.runner.graded_equivalent_rate_h(0);
-            tl.frame(t_s + 0.002, &spk_frame, &graded);
+            if let Some(tl) = self.types.as_mut() {
+                tl.frame(t_s + 0.002, &spk_frame, &graded);
+            }
+            if let Some(cl) = self.cells.as_mut() {
+                cl.frame(t_s + 0.002, &spk_frame, &graded);
+            }
         }
         let fired: Vec<usize> = out
             .iter()
@@ -448,6 +670,12 @@ impl Brain {
         if let Some(tl) = self.types.as_mut() {
             let _ = tl.out.flush();
         }
+        if let Some(cl) = self.cells.as_mut() {
+            let _ = cl.out.flush();
+        }
+        if let Some(f) = self.eye_levels.as_mut() {
+            let _ = f.flush();
+        }
     }
 }
 
@@ -462,6 +690,9 @@ fn main() -> Result<(), String> {
         a.seed,
         &a.type_log,
         a.type_window_ms,
+        &a.cell_log,
+        a.graded_eyes,
+        a.eye_level_every,
     )?;
     let mut male = Brain::load(
         "male",
@@ -470,6 +701,9 @@ fn main() -> Result<(), String> {
         a.seed.wrapping_add(1),
         &a.type_log,
         a.type_window_ms,
+        &a.cell_log,
+        a.graded_eyes,
+        a.eye_level_every,
     )?;
     let world_log = std::fs::File::create(a.out.join("world.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&a.world);
@@ -484,6 +718,8 @@ fn main() -> Result<(), String> {
     if let Some(n) = a.trace_every {
         cmd.arg("--trace-every").arg(n.to_string());
     }
+    cmd.arg("--photoreceptor-io")
+        .arg(if a.graded_eyes { "graded" } else { "spike" });
     cmd.args(&a.world_args);
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -542,8 +778,8 @@ fn main() -> Result<(), String> {
         "sim_s": done as f64 * 0.002,
         "wall_s": t0.elapsed().as_secs_f64(),
         "world_exit": status.code(),
-        "female": {"sensory_spikes_in": female.in_total, "hidden_spikes": female.hidden_total, "mn_spikes": female.out_total, "neuromod_levels": female.runner.neuromod_levels()},
-        "male": {"sensory_spikes_in": male.in_total, "hidden_spikes": male.hidden_total, "mn_spikes": male.out_total, "neuromod_levels": male.runner.neuromod_levels()},
+        "female": {"sensory_spikes_in": female.in_total, "graded_photoreceptor_events_in": female.graded_events, "hidden_spikes": female.hidden_total, "mn_spikes": female.out_total, "neuromod_levels": female.runner.neuromod_levels()},
+        "male": {"sensory_spikes_in": male.in_total, "graded_photoreceptor_events_in": male.graded_events, "hidden_spikes": male.hidden_total, "mn_spikes": male.out_total, "neuromod_levels": male.runner.neuromod_levels()},
     });
     eprintln!("[brains] {summary}");
     std::fs::write(a.out.join("summary.json"), summary.to_string()).map_err(|e| e.to_string())?;
