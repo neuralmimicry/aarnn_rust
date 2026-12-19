@@ -10128,7 +10128,10 @@ impl Runner {
         // The imported network has its own myelin history: a rebuild must
         // not carry the previous network's axon levels over by index, and
         // its onset is still to come unless its runtime state says so.
-        self.myelin_onset_done = false;
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            self.myelin_onset_done = false;
+        }
         // Replace weights
         self.w_in = nd_from_mat_owned(std::mem::take(&mut snap.w_in))?;
         self.w_hh_fwd = std::mem::take(&mut snap.w_hh_fwd)
