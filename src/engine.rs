@@ -157,6 +157,9 @@ pub enum EnginePayloadKind {
     Auto,
     Config,
     Snapshot,
+    /// A SONATA import request (`crate::sonata::request_from_json`): the
+    /// runtime converts the circuit to a snapshot before the engine sees it.
+    Sonata,
 }
 
 /// A network is larger than the neuron cap a hosted plan allows.
@@ -231,18 +234,22 @@ impl RunnerEngine {
     }
 
     pub fn new(spec: EngineSpec) -> anyhow::Result<Self> {
-        let mut runner = Runner::new(
+        let runner = Runner::new(
             spec.lif.clone(),
             spec.stdp.clone(),
             spec.net.clone(),
             spec.neuron_model()?,
             spec.learning()?,
         );
+        Ok(Self::from_runner(spec, runner))
+    }
+
+    fn from_runner(spec: EngineSpec, mut runner: Runner) -> Self {
         if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
             eprintln!("{note}");
         }
         let status = Self::status_from_runner(&runner, &spec);
-        Ok(Self {
+        Self {
             spec,
             runner,
             last_activity: EngineActivity {
@@ -253,7 +260,7 @@ impl RunnerEngine {
             last_step_error: None,
             #[cfg(feature = "superdense_executor")]
             superdense: crate::superdense::SuperdenseController::new(),
-        })
+        }
     }
 
     pub fn spec(&self) -> &EngineSpec {
@@ -861,6 +868,9 @@ impl RunnerEngine {
                 self.import_snapshot_json(payload_json)?;
                 Ok(EnginePayloadKind::Snapshot)
             }
+            EnginePayloadKind::Sonata => anyhow::bail!(
+                "a SONATA request is converted to a snapshot before it reaches the engine"
+            ),
         }
     }
 
@@ -930,6 +940,63 @@ impl RunnerEngine {
         self.runner.import_network_reader(reader)?;
         self.finish_snapshot_import(manifest_deployment);
         Ok(())
+    }
+
+    /// A new engine for `spec` with a snapshot imported: the same network as
+    /// [`RunnerEngine::new`] followed by [`RunnerEngine::import_snapshot_json`].
+    ///
+    /// Build it without holding any lock on a live engine, then swap it in
+    /// with [`RunnerEngine::install`]. A slow import (a large point-only
+    /// network rebuilds its procedural anatomy) then never pauses the network
+    /// it replaces, and a failed or cancelled import leaves that network
+    /// untouched.
+    pub fn prepare_snapshot_json(
+        spec: EngineSpec,
+        snapshot_json: &str,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Self> {
+        let mut engine = Self::import_shell(spec)?;
+        let manifest_deployment = engine.spec.net.deployment.clone();
+        engine
+            .runner
+            .import_network_json_with(snapshot_json, control)?;
+        engine.finish_snapshot_import(manifest_deployment);
+        Ok(engine)
+    }
+
+    /// [`RunnerEngine::prepare_snapshot_json`] from a reader.
+    pub fn prepare_snapshot_reader<R>(
+        spec: EngineSpec,
+        reader: &mut R,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Self>
+    where
+        R: std::io::Read + std::io::Seek,
+    {
+        let mut engine = Self::import_shell(spec)?;
+        let manifest_deployment = engine.spec.net.deployment.clone();
+        engine.runner.import_network_reader_with(reader, control)?;
+        engine.finish_snapshot_import(manifest_deployment);
+        Ok(engine)
+    }
+
+    /// The engine a prepared import starts from: `spec`, with a
+    /// [`Runner::import_shell`] (built for the default network) instead of
+    /// `spec`'s own network, which the import would throw away. The import
+    /// gives what an import into a runner built for the snapshot's network
+    /// gives (morphology, network-file I/O defaults): see
+    /// `Runner::import_shell`.
+    fn import_shell(spec: EngineSpec) -> anyhow::Result<Self> {
+        let runner =
+            Runner::import_shell(spec.lif, spec.stdp, spec.neuron_model()?, spec.learning()?);
+        Ok(Self::from_runner(spec, runner))
+    }
+
+    /// Replace this engine with a prepared one. Returns the old engine so the
+    /// caller can drop it after releasing the lock it holds.
+    #[must_use = "drop the replaced engine after releasing the engine lock"]
+    pub fn install(&mut self, prepared: Self) -> Self {
+        std::mem::replace(self, prepared)
     }
 
     fn finish_snapshot_import(&mut self, manifest_deployment: crate::deployment::DeploymentConfig) {
@@ -2033,6 +2100,54 @@ fn add_topology_matrix_edges(
 
 #[cfg(test)]
 mod tests {
+    /// A snapshot prepared into a new engine equals the same snapshot
+    /// imported in place; a cancelled preparation reports itself and the
+    /// engine it was meant to replace is untouched.
+    #[test]
+    fn prepared_snapshot_import_matches_in_place_import() {
+        use crate::runner::{ImportCancelled, ImportControl, ImportPhase};
+        // A network unlike the default one, so the prepared import (built
+        // from a default-network shell) and the in-place import (into an
+        // engine built for this network) start from different runners.
+        let mut spec = EngineSpec::default();
+        spec.net.num_sensory_neurons = 7;
+        spec.net.num_output_neurons = 5;
+        spec.net.num_hidden_per_layer_initial = 37;
+        assert_ne!(spec.net, NetworkConfig::default());
+        let mut source = RunnerEngine::new(spec.clone()).unwrap();
+        for _ in 0..5 {
+            source.step(None);
+        }
+        let json = source.export_snapshot_json().unwrap();
+
+        let mut in_place = RunnerEngine::new(spec.clone()).unwrap();
+        in_place.import_snapshot_json(&json).unwrap();
+        let control = ImportControl::new();
+        let prepared = RunnerEngine::prepare_snapshot_json(spec.clone(), &json, &control).unwrap();
+        assert_eq!(control.progress().phase, ImportPhase::Done);
+        assert_eq!(
+            prepared.export_snapshot_json().unwrap(),
+            in_place.export_snapshot_json().unwrap()
+        );
+
+        let mut live = RunnerEngine::new(spec.clone()).unwrap();
+        let live_before = live.export_snapshot_json().unwrap();
+        let cancelled = ImportControl::new();
+        cancelled.cancel();
+        let Err(error) = RunnerEngine::prepare_snapshot_json(spec, &json, &cancelled) else {
+            panic!("a cancelled import must not prepare an engine");
+        };
+        assert!(error.is::<ImportCancelled>(), "{error}");
+        assert_eq!(live.export_snapshot_json().unwrap(), live_before);
+
+        let replaced = live.install(prepared);
+        assert_eq!(replaced.export_snapshot_json().unwrap(), live_before);
+        assert_eq!(
+            live.export_snapshot_json().unwrap(),
+            in_place.export_snapshot_json().unwrap()
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2368,6 +2483,9 @@ mod tests {
             integral_err: Default::default(),
             region_name: None,
             type_name: None,
+            topology: Default::default(),
+            neurite_root: None,
+            initiation_site: None,
         }]];
         engine.runner.morph.axons = vec![vec![crate::morphology::Axon::default()]];
         engine.runner.morph.axons[0][0]
@@ -2531,6 +2649,9 @@ mod tests {
             integral_err: Default::default(),
             region_name: None,
             type_name: None,
+            topology: Default::default(),
+            neurite_root: None,
+            initiation_site: None,
         };
         engine.runner.morph.somas = vec![vec![soma(0, -0.25)], vec![soma(1, 0.25)]];
         engine.runner.morph.synapses.clear();

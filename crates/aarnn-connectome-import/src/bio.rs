@@ -1191,10 +1191,14 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         })
         .collect();
 
+    let dataset = format!("{} {}", cfg.dataset.name, cfg.dataset.version);
     let labels = json!({
         "schema": LABEL_SCHEMA,
+        // Marks an imported connectome: the runtime never rewires it at import.
+        "provenance": {"kind": "connectome", "importer": "aarnn-connectome-import bio",
+                       "dataset": dataset},
         "species": "drosophila_melanogaster",
-        "dataset": format!("{} {}", cfg.dataset.name, cfg.dataset.version),
+        "dataset": dataset,
         "specimen": cfg.dataset.specimen,
         "licence": cfg.dataset.licence,
         "citation": cfg.dataset.citation,

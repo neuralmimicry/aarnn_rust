@@ -218,6 +218,9 @@ pub mod shared_fs;
 pub mod sim_executor;
 /// Bounded-frame transfer for complete network snapshots.
 pub mod snapshot_transfer;
+/// SONATA circuits (Blue Brain / Open Brain Institute / Allen) as AARNN
+/// networks, losslessly (crate `aarnn-sonata`).
+pub mod sonata;
 /// Per-network step gaps and depth on a worker node, logged and exported.
 pub mod step_watch;
 /// Hosted tenancy: subscription entitlements and quota decisions for
@@ -407,7 +410,11 @@ mod libm_model_path_tests {
     /// into the library, scanned like `src/` (their files named
     /// `<path>/<file>`). Every `path = "..."` dependency in Cargo.toml is
     /// here or in [`EXEMPT_CRATES`].
-    const SCANNED_CRATES: [&str; 2] = ["crates/aarnn-aer-legacy", "crates/nm-gpu"];
+    const SCANNED_CRATES: [&str; 3] = [
+        "crates/aarnn-aer-legacy",
+        "crates/aarnn-sonata",
+        "crates/nm-gpu",
+    ];
 
     /// Path dependencies outside the scan, with the reason.
     const EXEMPT_CRATES: [(&str, &str); 4] = [

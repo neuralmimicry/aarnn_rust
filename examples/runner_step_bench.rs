@@ -533,6 +533,15 @@ fn main() {
         }
     };
     let load_s = t_load.elapsed().as_secs_f64();
+    // Load phases (`import/...`, `morph/reconstruct/...`), drained so the
+    // step phases below start from zero. Set NM_METRICS_REPORT_INTERVAL_MS
+    // high so the periodic report does not reset them mid-load.
+    for (name, hits, total) in aarnn_rust::obs::Metrics::global().drain() {
+        eprintln!(
+            "load-phase {name:<45} hits={hits:<6} ms={:.1}",
+            total.as_secs_f64() * 1000.0
+        );
+    }
     if let Some(path) = &args.write_snapshot {
         let json = serde_json::to_string(&r.snapshot()).expect("serialise snapshot");
         std::fs::write(path, json).expect("write snapshot");

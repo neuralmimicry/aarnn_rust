@@ -604,7 +604,16 @@ pub struct Snapshot {
     /// Global layer range if this is a partial snapshot (distributed)
     pub layer_range: Option<(usize, usize)>,
     pub runtime_state: Option<SnapshotRuntimeState>,
+    /// The source's labels and records (cell names, species, provenance; an
+    /// imported SONATA circuit's lossless store), carried through import
+    /// and export unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectome_labels: Option<serde_json::Value>,
 }
+
+/// The generator seed a snapshot without `rng_seed` is imported with (and
+/// then steps with), so every load of it builds the same network.
+const UNSEEDED_SNAPSHOT_RNG_SEED: u64 = 0x5EED_A44A_0000_0001;
 
 impl Default for Snapshot {
     fn default() -> Self {
@@ -642,8 +651,44 @@ impl Default for Snapshot {
             p_out: None,
             layer_range: None,
             runtime_state: None,
+            connectome_labels: None,
         }
     }
+}
+
+/// The dataset of a snapshot whose `connectome_labels` mark an imported
+/// connectome, or `None` for a designed network. An import keeps every
+/// neuron and synapse, so a connectome is never rewired at import
+/// (`Runner::apply_import_topology_sparse_rewiring`) and the species
+/// profile never turns that rewiring on for it.
+///
+/// Connectome importers write `provenance: {"kind": "connectome", ..}`.
+/// Snapshots from before that field are recognised by what each importer
+/// wrote: the label schema of `aarnn-connectome-import`
+/// (`aarnn-fly-bio-labels-v1`), `aarnn-sonata` (`aarnn-sonata-labels-v1`)
+/// and `build_celegans_network_json.py` (`celegans-import-v2`); the
+/// `source_files.connections` table of `build_drosophila_network_json.py`;
+/// the Seung Lab dataset of `build_zebrafish_network_json.py`. Designed
+/// networks (NAO, hexapod) carry labels with a dataset too, but none of
+/// these, so a dataset or species alone does not mark a connectome.
+pub fn connectome_provenance(labels: &serde_json::Value) -> Option<String> {
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+    let dataset = || {
+        text(&labels["provenance"]["dataset"])
+            .or_else(|| text(&labels["dataset"]))
+            .or_else(|| text(&labels["bio_profile"]["dataset"]))
+            .unwrap_or_else(|| "a connectome".to_owned())
+    };
+    let explicit = labels["provenance"]["kind"] == "connectome";
+    let schema = matches!(
+        labels["schema"].as_str(),
+        Some("aarnn-fly-bio-labels-v1" | "aarnn-sonata-labels-v1" | "celegans-import-v2")
+    );
+    let connections = labels["source_files"]["connections"].is_string();
+    let seung_zebrafish = labels["bio_profile"]["dataset"]
+        .as_str()
+        .is_some_and(|d| d.starts_with("seunglab_zebrafish"));
+    (explicit || schema || connections || seung_zebrafish).then(dataset)
 }
 
 fn infer_snapshot_biomimicry_profile(raw: &serde_json::Value) -> Option<AarnnBiomimicryProfile> {
@@ -744,6 +789,81 @@ where
     deserializer.end()?;
     snapshot.net = metadata.net;
     Ok(snapshot)
+}
+
+/// What [`Runner::set_axon_delay_model`] changed: the model, and how the
+/// axonal conduction lengths and quantised route delays of the network's
+/// morphological synapses moved (all zero without morphology).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct AxonDelayModelChange {
+    pub from: crate::config::AxonDelayModel,
+    pub to: crate::config::AxonDelayModel,
+    /// Morphological synapses compared.
+    pub synapses: usize,
+    /// Synapses whose axonal conduction length changed.
+    pub lengths_changed: usize,
+    /// Synapses whose quantised route delay (steps) changed.
+    pub steps_changed: usize,
+    /// New / old axonal length over synapses that had a length: mean,
+    /// minimum and maximum (1 when nothing was compared).
+    pub mean_length_ratio: f64,
+    pub min_length_ratio: f64,
+    pub max_length_ratio: f64,
+    /// Change of the axonal conduction time (ms) at the axonal velocity:
+    /// mean and largest increase.
+    pub mean_axon_delay_shift_ms: f64,
+    pub max_axon_delay_shift_ms: f64,
+}
+
+impl AxonDelayModelChange {
+    #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
+    fn record(
+        &mut self,
+        before_len: &[f32],
+        after_len: &[f32],
+        before_steps: &[usize],
+        after_steps: &[usize],
+        axon_velocity: f64,
+    ) {
+        let n = before_len.len().min(after_len.len());
+        self.synapses = after_len.len();
+        let (mut ratio_sum, mut ratios) = (0.0f64, 0usize);
+        let (mut min_ratio, mut max_ratio) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut shift_sum, mut max_shift) = (0.0f64, f64::NEG_INFINITY);
+        for (&old, &new) in before_len[..n].iter().zip(&after_len[..n]) {
+            if old != new {
+                self.lengths_changed += 1;
+            }
+            let shift = f64::from(new - old) / axon_velocity.max(1.0e-9);
+            shift_sum += shift;
+            max_shift = max_shift.max(shift);
+            if old > 1.0e-9 {
+                let ratio = f64::from(new) / f64::from(old);
+                ratio_sum += ratio;
+                ratios += 1;
+                min_ratio = min_ratio.min(ratio);
+                max_ratio = max_ratio.max(ratio);
+            }
+        }
+        self.steps_changed = before_steps
+            .iter()
+            .zip(after_steps)
+            .filter(|(a, b)| a != b)
+            .count();
+        if ratios > 0 {
+            self.mean_length_ratio = ratio_sum / ratios as f64;
+            self.min_length_ratio = min_ratio;
+            self.max_length_ratio = max_ratio;
+        } else {
+            self.mean_length_ratio = 1.0;
+            self.min_length_ratio = 1.0;
+            self.max_length_ratio = 1.0;
+        }
+        if n > 0 {
+            self.mean_axon_delay_shift_ms = shift_sum / n as f64;
+            self.max_axon_delay_shift_ms = max_shift;
+        }
+    }
 }
 
 /// The portions of a snapshot needed by placement and control-plane code.
@@ -1127,9 +1247,25 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
     }
     let profile_source = serde_json::Value::Object(profile_source);
     let mut net: crate::config::NetworkConfig = serde_json::from_value(net_value)?;
+    // A snapshot written before the axonal delay model was selectable ran
+    // with the straight-line model: it keeps that timing until it is
+    // switched explicitly (`Runner::set_axon_delay_model`).
+    if net.axon_delay_model.is_none() {
+        net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
+    }
     crate::aarnn::nmda_retune::prepare_legacy_nmda_fields(&mut net, &present_net_fields);
     if let Some(profile) = infer_snapshot_biomimicry_profile(&profile_source) {
         backfill_aarnn_biomimicry_profile_missing_fields(&mut net, profile, &present_net_fields);
+    }
+    // A connectome keeps every synapse: the profile never turns import
+    // rewiring on for it (an explicit value stays; the import skips it).
+    if profile_source
+        .get("connectome_labels")
+        .and_then(connectome_provenance)
+        .is_some()
+        && !present_net_fields.contains("aarnn_import_topology_rewire_enabled")
+    {
+        net.aarnn_import_topology_rewire_enabled = false;
     }
     // A snapshot written before the NMDA gate became selectable was tuned
     // and trained under the legacy gate: give its cell types the NMDA ratios
@@ -1446,7 +1582,15 @@ mod snapshot_payload_tests {
     fn snapshot_payload_with_top_level_net_is_accepted() {
         let payload = serde_json::to_string(&Snapshot::default()).expect("serialize snapshot");
         let decoded = decode_snapshot_with_profile_backfill(&payload).expect("decode snapshot");
-        assert_eq!(decoded.net, NetworkConfig::default());
+        // A snapshot that does not name its axonal delay model predates the
+        // setting, so it keeps the straight-line delays it was built with.
+        assert_eq!(
+            decoded.net,
+            NetworkConfig {
+                axon_delay_model: Some(crate::config::AxonDelayModel::Straight),
+                ..NetworkConfig::default()
+            }
+        );
     }
 
     #[test]
@@ -2309,6 +2453,303 @@ impl SynapseIndexMap {
     }
 }
 
+/// Where a snapshot import has got to (see [`ImportControl`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportPhase {
+    Pending,
+    Decode,
+    Matrices,
+    Topology,
+    /// Procedural anatomy of a point-only network (`done`/`total` count
+    /// routed connections).
+    Anatomy,
+    Morphology,
+    State,
+    Done,
+}
+
+impl ImportPhase {
+    const ALL: [Self; 8] = [
+        Self::Pending,
+        Self::Decode,
+        Self::Matrices,
+        Self::Topology,
+        Self::Anatomy,
+        Self::Morphology,
+        Self::State,
+        Self::Done,
+    ];
+}
+
+/// A snapshot of an import's progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProgress {
+    pub phase: ImportPhase,
+    pub done: u64,
+    pub total: u64,
+    /// Cancelled: the import stops at its next check and never commits.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Default)]
+struct ImportProgressCells {
+    phase: std::sync::atomic::AtomicU8,
+    done: std::sync::atomic::AtomicU64,
+    total: std::sync::atomic::AtomicU64,
+}
+
+/// Whether an import may still be cancelled (see [`ImportControl::commit`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ImportDecision {
+    #[default]
+    Open,
+    Cancelled,
+    Committed,
+}
+
+/// Progress and cancellation for a snapshot import. Clones share state, so
+/// one clone can watch or cancel an import another thread runs.
+///
+/// A cancelled import returns [`ImportCancelled`] inside its error. It may
+/// stop part-way, so import into a runner that is not in use and drop it on
+/// error (as [`crate::engine::RunnerEngine::prepare_snapshot_json`] does).
+///
+/// Whoever installs the result calls [`ImportControl::commit`] first, under
+/// the same lock as the install: cancel and commit are decided under one
+/// mutex, so once [`ImportControl::cancel`] returns `true` the result is
+/// never installed, and once `commit` succeeds `cancel` returns `false`.
+#[derive(Clone, Debug, Default)]
+pub struct ImportControl {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<ImportProgressCells>,
+    decision: std::sync::Arc<std::sync::Mutex<ImportDecision>>,
+}
+
+impl ImportControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Share an existing cancellation flag. Setting the flag directly
+    /// cancels too, but only [`ImportControl::cancel`] reports whether the
+    /// result was already committed.
+    pub fn with_cancel_flag(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            cancel,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `other` is a clone of this control.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.progress, &other.progress)
+    }
+
+    pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancel.clone()
+    }
+
+    fn decision(&self) -> std::sync::MutexGuard<'_, ImportDecision> {
+        self.decision
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Cancel the import. Returns `false` when it is too late: the result was
+    /// already committed (and may be installed). Once this returns `true`,
+    /// [`ImportControl::commit`] fails and the result is never installed.
+    pub fn cancel(&self) -> bool {
+        let mut decision = self.decision();
+        if *decision == ImportDecision::Committed {
+            return false;
+        }
+        *decision = ImportDecision::Cancelled;
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// Claim the right to install the result: fails if the import was
+    /// cancelled, and afterwards [`ImportControl::cancel`] returns `false`.
+    /// Call it under the lock that guards the install, right before it.
+    pub fn commit(&self) -> Result<(), ImportCancelled> {
+        let mut decision = self.decision();
+        if *decision == ImportDecision::Cancelled || self.is_cancelled() {
+            *decision = ImportDecision::Cancelled;
+            return Err(ImportCancelled);
+        }
+        *decision = ImportDecision::Committed;
+        Ok(())
+    }
+
+    pub fn is_committed(&self) -> bool {
+        *self.decision() == ImportDecision::Committed
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop here if the import was cancelled.
+    pub fn check(&self) -> Result<(), ImportCancelled> {
+        if self.is_cancelled() {
+            Err(ImportCancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn progress(&self) -> ImportProgress {
+        use std::sync::atomic::Ordering::Relaxed;
+        ImportProgress {
+            phase: ImportPhase::ALL
+                .get(self.progress.phase.load(Relaxed) as usize)
+                .copied()
+                .unwrap_or(ImportPhase::Pending),
+            done: self.progress.done.load(Relaxed),
+            total: self.progress.total.load(Relaxed),
+            cancelled: self.is_cancelled(),
+        }
+    }
+
+    /// Enter `phase`, or stop if the import was cancelled.
+    fn enter(&self, phase: ImportPhase) -> Result<(), ImportCancelled> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.check()?;
+        self.progress.done.store(0, Relaxed);
+        self.progress.total.store(0, Relaxed);
+        self.progress.phase.store(phase as u8, Relaxed);
+        Ok(())
+    }
+
+    fn finish(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.progress.phase.store(ImportPhase::Done as u8, Relaxed);
+    }
+
+    fn set_counts(&self, done: u64, total: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.progress.total.store(total, Relaxed);
+        self.progress.done.store(done, Relaxed);
+    }
+}
+
+/// The error an [`ImportControl`] cancellation returns (downcast the
+/// `anyhow::Error` to tell it from a failed import).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportCancelled;
+
+impl std::fmt::Display for ImportCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot import cancelled")
+    }
+}
+
+impl std::error::Error for ImportCancelled {}
+
+/// The network [`Runner::new`] builds for `net` with `neuron_model`:
+/// `net` with its axonal delay model resolved, the clumping layer defaults
+/// and design regions applied and, under AARNN growth, biological I/O left
+/// for growth to form and at least one hidden cell.
+pub fn runner_network_config(net: &NetworkConfig, neuron_model: NeuronModel) -> NetworkConfig {
+    let mut net = net.clone();
+    // A new network measures axonal delays along the axon tree unless
+    // its configuration (or NM_AXON_DELAY_MODEL) says otherwise.
+    net.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
+        net.axon_delay_model,
+        crate::config::AxonDelayModel::Path,
+    ));
+    let aarnn_growth = matches!(neuron_model, NeuronModel::Aarnn) && net.growth_enabled;
+    if net.clumping_design != crate::config::ClumpingDesign::None
+        && net.num_hidden_layers <= 1
+        && !aarnn_growth
+    {
+        apply_clumping_layer_defaults(&mut net);
+    }
+    if net.clumping_design != crate::config::ClumpingDesign::None && net.brain_regions.is_empty() {
+        let design = net.clumping_design;
+        crate::config::apply_clumping_design(&mut net, design);
+    }
+    if aarnn_growth {
+        // AARNN growth forms I/O populations dynamically for unprofiled
+        // biological networks. Profile snapshots carry mapped I/O
+        // populations, so retain them as the append-only baseline.
+        if net.clumping_design == crate::config::ClumpingDesign::None
+            && net.io_channels_are_biological
+        {
+            net.num_sensory_neurons = 0;
+            net.num_output_neurons = 0;
+        }
+        net.num_hidden_layers = net.num_hidden_layers.max(1);
+        net.num_hidden_per_layer_initial = net.num_hidden_per_layer_initial.max(1);
+    }
+    net
+}
+
+/// The runner fields [`Runner::new`] derives from a network's configuration
+/// that an import of a **network file** keeps from the runner it goes into:
+/// the output-to-sensory feedback map and the growth I/O population
+/// targets.
+///
+/// A network file carries no runtime state (the MaleCNS fly's,
+/// `nao_network.json`); a runner's own export does, and its import restores
+/// all three. So a network file imported into a runner built for its
+/// network keeps that runner's values, and one imported into a
+/// [`Runner::import_shell`] needs the same values set first
+/// ([`Runner::apply_network_io_defaults`]; an import into a shell does it
+/// itself). [`Runner::new`] computes them here too, so the two cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkIoDefaults {
+    /// Output `k` feeds back to sensory `k mod S`; all `-1` without sensory
+    /// cells.
+    pub feedback_map: Vec<i32>,
+    /// Sensory population growth aims for.
+    pub target_num_sensory: usize,
+    /// Motor (output) population growth aims for.
+    pub target_num_output: usize,
+}
+
+impl NetworkIoDefaults {
+    /// What `Runner::new(.., net, neuron_model, ..)` sets.
+    pub fn for_network(net: &NetworkConfig, neuron_model: NeuronModel) -> Self {
+        Self::for_runner_network(&runner_network_config(net, neuron_model), neuron_model)
+    }
+
+    /// [`Self::for_network`] for a network already as `Runner::new` builds
+    /// it ([`runner_network_config`]).
+    fn for_runner_network(net: &NetworkConfig, neuron_model: NeuronModel) -> Self {
+        let (sensory, outputs) = (net.num_sensory_neurons, net.num_output_neurons);
+        let feedback_map = if sensory > 0 {
+            (0..outputs).map(|k| (k % sensory) as i32).collect()
+        } else {
+            vec![-1; outputs]
+        };
+        let (target_sensory, target_output) = if matches!(neuron_model, NeuronModel::Aarnn)
+            && net.growth_enabled
+            && net.io_channels_are_biological
+            && net.growth_io_ratio_policy.enabled
+        {
+            let interneurons = (net.num_hidden_layers as u64)
+                .saturating_mul(net.num_hidden_per_layer_initial as u64);
+            let (ratio_sensory, ratio_output) = net
+                .growth_io_ratio_policy
+                .targets_for_interneurons(interneurons);
+            (
+                ratio_sensory.max(sensory as u64),
+                ratio_output.max(outputs as u64),
+            )
+        } else {
+            (sensory as u64, outputs as u64)
+        };
+        Self {
+            feedback_map,
+            target_num_sensory: target_sensory.min(usize::MAX as u64) as usize,
+            target_num_output: target_output.min(usize::MAX as u64) as usize,
+        }
+    }
+}
+
 /// Interactive executor holding parameters, weights, membrane state, and
 /// optional morphology/routing caches. See module docs for an overview.
 pub struct Runner {
@@ -2450,6 +2891,10 @@ pub struct Runner {
     layer_field_source: Option<Box<dyn LayerFieldSource>>,
     /// Events from the source that failed validation or application.
     layer_field_rejections: u64,
+    /// Ticks whose configured ambient drive a direct step could not apply
+    /// (`admit_configured_ambient`).
+    #[cfg(feature = "superdense_executor")]
+    ambient_field_rejections: u64,
     /// A morphology/network layer-count mismatch was logged (once per runner).
     morph_layer_mismatch_warned: bool,
     pub perceptual_field_drive: f64,
@@ -2621,6 +3066,8 @@ pub struct Runner {
     morpho_async_rx: Option<std::sync::Arc<std::sync::Mutex<Receiver<MorphoAsyncResult>>>>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_seq: u64,
+    /// Built by [`Runner::import_shell`] and not yet imported into.
+    import_shell: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     // Per-step list of released synapses for simple visualization (capped in size)
     /// Per‑frame list of released synapses (capped) for UI flashes.
@@ -2645,6 +3092,8 @@ pub struct Runner {
     /// Range of layers assigned to this runner in a distributed setup.
     /// If None, it handles all layers.
     pub layer_range: Option<std::ops::Range<usize>>,
+    /// The imported network's `connectome_labels` (see [`Snapshot`]).
+    pub connectome_labels: Option<serde_json::Value>,
     /// Cadence and bookkeeping of the amortised slow maintenance passes
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
@@ -3175,6 +3624,27 @@ fn realtime_ipc_policy() -> &'static RealtimeIpcPolicy {
                 .unwrap_or(200_000),
         }
     })
+}
+
+/// Whether the realtime IPC policy skips a morphology rebuild for a network
+/// whose weight matrices hold `synapse_upper_bound` entries.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn realtime_policy_skips_morphology(synapse_upper_bound: usize) -> bool {
+    #[cfg(test)]
+    if FORCED_REALTIME_MORPHO_SKIP.with(std::cell::Cell::get) {
+        return true;
+    }
+    let rt_policy = realtime_ipc_policy();
+    rt_policy.disable_morpho
+        || (rt_policy.enabled && synapse_upper_bound > rt_policy.morpho_safe_max_synapses)
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+thread_local! {
+    /// Test-only: act as if `NM_REALTIME_DISABLE_MORPHO=1` on this thread
+    /// (the policy itself is read from the environment once per process).
+    static FORCED_REALTIME_MORPHO_SKIP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -8196,33 +8666,25 @@ impl Runner {
         neuron_model: NeuronModel,
         learning: Learning,
     ) -> Self {
-        let mut net_actual = net.clone();
-        if net_actual.clumping_design != crate::config::ClumpingDesign::None
-            && net_actual.num_hidden_layers <= 1
-            && !(matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled)
-        {
-            apply_clumping_layer_defaults(&mut net_actual);
-        }
-        if net_actual.clumping_design != crate::config::ClumpingDesign::None
-            && net_actual.brain_regions.is_empty()
-        {
-            let design = net_actual.clumping_design;
-            crate::config::apply_clumping_design(&mut net_actual, design);
-        }
-        if matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled {
-            // AARNN growth forms I/O populations dynamically for unprofiled
-            // biological networks. Profile snapshots carry mapped I/O
-            // populations, so retain them as the append-only baseline.
-            if net_actual.clumping_design == crate::config::ClumpingDesign::None
-                && net_actual.io_channels_are_biological
-            {
-                net_actual.num_sensory_neurons = 0;
-                net_actual.num_output_neurons = 0;
-            }
-            net_actual.num_hidden_layers = net_actual.num_hidden_layers.max(1);
-            net_actual.num_hidden_per_layer_initial =
-                net_actual.num_hidden_per_layer_initial.max(1);
-        }
+        Self::new_runner(lif, stdp, net, neuron_model, learning, true)
+    }
+
+    /// [`Runner::new`]; without `initial_morphology` no morphology is built
+    /// (as when the realtime IPC policy skips it).
+    fn new_runner(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+        #[cfg_attr(
+            not(all(feature = "morpho", feature = "growth3d")),
+            allow(unused_variables)
+        )]
+        initial_morphology: bool,
+    ) -> Self {
+        let net_actual = runner_network_config(&net, neuron_model);
+        let io_defaults = NetworkIoDefaults::for_runner_network(&net_actual, neuron_model);
         // Build initial weights
         let mut built: BuiltNetwork = build_network(&net_actual, &mut rand::rng());
         if matches!(neuron_model, NeuronModel::Aarnn) && net_actual.use_morphology {
@@ -8297,11 +8759,12 @@ impl Runner {
         let decay_m = libm::exp(-lif.dt / lif.tau_m);
         let decay_pre = libm::exp(-lif.dt / stdp.tau_pre);
         let decay_post = libm::exp(-lif.dt / stdp.tau_post);
-        let feedback_map = if s_count > 0 {
-            (0..o_count).map(|k| (k % s_count) as i32).collect()
-        } else {
-            vec![-1; o_count]
-        };
+        #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
+        let NetworkIoDefaults {
+            feedback_map,
+            target_num_sensory,
+            target_num_output,
+        } = io_defaults;
         #[cfg(feature = "growth3d")]
         let topo = crate::topology::Topology3D::new();
 
@@ -8316,25 +8779,6 @@ impl Runner {
 
         let spk_hist_s = VecDeque::from(vec![Array1::<i8>::zeros(s_count); hist_len]);
         let spk_hist_o = VecDeque::from(vec![Array1::<i8>::zeros(o_count); hist_len]);
-        #[cfg(feature = "growth3d")]
-        let initial_growth_io_targets = if matches!(neuron_model, NeuronModel::Aarnn)
-            && net_actual.growth_enabled
-            && net_actual.io_channels_are_biological
-            && net_actual.growth_io_ratio_policy.enabled
-        {
-            let ratio_targets = net_actual
-                .growth_io_ratio_policy
-                .targets_for_interneurons((l_count as u64).saturating_mul(h_size as u64));
-            (
-                ratio_targets.0.max(net_actual.num_sensory_neurons as u64),
-                ratio_targets.1.max(net_actual.num_output_neurons as u64),
-            )
-        } else {
-            (
-                net_actual.num_sensory_neurons as u64,
-                net_actual.num_output_neurons as u64,
-            )
-        };
         let spk_hist_h = (0..l_count)
             .map(|_| VecDeque::from(vec![Array1::<i8>::zeros(h_size); hist_len]))
             .collect();
@@ -8441,6 +8885,8 @@ impl Runner {
             layer_rhythms: Vec::new(),
             layer_field_source: None,
             layer_field_rejections: 0,
+            #[cfg(feature = "superdense_executor")]
+            ambient_field_rejections: 0,
             morph_layer_mismatch_warned: false,
             perceptual_field_drive: 0.0,
             perceptual_mean_error: 0.0,
@@ -8470,6 +8916,7 @@ impl Runner {
             spk_hist_o,
             hist_len,
             layer_range: None,
+            connectome_labels: None,
             // The first step ends with a Dale pass over the built weights.
             slow_maintenance: SlowMaintenance {
                 structure_changed: true,
@@ -8550,9 +8997,9 @@ impl Runner {
             #[cfg(feature = "growth3d")]
             early_cell_next_id: 1,
             #[cfg(feature = "growth3d")]
-            target_num_sensory: initial_growth_io_targets.0.min(usize::MAX as u64) as usize,
+            target_num_sensory,
             #[cfg(feature = "growth3d")]
-            target_num_output: initial_growth_io_targets.1.min(usize::MAX as u64) as usize,
+            target_num_output,
             #[cfg(feature = "growth3d")]
             spawn_energy_depletion_zones: Vec::new(),
             #[cfg(feature = "growth3d")]
@@ -8583,6 +9030,7 @@ impl Runner {
             morpho_async_rx: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: 0,
+            import_shell: false,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             released_events: Vec::with_capacity(256),
             #[cfg(any(feature = "ui", feature = "growth3d"))]
@@ -8801,16 +9249,14 @@ impl Runner {
 
         // Build initial morphology snapshot (no behavior dependency)
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        {
+        if initial_morphology {
             let rt_policy = realtime_ipc_policy();
             let morpho_synapse_upper_bound = this.w_in.len()
                 + this.w_out.len()
                 + this.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + this.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + this.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
-            if rt_policy.disable_morpho || rt_force_morpho_off {
+            if realtime_policy_skips_morphology(morpho_synapse_upper_bound) {
                 nm_log!(
                     "[info] Morphology rebuild skipped during runner init for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -8821,6 +9267,8 @@ impl Runner {
                 this.rebuild_morphology();
             }
         }
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let _ = initial_morphology;
 
         #[cfg(feature = "growth3d")]
         {
@@ -8849,6 +9297,12 @@ impl Runner {
     pub fn import_config_json(&mut self, s: &str) -> anyhow::Result<()> {
         let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(s)?;
         cfg.deployment.migrate_legacy_import();
+        // The reset below rebuilds the morphology: a new network, so an
+        // unnamed axonal delay model is the path model.
+        cfg.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
+            cfg.axon_delay_model,
+            crate::config::AxonDelayModel::Path,
+        ));
         // Apply config and reset runner keeping current weights/topology
         self.net = cfg;
         // Rebuild morphology and histories as parameters may affect AARNN
@@ -9030,6 +9484,7 @@ impl Runner {
             p_out: Some(mat_from_nd_u32_owned(p_out)),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
+            connectome_labels: self.connectome_labels.clone(),
         }
     }
 
@@ -9164,18 +9619,30 @@ impl Runner {
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
+            // The conduction lengths and route delays are derived from the
+            // geometry: a network that routes through its morphology keeps
+            // the rebuild's, not the persisted copies. A snapshot written
+            // while evolution left them stale (see
+            // `apply_morpho_evolution_result`) would otherwise reload the
+            // stale values, and pass them on in every later export.
+            let derived = state.morph.is_some() && self.net.use_morphology;
             if let Some(morph) = state.morph {
                 self.morph = morph;
+                // Snapshots older than neuron topologies carry no policy.
+                self.morph.topology_policy =
+                    crate::morphology::TopologyPolicy::from_config(&self.net);
                 self.rebuild_syn_maps_from_morph();
             }
-            self.syn_ax_len = state.syn_ax_len;
-            self.syn_den_len = state.syn_den_len;
-            self.syn_path_len_scale = state.syn_path_len_scale;
+            if !derived {
+                self.syn_ax_len = state.syn_ax_len;
+                self.syn_den_len = state.syn_den_len;
+                self.syn_path_len_scale = state.syn_path_len_scale;
+                self.syn_ax_steps = state.syn_ax_steps;
+                self.syn_den_steps = state.syn_den_steps;
+                self.bouton_latency_steps = state.bouton_latency_steps;
+                self.bouton_jitter_steps = state.bouton_jitter_steps;
+            }
             self.syn_myelin = state.syn_myelin;
-            self.syn_ax_steps = state.syn_ax_steps;
-            self.syn_den_steps = state.syn_den_steps;
-            self.bouton_latency_steps = state.bouton_latency_steps;
-            self.bouton_jitter_steps = state.bouton_jitter_steps;
             self.morpho_accumulated_dt = state.morpho_accumulated_dt;
             self.metabolic_accumulated_dt = state.metabolic_accumulated_dt;
             self.morpho_async_seq = state.morpho_async_seq;
@@ -9501,6 +9968,17 @@ impl Runner {
         if !self.net.aarnn_import_topology_rewire_enabled {
             return;
         }
+        if let Some(dataset) = self
+            .connectome_labels
+            .as_ref()
+            .and_then(connectome_provenance)
+        {
+            nm_log!(
+                "[import-rewire] skipped: {dataset} is an imported connectome, which keeps \
+                 every neuron and synapse"
+            );
+            return;
+        }
 
         let keep_fraction = self
             .net
@@ -9626,17 +10104,104 @@ impl Runner {
     }
 
     #[allow(dead_code)]
+    /// A runner to import a snapshot into, built for the small default
+    /// network instead of the network the snapshot will replace.
+    ///
+    /// An import replaces the whole network, so building the real one first
+    /// (`Runner::new` with its configuration: random initial weights and their
+    /// morphology) is thrown away, and for large networks it costs more than
+    /// the import (over 15 minutes for the 12,000-cell male CNS fly).
+    ///
+    /// An import into a shell gives what an import into a runner built for
+    /// the snapshot's network gives:
+    /// - The shell has no morphology. The import builds one from the
+    ///   imported weights when the snapshot stores none, unless the realtime
+    ///   IPC policy (`NM_REALTIME_IPC`, `NM_REALTIME_DISABLE_MORPHO`) skips
+    ///   that rebuild; then the network has none, as a runner built for it
+    ///   under that policy has none.
+    /// - A network file (no runtime state) gets the [`NetworkIoDefaults`] of
+    ///   its own network, set by the import before it installs the network.
+    ///
+    /// Use it wherever a fresh runner exists only to receive a snapshot
+    /// ([`crate::engine::RunnerEngine::prepare_snapshot_json`], a node's
+    /// startup preload); if the import fails, build the real runner instead.
+    pub fn import_shell(
+        lif: LIFParams,
+        stdp: STDPParams,
+        neuron_model: NeuronModel,
+        learning: Learning,
+    ) -> Self {
+        let mut runner = Self::new_runner(
+            lif,
+            stdp,
+            NetworkConfig::default(),
+            neuron_model,
+            learning,
+            false,
+        );
+        runner.import_shell = true;
+        runner
+    }
+
+    /// Whether this runner is an [`Runner::import_shell`] not yet imported
+    /// into.
+    pub fn is_import_shell(&self) -> bool {
+        self.import_shell
+    }
+
+    /// Set the [`NetworkIoDefaults`] fields to what `Runner::new` sets for
+    /// `net` with this runner's neuron model: needed before a network file
+    /// of `net` is imported into a runner not built for `net`. An import into
+    /// a [`Runner::import_shell`] calls it itself.
+    pub fn apply_network_io_defaults(&mut self, net: &NetworkConfig) {
+        #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
+        let NetworkIoDefaults {
+            feedback_map,
+            target_num_sensory,
+            target_num_output,
+        } = NetworkIoDefaults::for_network(net, self.neuron_model);
+        self.feedback_map = feedback_map;
+        #[cfg(feature = "growth3d")]
+        {
+            self.target_num_sensory = target_num_sensory;
+            self.target_num_output = target_num_output;
+        }
+    }
+
     pub fn import_network_json(&mut self, s: &str) -> anyhow::Result<()> {
+        self.import_network_json_with(s, &ImportControl::default())
+    }
+
+    /// [`Runner::import_network_json`] with progress and cancellation.
+    pub fn import_network_json_with(
+        &mut self,
+        s: &str,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        control.enter(ImportPhase::Decode)?;
         let snap = decode_snapshot_with_profile_backfill(s)?;
-        self.import_snapshot(snap)
+        self.import_snapshot_with(snap, control)
     }
 
     pub fn import_network_reader<R>(&mut self, reader: &mut R) -> anyhow::Result<()>
     where
         R: Read + Seek,
     {
+        self.import_network_reader_with(reader, &ImportControl::default())
+    }
+
+    /// [`Runner::import_network_reader`] with progress and cancellation.
+    pub fn import_network_reader_with<R>(
+        &mut self,
+        reader: &mut R,
+        control: &ImportControl,
+    ) -> anyhow::Result<()>
+    where
+        R: Read + Seek,
+    {
+        control.enter(ImportPhase::Decode)?;
         let snap = decode_snapshot_from_reader_with_profile_backfill(reader)?;
-        self.import_snapshot(snap)
+        self.import_snapshot_with(snap, control)
     }
 
     /// Import an already decoded checkpoint, moving its matrices into this
@@ -9647,23 +10212,79 @@ impl Runner {
     /// The decode and rebuild transients are handed back to the kernel
     /// afterwards ([`crate::monitor::release_free_heap`]).
     pub fn import_snapshot(&mut self, snap: Snapshot) -> anyhow::Result<()> {
-        let imported = self.import_snapshot_inner(snap);
+        self.import_snapshot_with(snap, &ImportControl::default())
+    }
+
+    /// [`Runner::import_snapshot`] with progress and cancellation. A
+    /// cancelled import may stop part-way (see [`ImportControl`]).
+    ///
+    /// Started outside any rayon pool, the import (its anatomy and morphology
+    /// rebuilds) runs on a pool of its own with threads from the node's
+    /// import share at `NM_IMPORT_NICE` ([`crate::node_loads::run_import`]:
+    /// `NM_IMPORT_THREADS`, `NM_IMPORT_THREADS_TOTAL`), so it does not
+    /// compete for the global pool with networks that are stepping. Inside a
+    /// pool (a node load's, a test's) it stays there.
+    pub fn import_snapshot_with(
+        &mut self,
+        snap: Snapshot,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        #[cfg(feature = "parallel")]
+        let imported = if rayon::current_thread_index().is_none() {
+            // The import seeds and draws from the thread-local `fastrand`
+            // generator. Carry its state to the pool thread and back, so
+            // the hop is invisible to a caller that keeps drawing.
+            let seed = fastrand::get_seed();
+            let (imported, seed) = crate::node_loads::run_import(|| {
+                fastrand::seed(seed);
+                let imported = self.import_snapshot_inner(snap, control);
+                (imported, fastrand::get_seed())
+            });
+            fastrand::seed(seed);
+            imported
+        } else {
+            self.import_snapshot_inner(snap, control)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let imported = self.import_snapshot_inner(snap, control);
         crate::monitor::release_free_heap(false);
+        if imported.is_ok() {
+            control.finish();
+        }
         imported
     }
 
-    fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
-        snap.net.deployment.migrate_legacy_import();
-        // Morphology reconstruction and route selection draw from the
-        // thread-local `fastrand` generator. Seed it from the snapshot so the
-        // same snapshot always yields the same anatomy (delays, attenuation);
-        // otherwise every load of a connectome produced different routes.
-        if let Some(seed) = snap.rng_seed {
-            fastrand::seed(seed);
+    fn import_snapshot_inner(
+        &mut self,
+        mut snap: Snapshot,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        observe_time!("import/total");
+        control.enter(ImportPhase::Matrices)?;
+        let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
+        if self.import_shell {
+            // What a runner built for the snapshot's network holds and a
+            // network file does not restore (see `NetworkIoDefaults`).
+            self.apply_network_io_defaults(&snap.net);
         }
+        snap.net.deployment.migrate_legacy_import();
+        // The JSON decoders resolve this; an in-memory snapshot that does not
+        // name the model is a legacy one too.
+        if snap.net.axon_delay_model.is_none() {
+            snap.net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
+        }
+        // Morphology reconstruction, route selection and a rebuilt default
+        // topology (each cell's type drawn from its region's distribution)
+        // draw from the thread-local `fastrand` generator. Seed it from the
+        // snapshot so the same snapshot always yields the same anatomy
+        // (delays, attenuation, cell types); otherwise every load of a
+        // connectome produced different routes. A snapshot saved without a
+        // seed gets a fixed one, for the same reason: two loads of it gave
+        // two different networks.
+        let import_seed = snap.rng_seed.unwrap_or(UNSEEDED_SNAPSHOT_RNG_SEED);
+        fastrand::seed(import_seed);
         let snapshot_step = snap.t;
         let snapshot_time_ms = snap.t_ms.max(0.0);
-        let snapshot_rng_seed = snap.rng_seed;
         let snapshot_runtime_state = snap.runtime_state.take();
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         let has_snapshot_morphology = snapshot_runtime_state
@@ -9680,6 +10301,7 @@ impl Runner {
         let snapshot_presence_bwd = snap.p_bwd.take();
         let snapshot_presence_rec = snap.p_rec.take();
         let snapshot_presence_out = snap.p_out.take();
+        self.connectome_labels = snap.connectome_labels.take();
         // Update config first to ensure dimensions agree
         self.net = snap.net;
         self.layer_range = snap.layer_range.map(|(s, e)| s..e);
@@ -9804,8 +10426,11 @@ impl Runner {
             }
             self.u_o = None;
         }
+        drop(span_matrices);
+        control.enter(ImportPhase::Topology)?;
         #[cfg(feature = "growth3d")]
         {
+            let span_topology = crate::obs::DebugTimer::new("import/topology");
             if let Some(topo) = snap.topo {
                 // Use provided topology
                 self.topo = topo;
@@ -9837,15 +10462,22 @@ impl Runner {
                 },
             );
             self.procedural_reconstruction_error = snapshot_procedural_reconstruction_error;
+            drop(span_topology);
             if self.procedural_reconstruction.is_none() {
-                match self.reconstruct_point_only_import(
-                    snapshot_rng_seed
-                        .unwrap_or_else(|| self.rng.get_seed())
-                        .max(1),
-                ) {
+                observe_time!("import/point_only_reconstruction");
+                control.enter(ImportPhase::Anatomy)?;
+                let progress = |done: u64, total: u64| control.set_counts(done, total);
+                let hooks = crate::morphology_contract::ReconstructionHooks {
+                    cancel: Some(&control.cancel),
+                    progress: Some(&progress),
+                };
+                match self.reconstruct_point_only_import(import_seed.max(1), hooks) {
                     Ok(reconstruction) => {
                         self.procedural_reconstruction = Some(reconstruction);
                         self.procedural_reconstruction_error = None;
+                    }
+                    Err(crate::morphology_contract::MorphologyError::Cancelled) => {
+                        return Err(ImportCancelled.into());
                     }
                     Err(error) => {
                         // Keep the imported connectome executable while
@@ -9861,6 +10493,7 @@ impl Runner {
                     }
                 }
             }
+            let _span_bio = crate::obs::DebugTimer::new("import/histories_bio_rewiring");
             if snapshot_runtime_state.is_none() {
                 self.biological_neuron_ids.clear();
                 self.biological_ownership = None;
@@ -9903,11 +10536,12 @@ impl Runner {
                 + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
+            let rt_skips_morpho = realtime_policy_skips_morphology(morpho_synapse_upper_bound);
             if has_snapshot_morphology {
                 nm_log!("[info] Import morphology rebuild skipped; restoring persisted morphology");
-            } else if rt_policy.disable_morpho || rt_force_morpho_off {
+            } else if rt_skips_morpho {
+                // An import shell has no morphology, so the network gets
+                // none, as a runner built for it under this policy has none.
                 nm_log!(
                     "[info] Import morphology rebuild skipped for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -9915,9 +10549,13 @@ impl Runner {
                     rt_policy.morpho_safe_max_synapses
                 );
             } else {
+                observe_time!("import/rebuild_morphology");
+                control.enter(ImportPhase::Morphology)?;
                 self.rebuild_morphology();
             }
         }
+        control.enter(ImportPhase::State)?;
+        let span_reset = crate::obs::DebugTimer::new("import/reset_and_runtime_state");
         // Sanitize feedback map to match outputs
         if self.feedback_map.len() != self.net.num_output_neurons {
             self.feedback_map = vec![-1; self.net.num_output_neurons];
@@ -9935,6 +10573,7 @@ impl Runner {
         // Clear all runtime state after structural update
         #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
         let topology_kept = self.reset_with_morphology_rebuild(!has_snapshot_morphology);
+        control.check()?;
         #[cfg(feature = "growth3d")]
         // reset clears dynamic values but does not rebuild per-neuron biology;
         // restore it from the authoritative imported topology before applying
@@ -9951,16 +10590,22 @@ impl Runner {
                 self.topo.early_cells = imported_early_cells;
             }
             self.apply_snapshot_runtime_state(runtime_state);
-            // Restored route delays were quantised for the exporting run's
-            // depth/dt; re-quantise them for this configuration on the next
-            // step (same lengths, so an unchanged depth gives identical delays).
+            control.check()?;
+            // Restored route delays (a snapshot without its morphology) were
+            // quantised for the exporting run's depth/dt; re-quantise them for
+            // this configuration on the next step (same lengths, so an
+            // unchanged depth gives identical delays). Delays rebuilt from a
+            // restored morphology are already this configuration's.
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             if self.net.use_morphology {
                 self.route_steps_depth = Some(usize::MAX);
             }
         }
+        drop(span_reset);
+        let _span_finish = crate::obs::DebugTimer::new("import/growth_state_presence");
         #[cfg(feature = "growth3d")]
         self.ensure_biological_growth_state();
+        control.check()?;
         #[cfg(feature = "growth3d")]
         if self.net.aarnn_relayout_laminae_on_import
             && self.laminar_axis() == AarnnLaminarAxis::LegacyX
@@ -10013,15 +10658,32 @@ impl Runner {
             self.conn_presence_out = counts(presence)?;
         }
         self.sync_presence_sizes();
+        control.check()?;
         // The imported counters hold every step so far; the first step's
         // end runs a Dale pass over the imported weights.
         self.reset_presence_ledger();
+        // NM_AXON_DELAY_MODEL overrides the model the snapshot recorded.
+        if let Some(model) = crate::config::AxonDelayModel::from_env()
+            && model != self.axon_delay_model()
+        {
+            let change = self.set_axon_delay_model(model);
+            nm_log!(
+                "[delays] {}={} switched the imported network's axonal delay model {} -> {} \
+                     ({} synapses, {} delays changed, mean length ratio {:.3})",
+                crate::config::AxonDelayModel::ENV,
+                model,
+                change.from,
+                change.to,
+                change.synapses,
+                change.steps_changed,
+                change.mean_length_ratio
+            );
+        }
         self.note_structure_changed("structure_changed/import");
         self.t = snapshot_step;
         self.t_ms = snapshot_time_ms;
-        if let Some(seed) = snapshot_rng_seed {
-            self.rng.seed(seed);
-        }
+        self.rng.seed(import_seed);
+        self.import_shell = false;
 
         Ok(())
     }
@@ -10078,6 +10740,13 @@ impl Runner {
         if new_net.aarnn_laminar_axis.is_auto() {
             new_net.aarnn_laminar_axis = self.net.aarnn_laminar_axis;
         }
+        // Likewise the axonal delay model: a configuration that does not
+        // name one keeps the network's. Naming one switches it (the
+        // morphology routes are rebuilt below).
+        new_net.axon_delay_model = Some(crate::config::AxonDelayModel::resolve(
+            new_net.axon_delay_model.or(self.net.axon_delay_model),
+            crate::config::AxonDelayModel::Path,
+        ));
         let old_s = self.net.num_sensory_neurons;
         let old_o = self.net.num_output_neurons;
         let old_layers = self.net.num_hidden_layers;
@@ -10139,6 +10808,61 @@ impl Runner {
         self.sync_presence_sizes();
         // Dale strictness, polarity or dimensions may have changed.
         self.note_structure_changed("structure_changed/apply_config");
+    }
+
+    /// The axonal delay model this network uses
+    /// ([`crate::config::AxonDelayModel`]).
+    pub fn axon_delay_model(&self) -> crate::config::AxonDelayModel {
+        self.net
+            .axon_delay_model
+            .unwrap_or(crate::config::AxonDelayModel::Path)
+    }
+
+    /// Switch the network to `model` and recompute every morphological
+    /// synapse's axonal conduction length and quantised delay (the explicit
+    /// migration of a network loaded with the legacy straight-line model;
+    /// see [`crate::config::AxonDelayModel`]). Weights, state and morphology
+    /// are untouched; snapshots written afterwards record the new model.
+    pub fn set_axon_delay_model(
+        &mut self,
+        model: crate::config::AxonDelayModel,
+    ) -> AxonDelayModelChange {
+        let from = self.axon_delay_model();
+        // Refresh the stored lengths under the old model first (every
+        // geometry change refreshes them, but an arbor edited directly is
+        // not seen), so the change reports only the model's effect on the
+        // current arbors.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if self.net.use_morphology && from != model {
+            self.rebuild_syn_maps_from_morph();
+        }
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let (before_len, before_steps) = (self.syn_ax_len.clone(), self.syn_ax_steps.clone());
+        self.net.axon_delay_model = Some(model);
+        #[allow(unused_mut)]
+        let mut change = AxonDelayModelChange {
+            from,
+            to: model,
+            ..AxonDelayModelChange::default()
+        };
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if self.net.use_morphology {
+            // Only the routes change: no weight or polarity pass is due.
+            self.rebuild_syn_maps_from_morph();
+            let v_ax = if self.net.aarnn_layer_depth > 0 && self.net.axon_velocity > 0.0 {
+                self.net.axon_velocity
+            } else {
+                self.net.aarnn_velocity.max(0.0001)
+            };
+            change.record(
+                &before_len,
+                &self.syn_ax_len,
+                &before_steps,
+                &self.syn_ax_steps,
+                f64::from(v_ax),
+            );
+        }
+        change
     }
 
     pub fn reset(&mut self) {
@@ -10276,12 +11000,10 @@ impl Runner {
                 + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
             if !rebuild_morphology {
                 // Snapshot import restores its authoritative Morphology after
                 // reset, so rebuilding morphology here would be discarded.
-            } else if rt_policy.disable_morpho || rt_force_morpho_off {
+            } else if realtime_policy_skips_morphology(morpho_synapse_upper_bound) {
                 nm_log!(
                     "[info] Reset morphology rebuild skipped for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -11116,7 +11838,10 @@ impl Runner {
         self.delay_cache_dirty = true;
         self.recalc_hist_len_and_resize();
         if self.procedural_reconstruction.is_some() {
-            match self.reconstruct_point_only_import(self.rng.get_seed().max(1)) {
+            match self.reconstruct_point_only_import(
+                self.rng.get_seed().max(1),
+                crate::morphology_contract::ReconstructionHooks::default(),
+            ) {
                 Ok(reconstruction) => {
                     self.procedural_reconstruction = Some(reconstruction);
                     self.procedural_reconstruction_error = None;
@@ -11549,6 +12274,7 @@ impl Runner {
     fn reconstruct_point_only_import(
         &self,
         seed: u64,
+        hooks: crate::morphology_contract::ReconstructionHooks<'_>,
     ) -> Result<
         crate::morphology_contract::PointOnlyReconstruction,
         crate::morphology_contract::MorphologyError,
@@ -11719,6 +12445,7 @@ impl Runner {
             }
             Ok(())
         };
+        let span_edges = crate::obs::DebugTimer::new("import/point_only/edges");
         let mut count = 0usize;
         visit_edges(&mut |_, _, _| count += 1)?;
         // Route checks against every routed path and soma scale with the
@@ -11759,6 +12486,7 @@ impl Runner {
             neurons,
             connections,
         };
+        drop(span_edges);
         let mut config = ReconstructionConfig::default();
         config.seed = seed.max(1);
         config.conduction_velocity_m_per_s = self.net.aarnn_velocity.max(1.0e-6) as f64;
@@ -11831,11 +12559,13 @@ impl Runner {
             forbidden: Vec::new(),
             clearance_mm: 0.002,
         };
-        let mut reconstruction = crate::morphology_contract::reconstruct_point_only_connectome(
-            connectome,
-            environment,
-            config,
-        )?;
+        let mut reconstruction =
+            crate::morphology_contract::reconstruct_point_only_connectome_with(
+                connectome,
+                environment,
+                config,
+                hooks,
+            )?;
         reconstruction.heuristic_calibration = Some(calibration);
         reconstruction.source_positions = source_positions;
         reconstruction.validate_calibration()?;
@@ -12395,6 +13125,11 @@ impl Runner {
     pub fn step(&mut self, s_t_external: Option<&[i8]>) -> StepOut {
         let current_tick = self.t;
         let start_ms = self.t_ms;
+        // The executor admits the configured ambient drive before each
+        // tick's spike decision; a direct step has none, so it admits it
+        // here, before the attached source's events as under the executor.
+        #[cfg(feature = "superdense_executor")]
+        self.admit_configured_ambient(current_tick as u64);
         self.admit_layer_field_source_events(current_tick as u64, start_ms);
         // A direct step has no executor to publish the global neuromodulator
         // and resonance fields, so the kernel updates them itself, as in a
@@ -12436,6 +13171,37 @@ impl Runner {
     /// Events from the attached source that were invalid or not applicable.
     pub fn layer_field_rejections(&self) -> u64 {
         self.layer_field_rejections
+    }
+
+    /// Apply the configured ambient drive at `tick` as the superdense
+    /// executor does before every AARNN tick
+    /// ([`crate::superdense::configured_ambient_event`]): the kernel of a
+    /// build with `superdense_executor` takes its ambient drive only from
+    /// `ambient_field_drive`, which only field events set, so without it a
+    /// direct step (the `run_continuous` CLI, the desktop UI, the bridge,
+    /// GA evaluation) never received the configured ambient. An event that
+    /// fails validation (a non-finite or out-of-range level) is skipped and
+    /// logged, where the executor fails the step.
+    #[cfg(feature = "superdense_executor")]
+    fn admit_configured_ambient(&mut self, tick: u64) {
+        let applied = crate::superdense::configured_ambient_event(self, tick)
+            .map_err(|error| error.to_string())
+            .and_then(|event| match event {
+                Some(event) => self
+                    .apply_field_event(&event)
+                    .map_err(|error| error.to_string()),
+                None => Ok(()),
+            });
+        if let Err(error) = applied {
+            self.ambient_field_rejections = self.ambient_field_rejections.saturating_add(1);
+            if self.ambient_field_rejections.is_power_of_two() {
+                crate::nm_err!(
+                    "[fields] configured ambient drive not applied at tick {tick}: {error} \
+                     ({} so far)",
+                    self.ambient_field_rejections
+                );
+            }
+        }
     }
 
     fn admit_layer_field_source_events(&mut self, tick: u64, t_ms: f64) {
@@ -15179,9 +15945,12 @@ impl Runner {
                 }
             }
 
-            // AARNN ambient drive is a global field. The opt-in executor
-            // admits it explicitly at this tag; the legacy path retains its
-            // historical configuration-plus-field behaviour.
+            // AARNN ambient drive is a global field. With the superdense
+            // executor the configured level arrives as an `AmbientDrive`
+            // field event at this tag, which the executor admits and a
+            // direct step admits itself (`admit_configured_ambient`); the
+            // legacy path retains its historical configuration-plus-field
+            // behaviour.
             #[cfg(feature = "superdense_executor")]
             let ambient = self.ambient_field_drive * dt_f32;
             #[cfg(not(feature = "superdense_executor"))]
@@ -22304,6 +23073,16 @@ impl Runner {
             }
             None
         };
+        // Path model: every hidden bouton's length along its axon tree,
+        // each segment on the way resolved once (axons in parallel for
+        // large networks; see `aarnn::axon_path`). `NAN` where the
+        // presynaptic cell has no soma or axon in the morphology.
+        let axon_path_len: Vec<f32> =
+            if self.axon_delay_model() == crate::config::AxonDelayModel::Path {
+                crate::aarnn::axon_path::hidden_bouton_path_lengths(&self.morph)
+            } else {
+                Vec::new()
+            };
 
         for (si, syn) in self.morph.synapses.iter().enumerate() {
             use crate::morphology::SynKind;
@@ -22385,10 +23164,14 @@ impl Runner {
                     }
                 }
             }
-            // Compute exact axon and dendrite path lengths
+            // Axon and dendrite conduction lengths.
             // Axon length
             let ax_len = if syn.pre_layer >= 0 {
-                // hidden pre: soma->hillock segment plus hillock->pre_site straight
+                // Hidden pre. Path model: soma to bouton along the axon tree
+                // (`aarnn::axon_path`); a bouton on no axon segment (a
+                // dendrite that reached the presynaptic soma) is the straight
+                // soma->site line. Straight model: soma->hillock segment plus
+                // hillock->pre_site straight.
                 let l = syn.pre_layer as usize;
                 let j = syn.pre_id as usize;
                 let soma = self
@@ -22398,7 +23181,9 @@ impl Runner {
                     .and_then(|v| v.get(j))
                     .map(|s| s.pos);
                 let ax = self.morph.axons.get(l).and_then(|v| v.get(j));
-                if let (Some(soma), Some(ax)) = (soma, ax) {
+                if let Some(path) = axon_path_len.get(si).copied().filter(|len| !len.is_nan()) {
+                    path
+                } else if let (Some(soma), Some(ax)) = (soma, ax) {
                     if let Some(seg0) = ax.segments.get(0) {
                         let hill = seg0.to;
                         seg0.length
@@ -22794,7 +23579,6 @@ impl Runner {
         }
         if changed {
             self.note_structure_changed("structure_changed/morphology_result");
-            self.rebuild_syn_maps_from_morph();
         }
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -22833,6 +23617,21 @@ impl Runner {
                 self.topo.output_nodes[k].y = soma.pos.y;
                 self.topo.output_nodes[k].z = soma.pos.z;
             }
+        }
+
+        // Evolution reshapes the arbors whether or not a weight changed: it
+        // grows and retracts segments, moves somas and the segment ends and
+        // contact sites at them, migrates contacts and adds contacts to
+        // pairs that are already connected. A network that routes through
+        // its morphology refreshes every conduction length, and the route
+        // delays and maps derived from them, from the evolved geometry, once,
+        // after the positions above are synced (sensory lengths are measured
+        // from the topology). Rebuilding only when a weight changed, and
+        // before the sync, left 7818 of 7820 stored axon lengths of a grown
+        // network off its arbors (median by 40 %). Without morphology routing
+        // nothing reads them: rebuild on a weight change, as before.
+        if self.net.use_morphology || changed {
+            self.rebuild_syn_maps_from_morph();
         }
     }
 
@@ -22887,8 +23686,14 @@ impl Runner {
         self.morpho_async_seq = seq;
         let (tx, rx) = mpsc::sync_channel::<MorphoAsyncResult>(1);
         self.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        // Evolution draws (sprouting, contact choice) come from the
+        // thread-local generator. A new thread's is seeded at random, so
+        // start the worker's from the step's stream, as the synchronous path
+        // draws from it. When the result lands still depends on the clock.
+        let rng_seed = fastrand::get_seed();
 
         std::thread::spawn(move || {
+            fastrand::seed(rng_seed);
             let mut morph_local = morph;
             let res = {
                 #[cfg(feature = "opencl")]
@@ -31788,6 +32593,10 @@ mod tests {
         net.num_hidden_per_layer_initial = 8;
         net.num_output_neurons = 3;
         net.growth_enabled = false;
+        // Arbor growth draws from the thread's shared generator: two runners
+        // stepped in turn grow different arbors, and their routes (now
+        // refreshed on every evolution pass) would differ.
+        net.morpho_growth_enabled = false;
         net.use_morphology = true;
         net.use_aarnn_delays = true;
         net.aarnn_synaptic_energy_randomness = 0.0;
@@ -32982,6 +33791,300 @@ mod tests {
             out_l, in_l,
             "AARNN output source should not precede sensory target layer"
         );
+    }
+
+    #[test]
+    fn cancel_and_commit_are_decided_once() {
+        let cancelled = ImportControl::new();
+        assert!(cancelled.cancel());
+        assert_eq!(cancelled.commit(), Err(ImportCancelled));
+        assert!(cancelled.progress().cancelled);
+
+        let committed = ImportControl::new();
+        assert_eq!(committed.commit(), Ok(()));
+        assert!(!committed.cancel(), "a committed import reported a cancel");
+        assert!(!committed.is_cancelled());
+        assert!(committed.is_committed());
+
+        // A raw shared flag still stops the commit.
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(ImportControl::with_cancel_flag(flag).commit().is_err());
+    }
+
+    /// A network file (no runtime state, as the MaleCNS fly's and NAO's)
+    /// imported into an import shell exports byte for byte what an import
+    /// into a runner built for its network exports, before and after
+    /// stepping: the shell takes the network's [`NetworkIoDefaults`] (the
+    /// feedback map and growth I/O targets the import keeps). One case per
+    /// branch of the helper.
+    #[test]
+    fn a_network_file_imports_into_a_shell_as_into_a_full_build() {
+        let model = NeuronModel::Aarnn;
+        let build = |net: NetworkConfig| {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                model,
+                Learning::Aarnn,
+            )
+        };
+        let grown = || NetworkConfig {
+            num_sensory_neurons: 24,
+            num_output_neurons: 10,
+            num_hidden_layers: 3,
+            num_hidden_per_layer_initial: 24,
+            use_morphology: true,
+            growth_enabled: true,
+            ..NetworkConfig::default()
+        };
+        let profiled = || NetworkConfig {
+            io_channels_are_biological: false,
+            aarnn_neuromod_baseline_dopamine: 0.3,
+            ..grown()
+        };
+        let cases: Vec<(&str, NetworkConfig)> = vec![
+            ("biological I/O, ratio targets", grown()),
+            ("profiled I/O", profiled()),
+            (
+                "growth off",
+                NetworkConfig {
+                    growth_enabled: false,
+                    ..profiled()
+                },
+            ),
+            (
+                "clumping, one layer, growth off",
+                NetworkConfig {
+                    growth_enabled: false,
+                    num_hidden_layers: 1,
+                    clumping_design: crate::config::ClumpingDesign::FruitFly,
+                    ..profiled()
+                },
+            ),
+        ];
+        for (name, net) in cases {
+            let json = {
+                let mut source = build(net.clone());
+                let input: Vec<i8> = (0..source.net.num_sensory_neurons)
+                    .map(|i| i8::from(i % 3 == 0))
+                    .collect();
+                for _ in 0..8 {
+                    source.step(Some(&input));
+                }
+                let mut snapshot =
+                    decode_snapshot_with_profile_backfill(&source.export_network_json().unwrap())
+                        .unwrap();
+                snapshot.runtime_state = None;
+                serde_json::to_string(&snapshot).unwrap()
+            };
+            let cfg = decode_snapshot_with_profile_backfill(&json).unwrap().net;
+
+            let built = build(cfg.clone());
+            let defaults = NetworkIoDefaults::for_network(&cfg, model);
+            assert_eq!(defaults.feedback_map, built.feedback_map, "{name}");
+            #[cfg(feature = "growth3d")]
+            assert_eq!(
+                (defaults.target_num_sensory, defaults.target_num_output),
+                (built.target_num_sensory, built.target_num_output),
+                "{name}"
+            );
+            let mut full = built;
+            full.import_snapshot(decode_snapshot_with_profile_backfill(&json).unwrap())
+                .unwrap();
+            let mut shell = Runner::import_shell(
+                LIFParams::default(),
+                STDPParams::default(),
+                model,
+                Learning::Aarnn,
+            );
+            shell
+                .import_snapshot(decode_snapshot_with_profile_backfill(&json).unwrap())
+                .unwrap();
+            assert_eq!(
+                shell.export_network_json().unwrap(),
+                full.export_network_json().unwrap(),
+                "{name}"
+            );
+            let input: Vec<i8> = (0..full.net.num_sensory_neurons)
+                .map(|i| i8::from(i % 2 == 0))
+                .collect();
+            for _ in 0..3 {
+                full.step(Some(&input));
+                shell.step(Some(&input));
+            }
+            assert_eq!(
+                shell.export_network_json().unwrap(),
+                full.export_network_json().unwrap(),
+                "{name} after stepping"
+            );
+        }
+    }
+
+    /// Under the realtime IPC policy a snapshot without stored morphology
+    /// gets none, through an import shell as through a runner built for its
+    /// network (no rebuild from its weights: for a BANC extract that took
+    /// about 370 s instead of 3 s). Without the policy both rebuild the same
+    /// morphology from the imported weights.
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
+    fn a_shell_import_under_the_realtime_policy_builds_no_morphology() {
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 29,
+            num_sensory_neurons: 7,
+            num_output_neurons: 5,
+            ..NetworkConfig::default()
+        };
+        let make = || {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let shell = || {
+            Runner::import_shell(
+                LIFParams::default(),
+                STDPParams::default(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let mut snapshot = make().snapshot();
+        snapshot.runtime_state = None;
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let morph_json = |runner: &Runner| serde_json::to_string(&runner.morph).unwrap();
+        let empty = serde_json::to_string(&Morphology::default()).unwrap();
+        // One pool thread, so the thread-local policy override, the runner
+        // builds and the imports all see it.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let imported = |realtime: bool| {
+            pool.install(|| {
+                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(realtime));
+                let mut full = make();
+                full.import_network_json(&json).unwrap();
+                let mut from_shell = shell();
+                assert!(from_shell.is_import_shell());
+                assert_eq!(morph_json(&from_shell), empty, "a shell built a morphology");
+                from_shell.import_network_json(&json).unwrap();
+                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(false));
+                (full, from_shell)
+            })
+        };
+
+        let (full, from_shell) = imported(true);
+        assert!(!from_shell.is_import_shell());
+        assert_eq!(morph_json(&from_shell), empty, "rebuilt under the policy");
+        assert_eq!(morph_json(&full), empty);
+        assert_eq!(
+            from_shell.export_network_json().unwrap(),
+            full.export_network_json().unwrap()
+        );
+
+        let (full, from_shell) = imported(false);
+        let sizes: Vec<usize> = from_shell.topo.layers.iter().map(Vec::len).collect();
+        let somas: Vec<usize> = from_shell.morph.somas.iter().map(Vec::len).collect();
+        assert_eq!(somas, sizes, "the morphology does not cover the network");
+        assert_eq!(morph_json(&from_shell), morph_json(&full));
+        assert_eq!(
+            from_shell.export_network_json().unwrap(),
+            full.export_network_json().unwrap()
+        );
+    }
+
+    /// A point-only snapshot (no stored anatomy) imports to the same network,
+    /// bit for bit, with the sequential reference router (the code before
+    /// the indexed, parallel one) and with the indexed router on 1 and on
+    /// several threads.
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "parallel"))]
+    fn point_only_import_is_bit_identical_to_the_reference_on_any_thread_count() {
+        let make = || {
+            let mut net = NetworkConfig::default();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_hidden_layers = 1;
+            net.num_hidden_per_layer_initial = 48;
+            net.num_sensory_neurons = 12;
+            net.num_output_neurons = 6;
+            net.growth_enabled = true;
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let mut source = make();
+        // About 40 % of every matrix, deterministically.
+        let mut state = 0x5EED_u64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut fill = |matrix: &mut Array2<f64>| {
+            for weight in matrix.iter_mut() {
+                let u = draw();
+                *weight = if u < 0.4 { 0.05 + u } else { 0.0 };
+            }
+        };
+        fill(&mut source.w_in);
+        fill(&mut source.w_hh_rec[0]);
+        fill(&mut source.w_out);
+        let mut snapshot = source.snapshot();
+        snapshot.procedural_reconstruction = None;
+        snapshot.procedural_reconstruction_error = None;
+        let json = serde_json::to_string(&snapshot).unwrap();
+
+        let import = |reference: bool, threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    crate::morphology_contract::RECONSTRUCT_WITH_REFERENCE
+                        .with(|flag| flag.set(reference));
+                    let mut runner = make();
+                    runner.import_network_json(&json).unwrap();
+                    crate::morphology_contract::RECONSTRUCT_WITH_REFERENCE
+                        .with(|flag| flag.set(false));
+                    let reconstruction = runner
+                        .procedural_reconstruction
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{:?}", runner.procedural_reconstruction_error));
+                    let routed = reconstruction
+                        .connections
+                        .iter()
+                        .filter(|result| {
+                            matches!(
+                                result.status,
+                                crate::morphology_contract::ReconstructionConnectionStatus::Reconstructed { .. }
+                            )
+                        })
+                        .count();
+                    (routed, serde_json::to_string(&runner.snapshot()).unwrap())
+                })
+        };
+        let (routed, before) = import(true, 1);
+        assert!(routed >= 50, "only {routed} routes");
+        for threads in [1, 4] {
+            let (_, after) = import(false, threads);
+            assert!(
+                after == before,
+                "{threads} threads: the import differs from the reference"
+            );
+        }
     }
 
     #[test]
@@ -39080,6 +40183,184 @@ mod import_rewiring_presence_tests {
     }
 }
 
+/// Connectome imports keep every synapse: never rewired at import, in
+/// any storage, and the species profile never turns rewiring on for them.
+/// Designed networks are rewired as before.
+#[cfg(all(test, feature = "growth3d"))]
+mod connectome_import_rewiring_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// A small AARNN network as a snapshot without runtime state (an
+    /// import), with rewiring parameters that change synapses.
+    fn fresh_import() -> Value {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 6;
+        net.num_output_neurons = 4;
+        net.num_hidden_layers = 1;
+        net.max_layers = 1;
+        net.num_hidden_per_layer_initial = 24;
+        net.p_hidden = 0.3;
+        net.use_morphology = false;
+        net.morpho_growth_enabled = false;
+        net.aarnn_distance_attenuation_per_unit = 0.2;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.rng = fastrand::Rng::with_seed(0x5eed);
+        let mut v = serde_json::to_value(r.snapshot()).expect("snapshot");
+        v["runtime_state"] = Value::Null;
+        v
+    }
+
+    /// `v` with `labels` and the rewiring fields: absent (`None`, the
+    /// profile backfills them) or on (`Some(true)`) or off.
+    fn with(v: &Value, labels: &Value, rewire: Option<bool>) -> String {
+        let mut v = v.clone();
+        v["connectome_labels"] = labels.clone();
+        let net = v["net"].as_object_mut().expect("net");
+        match rewire {
+            None => {
+                net.remove("aarnn_import_topology_rewire_enabled");
+                net.remove("aarnn_import_topology_rewire_keep_fraction");
+                net.remove("aarnn_import_topology_rewire_region_bias");
+            }
+            Some(on) => {
+                net.insert("aarnn_import_topology_rewire_enabled".into(), on.into());
+                net.insert(
+                    "aarnn_import_topology_rewire_keep_fraction".into(),
+                    0.78.into(),
+                );
+                net.insert(
+                    "aarnn_import_topology_rewire_region_bias".into(),
+                    0.24.into(),
+                );
+            }
+        }
+        v.to_string()
+    }
+
+    fn import(json: &str) -> Runner {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(json).expect("import");
+        r
+    }
+
+    /// Every weight's bits, all matrices.
+    fn weights(r: &Runner) -> Vec<u64> {
+        std::iter::once(&r.w_in)
+            .chain(&r.w_hh_fwd)
+            .chain(&r.w_hh_bwd)
+            .chain(&r.w_hh_rec)
+            .chain(std::iter::once(&r.w_out))
+            .flat_map(|m| m.iter().map(|w| w.to_bits()))
+            .collect()
+    }
+
+    fn synapses(r: &Runner) -> usize {
+        weights(r)
+            .iter()
+            .filter(|&&b| f64::from_bits(b) != 0.0)
+            .count()
+    }
+
+    /// Labels of each connectome importer (the explicit provenance and the
+    /// markers of snapshots from before it). Each names BANC, so the
+    /// drosophila profile (rewiring on, keep 0.78) would be backfilled.
+    fn connectome_labels() -> Vec<Value> {
+        let banc = "BANC v626";
+        vec![
+            json!({"dataset": banc, "provenance": {"kind": "connectome",
+                   "importer": "build_drosophila_network_json.py", "dataset": banc}}),
+            json!({"dataset": banc, "schema": "aarnn-fly-bio-labels-v1"}),
+            json!({"dataset": banc, "schema": "aarnn-sonata-labels-v1"}),
+            json!({"dataset": banc, "schema": "celegans-import-v2"}),
+            json!({"dataset": banc, "species": "drosophila_melanogaster",
+                   "source_files": {"neurons": "neurons.csv.gz",
+                                    "connections": "connections_princeton.csv.gz"}}),
+            json!({"dataset": banc, "bio_profile": {"species": "danio_rerio",
+                   "dataset": "seunglab_zebrafish_04152019"}}),
+        ]
+    }
+
+    /// Labels of designed networks, as `build_nao_network_json.py` and
+    /// `build_hexapod_network_json.py` write them.
+    fn designed_labels() -> Vec<Value> {
+        vec![
+            json!({"dataset": "NAO reverse engineered (small-primate profile)"}),
+            json!({"dataset": "Hexapod sensorimotor scaffold (drosophila-aligned IO)",
+                   "species": "freenove_big_hexapod",
+                   "source_file": "webots_world/protos/HexapodRobot.proto",
+                   "source_files": {"proto": "webots_world/protos/HexapodRobot.proto"}}),
+            json!({"dataset": "BANC v626"}),
+        ]
+    }
+
+    #[test]
+    fn provenance_marks_connectomes_not_designed_networks() {
+        for labels in connectome_labels() {
+            assert!(connectome_provenance(&labels).is_some(), "{labels}");
+        }
+        for labels in designed_labels() {
+            assert_eq!(connectome_provenance(&labels), None, "{labels}");
+        }
+        let explicit = &connectome_labels()[0];
+        assert_eq!(
+            connectome_provenance(explicit).as_deref(),
+            Some("BANC v626")
+        );
+    }
+
+    /// A connectome snapshot keeps every synapse after import, whether its
+    /// rewiring fields are missing (the profile would turn rewiring on) or
+    /// say on (as the BANC, FAFB and zebrafish builders wrote them).
+    #[test]
+    fn connectome_import_keeps_every_synapse() {
+        let v = fresh_import();
+        for labels in connectome_labels() {
+            let whole = import(&with(&v, &labels, Some(false)));
+            assert!(synapses(&whole) > 0);
+            let backfilled = import(&with(&v, &labels, None));
+            assert!(
+                !backfilled.net.aarnn_import_topology_rewire_enabled,
+                "the profile does not turn rewiring on: {labels}"
+            );
+            assert_eq!(weights(&backfilled), weights(&whole), "{labels}");
+            let flagged = import(&with(&v, &labels, Some(true)));
+            assert!(flagged.net.aarnn_import_topology_rewire_enabled);
+            assert_eq!(weights(&flagged), weights(&whole), "{labels}");
+        }
+    }
+
+    /// A designed network is rewired as before: by an explicit flag, and by
+    /// the species profile when its fields are missing.
+    #[test]
+    fn designed_network_import_rewiring_is_unchanged() {
+        let v = fresh_import();
+        for labels in designed_labels() {
+            let whole = import(&with(&v, &labels, Some(false)));
+            let flagged = import(&with(&v, &labels, Some(true)));
+            assert!(synapses(&flagged) < synapses(&whole), "rewired: {labels}");
+        }
+        // The BANC-named designed labels carry the drosophila profile.
+        let labels = json!({"dataset": "BANC v626"});
+        let backfilled = import(&with(&v, &labels, None));
+        assert!(backfilled.net.aarnn_import_topology_rewire_enabled);
+        let whole = import(&with(&v, &labels, Some(false)));
+        assert!(synapses(&backfilled) < synapses(&whole));
+    }
+}
+
 /// Structural ownership on layer shards, and the C. elegans population cap.
 #[cfg(all(test, feature = "growth3d", feature = "morpho"))]
 pub(crate) mod ownership_tests {
@@ -39337,3 +40618,1152 @@ pub(crate) mod ownership_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+mod axon_delay_model_tests {
+    use super::*;
+    use crate::config::AxonDelayModel;
+    use crate::morphology::{AxonSeg, Point3};
+
+    /// The model a new network gets in this process (`NM_AXON_DELAY_MODEL`
+    /// when the test environment sets it).
+    fn new_network_model() -> AxonDelayModel {
+        AxonDelayModel::from_env().unwrap_or(AxonDelayModel::Path)
+    }
+
+    /// The model a legacy snapshot loads with in this process.
+    fn legacy_model() -> AxonDelayModel {
+        AxonDelayModel::from_env().unwrap_or(AxonDelayModel::Straight)
+    }
+
+    /// Sensory 0 -> hidden 0 -> hidden 1 (one routed recurrent synapse) ->
+    /// output 0, no growth. `model: None` is a snapshot written before the
+    /// setting existed.
+    fn chain(model: Option<AxonDelayModel>) -> String {
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            num_sensory_neurons: 1,
+            num_output_neurons: 1,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 2,
+            growth_enabled: false,
+            morpho_growth_enabled: false,
+            use_morphology: true,
+            use_aarnn_delays: true,
+            aarnn_layer_depth: 1,
+            aarnn_import_topology_rewire_enabled: false,
+            aarnn_synaptic_scaling_strength: 0.0,
+            aarnn_dale_strictness: 0.0,
+            axon_delay_model: model,
+            ..NetworkConfig::default()
+        };
+        serde_json::json!({
+            "net": net,
+            "topo": {
+                "layers": [[{"x": 0.0, "y": 0.0, "z": 0.0, "layer": 0}, {"x": 0.6, "y": 0.0, "z": 0.0, "layer": 0}]],
+                "sensory_nodes": [{"x": -0.6, "y": 0.0, "z": 0.0, "layer": 0}],
+                "output_nodes": [{"x": 1.2, "y": 0.0, "z": 0.0, "layer": 0}],
+            },
+            "w_in": {"rows": 2, "cols": 1, "data": [1.0, 0.0]},
+            "w_hh_fwd": [], "w_hh_bwd": [],
+            "w_hh_rec": [{"rows": 2, "cols": 2, "data": [0.0, 0.0, 1.0, 0.0]}],
+            "w_out": {"rows": 1, "cols": 2, "data": [0.0, 1.0]},
+            "layer_range": null,
+            "rng_seed": 7
+        })
+        .to_string()
+    }
+
+    fn load(json: &str) -> Runner {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(json).expect("import chain");
+        r
+    }
+
+    /// The recurrent synapse hidden 0 -> hidden 1.
+    fn rec_synapse(r: &Runner) -> usize {
+        r.recv_rec[0][1]
+            .first()
+            .expect("routed recurrent synapse")
+            .1
+    }
+
+    /// Soma->hillock segment plus the straight hillock->bouton line.
+    fn straight_length(r: &Runner, si: usize) -> f32 {
+        let syn = r.morph.synapses[si];
+        let seg0 = &r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments[0];
+        seg0.length + seg0.to.dist(syn.pre_site)
+    }
+
+    /// Give the synapse's presynaptic cell a two-segment arbor: soma ->
+    /// hillock (a fifth of the way to the bouton), then hillock -> bouton.
+    fn hillock_arbor(r: &mut Runner, si: usize) {
+        let syn = r.morph.synapses[si];
+        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let hillock = soma.lerp(syn.pre_site, 0.2);
+        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        *segments = vec![
+            AxonSeg {
+                from: soma,
+                to: hillock,
+                length: soma.dist(hillock),
+                stimuli: 1.0,
+                parent_idx: None,
+                syn_index: None,
+                is_trunk: true,
+            },
+            AxonSeg {
+                from: hillock,
+                to: syn.pre_site,
+                length: hillock.dist(syn.pre_site),
+                stimuli: 1.0,
+                parent_idx: Some(0),
+                syn_index: Some(si),
+                is_trunk: false,
+            },
+        ];
+        r.morph.synapses[si].axon_seg_idx = Some(1);
+    }
+
+    /// Bend the bouton's branch `h` off its chord at the midpoint: the branch
+    /// now runs hillock -> bend, and a child runs bend -> bouton. Returns the
+    /// length this adds along the axon.
+    fn bend_branch(r: &mut Runner, si: usize, h: f32) -> f32 {
+        let syn = r.morph.synapses[si];
+        let asi = syn.axon_seg_idx.expect("bouton segment");
+        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        let from = segments[asi].from;
+        let d = syn.pre_site.sub(from).normalize();
+        let perp = Point3 {
+            x: -d.y,
+            y: d.x,
+            z: 0.0,
+        }
+        .normalize();
+        let bend = from.lerp(syn.pre_site, 0.5).add(perp.mul(h));
+        segments[asi].to = bend;
+        segments[asi].length = from.dist(bend);
+        segments[asi].syn_index = None;
+        let tip = segments.len();
+        segments.push(AxonSeg {
+            from: bend,
+            to: syn.pre_site,
+            length: bend.dist(syn.pre_site),
+            stimuli: 1.0,
+            parent_idx: Some(asi),
+            syn_index: Some(si),
+            is_trunk: false,
+        });
+        r.morph.synapses[si].axon_seg_idx = Some(tip);
+        from.dist(bend) + bend.dist(syn.pre_site) - from.dist(syn.pre_site)
+    }
+
+    #[test]
+    fn new_networks_use_path_and_old_snapshots_keep_straight() {
+        let fresh = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert_eq!(fresh.axon_delay_model(), new_network_model());
+        assert_eq!(fresh.net.axon_delay_model, Some(new_network_model()));
+
+        // A snapshot without the field is a legacy one.
+        let legacy = chain(None);
+        assert!(!legacy.contains("axon_delay_model"));
+        let meta = decode_snapshot_metadata_from_slice(legacy.as_bytes()).unwrap();
+        assert_eq!(meta.net.axon_delay_model, Some(AxonDelayModel::Straight));
+        let r = load(&legacy);
+        assert_eq!(r.axon_delay_model(), legacy_model());
+        // ... and records it from then on.
+        let exported = r.export_network_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(value["net"]["axon_delay_model"], legacy_model().as_str());
+        assert_eq!(load(&exported).axon_delay_model(), legacy_model());
+
+        // A snapshot that names a model keeps it.
+        let named = chain(Some(AxonDelayModel::Path));
+        let meta = decode_snapshot_metadata_from_slice(named.as_bytes()).unwrap();
+        assert_eq!(meta.net.axon_delay_model, Some(AxonDelayModel::Path));
+        assert_eq!(load(&named).axon_delay_model(), new_network_model());
+    }
+
+    #[test]
+    fn straight_model_is_unchanged_and_path_follows_the_axon_tree() {
+        let mut r = load(&chain(Some(AxonDelayModel::Straight)));
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let straight = r.syn_ax_len[si];
+        assert_eq!(
+            straight,
+            straight_length(&r, si),
+            "legacy formula, bit for bit"
+        );
+
+        // Soma, hillock and bouton on one line: both models agree.
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        assert!((r.syn_ax_len[si] - straight).abs() < 1.0e-5);
+        assert_eq!(change.from, AxonDelayModel::Straight);
+        assert_eq!(change.to, AxonDelayModel::Path);
+
+        // A winding branch: the straight model does not see the detour, the
+        // path model adds exactly its length.
+        let extra = bend_branch(&mut r, si, 0.15);
+        assert!(extra > 0.05, "{extra}");
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        assert_eq!(r.syn_ax_len[si], straight);
+        let straight_steps = r.syn_ax_steps[si];
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        assert!(
+            (r.syn_ax_len[si] - (straight + extra)).abs() < 1.0e-4,
+            "{} vs {} + {}",
+            r.syn_ax_len[si],
+            straight,
+            extra
+        );
+        assert!(r.syn_ax_steps[si] >= straight_steps);
+        assert!(change.lengths_changed >= 1);
+        assert!(change.max_length_ratio > 1.0);
+        assert!(change.max_axon_delay_shift_ms > 0.0);
+        let back = r.set_axon_delay_model(AxonDelayModel::Straight);
+        assert_eq!(r.syn_ax_len[si], straight, "the switch is reversible");
+        assert!(back.max_length_ratio <= 1.0);
+    }
+
+    /// An arbor without a hillock segment (every branch a root at the soma,
+    /// as `Morphology::from_weights` builds when the hillock coincides with
+    /// the soma): the straight model measures every bouton but the first
+    /// through the first branch's end; the path model takes its own branch.
+    #[test]
+    fn root_branches_are_measured_from_the_soma() {
+        let mut r = load(&chain(Some(AxonDelayModel::Straight)));
+        let si = rec_synapse(&r);
+        let syn = r.morph.synapses[si];
+        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let other = soma.add(Point3 {
+            x: 0.0,
+            y: 0.2,
+            z: 0.0,
+        });
+        let segments = &mut r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments;
+        *segments = vec![
+            AxonSeg {
+                from: soma,
+                to: other,
+                length: soma.dist(other),
+                stimuli: 1.0,
+                parent_idx: None,
+                syn_index: None,
+                is_trunk: false,
+            },
+            AxonSeg {
+                from: soma,
+                to: syn.pre_site,
+                length: soma.dist(syn.pre_site),
+                stimuli: 1.0,
+                parent_idx: None,
+                syn_index: Some(si),
+                is_trunk: false,
+            },
+        ];
+        r.morph.synapses[si].axon_seg_idx = Some(1);
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let legacy = r.syn_ax_len[si];
+        assert!((legacy - (0.2 + other.dist(syn.pre_site))).abs() < 1.0e-5);
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        assert!((r.syn_ax_len[si] - soma.dist(syn.pre_site)).abs() < 1.0e-5);
+        assert!(change.min_length_ratio < 1.0);
+    }
+
+    #[test]
+    fn apply_config_keeps_the_model_unless_it_names_one() {
+        let mut r = load(&chain(Some(AxonDelayModel::Straight)));
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        let extra = bend_branch(&mut r, si, 0.15);
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let straight = r.syn_ax_len[si];
+
+        let mut unnamed = r.net.clone();
+        unnamed.axon_delay_model = None;
+        r.apply_config(unnamed);
+        assert_eq!(r.axon_delay_model(), legacy_model());
+        if legacy_model() == AxonDelayModel::Straight {
+            assert_eq!(r.syn_ax_len[si], straight);
+        }
+
+        let mut named = r.net.clone();
+        named.axon_delay_model = Some(AxonDelayModel::Path);
+        r.apply_config(named);
+        if AxonDelayModel::from_env().is_none() {
+            assert_eq!(r.axon_delay_model(), AxonDelayModel::Path);
+            assert!((r.syn_ax_len[si] - (straight + extra)).abs() < 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn path_delays_are_deterministic_and_persist_in_snapshots() {
+        let mut r = load(&chain(Some(AxonDelayModel::Path)));
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        bend_branch(&mut r, si, 0.1);
+        r.set_axon_delay_model(AxonDelayModel::Path);
+        let (len, steps) = (r.syn_ax_len.clone(), r.syn_ax_steps.clone());
+        r.rebuild_syn_maps_from_morph();
+        assert_eq!(r.syn_ax_len, len);
+        assert_eq!(r.syn_ax_steps, steps);
+
+        let exported = r.export_network_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(value["net"]["axon_delay_model"], "path");
+        // The recorded model, unless NM_AXON_DELAY_MODEL overrides it.
+        let mut copy = load(&exported);
+        assert_eq!(copy.axon_delay_model(), new_network_model());
+        copy.set_axon_delay_model(AxonDelayModel::Path);
+        copy.rebuild_syn_maps_from_morph();
+        let a: Vec<u32> = len.iter().map(|x| x.to_bits()).collect();
+        let b: Vec<u32> = copy.syn_ax_len.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(a, b, "the persisted arbor gives the same path lengths");
+    }
+
+    #[test]
+    fn model_resolution_precedence() {
+        use AxonDelayModel::{Path, Straight};
+        assert_eq!(AxonDelayModel::resolve_with(None, None, Path), Path);
+        assert_eq!(AxonDelayModel::resolve_with(None, None, Straight), Straight);
+        assert_eq!(
+            AxonDelayModel::resolve_with(None, Some(Straight), Path),
+            Straight
+        );
+        assert_eq!(
+            AxonDelayModel::resolve_with(Some(Path), Some(Straight), Straight),
+            Path
+        );
+        assert_eq!(AxonDelayModel::parse(" Path "), Some(Path));
+        assert_eq!(AxonDelayModel::parse("STRAIGHT"), Some(Straight));
+        assert_eq!(AxonDelayModel::parse("euclid"), None);
+        // An unnamed model is left out of a configuration document.
+        let text = serde_json::to_string(&NetworkConfig::default()).unwrap();
+        assert!(!text.contains("axon_delay_model"));
+        let cfg = NetworkConfig {
+            axon_delay_model: Some(Straight),
+            ..NetworkConfig::default()
+        };
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("\"axon_delay_model\":\"straight\""));
+        let back: NetworkConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.axon_delay_model, Some(Straight));
+    }
+
+    // ------------------------------------------------------------------
+    // Stored lengths follow the geometry: every path that reshapes an arbor
+    // leaves the stored conduction lengths, route delays and receive lists
+    // exactly what a rebuild derives from the new geometry.
+    // ------------------------------------------------------------------
+
+    /// Stored route state, bit for bit.
+    type RouteState = (
+        Vec<u32>,
+        Vec<u32>,
+        Vec<usize>,
+        u32,
+        Vec<Vec<(usize, usize)>>,
+    );
+
+    fn route_state(r: &Runner) -> RouteState {
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let recv = r
+            .recv_fwd
+            .iter()
+            .chain(&r.recv_bwd)
+            .chain(&r.recv_rec)
+            .flatten()
+            .chain(&r.recv_in)
+            .chain(&r.recv_out)
+            .cloned()
+            .collect();
+        (
+            bits(&r.syn_ax_len),
+            bits(&r.syn_den_len),
+            r.syn_ax_steps.clone(),
+            r.syn_path_len_scale.to_bits(),
+            recv,
+        )
+    }
+
+    /// Synapses whose stored axon or dendrite length or route delay differs
+    /// from a rebuild from the current geometry, plus one for stale receive
+    /// lists or path scale. The runner keeps the rebuild.
+    fn stale_routes(r: &mut Runner) -> usize {
+        let stored = route_state(r);
+        r.rebuild_syn_maps_from_morph();
+        let fresh = route_state(r);
+        let n = r.morph.synapses.len().max(stored.0.len());
+        let per_synapse = (0..n)
+            .filter(|&si| {
+                stored.0.get(si) != fresh.0.get(si)
+                    || stored.1.get(si) != fresh.1.get(si)
+                    || stored.2.get(si) != fresh.2.get(si)
+            })
+            .count();
+        per_synapse + usize::from(stored.3 != fresh.3) + usize::from(stored.4 != fresh.4)
+    }
+
+    /// The chain with a two-segment arbor on hidden 0, path model, routes
+    /// fresh. Returns the recurrent synapse.
+    fn chain_with_arbor() -> (Runner, usize) {
+        let mut r = load(&chain(Some(AxonDelayModel::Path)));
+        r.set_axon_delay_model(AxonDelayModel::Path);
+        let si = rec_synapse(&r);
+        hillock_arbor(&mut r, si);
+        r.rebuild_syn_maps_from_morph();
+        assert_eq!(stale_routes(&mut r), 0);
+        (r, si)
+    }
+
+    /// A background evolution result whose arbor grew (a bend in the bouton
+    /// branch) and changed no weight. Previously the routes were rebuilt only
+    /// when a weight changed: the stored axon length stayed the old arbor's.
+    #[test]
+    fn background_evolution_without_a_weight_change_refreshes_routes() {
+        let (mut r, si) = chain_with_arbor();
+        let before = r.syn_ax_len[si];
+        let base = r.morph.clone();
+        let extra = bend_branch(&mut r, si, 0.15);
+        let evolved = std::mem::replace(&mut r.morph, base);
+        let (tx, rx) = mpsc::sync_channel(1);
+        r.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        tx.send(MorphoAsyncResult {
+            seq: r.morpho_async_seq,
+            morph: evolved,
+            res: EvolutionResult::default(),
+        })
+        .unwrap();
+        r.apply_ready_morpho_async_result();
+        assert!(r.morpho_async_rx.is_none(), "the result was applied");
+        assert!(
+            (r.syn_ax_len[si] - (before + extra)).abs() < 1.0e-4,
+            "{} vs {} + {}",
+            r.syn_ax_len[si],
+            before,
+            extra
+        );
+        assert_eq!(stale_routes(&mut r), 0);
+    }
+
+    /// Evolution on the stepping thread moves a soma (spatial forces carry
+    /// the segment ends at it) and a dendritic contact site, again without
+    /// changing a weight.
+    #[test]
+    fn stepping_thread_evolution_that_moves_cells_refreshes_routes() {
+        let (mut r, si) = chain_with_arbor();
+        let syn = r.morph.synapses[si];
+        let (l, j) = (syn.pre_layer as usize, syn.pre_id);
+        let shift = Point3 {
+            x: 0.0,
+            y: 0.1,
+            z: 0.05,
+        };
+        let soma = r.morph.somas[l][j].pos;
+        let moved = soma.add(shift);
+        r.morph.somas[l][j].pos = moved;
+        for seg in &mut r.morph.axons[l][j].segments {
+            if seg.from.dist(soma) < 1.0e-5 {
+                seg.from = moved;
+            }
+        }
+        r.morph.synapses[si].post_site = syn.post_site.add(shift);
+        let (ax, den) = (r.syn_ax_len[si], r.syn_den_len[si]);
+        r.apply_morpho_evolution_result(EvolutionResult::default());
+        assert_ne!(r.syn_ax_len[si], ax);
+        assert_ne!(r.syn_den_len[si], den);
+        let node = &r.topo.layers[l][j];
+        assert_eq!((node.x, node.y, node.z), (moved.x, moved.y, moved.z));
+        assert_eq!(stale_routes(&mut r), 0);
+    }
+
+    /// A sensory length is measured from the topology node, which the
+    /// evolution result syncs from the stored soma. The refresh follows the
+    /// sync, also when a weight changed (the old rebuild ran before it).
+    #[test]
+    fn evolution_measures_sensory_lengths_after_syncing_positions() {
+        let (mut r, _) = chain_with_arbor();
+        let si = r.recv_in[0].first().expect("routed sensory synapse").1;
+        // No weight change, then a weight change (hidden 1 -> hidden 0, a
+        // pair that is not connected: the weight stays 0).
+        for broken in [Vec::new(), vec![(0, 1, 0, 0)]] {
+            let before = r.syn_ax_len[si];
+            let soma = &mut r.morph.sensory_somas[0];
+            soma.pos = soma.pos.add(Point3 {
+                x: 0.0,
+                y: 0.2,
+                z: 0.0,
+            });
+            let pos = soma.pos;
+            r.apply_morpho_evolution_result(EvolutionResult {
+                broken_connections: broken,
+                ..EvolutionResult::default()
+            });
+            let node = &r.topo.sensory_nodes[0];
+            assert_eq!((node.x, node.y, node.z), (pos.x, pos.y, pos.z));
+            assert_ne!(r.syn_ax_len[si], before);
+            assert_eq!(stale_routes(&mut r), 0);
+        }
+        assert_eq!(r.recv_rec[0][1].len(), 1, "routing unchanged");
+    }
+
+    /// The B-style snapshot: written while the stored lengths were off the
+    /// arbors (a grown network's were, 7818 of 7820). It loads with the
+    /// lengths of its arbors, and exports those; previously the persisted
+    /// lengths overwrote the rebuild on every load.
+    #[test]
+    fn import_derives_route_lengths_from_the_restored_arbors() {
+        let (mut r, si) = chain_with_arbor();
+        // Reshape the arbor without a refresh: the stored lengths are now
+        // the old arbor's, as evolution used to leave them.
+        let extra = bend_branch(&mut r, si, 0.15);
+        let stale = r.syn_ax_len[si];
+        let exported = r.export_network_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            value["runtime_state"]["syn_ax_len"][si]
+                .as_f64()
+                .map(|x| x as f32),
+            Some(stale),
+            "the snapshot carries the stale length"
+        );
+        assert!(stale_routes(&mut r) > 0, "the exporting runner was stale");
+
+        let mut copy = load(&exported);
+        if copy.axon_delay_model() == AxonDelayModel::Path {
+            assert_eq!(copy.syn_ax_len[si].to_bits(), r.syn_ax_len[si].to_bits());
+            assert!(copy.syn_ax_len[si] > stale + 0.5 * extra);
+        }
+        let loaded = route_state(&copy);
+        assert_eq!(stale_routes(&mut copy), 0);
+        // Its export reloads to the same routes, bit for bit.
+        let mut again = load(&copy.export_network_json().unwrap());
+        assert_eq!(route_state(&again), loaded);
+        assert_eq!(stale_routes(&mut again), 0);
+    }
+
+    /// Seeded sparse wiring of every weight matrix, built into arbors.
+    fn wire_sparse(r: &mut Runner, permille: u64, seed: u64) {
+        let mut x = seed.max(1);
+        let mut wire = |m: &mut Array2<f64>| {
+            for w in m.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if x % 1000 < permille {
+                    *w = 0.2;
+                }
+            }
+        };
+        wire(&mut r.w_in);
+        r.w_hh_fwd.iter_mut().for_each(&mut wire);
+        r.w_hh_rec.iter_mut().for_each(&mut wire);
+        wire(&mut r.w_out);
+        r.rebuild_morphology();
+        r.sync_presence_sizes();
+    }
+
+    /// A growing network (cell growth and morphology evolution on the
+    /// stepping thread): after every step its stored routes are what its
+    /// arbors give.
+    #[test]
+    fn growing_network_routes_match_its_arbors_after_every_step() {
+        fastrand::seed(20261218);
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            io_channels_are_biological: false,
+            num_sensory_neurons: 8,
+            num_output_neurons: 4,
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 12,
+            growth_enabled: true,
+            use_morphology: true,
+            morpho_growth_enabled: true,
+            use_aarnn_delays: true,
+            saturation_threshold: 0.01,
+            saturation_window_ms: 10.0,
+            growth_cooldown_ms: 0.0,
+            global_growth_cooldown_ms: 0.0,
+            axon_delay_model: Some(AxonDelayModel::Path),
+            ..NetworkConfig::default()
+        };
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.set_morpho_async(false);
+        wire_sparse(&mut r, 100, 0x2026_1218);
+        assert_eq!(stale_routes(&mut r), 0);
+        let (neurons, mut reshaped) = (r.total_neurons(), 0usize);
+        for t in 0..200 {
+            let before = r.syn_ax_len.clone();
+            r.step_sync(1.0, Some(&drive(t, r.net.num_sensory_neurons, 40)));
+            reshaped += usize::from(r.syn_ax_len != before);
+            assert_eq!(stale_routes(&mut r), 0, "step {t}");
+        }
+        assert!(reshaped > 0, "evolution reshaped the arbors");
+        eprintln!(
+            "growing network: {} -> {} neurons, {} synapses, lengths changed on {reshaped} steps",
+            neurons,
+            r.total_neurons(),
+            r.morph.synapses.len()
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Experiment (ignored): grow a network, then compare the two models.
+    //
+    //   cargo test --release --features growth3d,morpho --lib \
+    //     axon_delay_model_tests::axon_path_delay_experiment -- --ignored --nocapture
+    //
+    // Knobs: NM_AXON_EXP_HIDDEN (cells per layer, 64), NM_AXON_EXP_LAYERS
+    // (3), NM_AXON_EXP_DENSITY_PERMILLE (initial wiring, 40),
+    // NM_AXON_EXP_GROW_STEPS (4000), NM_AXON_EXP_EVOLVE (extra morphology
+    // passes, 0), NM_AXON_EXP_CONTACT_PERMILLE (axon_contact_dist x 1000,
+    // default config), NM_AXON_EXP_PROFILE=human, NM_AXON_EXP_BENCH_STEPS
+    // (2000), NM_AXON_EXP_SAVE / NM_AXON_EXP_LOAD (grown network file).
+    // ------------------------------------------------------------------
+
+    fn knob(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Deterministic sensory drive: each channel fires with probability
+    /// `permille` / 1000 per step, plus a volley on every channel every 50
+    /// steps (for latency).
+    fn drive(step: usize, channels: usize, permille: u64) -> Vec<i8> {
+        (0..channels)
+            .map(|c| {
+                let mut x = (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (c as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                x ^= x >> 31;
+                x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x ^= x >> 29;
+                i8::from(step.is_multiple_of(50) || x % 1000 < permille)
+            })
+            .collect()
+    }
+
+    fn quantiles(mut v: Vec<f64>) -> serde_json::Value {
+        if v.is_empty() {
+            return serde_json::json!(null);
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        serde_json::json!({
+            "n": v.len(), "mean": mean, "min": v[0], "p05": q(0.05), "p25": q(0.25),
+            "p50": q(0.5), "p75": q(0.75), "p95": q(0.95), "max": v[v.len() - 1],
+        })
+    }
+
+    /// Spike statistics of `steps` steps of drive (no growth).
+    fn bench(r: &mut Runner, steps: usize) -> serde_json::Value {
+        let s = r.net.num_sensory_neurons;
+        let layers = r.net.num_hidden_layers;
+        let mut counts = vec![0usize; layers];
+        let mut out = 0usize;
+        let mut latency: Vec<Vec<f64>> = vec![Vec::new(); layers];
+        let mut first: Vec<Option<usize>> = vec![None; layers];
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        for t in 0..steps {
+            if t % 50 == 0 {
+                first.iter_mut().for_each(|f| *f = None);
+            }
+            r.step_sync(1.0, Some(&drive(t, s, 20)));
+            for l in 0..layers {
+                let n = r.last_spk_h[l].iter().filter(|&&x| x != 0).count();
+                counts[l] += n;
+                if n > 0 && first[l].is_none() {
+                    first[l] = Some(t % 50);
+                    latency[l].push((t % 50) as f64);
+                }
+                for &x in r.last_spk_h[l].iter() {
+                    digest = (digest ^ u64::from(x as u8)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            out += r.last_spk_o.iter().filter(|&&x| x != 0).count();
+        }
+        serde_json::json!({
+            "hidden_spikes_per_layer": counts,
+            "output_spikes": out,
+            "first_spike_latency_ms_after_volley": latency.into_iter().map(quantiles).collect::<Vec<_>>(),
+            "raster_digest": format!("{digest:016x}"),
+        })
+    }
+
+    #[test]
+    #[ignore = "experiment; run with --ignored --nocapture (release build)"]
+    fn axon_path_delay_experiment() {
+        let hidden = knob("NM_AXON_EXP_HIDDEN", 64);
+        let layers = knob("NM_AXON_EXP_LAYERS", 3);
+        let density = knob("NM_AXON_EXP_DENSITY_PERMILLE", 40) as u64;
+        let grow_steps = knob("NM_AXON_EXP_GROW_STEPS", 4000);
+        let evolve = knob("NM_AXON_EXP_EVOLVE", 0);
+        let bench_steps = knob("NM_AXON_EXP_BENCH_STEPS", 2000);
+        let contact_permille = knob("NM_AXON_EXP_CONTACT_PERMILLE", 0);
+        // NM_AXON_EXP_LOAD: skip the growth and study a saved network
+        // (NM_AXON_EXP_SAVE writes the grown one).
+        let loaded = std::env::var("NM_AXON_EXP_LOAD")
+            .ok()
+            .map(|path| std::fs::read_to_string(path).expect("NM_AXON_EXP_LOAD"));
+        let (mut r, initial_synapses, grow_s) = if let Some(json) = loaded {
+            let r = load(&json);
+            let n = r.morph.synapses.len();
+            (r, n, 0.0)
+        } else {
+            fastrand::seed(20261217);
+            let mut net = NetworkConfig::default();
+            if std::env::var("NM_AXON_EXP_PROFILE").as_deref() == Ok("human") {
+                crate::config::apply_aarnn_biomimicry_profile_defaults(
+                    &mut net,
+                    AarnnBiomimicryProfile::Human,
+                );
+            }
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.io_channels_are_biological = false;
+            net.num_sensory_neurons = 16;
+            net.num_output_neurons = 8;
+            net.num_hidden_layers = layers;
+            net.num_hidden_per_layer_initial = hidden;
+            net.growth_enabled = true;
+            net.use_morphology = true;
+            net.morpho_growth_enabled = true;
+            net.use_aarnn_delays = true;
+            if contact_permille > 0 {
+                net.axon_contact_dist = contact_permille as f32 / 1000.0;
+            }
+            net.axon_delay_model = Some(AxonDelayModel::Path);
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            // Initial wiring: a seeded sparse connectome, built into arbors by
+            // `Morphology::from_weights` (as a loaded network's is); growth then
+            // sprouts branches from those arbors and forms contacts on them.
+            if density > 0 {
+                let mut x = 0x2026_1217_u64;
+                let mut wire = |m: &mut Array2<f64>| {
+                    for w in m.iter_mut() {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        if x % 1000 < density {
+                            *w = 0.2;
+                        }
+                    }
+                };
+                wire(&mut r.w_in);
+                r.w_hh_fwd.iter_mut().for_each(&mut wire);
+                r.w_hh_rec.iter_mut().for_each(&mut wire);
+                wire(&mut r.w_out);
+                r.rebuild_morphology();
+                r.sync_presence_sizes();
+            }
+            let initial_synapses = r.morph.synapses.len();
+            crate::obs::Metrics::global().drain();
+            let grow_started = std::time::Instant::now();
+            for t in 0..grow_steps {
+                r.step_sync(1.0, Some(&drive(t, r.net.num_sensory_neurons, 40)));
+            }
+            for _ in 0..evolve {
+                r.apply_morpho_evolution(10.0, false);
+            }
+            // Let any asynchronous morphology result land.
+            for t in grow_steps..grow_steps + 20 {
+                r.step_sync(1.0, Some(&drive(t, r.net.num_sensory_neurons, 40)));
+            }
+            let grow_s = grow_started.elapsed().as_secs_f64();
+            (r, initial_synapses, grow_s)
+        };
+        // How often growth rebuilt the routes, and what that cost (path
+        // model; nothing recorded for a loaded network).
+        let (growth_rebuilds, growth_rebuild_ms) = crate::obs::Metrics::global()
+            .drain()
+            .into_iter()
+            .find(|(name, _, _)| *name == "morphology/rebuild_syn_maps")
+            .map_or((0, 0.0), |(_, hits, total)| {
+                (hits, total.as_secs_f64() * 1.0e3)
+            });
+        if let Ok(path) = std::env::var("NM_AXON_EXP_SAVE") {
+            std::fs::write(path, r.export_network_json().unwrap()).expect("NM_AXON_EXP_SAVE");
+        }
+
+        // Tree statistics: segments from each hidden bouton's segment to its
+        // root (0: the bouton is on no axon segment).
+        let mut axon_segments = 0usize;
+        for layer in &r.morph.axons {
+            for ax in layer {
+                axon_segments += ax.segments.len();
+            }
+        }
+        let hidden_pre: Vec<usize> = (0..r.morph.synapses.len())
+            .filter(|&si| r.morph.synapses[si].pre_layer >= 0)
+            .collect();
+        let mut depth_of = vec![0usize; r.morph.synapses.len()];
+        for &si in &hidden_pre {
+            let syn = r.morph.synapses[si];
+            let Some(segs) = r
+                .morph
+                .axons
+                .get(syn.pre_layer as usize)
+                .and_then(|v| v.get(syn.pre_id))
+                .map(|a| &a.segments)
+            else {
+                continue;
+            };
+            let (mut d, mut cur) = (0usize, syn.axon_seg_idx);
+            while let Some(i) = cur.filter(|&i| i < segs.len() && d < 4096) {
+                d += 1;
+                cur = segs[i].parent_idx;
+            }
+            depth_of[si] = d;
+        }
+        let depth: Vec<f64> = hidden_pre.iter().map(|&si| depth_of[si] as f64).collect();
+
+        // Both models on the same grown network.
+        let v_ax = f64::from(
+            if r.net.aarnn_layer_depth > 0 && r.net.axon_velocity > 0.0 {
+                r.net.axon_velocity
+            } else {
+                r.net.aarnn_velocity
+            },
+        );
+        let dt = r.lif.dt;
+        r.set_axon_delay_model(AxonDelayModel::Straight);
+        let straight_len = r.syn_ax_len.clone();
+        let straight_steps: Vec<usize> = (0..r.morph.synapses.len())
+            .map(|si| r.syn_delay_and_atten(si).0)
+            .collect();
+        let change = r.set_axon_delay_model(AxonDelayModel::Path);
+        let path_len = r.syn_ax_len.clone();
+        let path_steps: Vec<usize> = (0..r.morph.synapses.len())
+            .map(|si| r.syn_delay_and_atten(si).0)
+            .collect();
+        let mut ratio = Vec::new();
+        let mut ratio_root = Vec::new();
+        let mut ratio_branched = Vec::new();
+        let mut ratio_soma_contact = Vec::new();
+        let mut shift_ms = Vec::new();
+        let mut step_shift = Vec::new();
+        for &si in &hidden_pre {
+            if straight_len[si] > 1.0e-6 {
+                let q = f64::from(path_len[si]) / f64::from(straight_len[si]);
+                ratio.push(q);
+                match depth_of[si] {
+                    0 => ratio_soma_contact.push(q),
+                    1 => ratio_root.push(q),
+                    _ => ratio_branched.push(q),
+                }
+            }
+            shift_ms.push(f64::from(path_len[si] - straight_len[si]) / v_ax);
+            step_shift.push((path_steps[si] as f64 - straight_steps[si] as f64) * dt);
+        }
+        // Sensory arbors (diagnostic only: their delays keep the straight
+        // sensory-soma -> bouton line in both models).
+        let mut sensory_ratio = Vec::new();
+        for (si, syn) in r.morph.synapses.iter().enumerate() {
+            if syn.pre_layer >= 0 {
+                continue;
+            }
+            let (Some(ax), Some(soma)) = (
+                r.morph.sensory_axons.get(syn.pre_id),
+                r.morph.sensory_somas.get(syn.pre_id).map(|s| s.pos),
+            ) else {
+                continue;
+            };
+            let mut starts = vec![0.0; ax.segments.len()];
+            crate::aarnn::axon_path::segment_start_distances(&ax.segments, soma, &mut starts);
+            if let (Some(asi), true) = (syn.axon_seg_idx, straight_len[si] > 1.0e-6)
+                && let Some(p) = crate::aarnn::axon_path::bouton_path_length(
+                    &ax.segments,
+                    &starts,
+                    asi,
+                    syn.pre_site,
+                )
+            {
+                sensory_ratio.push(f64::from(p) / f64::from(straight_len[si]));
+            }
+        }
+
+        // rebuild_syn_maps_from_morph cost under each model.
+        let time_rebuilds = |r: &mut Runner, model: AxonDelayModel| {
+            r.net.axon_delay_model = Some(model);
+            let mut us: Vec<f64> = (0..41)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    r.rebuild_syn_maps_from_morph();
+                    t0.elapsed().as_secs_f64() * 1.0e6
+                })
+                .collect();
+            us.sort_by(|a, b| a.total_cmp(b));
+            us[us.len() / 2]
+        };
+        // The per-synapse length computation alone (what the path model
+        // adds to a rebuild): every hidden-pre synapse, fresh caches.
+        let median_us = |f: &dyn Fn() -> f32| {
+            let mut us: Vec<f64> = (0..41)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(f());
+                    t0.elapsed().as_secs_f64() * 1.0e6
+                })
+                .collect();
+            us.sort_by(|a, b| a.total_cmp(b));
+            us[us.len() / 2]
+        };
+        // The axon length computation alone: the straight formula over
+        // every hidden-pre synapse, and each path strategy over the
+        // morphology (what a rebuild calls).
+        let straight_lengths = || {
+            let mut sum = 0.0f32;
+            for &si in &hidden_pre {
+                let syn = &r.morph.synapses[si];
+                let (l, j) = (syn.pre_layer as usize, syn.pre_id);
+                let soma = r.morph.somas[l][j].pos;
+                sum += r.morph.axons[l][j]
+                    .segments
+                    .first()
+                    .map(|s0| s0.length + s0.to.dist(syn.pre_site))
+                    .unwrap_or_else(|| soma.dist(syn.pre_site));
+            }
+            sum
+        };
+        let on_demand = || {
+            crate::aarnn::axon_path::hidden_bouton_path_lengths_on_demand(&r.morph)
+                .iter()
+                .filter(|len| !len.is_nan())
+                .sum::<f32>()
+        };
+        let by_axon = || {
+            crate::aarnn::axon_path::hidden_bouton_path_lengths_by_axon(&r.morph)
+                .iter()
+                .filter(|len| !len.is_nan())
+                .sum::<f32>()
+        };
+        let lengths_straight_us = median_us(&straight_lengths);
+        let lengths_on_demand_us = median_us(&on_demand);
+        let lengths_by_axon_us = median_us(&by_axon);
+        #[cfg(feature = "parallel")]
+        let threads = rayon::current_num_threads();
+        #[cfg(not(feature = "parallel"))]
+        let threads = 1usize;
+        let path_strategy =
+            if r.morph.synapses.len() >= crate::aarnn::axon_path::PARALLEL_MIN_SYNAPSES {
+                "by_axon"
+            } else {
+                "on_demand"
+            };
+        let straight_us = time_rebuilds(&mut r, AxonDelayModel::Straight);
+        let path_us = time_rebuilds(&mut r, AxonDelayModel::Path);
+        let straight_us_again = time_rebuilds(&mut r, AxonDelayModel::Straight);
+        let path_us_again = time_rebuilds(&mut r, AxonDelayModel::Path);
+
+        // Benchmark: the grown network, growth frozen, both models, same
+        // drive; the path run twice for determinism.
+        r.net.growth_enabled = false;
+        r.net.morpho_growth_enabled = false;
+        let snapshot = r.export_network_json().unwrap();
+        let run = |model: AxonDelayModel| {
+            let mut b = load(&snapshot);
+            b.set_axon_delay_model(model);
+            bench(&mut b, bench_steps)
+        };
+        let bench_straight = run(AxonDelayModel::Straight);
+        let bench_path = run(AxonDelayModel::Path);
+        let bench_path_again = run(AxonDelayModel::Path);
+
+        let report = serde_json::json!({
+            "network": {
+                "hidden_per_layer_initial": hidden, "layers": r.net.num_hidden_layers,
+                "neurons": r.total_neurons(), "synapses": r.morph.synapses.len(),
+                "initial_synapses": initial_synapses, "density_permille": density,
+                "hidden_pre_synapses": hidden_pre.len(), "hidden_axon_segments": axon_segments,
+                "grow_steps": grow_steps, "grow_seconds": grow_s,
+                "growth_route_rebuilds": growth_rebuilds,
+                "growth_route_rebuild_ms": growth_rebuild_ms,
+                "axon_velocity_units_per_ms": v_ax, "dt_ms": dt,
+                "bouton_segment_depth": quantiles(depth),
+            },
+            "path_over_straight_ratio": quantiles(ratio.clone()),
+            "ratio_bouton_on_root_branch": quantiles(ratio_root),
+            "ratio_bouton_on_sprouted_branch": quantiles(ratio_branched),
+            "ratio_bouton_on_no_segment": quantiles(ratio_soma_contact),
+            "ratio_above_1_001": ratio.iter().filter(|&&x| x > 1.001).count(),
+            "ratio_below_0_999": ratio.iter().filter(|&&x| x < 0.999).count(),
+            "axonal_delay_shift_ms": quantiles(shift_ms),
+            "route_delay_shift_ms_quantised": quantiles(step_shift.clone()),
+            "route_delays_changed": step_shift.iter().filter(|&&x| x != 0.0).count(),
+            "sensory_arbor_path_over_straight_diagnostic": quantiles(sensory_ratio),
+            "migration_summary": change,
+            "rebuild_syn_maps_median_us": {
+                "straight": [straight_us, straight_us_again], "path": [path_us, path_us_again],
+            },
+            "axon_lengths_only_median_us": {
+                "straight": lengths_straight_us, "path_on_demand": lengths_on_demand_us,
+                "path_by_axon": lengths_by_axon_us, "rebuild_uses": path_strategy,
+                "threads": threads,
+            },
+            "benchmark": {
+                "steps": bench_steps, "straight": bench_straight, "path": bench_path,
+                "path_repeat_identical": bench_path == bench_path_again,
+            },
+        });
+        println!(
+            "AXON_PATH_EXPERIMENT {}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Experiment (ignored): what stale route lengths do to a grown network.
+    //
+    //   NM_STALE_EXP_LOAD=grown.json NM_METRICS_REPORT_INTERVAL_MS=3600000 \
+    //   cargo test --release --features growth3d,morpho --lib \
+    //     axon_delay_model_tests::stale_route_length_experiment -- --ignored --nocapture
+    //
+    // Run it with and without the fix. It compares the loaded network's
+    // routes with a rebuild from its arbors, then runs NM_STALE_EXP_STEPS
+    // (2000) steps of drive with growth frozen, and with growth as saved
+    // (morphology evolving on the stepping thread), and compares again.
+    // ------------------------------------------------------------------
+
+    /// Per synapse: stored axon and dendrite lengths, delay steps and
+    /// attenuation.
+    fn route_values(r: &Runner) -> Vec<(f32, f32, usize, f64)> {
+        (0..r.morph.synapses.len())
+            .map(|si| {
+                let (steps, atten) = r.syn_delay_and_atten(si);
+                let ax = r.syn_ax_len.get(si).copied().unwrap_or(f32::NAN);
+                let den = r.syn_den_len.get(si).copied().unwrap_or(f32::NAN);
+                (ax, den, steps, atten)
+            })
+            .collect()
+    }
+
+    /// How the stored routes of `r` differ from a rebuild from its arbors
+    /// (the runner keeps the rebuild).
+    fn drift_after_rebuild(r: &mut Runner) -> serde_json::Value {
+        let stored = route_values(r);
+        let (stored_entries, stored_scale) = (r.syn_ax_len.len(), r.syn_path_len_scale);
+        r.rebuild_syn_maps_from_morph();
+        let fresh = route_values(r);
+        // A missing stored entry (NAN) counts as off.
+        let off = |a: f32, b: f32| {
+            let d = (a - b).abs();
+            d.is_nan() || d > 1.0e-6 * b.abs().max(1.0e-6)
+        };
+        let (mut ax_off, mut den_off, mut steps, mut atten) = (0usize, 0usize, 0usize, 0usize);
+        let (mut ratio, mut atten_ratio, mut shift) = (Vec::new(), Vec::new(), Vec::new());
+        for (s, f) in stored.iter().zip(&fresh) {
+            ax_off += usize::from(off(s.0, f.0));
+            den_off += usize::from(off(s.1, f.1));
+            steps += usize::from(s.2 != f.2);
+            atten += usize::from((s.3 - f.3).abs() > 1.0e-9);
+            if f.0 > 1.0e-6 && s.0.is_finite() {
+                ratio.push(f64::from(s.0) / f64::from(f.0));
+            }
+            if f.3 > 0.0 {
+                atten_ratio.push(s.3 / f.3);
+            }
+            shift.push(s.2 as f64 - f.2 as f64);
+        }
+        serde_json::json!({
+            "synapses": fresh.len(), "stored_length_entries": stored_entries,
+            "axon_lengths_off": ax_off, "dendrite_lengths_off": den_off,
+            "stored_over_fresh_axon_length": quantiles(ratio),
+            "route_delays_changed": steps,
+            "route_delay_shift_steps": quantiles(shift),
+            "attenuations_changed": atten,
+            "stored_over_fresh_attenuation": quantiles(atten_ratio),
+            "path_len_scale_stored_fresh": [stored_scale, r.syn_path_len_scale],
+            "dt_ms": r.lif.dt,
+        })
+    }
+
+    #[test]
+    #[ignore = "experiment; run with --ignored --nocapture (release build)"]
+    fn stale_route_length_experiment() {
+        let path = std::env::var("NM_STALE_EXP_LOAD").expect("NM_STALE_EXP_LOAD");
+        let json = std::fs::read_to_string(path).expect("read NM_STALE_EXP_LOAD");
+        let steps = knob("NM_STALE_EXP_STEPS", 2000);
+
+        // The routes as loaded, quantised as the first step does.
+        let mut probe = load(&json);
+        probe.recompute_route_steps();
+        let at_load = drift_after_rebuild(&mut probe);
+        drop(probe);
+
+        // Growth frozen: only the loaded routes can differ.
+        let mut frozen = load(&json);
+        frozen.net.growth_enabled = false;
+        frozen.net.morpho_growth_enabled = false;
+        let bench_frozen = bench(&mut frozen, steps);
+        drop(frozen);
+
+        // Growth as saved.
+        let mut grown = load(&json);
+        grown.set_morpho_async(false);
+        let (neurons, synapses) = (grown.total_neurons(), grown.morph.synapses.len());
+        crate::obs::Metrics::global().drain();
+        let started = std::time::Instant::now();
+        let bench_growing = bench(&mut grown, steps);
+        let seconds = started.elapsed().as_secs_f64();
+        let (rebuilds, rebuild_ms) = crate::obs::Metrics::global()
+            .drain()
+            .into_iter()
+            .find(|(name, _, _)| *name == "morphology/rebuild_syn_maps")
+            .map_or((0, 0.0), |(_, hits, total)| {
+                (hits, total.as_secs_f64() * 1.0e3)
+            });
+        let after_run = drift_after_rebuild(&mut grown);
+
+        let report = serde_json::json!({
+            "steps": steps,
+            "at_load": at_load,
+            "frozen": bench_frozen,
+            "growing": {
+                "bench": bench_growing, "seconds": seconds,
+                "neurons": [neurons, grown.total_neurons()],
+                "synapses": [synapses, grown.morph.synapses.len()],
+                "route_rebuilds": rebuilds, "route_rebuild_ms": rebuild_ms,
+                "after_run": after_run,
+            },
+        });
+        println!(
+            "STALE_ROUTE_EXPERIMENT {}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+    }
+}
+
+/// The configured ambient drive on direct steps and on the superdense
+/// executor path.
+#[cfg(all(test, feature = "growth3d", feature = "morpho"))]
+mod superdense_ambient_tests;
