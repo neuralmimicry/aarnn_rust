@@ -327,8 +327,6 @@ pub struct BioChannels {
     pub exclude_reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 /// Which transmitter a cell takes, decided for the whole dataset before any
 /// selection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
