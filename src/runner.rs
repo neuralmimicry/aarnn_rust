@@ -41328,7 +41328,7 @@ mod axon_delay_model_tests {
         (
             bits(&r.syn_ax_len),
             bits(&r.syn_den_len),
-            r.syn_ax_steps.clone(),
+            r.syn_ax_steps.to_vec(),
             r.syn_path_len_scale.to_bits(),
             recv,
         )
@@ -41401,7 +41401,7 @@ mod axon_delay_model_tests {
     fn stepping_thread_evolution_that_moves_cells_refreshes_routes() {
         let (mut r, si) = chain_with_arbor();
         let syn = r.morph.synapses[si];
-        let (l, j) = (syn.pre_layer as usize, syn.pre_id);
+        let (l, j) = (syn.pre_layer() as usize, syn.pre_id());
         let shift = Point3 {
             x: 0.0,
             y: 0.1,
