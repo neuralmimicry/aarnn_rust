@@ -599,11 +599,15 @@ pub enum SynapticIntegration {
     /// Each channel acts as a conductance through its own reversal potential
     /// (`AarnnBioParams::excitatory_reversal_mv`, `inhibitory_reversal_mv`;
     /// the NMDA Mg2+ block's `aarnn_nmda_e_rev_mv`), normalised to carry the
-    /// same current as the net form at the cell's resting potential (for a
-    /// spiking cell the rest it holds under its `tonic_current`, where a
-    /// unitary PSP is measured; for a graded cell `graded_v_rest_mv`, as its
-    /// net input), and integrated semi-implicitly so no channel drives the
-    /// membrane past its reversal.
+    /// same current as the net form at the cell type's intrinsic resting
+    /// potential (for a spiking cell its preset's rest with no input, the
+    /// saddle-node potential for a preset without one; for a graded cell
+    /// `graded_v_rest_mv`, as its net input). The conductance belongs to the
+    /// synapse: a tonic current changes the cell's potential and so the
+    /// driving force, not the conductance. Channels are integrated
+    /// semi-implicitly so none drives the membrane past its reversal. A
+    /// reversal within `MIN_DRIVING_FORCE_MV` of the reference (or beyond
+    /// it) refuses the network; reversals are never moved.
     /// The receptor class of an event is the sign of its synapse's weight.
     /// AARNN neuron model only; the OpenCL core pipeline has no kernel for it
     /// and is refused (the CPU reference runs), see `Runner::device_blocker`.

@@ -4059,17 +4059,9 @@ impl Runner {
             }
             p
         };
-        let mut channels = crate::aarnn::dynamics::apply_synaptic_filter_channels(
+        let channels = crate::aarnn::dynamics::apply_synaptic_filter_channels(
             exc, inh, ampa, nmda, gaba, vmem, nmda_gate, params,
         );
-        // the reference state of each cell's conductances: its rest under
-        // its tonic current (Izhikevich cells; see `SynapticChannels`)
-        for (i, c) in channels.iter_mut().enumerate() {
-            c.rest_current = bio_vec
-                .and_then(|bv| bv.get(i))
-                .unwrap_or(default_bio)
-                .tonic_current;
-        }
         exc.fill(0.0);
         channels
     }
@@ -8562,6 +8554,9 @@ impl Runner {
     ) -> Self {
         if matches!(neuron_model, NeuronModel::Aarnn) {
             warn_per_type_biology_ignored(&net);
+            if let Some(msg) = refuse_synaptic_reversals(&net) {
+                panic!("[error] [synaptic] {msg}");
+            }
         }
         let mut net_actual = net.clone();
         // A new network measures axonal delays along the axon tree unless
@@ -9222,6 +9217,9 @@ impl Runner {
     #[allow(dead_code)]
     pub fn import_config_json(&mut self, s: &str) -> anyhow::Result<()> {
         let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(s)?;
+        if let Some(msg) = refuse_synaptic_reversals(&cfg) {
+            anyhow::bail!(msg);
+        }
         cfg.deployment.migrate_legacy_import();
         // The reset below rebuilds the morphology: a new network, so an
         // unnamed axonal delay model is the path model.
@@ -10040,6 +10038,9 @@ impl Runner {
     /// The decode and rebuild transients are handed back to the kernel
     /// afterwards ([`crate::monitor::release_free_heap`]).
     pub fn import_snapshot(&mut self, snap: Snapshot) -> anyhow::Result<()> {
+        if let Some(msg) = refuse_synaptic_reversals(&snap.net) {
+            anyhow::bail!(msg);
+        }
         let imported = self.import_snapshot_inner(snap);
         crate::monitor::release_free_heap(false);
         if imported.is_ok() {
@@ -10481,8 +10482,17 @@ impl Runner {
     /// Safely apply a new network configuration, ensuring that structural parameters
     /// (like sensory/output counts) are correctly handled via resizes and that
     /// the internal state remains consistent with the new parameters.
+    ///
+    /// A configuration whose synaptic reversal potentials cannot run (see
+    /// [`synaptic_reversal_refusal`]) is refused: logged as an error and not
+    /// applied, the running configuration stays.
     pub fn apply_config(&mut self, mut new_net: NetworkConfig) {
         observe_time!("Runner::apply_config");
+        if matches!(self.neuron_model, NeuronModel::Aarnn)
+            && refuse_synaptic_reversals(&new_net).is_some()
+        {
+            return;
+        }
         let new_design = new_net.clumping_design;
         if new_design != self.net.clumping_design
             && new_design != crate::config::ClumpingDesign::None
@@ -29214,6 +29224,114 @@ fn warn_per_type_biology_ignored(net: &crate::config::NetworkConfig) {
         eprintln!("[error] [biology] {msg}");
         nm_log!("[error] [biology] {msg}");
     }
+}
+
+/// Why the synaptic reversal potentials of `net` cannot run, if they
+/// cannot. A synaptic weight is the current its synapse carries at the cell
+/// type's synaptic reference potential (its intrinsic rest; see
+/// `neuron_kernels::izh_synaptic_reference_mv`, and `graded_v_rest_mv` for
+/// a graded cell), so every conductance-based channel needs a driving force
+/// of at least [`crate::aarnn::dynamics::MIN_DRIVING_FORCE_MV`] there, on
+/// its own side: excitatory reversals above the reference, inhibitory ones
+/// below. A configured reversal is never moved to make it fit; the network
+/// is refused instead. Checked: every spiking cell type's inhibitory
+/// reversal when it is set (the net integration's conductance-based
+/// inhibition) and, under `aarnn_synaptic_integration = separate`, both
+/// reversals of every cell type, graded ones included. The per-type
+/// biology counts only in a `growth3d` build (see
+/// [`per_type_biology_ignored`]).
+pub fn synaptic_reversal_refusal(net: &crate::config::NetworkConfig) -> Option<String> {
+    use crate::aarnn::dynamics::{
+        DEFAULT_EXCITATORY_REVERSAL_MV, DEFAULT_INHIBITORY_REVERSAL_MV, MIN_DRIVING_FORCE_MV,
+    };
+    let separate = net.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate;
+    let mut types: Vec<(&str, &crate::config::AarnnBioParams)> =
+        vec![("aarnn_bio (network default)", &net.aarnn_bio)];
+    if cfg!(feature = "growth3d") {
+        types.extend(
+            net.neuron_types
+                .iter()
+                .map(|t| (t.name.as_str(), &t.bio_params)),
+        );
+    }
+    let mut problems = Vec::new();
+    // `side` is +1 for an excitatory reversal (above the reference), -1 for
+    // an inhibitory one (below it).
+    let mut check = |name: &str, what: &str, e: f64, reference: f64, of: &str, side: f64| {
+        if !(e.is_finite() && side * (e - reference) >= MIN_DRIVING_FORCE_MV) {
+            problems.push(format!(
+                "type `{name}`: {what} reversal {e} mV against its synaptic reference {} \
+                 {reference:.2} mV ({of})",
+                if side > 0.0 { "above" } else { "below" }
+            ));
+        }
+    };
+    for (name, bio) in types {
+        if bio.graded_enabled {
+            // The net form's graded input is its own conductance model
+            // (`GradedParams`); separate channels use the graded reversals.
+            if separate {
+                let finite = |v: f64, d: f64| if v.is_finite() { v } else { d };
+                let v_rest = finite(bio.graded_v_rest_mv, -70.0);
+                let of = "graded_v_rest_mv";
+                check(
+                    name,
+                    "graded_e_exc_mv",
+                    bio.graded_e_exc_mv,
+                    v_rest,
+                    of,
+                    1.0,
+                );
+                check(
+                    name,
+                    "graded_e_inh_mv",
+                    bio.graded_e_inh_mv,
+                    v_rest,
+                    of,
+                    -1.0,
+                );
+            }
+            continue;
+        }
+        let p = crate::aarnn::dynamics::izh_params_for(bio, 1.0);
+        let reference = crate::neuron_kernels::izh_synaptic_reference_mv(p);
+        let of = format!("intrinsic rest of preset {}", bio.izh_preset);
+        let e_inh = if separate {
+            Some(
+                bio.inhibitory_reversal_mv
+                    .unwrap_or(DEFAULT_INHIBITORY_REVERSAL_MV),
+            )
+        } else {
+            bio.inhibitory_reversal_mv
+        };
+        if let Some(e) = e_inh {
+            check(name, "inhibitory", e, reference, &of, -1.0);
+        }
+        if separate {
+            let e = bio
+                .excitatory_reversal_mv
+                .unwrap_or(DEFAULT_EXCITATORY_REVERSAL_MV);
+            check(name, "excitatory", e, reference, &of, 1.0);
+        }
+    }
+    (!problems.is_empty()).then(|| {
+        format!(
+            "synaptic reversal potentials refused: {}. A weight is the current its synapse \
+             carries at the cell type's intrinsic rest, which needs at least \
+             {MIN_DRIVING_FORCE_MV} mV of driving force there on the channel's own side; \
+             reversals are never moved",
+            problems.join("; ")
+        )
+    })
+}
+
+/// [`synaptic_reversal_refusal`] logged loudly (stderr and the runtime
+/// log), as an error for the caller to refuse the network with.
+fn refuse_synaptic_reversals(net: &crate::config::NetworkConfig) -> Option<String> {
+    let msg = synaptic_reversal_refusal(net)?;
+    eprintln!("[error] [synaptic] {msg}");
+    nm_log!("[error] [synaptic] {msg}");
+    Some(msg)
 }
 
 /// Membership of a runner in a neuron-shard group.

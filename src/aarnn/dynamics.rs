@@ -583,11 +583,15 @@ pub const DEFAULT_EXCITATORY_REVERSAL_MV: f64 = 0.0;
 /// GluCl) receptors, about -70 to -80 mV in mature neurons (Kaila 1994).
 pub const DEFAULT_INHIBITORY_REVERSAL_MV: f64 = -75.0;
 
-/// Smallest driving force at rest (mV) a channel's reversal is allowed to
-/// have. A reversal on the wrong side of rest would turn an inhibitory
-/// synapse into an excitatory one at rest (a depolarising Cl- reversal, as
-/// in immature neurons, is a different cell type, not a different sign), so
-/// it is clamped to 1 mV beyond rest, as the graded membrane does.
+/// Smallest driving force (mV) a channel's reversal must have at the cell
+/// type's synaptic reference potential (its intrinsic rest, see
+/// `neuron_kernels::izh_synaptic_reference_mv`). A weight is the current
+/// its synapse carries there, so a reversal at (or beyond) the reference
+/// cannot carry it: such a configuration is refused when the network is
+/// built or loaded (`runner::synaptic_reversal_refusal`), never moved. (A
+/// depolarising Cl- reversal, as in immature neurons, or purely shunting
+/// inhibition with the reversal at rest, needs a conductance-valued weight
+/// the current-at-rest weights cannot express.)
 pub const MIN_DRIVING_FORCE_MV: f64 = 1.0;
 
 /// One cell's chemical synaptic input of one step, accumulated over its
@@ -656,13 +660,15 @@ pub fn add_inh(inh: &mut Array1<f64>, j: usize, x: f64) {
 /// value per receptor channel, after the receptor kinetics.
 ///
 /// The excitatory and inhibitory channels are given as the current (mV/ms,
-/// the Izhikevich current unit) they carry at the cell's resting potential,
-/// so a weight means the same at rest under either integration. The
-/// membrane model turns them into conductances with its own resting
-/// potential and reversals (`neuron_kernels`): `g = drive / |E - V_rest|`,
-/// current `g (E - V)`. The NMDA channel under the Mg2+ block is a
-/// conductance already, `B(V0)` at the step's starting potential, with its
-/// own reversal.
+/// the Izhikevich current unit) they carry at the cell type's synaptic
+/// reference potential, its intrinsic resting potential, so a weight means
+/// the same at rest under either integration. The membrane model turns
+/// them into conductances with that reference and its reversals
+/// (`neuron_kernels`): `g = drive / |E - V_ref|`, current `g (E - V)`. The
+/// conductance belongs to the synapse: it does not depend on the cell's
+/// tonic input or any other state of the cell. The NMDA channel under the
+/// Mg2+ block is a conductance already, `B(V0)` at the step's starting
+/// potential, with its own reversal.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SynapticChannels {
     /// AMPA / nicotinic drive (and the NMDA state under the legacy input
@@ -674,12 +680,6 @@ pub struct SynapticChannels {
     pub e_nmda: f64,
     /// GABA-A / GluCl drive, as the magnitude of its current at rest, >= 0.
     pub inh: f64,
-    /// The cell's constant (tonic) input current (mV/ms): "rest" above is
-    /// the resting potential the cell holds under it, where an unitary
-    /// EPSP or IPSP is measured (and where the designed circuits calibrate
-    /// their weights), so a cell held near threshold by a tonic drive sees
-    /// each weight's nominal current there and not at its unstimulated rest.
-    pub rest_current: f64,
 }
 
 impl SynapticChannels {
@@ -713,22 +713,21 @@ impl SynapticChannels {
         if !self.e_nmda.is_finite() {
             self.e_nmda = MgBlock::JAHR_STEVENS.e_rev_mv;
         }
-        if !self.rest_current.is_finite() {
-            self.rest_current = 0.0;
-        }
     }
 
     /// Synaptic conductance and conductance-weighted reversal `(G, GE)` of
-    /// the channels for a membrane resting at `rest_mv` with excitatory and
+    /// the channels for a cell with synaptic reference potential `ref_mv`
+    /// (where each channel's drive is its current) and excitatory and
     /// inhibitory reversals `e_exc` / `e_inh` (mV): the synaptic current is
-    /// `GE - G V`. Reversals on the wrong side of rest are held
-    /// [`MIN_DRIVING_FORCE_MV`] beyond it.
+    /// `GE - G V`. The reversals are used as given. A configuration with a
+    /// driving force below [`MIN_DRIVING_FORCE_MV`] at the reference is
+    /// refused before any step runs; the floor here only keeps a channel
+    /// finite should one reach the kernel anyway (it bounds the
+    /// conductance, it never moves the reversal).
     #[inline]
-    pub fn conductance(&self, rest_mv: f64, e_exc: f64, e_inh: f64) -> (f64, f64) {
-        let e_exc = e_exc.max(rest_mv + MIN_DRIVING_FORCE_MV);
-        let e_inh = e_inh.min(rest_mv - MIN_DRIVING_FORCE_MV);
-        let g_e = self.exc / (e_exc - rest_mv);
-        let g_i = self.inh / (rest_mv - e_inh);
+    pub fn conductance(&self, ref_mv: f64, e_exc: f64, e_inh: f64) -> (f64, f64) {
+        let g_e = self.exc / (e_exc - ref_mv).max(MIN_DRIVING_FORCE_MV);
+        let g_i = self.inh / (ref_mv - e_inh).max(MIN_DRIVING_FORCE_MV);
         (
             g_e + self.g_nmda + g_i,
             g_e * e_exc + self.g_nmda * self.e_nmda + g_i * e_inh,
@@ -801,7 +800,6 @@ where
                 g_nmda: g_nmda * gain,
                 e_nmda,
                 inh: gaba[i] * gain,
-                rest_current: 0.0,
             }
         })
         .collect()
@@ -1754,7 +1752,7 @@ mod tests {
     }
 
     /// The conductance form: rest-equivalent drive carries its current at
-    /// rest, and the reversals are held on their side of rest.
+    /// the reference potential, and every reversal is used as configured.
     #[test]
     fn channel_conductance_is_normalised_at_rest() {
         let c = SynapticChannels {
@@ -1766,20 +1764,21 @@ mod tests {
         let (g, ge) = c.conductance(rest, 0.0, -75.0);
         // current at rest = exc - inh
         assert!(((ge - g * rest) - 4.0).abs() < 1e-12);
-        // inhibitory reversal above rest is clamped below it
-        let (g2, ge2) = SynapticChannels {
-            inh: 3.0,
-            ..Default::default()
+        // each channel relaxes towards its own configured reversal
+        for (e_inh, inh) in [(-75.0, 3.0), (-90.0, 3.0), (-71.0, 0.5)] {
+            let (g2, ge2) = SynapticChannels {
+                inh,
+                ..Default::default()
+            }
+            .conductance(rest, 0.0, e_inh);
+            assert!(((ge2 - g2 * rest) + inh).abs() < 1e-12);
+            assert!((ge2 / g2 - e_inh).abs() < 1e-12, "{} != {e_inh}", ge2 / g2);
         }
-        .conductance(rest, 0.0, -60.0);
-        assert!(((ge2 - g2 * rest) + 3.0).abs() < 1e-12);
-        assert!(ge2 / g2 <= rest - MIN_DRIVING_FORCE_MV + 1e-12);
         let mut bad = SynapticChannels {
             exc: f64::NAN,
             g_nmda: 1e9,
             e_nmda: f64::NAN,
             inh: -1.0,
-            rest_current: f64::NAN,
         };
         bad.sanitize();
         assert_eq!(bad.exc, 0.0);

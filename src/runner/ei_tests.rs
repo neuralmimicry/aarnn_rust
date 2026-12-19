@@ -244,3 +244,101 @@ fn per_type_biology_without_growth3d_is_reported() {
     net.neuron_types[0].bio_params = net.aarnn_bio.clone();
     assert_eq!(per_type_biology_ignored(&net), None);
 }
+
+/// A reversal that cannot carry a weight's current at the cell type's
+/// intrinsic rest refuses the network instead of being moved; the cell's
+/// tonic current plays no part (it changes the potential, not the
+/// synapse).
+#[test]
+fn reversals_without_driving_force_at_rest_are_refused() {
+    let mut net = NetworkConfig::default();
+    net.aarnn_bio.izh_preset = "RS".into();
+    // the net integration's default (current-based) inhibition: nothing to check
+    assert_eq!(synaptic_reversal_refusal(&net), None);
+    // RS rests at -70 mV: -75 mV leaves 5 mV, -69.5 mV is above rest
+    net.aarnn_bio.inhibitory_reversal_mv = Some(-75.0);
+    for tonic in [0.0, -20.0, -116.0, 3.0] {
+        net.aarnn_bio.tonic_current = tonic;
+        assert_eq!(synaptic_reversal_refusal(&net), None, "tonic {tonic}");
+    }
+    net.aarnn_bio.inhibitory_reversal_mv = Some(-69.5);
+    let msg = synaptic_reversal_refusal(&net).expect("refused");
+    assert!(msg.contains("inhibitory reversal -69.5") && msg.contains("never moved"));
+    net.aarnn_bio.inhibitory_reversal_mv = Some(f64::NAN);
+    assert!(synaptic_reversal_refusal(&net).is_some());
+    // the pacemaker P is referred to -50 mV
+    net.aarnn_bio.izh_preset = "P".into();
+    net.aarnn_bio.inhibitory_reversal_mv = Some(-55.0);
+    assert_eq!(synaptic_reversal_refusal(&net), None);
+    net.aarnn_bio.izh_preset = "RS".into();
+    net.aarnn_bio.inhibitory_reversal_mv = None;
+    // separate channels check both reversals, defaults included
+    net.aarnn_synaptic_integration = SynapticIntegration::Separate;
+    assert_eq!(synaptic_reversal_refusal(&net), None);
+    net.aarnn_bio.excitatory_reversal_mv = Some(-71.0);
+    let msg = synaptic_reversal_refusal(&net).expect("refused");
+    assert!(msg.contains("excitatory reversal -71"), "{msg}");
+    net.aarnn_bio.excitatory_reversal_mv = None;
+    // and a graded cell's against its graded rest
+    net.aarnn_bio.graded_enabled = true;
+    assert_eq!(synaptic_reversal_refusal(&net), None);
+    net.aarnn_bio.graded_e_inh_mv = net.aarnn_bio.graded_v_rest_mv + 0.5;
+    let msg = synaptic_reversal_refusal(&net).expect("refused");
+    assert!(msg.contains("graded_e_inh_mv"), "{msg}");
+    // the net integration's graded input is its own model: unchecked
+    net.aarnn_synaptic_integration = SynapticIntegration::Net;
+    assert_eq!(synaptic_reversal_refusal(&net), None);
+}
+
+/// A cell type's own reversal is checked against its own preset (in a
+/// build that honours per-type biology).
+#[cfg(feature = "growth3d")]
+#[test]
+fn a_typed_reversal_is_checked_against_its_own_rest() {
+    let mut net = NetworkConfig::default();
+    net.aarnn_synaptic_integration = SynapticIntegration::Separate;
+    net.neuron_types = vec![crate::config::NeuronTypeConfig {
+        name: "Inhibited".to_string(),
+        bio_params: crate::config::AarnnBioParams {
+            izh_preset: "RZ".into(),
+            tonic_current: -20.0,
+            // RZ rests at -62.5 mV
+            inhibitory_reversal_mv: Some(-62.0),
+            ..net.aarnn_bio.clone()
+        },
+    }];
+    let msg = synaptic_reversal_refusal(&net).expect("refused");
+    assert!(msg.contains("`Inhibited`") && msg.contains("RZ"), "{msg}");
+    net.neuron_types[0].bio_params.inhibitory_reversal_mv = Some(-75.0);
+    assert_eq!(synaptic_reversal_refusal(&net), None);
+}
+
+/// Every way in refuses such a network: a new runner (it has no error
+/// return, so it panics with the reason), a JSON configuration, a snapshot
+/// and a live configuration change (which keeps the running one).
+#[test]
+fn every_entry_point_refuses_reversals_without_driving_force() {
+    let mut bad = NetworkConfig::default();
+    bad.aarnn_bio.izh_preset = "RS".into();
+    bad.aarnn_bio.inhibitory_reversal_mv = Some(-60.0);
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            bad.clone(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        )
+    }));
+    assert!(built.is_err(), "Runner::new accepted the configuration");
+    let mut r = paired_runner(1, SynapticIntegration::Net);
+    let json = serde_json::to_string(&bad).unwrap();
+    assert!(r.import_config_json(&json).is_err());
+    assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
+    let mut snap = r.snapshot();
+    snap.net = bad.clone();
+    assert!(r.import_snapshot(snap).is_err());
+    assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
+    r.apply_config(bad);
+    assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
+}

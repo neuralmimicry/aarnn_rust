@@ -133,37 +133,44 @@ pub(crate) fn conductance_substep(v: f64, h: f64, f: f64, g: f64, ge: f64) -> f6
     (v + h * f + h * ge) / (1.0 + h * g)
 }
 
-/// Resting potential (mV) of an Izhikevich cell under a constant input
-/// current `i0` (mV/ms): the stable root of `0.04 v^2 + (5 - b) v + 140 +
-/// i0 = 0` (`u = b v`). A current at or above rheobase leaves no resting
-/// state; the saddle-node potential `-(5 - b) / 0.08`, where rest and
-/// threshold merge, is returned then. `i0 = 0` is [`izh_resting_state`].
-pub(crate) fn izh_rest_under_current(params: IzhikevichParams, i0: f64) -> f64 {
-    if i0 == 0.0 || !i0.is_finite() {
-        return izh_resting_state(params).0;
-    }
+/// Synaptic reference potential (mV) of an Izhikevich cell type: the
+/// potential at which a synaptic weight is the current its synapse carries,
+/// so the conductance is `g = I / |E - V_ref|` (see [`SynapticChannels`]).
+///
+/// It is the cell type's intrinsic resting potential, the stable root of
+/// `0.04 v^2 + (5 - b) v + 140 = 0` (`u = b v`) with no input: a unitary
+/// EPSP or IPSP is a property of the synapse, its conductance and reversal,
+/// measured from rest, and does not change with the cell's tonic input, so
+/// a cell held hyperpolarised or depolarised by a tonic current keeps each
+/// synapse's conductance (its driving force, `E - V`, changes instead, as
+/// in a neuron). A preset with no resting state (`P`, a pacemaker: the
+/// nullclines do not cross) is referred to the saddle-node potential
+/// `-(5 - b) / 0.08`, the bottleneck near which the trajectory spends most
+/// of each interspike interval (Strogatz 1994; Izhikevich 2007, ch. 3).
+/// That is where the two roots merge at the bifurcation, so the reference
+/// is continuous in the parameters and constant for a preset.
+pub(crate) fn izh_synaptic_reference_mv(params: IzhikevichParams) -> f64 {
     let k = 5.0 - params.recovery_sensitivity_b;
-    let disc = k * k - 4.0 * 0.04 * (140.0 + i0);
-    if !disc.is_finite() {
+    let disc = k * k - 4.0 * 0.04 * 140.0;
+    if !(k.is_finite() && disc.is_finite()) {
         return izh_resting_state(params).0;
     }
     (-k - disc.max(0.0).sqrt()) / (2.0 * 0.04)
 }
 
 /// `(G, GE)` of synaptic channels for an Izhikevich cell with `params`:
-/// rest is the cell's resting state under its tonic current
-/// ([`SynapticChannels::rest_current`], [`izh_rest_under_current`]), the
-/// reversals its configured ones or the defaults. Non-finite results
-/// become no conductance.
+/// referred to the cell type's synaptic reference potential
+/// ([`izh_synaptic_reference_mv`]), with its configured reversals or the
+/// defaults. Non-finite results become no conductance.
 #[inline]
 pub(crate) fn izh_synaptic_conductance(
     channels: SynapticChannels,
     params: IzhikevichParams,
 ) -> (f64, f64) {
-    let rest = izh_rest_under_current(params, channels.rest_current);
+    let reference = izh_synaptic_reference_mv(params);
     let finite = |x: Option<f64>, d: f64| x.filter(|v| v.is_finite()).unwrap_or(d);
     let (g, ge) = channels.conductance(
-        rest,
+        reference,
         finite(params.exc_reversal_mv, DEFAULT_EXCITATORY_REVERSAL_MV),
         finite(params.inh_reversal_mv, DEFAULT_INHIBITORY_REVERSAL_MV),
     );
@@ -230,7 +237,7 @@ fn integrate(
     // term is unconditionally stable and v relaxes towards E, never past it.
     let shunt = match params.inh_reversal_mv {
         Some(e) if current < 0.0 && e.is_finite() => {
-            let rest = izh_resting_state(params).0;
+            let rest = izh_synaptic_reference_mv(params);
             (rest > e).then(|| (e, -current / (rest - e)))
         }
         _ => None,
@@ -915,7 +922,7 @@ mod tests {
     mod separate_channels {
         use super::super::{
             GradedParams, conductance_substep, graded_transition, graded_transition_syn,
-            izh_rest_under_current, izh_resting_state, izh_synaptic_conductance, izh_transition,
+            izh_resting_state, izh_synaptic_conductance, izh_synaptic_reference_mv, izh_transition,
             izh_transition_syn,
         };
         use crate::aarnn::dynamics::{DEFAULT_INHIBITORY_REVERSAL_MV, SynapticChannels};
@@ -928,30 +935,74 @@ mod tests {
             })
         }
 
-        /// A cell held depolarised by a tonic current sees each channel's
-        /// nominal current at the rest it holds under that current (where a
-        /// unitary PSP is measured), not at its unstimulated rest: RS rests
-        /// at -70 mV, at -65 mV under 3 mV/ms and, above rheobase (4 mV/ms),
-        /// is referred to the saddle-node potential -60 mV.
+        /// Conductances are referred to the cell type's intrinsic rest: RS
+        /// -70 mV, LTS and TC about -64.4 mV, RZ -62.5 mV; the pacemaker
+        /// `P` (no resting state) to its saddle-node potential, -50 mV, and
+        /// that reference is continuous across the bifurcation where the
+        /// resting state disappears.
         #[test]
-        fn conductances_are_referred_to_the_tonic_rest() {
-            let p = IzhikevichParams::from_preset("RS", 1.0);
+        fn conductances_are_referred_to_the_intrinsic_rest() {
             let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
-            assert!(close(
-                izh_rest_under_current(p, 0.0),
-                izh_resting_state(p).0
-            ));
-            assert!(close(izh_rest_under_current(p, 3.0), -65.0));
-            assert!(close(izh_rest_under_current(p, 10.0), -60.0));
-            for (i0, rest) in [(0.0, izh_resting_state(p).0), (3.0, -65.0), (10.0, -60.0)] {
+            for name in ["RS", "FS", "IB", "CH", "LTS", "RZ", "TC"] {
+                let p = IzhikevichParams::from_preset(name, 1.0);
+                assert!(close(izh_synaptic_reference_mv(p), izh_resting_state(p).0));
+            }
+            let rs = IzhikevichParams::from_preset("RS", 1.0);
+            assert!(close(izh_synaptic_reference_mv(rs), -70.0));
+            let pacemaker = IzhikevichParams::from_preset("P", 1.0);
+            assert!(close(izh_synaptic_reference_mv(pacemaker), -50.0));
+            // b at the saddle-node bifurcation: 5 - sqrt(4 * 0.04 * 140)
+            let b_crit = 5.0 - (4.0f64 * 0.04 * 140.0).sqrt();
+            let at = |b: f64| {
+                let mut p = rs;
+                p.recovery_sensitivity_b = b;
+                izh_synaptic_reference_mv(p)
+            };
+            assert!((at(b_crit - 1e-9) - at(b_crit + 1e-9)).abs() < 1e-2);
+            assert!((at(b_crit + 1e-3) - (-(5.0 - b_crit - 1e-3) / 0.08)).abs() < 1e-9);
+            for (p, rest) in [(rs, -70.0), (pacemaker, -50.0)] {
                 let c = SynapticChannels {
                     exc: 5.0,
                     inh: 2.0,
-                    rest_current: i0,
                     ..Default::default()
                 };
                 let (g, ge) = izh_synaptic_conductance(c, p);
-                assert!(close(ge - g * rest, 3.0), "i0 {i0}: {}", ge - g * rest);
+                assert!(close(ge - g * rest, 3.0), "{}", ge - g * rest);
+            }
+        }
+
+        /// The inhibitory conductance of a synapse does not depend on the
+        /// cell's tonic current. An RS cell resting under a tonic current
+        /// of 0, -20 or -116 mV/ms (as the shipped Webots configurations
+        /// and the shard fixture's `Inhibited` type set) receives one
+        /// GABA-A drive of 3 mV/ms; the conductance the transition applies,
+        /// measured from one semi-implicit sub-step, is the same 3 / 5 per
+        /// ms in every case (5 mV: E_inh -75 below the -70 mV rest). Referred
+        /// to the rest under the tonic current instead (-84.5 and -114.8 mV,
+        /// below E_inh, so the reversal was moved to 1 mV below it) it was
+        /// 3 / 1: inhibition five times too strong.
+        #[test]
+        fn inhibitory_gain_is_independent_of_tonic_current() {
+            // the default inhibitory reversal, -75 mV
+            let p = IzhikevichParams::from_preset("RS", 0.5);
+            let e_inh = DEFAULT_INHIBITORY_REVERSAL_MV;
+            let drive = 3.0;
+            let h = p.dt;
+            let k = 5.0 - p.recovery_sensitivity_b;
+            for tonic in [0.0, -20.0, -116.0] {
+                // the rest the cell holds under its tonic current
+                let disc = k * k - 4.0 * 0.04 * (140.0 + tonic);
+                let v0 = (-k - disc.sqrt()) / (2.0 * 0.04);
+                let u0 = p.recovery_sensitivity_b * v0;
+                let free = step(v0, u0, tonic, None, p).0;
+                let held = step(v0, u0, tonic, inh(drive), p).0;
+                // held = (free + h g E) / (1 + h g)
+                let g = (free - held) / (h * (held - e_inh));
+                assert!(
+                    (g - drive / 5.0).abs() < 1e-9,
+                    "tonic {tonic} (rest {v0:.1} mV): g {g} != {}",
+                    drive / 5.0
+                );
             }
         }
 
