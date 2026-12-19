@@ -852,14 +852,24 @@ impl RunnerEngine {
         kind: EnginePayloadKind,
     ) -> anyhow::Result<EnginePayloadKind> {
         match kind {
-            EnginePayloadKind::Auto => {
-                if self.import_snapshot_json(payload_json).is_ok() {
-                    Ok(EnginePayloadKind::Snapshot)
-                } else {
+            EnginePayloadKind::Auto => match self.import_snapshot_json(payload_json) {
+                Ok(()) => Ok(EnginePayloadKind::Snapshot),
+                // A checkpoint (a top-level `net`) that does not import is
+                // refused, never read as a configuration: its defaults would
+                // replace the network with a fresh default one.
+                Err(e)
+                    if crate::distributed::json_slice_names_member(
+                        payload_json.as_bytes(),
+                        "net",
+                    ) =>
+                {
+                    Err(e)
+                }
+                Err(_) => {
                     self.import_config_json(payload_json)?;
                     Ok(EnginePayloadKind::Config)
                 }
-            }
+            },
             EnginePayloadKind::Config => {
                 self.import_config_json(payload_json)?;
                 Ok(EnginePayloadKind::Config)
@@ -2176,6 +2186,34 @@ mod tests {
         assert!(samples[0].iter().all(|index| (100..=199).contains(index)));
         assert_eq!(samples[0].first(), Some(&100));
         assert_eq!(samples[0].last(), Some(&199));
+    }
+
+    /// `Auto` reads a checkpoint that does not import as an error, not as a
+    /// configuration (its defaults would replace the network); a bare
+    /// configuration still imports.
+    #[test]
+    fn auto_import_refuses_a_checkpoint_that_does_not_import() {
+        let mut engine = RunnerEngine::new(EngineSpec::default()).expect("engine");
+        let before = serde_json::to_value(engine.spec().net.clone()).expect("net");
+        let mut snap = serde_json::to_value(engine.runner.snapshot()).expect("snapshot");
+        // A format newer than this binary reads.
+        snap["format_version"] = 999u32.into();
+        let err = engine
+            .import_payload_json(&snap.to_string(), EnginePayloadKind::Auto)
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("newer"), "{err:#}");
+        assert_eq!(
+            serde_json::to_value(engine.spec().net.clone()).expect("net"),
+            before
+        );
+        let cfg = serde_json::to_string(&engine.spec().net).expect("config json");
+        assert_eq!(
+            engine
+                .import_payload_json(&cfg, EnginePayloadKind::Auto)
+                .expect("config"),
+            EnginePayloadKind::Config
+        );
     }
 
     #[test]
