@@ -138,7 +138,10 @@ mod topology;
 mod topology_model;
 #[cfg(feature = "ui")]
 mod ui;
-#[cfg(feature = "ui")]
+// The UI draws with it; engine's tests check display stages against it in
+// every build.
+#[cfg(any(feature = "ui", test))]
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 mod visualization;
 #[cfg(feature = "viz")]
 mod viz;
