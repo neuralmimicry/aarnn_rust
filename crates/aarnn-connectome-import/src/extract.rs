@@ -523,15 +523,14 @@ pub fn view(cfg: &ExtractConfig, meta: &Meta, edges: &[Edge]) -> HashMap<u64, Gr
     }
     let mut premotor: Vec<u64> = Vec::new();
     for e in edges {
-        if out.get(&e.post) == Some(&Group::Motor) && e.count >= s.hidden.premotor_min_synapses {
-            if let Some(c) = meta.get(e.pre) {
-                if !out.contains_key(&c.id)
-                    && eligible(c)
-                    && in_list(&c.super_class, &s.hidden.premotor_super_classes)
-                {
-                    premotor.push(c.id);
-                }
-            }
+        if out.get(&e.post) == Some(&Group::Motor)
+            && e.count >= s.hidden.premotor_min_synapses
+            && let Some(c) = meta.get(e.pre)
+            && !out.contains_key(&c.id)
+            && eligible(c)
+            && in_list(&c.super_class, &s.hidden.premotor_super_classes)
+        {
+            premotor.push(c.id);
         }
     }
     for id in premotor {

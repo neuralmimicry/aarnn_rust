@@ -93,7 +93,7 @@ With `--features explorer-check`, a further test round-trips the extract through
 | `region` | `neuromere` (T1, T2, ...) or BANC `region` |
 | `position`, `position_kind` | `position` × (4, 4, 45) nm, `measured` (readouts: their motor neuron's, `inferred`) |
 | annotations | `group`, `super_class`, `cell_class`, `cell_type`, `manc_cell_type`, `side`, `neuromere`, `nerve`, `hemilineage`, `cns_network`, `body_part`, `peripheral_target_type`, `cell_function` |
-| sign source | `nt`, `nt_source` (`verified`, `predicted`, `predicted-below-min-score`, `missing`), `nt_score`, `sign`, `sign_source` |
+| sign source | `nt`, `nt_source` (`verified`, `predicted`, `predicted-below-min-score`, `predicted-monoamine-below-score`, `missing`), `nt_score`, `sign`, `sign_source` |
 
 The explorer's importer reads `id`, `role`, `type`, `region`, `position` and `position_kind`, and ignores the annotations, which stay in the file for analysis. `units` is `{"weight": "synapse-count", "delay": "ticks", "position": "nm"}`. Each edge carries `pre`, `post`, `count`, `sign` and `class: "chemical"`; the 139 readout relays carry an explicit `weight` instead (an explicit weight overrides `count-sign-scale`).
 
