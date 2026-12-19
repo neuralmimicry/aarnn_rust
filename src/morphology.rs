@@ -439,7 +439,7 @@ fn uniqueness_dir_bin_shape(bin: usize) -> ([f64; 3], f64) {
     for (a, b) in [(iu, iv), (iu + 1, iv), (iu, iv + 1), (iu + 1, iv + 1)] {
         let c = on_face(edge(a), edge(b));
         let dot = (c[0] * centre[0] + c[1] * centre[1] + c[2] * centre[2]).clamp(-1.0, 1.0);
-        radius = radius.max(dot.acos());
+        radius = radius.max(libm::acos(dot));
     }
     (centre, radius)
 }
@@ -514,7 +514,7 @@ impl UniquenessIndex {
         };
         let largest = extents.iter().copied().fold(0.0f64, f64::max);
         let mut levels = 1u32;
-        while levels < 48 && level0 * 2f64.powi(levels as i32 - 1) < largest {
+        while levels < 48 && libm::scalbn(level0, levels as i32 - 1) < largest {
             levels += 1;
         }
         index.colinear_level0 = level0;
@@ -534,7 +534,7 @@ impl UniquenessIndex {
                     .filter(|&b| {
                         let (d, rb) = shapes[b];
                         let dot = (c[0] * d[0] + c[1] * d[1] + c[2] * d[2]).abs().min(1.0);
-                        dot.acos() <= r + rb + Self::COLINEAR_ANGLE
+                        libm::acos(dot) <= r + rb + Self::COLINEAR_ANGLE
                     })
                     .map(|b| b as u16)
                     .collect()
@@ -609,7 +609,7 @@ impl UniquenessIndex {
     fn colinear_level(&self, extent: f64) -> u32 {
         let mut level = 0u32;
         while level + 1 < self.colinear_levels
-            && self.colinear_level0 * 2f64.powi(level as i32) < extent
+            && libm::scalbn(self.colinear_level0, level as i32) < extent
         {
             level += 1;
         }
@@ -629,7 +629,7 @@ impl UniquenessIndex {
         let bx = Self::padded_box(a, b, self.eps);
         let extent = bx.iter().map(|(lo, hi)| hi - lo).fold(0.0f64, f64::max);
         let level = self.colinear_level(extent);
-        let c = self.colinear_level0 * 2f64.powi(level as i32);
+        let c = libm::scalbn(self.colinear_level0, level as i32);
         let cell = |v: f64| (v / c).floor() as i64;
         Some(grid_key(
             Self::colinear_tag(uniqueness_dir_bin(d), level),
@@ -680,7 +680,7 @@ impl UniquenessIndex {
             let bx = Self::padded_box(&a0, &a1, self.eps);
             let bin = uniqueness_dir_bin(d);
             for level in 0..self.colinear_levels {
-                let c = self.colinear_level0 * 2f64.powi(level as i32);
+                let c = libm::scalbn(self.colinear_level0, level as i32);
                 // A box at this level spans at most `c` per axis, so the
                 // segment is at most sqrt(3) c long.
                 if 3f64.sqrt() * c * (1.0 + 1.0e-6) < Self::COLINEAR_MIN_LENGTH_RATIO * length {
