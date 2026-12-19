@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, TryAcquireError, watch};
 use tokio::time::{Duration, MissedTickBehavior};
 use tonic::Request;
 
@@ -1152,6 +1152,8 @@ impl WorkspaceManifest {
             distributed_node_count: 0,
             distributed_node_ids: Vec::new(),
             distributed_distribution: Vec::new(),
+            lease_errors_total: 0,
+            lease_error: None,
         }
     }
 }
@@ -1171,7 +1173,9 @@ struct StepPause {
 }
 
 impl StepPause {
-    /// Pause stepping if no step is running right now.
+    /// Claim without waiting: `None` while a step or another claim holds
+    /// the flag. The scheduler's step task owns the claim, so the flag is
+    /// reset on every way the task ends (error, panic or abort).
     fn try_claim(handle: &Arc<WorkspaceHandle>) -> Option<Self> {
         handle
             .stepping
@@ -1222,6 +1226,60 @@ struct WorkspaceLease {
     _pause: StepPause,
 }
 
+/// First retry after a failed step lease; it doubles per consecutive
+/// failure up to [`LEASE_RETRY_MAX_MS`].
+const LEASE_RETRY_BASE_MS: u64 = 50;
+const LEASE_RETRY_MAX_MS: u64 = 5_000;
+
+/// Failed attempts to take a workspace's lease for a scheduled step.
+///
+/// An I/O error on the shared root (NFS `EIO` or `ENOLCK`, a failed
+/// `create_dir_all`) skips only this workspace's step and backs it off; the
+/// other workspaces keep stepping and this one is retried after the backoff.
+/// The fault shows in the workspace summary until a lease attempt succeeds.
+#[derive(Default)]
+struct LeaseFault {
+    consecutive: AtomicU64,
+    total: AtomicU64,
+    retry_at_ms: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl LeaseFault {
+    fn backing_off(&self, now_ms: u64) -> bool {
+        now_ms < self.retry_at_ms.load(Ordering::SeqCst)
+    }
+
+    /// Count a failure and set its backoff. Returns the consecutive count
+    /// and the backoff in milliseconds.
+    fn record(&self, now_ms: u64, error: &anyhow::Error) -> (u64, u64) {
+        let consecutive = self.consecutive.fetch_add(1, Ordering::SeqCst) + 1;
+        self.total.fetch_add(1, Ordering::SeqCst);
+        let doublings = consecutive.saturating_sub(1).min(16) as u32;
+        let backoff_ms = (LEASE_RETRY_BASE_MS << doublings).min(LEASE_RETRY_MAX_MS);
+        self.retry_at_ms
+            .store(now_ms.saturating_add(backoff_ms), Ordering::SeqCst);
+        *lock_ignoring_poison(&self.last_error) = Some(format!("{error:#}"));
+        (consecutive, backoff_ms)
+    }
+
+    /// The lease file answered: end the fault. Returns how many consecutive
+    /// failures it ended (0 when there was none).
+    fn clear(&self) -> u64 {
+        let ended = self.consecutive.swap(0, Ordering::SeqCst);
+        if ended > 0 {
+            self.retry_at_ms.store(0, Ordering::SeqCst);
+            *lock_ignoring_poison(&self.last_error) = None;
+        }
+        ended
+    }
+
+    fn annotate(&self, summary: &mut WorkspaceSummary) {
+        summary.lease_errors_total = self.total.load(Ordering::SeqCst);
+        summary.lease_error = lock_ignoring_poison(&self.last_error).clone();
+    }
+}
+
 struct WorkspaceHandle {
     key: WorkspaceKey,
     dir: PathBuf,
@@ -1231,6 +1289,11 @@ struct WorkspaceHandle {
     resume_suppressed: AtomicBool,
     stepping: AtomicBool,
     avg_step_time_micros: AtomicU64,
+    /// Failed step leases (see [`LeaseFault`]).
+    lease_fault: LeaseFault,
+    /// The scheduler's dispatch sequence number of this workspace's last
+    /// step; the least recently dispatched workspace goes first.
+    last_dispatch: AtomicU64,
     /// Writes of this workspace's files and what this process last wrote.
     persist: PersistState,
     status_cache: RwLock<crate::engine::EngineStatus>,
@@ -1409,6 +1472,25 @@ impl WorkspaceHandle {
         self.dir.join(WORKSPACE_LEASE_FILE)
     }
 
+    /// Try the workspace lease once on a blocking thread: `None` while
+    /// another holder has it.
+    async fn try_take_lease(&self) -> anyhow::Result<Option<FileLease>> {
+        let lease_path = self.lease_path();
+        tokio::task::spawn_blocking(move || try_acquire_lease(&lease_path))
+            .await
+            .context("workspace lease task failed")?
+    }
+
+    fn summary(
+        &self,
+        manifest: &WorkspaceManifest,
+        status: &crate::engine::EngineStatus,
+    ) -> WorkspaceSummary {
+        let mut summary = manifest.summary(status, self.running.load(Ordering::SeqCst));
+        self.lease_fault.annotate(&mut summary);
+        summary
+    }
+
     fn avg_step_time_ms(&self) -> f32 {
         self.avg_step_time_micros.load(Ordering::SeqCst) as f32 / 1000.0
     }
@@ -1428,7 +1510,7 @@ impl WorkspaceHandle {
         let manifest = self.manifest.read().await.clone();
         let status = self.status_cache.read().await.clone();
         WorkspaceDetailResponse {
-            summary: manifest.summary(&status, self.running.load(Ordering::SeqCst)),
+            summary: self.summary(&manifest, &status),
             status,
             imports: self.import_statuses(),
             last_import: lock_ignoring_poison(&self.last_import).clone(),
@@ -1464,6 +1546,8 @@ pub struct RuntimeManager {
     /// When the reconciler last removed stale atomic-write temporaries.
     last_temp_cleanup_ms: AtomicU64,
     last_autoscaler_ms: AtomicU64,
+    /// Counts scheduler dispatches (see `WorkspaceHandle::last_dispatch`).
+    dispatch_seq: AtomicU64,
     #[cfg(feature = "sysinfo")]
     system: tokio::sync::Mutex<sysinfo::System>,
     stop_tx: watch::Sender<bool>,
@@ -1713,6 +1797,7 @@ impl RuntimeManager {
             scheduler_task: Mutex::new(None),
             last_temp_cleanup_ms: AtomicU64::new(0),
             last_autoscaler_ms: AtomicU64::new(0),
+            dispatch_seq: AtomicU64::new(0),
             #[cfg(feature = "sysinfo")]
             system: tokio::sync::Mutex::new(sysinfo::System::new()),
             cluster_networks: Arc::new(Mutex::new(
@@ -1890,7 +1975,7 @@ impl RuntimeManager {
             self.maybe_refresh_workspace_from_disk(&handle).await?;
             let manifest = handle.manifest.read().await.clone();
             let status = handle.status_cache.read().await.clone();
-            summaries.push(manifest.summary(&status, handle.running.load(Ordering::SeqCst)));
+            summaries.push(handle.summary(&manifest, &status));
         }
         summaries.sort_by(|lhs, rhs| {
             owner_rank
@@ -2013,6 +2098,8 @@ impl RuntimeManager {
             resume_suppressed: AtomicBool::new(false),
             stepping: AtomicBool::new(false),
             avg_step_time_micros: AtomicU64::new(0),
+            lease_fault: LeaseFault::default(),
+            last_dispatch: AtomicU64::new(0),
             persist: PersistState::default(),
             status_cache: RwLock::new(status),
             activity_cache: RwLock::new(activity),
@@ -2934,8 +3021,9 @@ impl RuntimeManager {
 
     /// Dispatch steps and the autoscaler. Reconciling and disk refreshes run
     /// in [`Self::maintenance_pass`] and autosaves in the workspace's
-    /// background writer; the only file work left here is each step's
-    /// workspace lease, taken on a blocking thread.
+    /// background writer. The tick does no file work and never waits: each
+    /// step task takes its own workspace lease on a blocking thread, and a
+    /// workspace with no free permit is tried again next tick.
     async fn scheduler_tick(&self) -> anyhow::Result<()> {
         let now = now_ms();
         let handles = {
@@ -3036,6 +3124,11 @@ impl RuntimeManager {
             });
         }
 
+        // Least recently dispatched first. Permits are never waited for
+        // below, so a fixed order would hand every free permit to the same
+        // workspaces on every tick.
+        let mut handles = handles;
+        handles.sort_by_key(|handle| handle.last_dispatch.load(Ordering::SeqCst));
         for handle in handles {
             // Every handle, every pass (paused, run by the cluster, waiting
             // for the cluster view or a lease): a given-back GPU manager is
@@ -3051,34 +3144,68 @@ impl RuntimeManager {
                 handle.note_cluster_run("neither stepped nor written to latest.snapshot.json");
                 continue;
             }
-            if handle
-                .stepping
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
+            if handle.lease_fault.backing_off(now) {
                 continue;
             }
-            let lease = match self.try_acquire_workspace_lease(&handle).await? {
-                Some(lease) => lease,
-                None => {
-                    handle.stepping.store(false, Ordering::SeqCst);
-                    continue;
-                }
+            // Held by the step task and reset when it ends, however it ends.
+            let Some(claim) = StepPause::try_claim(&handle) else {
+                continue;
             };
-
-            let permit = match self.semaphore.clone().acquire_owned().await {
+            // Never wait for a permit here: a ready workspace must not queue
+            // behind another. With every permit in use this workspace is
+            // tried again next tick (the claim drops and resets `stepping`).
+            let permit = match self.semaphore.clone().try_acquire_owned() {
                 Ok(permit) => permit,
-                Err(_) => {
-                    handle.stepping.store(false, Ordering::SeqCst);
-                    break;
-                }
+                Err(TryAcquireError::NoPermits) => continue,
+                Err(TryAcquireError::Closed) => break,
             };
+            handle.last_dispatch.store(
+                self.dispatch_seq.fetch_add(1, Ordering::SeqCst) + 1,
+                Ordering::SeqCst,
+            );
             let handle_for_step = handle.clone();
             let autosave_steps = self.config.autosave_steps.max(1);
             let autosave_min_interval_ms = self.config.autosave_min_interval_ms;
             tokio::spawn(async move {
+                // Dropped in reverse order: the lease unlocks, the permit is
+                // returned, then the claim lets the next step start.
+                let _claim = claim;
                 let _permit = permit;
-                let _lease = lease;
+                // The lease is taken here, not in the tick, so lease file
+                // I/O (NFS in production) never holds up other workspaces.
+                let _lease = match handle_for_step.try_take_lease().await {
+                    Ok(lease) => {
+                        let ended = handle_for_step.lease_fault.clear();
+                        if ended > 0 {
+                            nm_log!(
+                                "[info] runtime workspace '{}' lease recovered after {} failed attempts",
+                                handle_for_step.key.workspace_id,
+                                ended
+                            );
+                        }
+                        match lease {
+                            Some(lease) => lease,
+                            // Another holder (a save or control action).
+                            None => return,
+                        }
+                    }
+                    Err(err) => {
+                        let (consecutive, backoff_ms) =
+                            handle_for_step.lease_fault.record(now_ms(), &err);
+                        // 1st, 2nd, 4th, 8th... consecutive failure.
+                        if consecutive.is_power_of_two() {
+                            nm_err!(
+                                "[warn] runtime workspace '{}' step skipped: lease failed ({} in a row, {} in total; retry in {} ms): {:#}",
+                                handle_for_step.key.workspace_id,
+                                consecutive,
+                                handle_for_step.lease_fault.total.load(Ordering::SeqCst),
+                                backoff_ms,
+                                err
+                            );
+                        }
+                        return;
+                    }
+                };
                 let handle_for_worker = handle_for_step.clone();
                 let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                     let step_started = std::time::Instant::now();
@@ -3142,7 +3269,6 @@ impl RuntimeManager {
                 } else if let Ok(Err(step_err)) = result {
                     nm_err!("[warn] runtime workspace step failed: {}", step_err);
                 }
-                handle_for_step.stepping.store(false, Ordering::SeqCst);
             });
         }
 
@@ -3217,18 +3343,6 @@ impl RuntimeManager {
         .await
         .context("workspace save task failed")??;
         Ok(())
-    }
-
-    async fn try_acquire_workspace_lease(
-        &self,
-        handle: &Arc<WorkspaceHandle>,
-    ) -> anyhow::Result<Option<FileLease>> {
-        let lease_path = handle.lease_path();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<FileLease>> {
-            try_acquire_lease(&lease_path)
-        })
-        .await
-        .context("workspace lease task failed")?
     }
 
     /// Take a workspace's lease for a control action or save.
@@ -3463,6 +3577,8 @@ impl RuntimeManager {
                 resume_suppressed: AtomicBool::new(resume_suppressed),
                 stepping: AtomicBool::new(false),
                 avg_step_time_micros: AtomicU64::new(0),
+                lease_fault: LeaseFault::default(),
+                last_dispatch: AtomicU64::new(0),
                 persist: PersistState::default(),
                 status_cache: RwLock::new(status),
                 activity_cache: RwLock::new(activity),
@@ -5356,6 +5472,170 @@ mod persistence_tests {
             on_disk
         );
         drop(_writer);
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A runtime whose scheduler the test drives by hand
+    /// (`scheduler_tick`), with `permits` concurrent steps.
+    async fn hand_driven_runtime(root: &Path, permits: usize) -> Arc<RuntimeManager> {
+        RuntimeManager::new(RuntimeConfig {
+            root_dir: root.to_path_buf(),
+            tick_interval_ms: 5,
+            reconcile_interval_ms: 3_600_000,
+            initial_reconcile_delay_ms: 3_600_000,
+            local_worker_limit: permits,
+            autosave_steps: u64::MAX,
+            autosave_min_interval_ms: 0,
+            continuum: None,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn running_workspaces(
+        runtime: &RuntimeManager,
+        ids: &[&str],
+    ) -> Vec<Arc<WorkspaceHandle>> {
+        let mut handles = Vec::new();
+        for id in ids {
+            handles.push(workspace(runtime, id).await);
+            runtime
+                .control_workspace("alice", id, WorkspaceControlAction::Start)
+                .await
+                .unwrap();
+        }
+        handles
+    }
+
+    /// Wait for every dispatched step task to end (each holds its claim).
+    async fn wait_idle(handles: &[Arc<WorkspaceHandle>]) {
+        wait_for("step tasks to end", || {
+            handles
+                .iter()
+                .all(|handle| !handle.stepping.load(Ordering::SeqCst))
+        })
+        .await;
+    }
+
+    /// F05: an I/O error taking one workspace's lease skips only that
+    /// workspace. Its `stepping` flag resets, the other workspaces in the
+    /// same tick still step, the error is counted and shown, and the
+    /// workspace steps again once the lease file answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_lease_skips_only_that_workspace_and_recovers() {
+        let root = temp_root("lease-fault");
+        let runtime = hand_driven_runtime(&root, 4).await;
+        let handles = running_workspaces(&runtime, &["first", "broken", "last"]).await;
+        let broken = handles[1].clone();
+        // A directory where the lease file belongs: opening it fails
+        // (EISDIR), as NFS EIO or ENOLCK would.
+        let _ = std::fs::remove_file(broken.lease_path());
+        std::fs::create_dir(broken.lease_path()).unwrap();
+
+        // One tick dispatches all three; only the broken one fails.
+        runtime.scheduler_tick().await.unwrap();
+        wait_idle(&handles).await;
+        assert_eq!(engine_step(&handles[0]), 1);
+        assert_eq!(engine_step(&handles[2]), 1);
+        assert_eq!(engine_step(&broken), 0);
+        assert_eq!(broken.lease_fault.total.load(Ordering::SeqCst), 1);
+        let detail = runtime.workspace_detail("alice", "broken").await.unwrap();
+        assert_eq!(detail.summary.lease_errors_total, 1);
+        assert!(
+            detail
+                .summary
+                .lease_error
+                .as_deref()
+                .is_some_and(|error| error.contains("lease")),
+            "lease error not shown: {:?}",
+            detail.summary.lease_error
+        );
+
+        // The fault persists over several ticks: the healthy workspaces keep
+        // stepping and the broken one is retried after its backoff.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while broken.lease_fault.total.load(Ordering::SeqCst) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the failed workspace was not retried"
+            );
+            runtime.scheduler_tick().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        wait_idle(&handles).await;
+        assert!(engine_step(&handles[0]) > 1);
+        assert!(engine_step(&handles[2]) > 1);
+        assert_eq!(engine_step(&broken), 0);
+
+        // The lease file answers again: the workspace steps and the fault
+        // clears (the total stays).
+        std::fs::remove_dir(broken.lease_path()).unwrap();
+        while engine_step(&broken) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the workspace did not recover after its lease came back"
+            );
+            runtime.scheduler_tick().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        wait_idle(&handles).await;
+        assert_eq!(broken.lease_fault.consecutive.load(Ordering::SeqCst), 0);
+        let detail = runtime.workspace_detail("alice", "broken").await.unwrap();
+        assert!(detail.summary.lease_error.is_none());
+        assert!(detail.summary.lease_errors_total >= 3);
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// F05: with every permit in use, the tick returns at once instead of
+    /// waiting for a permit while it holds a workspace's lease and step
+    /// claim, so a save or control action is never locked out by it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tick_never_waits_for_a_permit() {
+        let root = temp_root("permit-wait");
+        let runtime = hand_driven_runtime(&root, 1).await;
+        let handles = running_workspaces(&runtime, &["ready"]).await;
+        let ready = handles[0].clone();
+
+        // A long step elsewhere holds the only permit.
+        let held = runtime.semaphore.clone().acquire_owned().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), runtime.scheduler_tick())
+            .await
+            .expect("the tick waited for a permit")
+            .unwrap();
+        assert!(!ready.stepping.load(Ordering::SeqCst));
+        assert!(
+            try_acquire_lease(&ready.lease_path()).unwrap().is_some(),
+            "the tick kept the workspace lease while it had no permit"
+        );
+        assert_eq!(engine_step(&ready), 0);
+
+        drop(held);
+        runtime.scheduler_tick().await.unwrap();
+        wait_idle(&handles).await;
+        assert_eq!(engine_step(&ready), 1);
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// With fewer permits than ready workspaces, the permits rotate: the
+    /// least recently dispatched workspace goes first, so none starves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_permit_is_shared_by_every_ready_workspace() {
+        let root = temp_root("permit-share");
+        let runtime = hand_driven_runtime(&root, 1).await;
+        let handles = running_workspaces(&runtime, &["a", "b", "c"]).await;
+        for _ in 0..6 {
+            runtime.scheduler_tick().await.unwrap();
+            wait_idle(&handles).await;
+        }
+        let steps = handles.iter().map(|h| engine_step(h)).collect::<Vec<_>>();
+        assert_eq!(steps, vec![2, 2, 2], "permits did not rotate: {steps:?}");
+
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
