@@ -464,6 +464,98 @@ mod tests {
         let _ = r.step(None);
     }
 
+    /// Per-synapse placement (section and segment ids, section positions,
+    /// segment offsets, centre and surface points, both sides) survives
+    /// import -> runner with slim morphology records -> snapshot -> reload,
+    /// bit for bit. The runner's records hold one procedural contact per
+    /// connection; SONATA's per-synapse values stay typed in the store.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    #[test]
+    fn synapse_placement_survives_slim_snapshots_bit_for_bit() {
+        const PLACEMENT: [&str; 22] = [
+            "afferent_section_id",
+            "afferent_section_pos",
+            "afferent_section_type",
+            "afferent_segment_id",
+            "afferent_segment_offset",
+            "afferent_center_x",
+            "afferent_center_y",
+            "afferent_center_z",
+            "afferent_surface_x",
+            "afferent_surface_y",
+            "afferent_surface_z",
+            "efferent_section_id",
+            "efferent_section_pos",
+            "efferent_segment_id",
+            "efferent_segment_offset",
+            "efferent_center_x",
+            "efferent_center_y",
+            "efferent_center_z",
+            "efferent_surface_x",
+            "efferent_surface_y",
+            "efferent_surface_z",
+            "nsyns",
+        ];
+        fn edges_group(store: &aarnn_sonata::CircuitStore) -> aarnn_sonata::h5::H5Group {
+            store
+                .h5_files
+                .iter()
+                .find(|f| f.rel_path.ends_with("local_edges.h5"))
+                .and_then(|f| f.root.path("edges/cortex__cortex/0"))
+                .cloned()
+                .expect("cortex edge group 0")
+        }
+        let dir = Scratch::new("placement");
+        let cfg = aarnn_sonata::fixture::write(dir.path()).unwrap();
+        let req = fixed(1, 1);
+        let original = import(&cfg, &req.import).unwrap();
+        let source = edges_group(&original);
+        let mut r = runner();
+        r.import_sonata(&cfg, &req).unwrap();
+        assert!(r.net.use_morphology);
+        assert!(!r.morph.synapses.is_empty());
+        for _ in 0..20 {
+            let _ = r.step(None);
+        }
+        let json = r.export_network_json().unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        let state = &v["runtime_state"];
+        assert_eq!(state["morph_format"], 1, "slim morphology format");
+        let record = &state["morph"]["synapses"][0];
+        for dropped in ["weight", "p_release", "delay_ms", "bend"] {
+            assert!(record.get(dropped).is_none(), "{dropped} in {record}");
+        }
+        let mut r2 = runner();
+        r2.import_network_json(&json).unwrap();
+        assert_eq!(r2.morph.synapses.len(), r.morph.synapses.len());
+        let v2: Value = serde_json::from_str(&r2.export_network_json().unwrap()).unwrap();
+        for (label, snapshot) in [("exported", &v), ("reloaded", &v2)] {
+            let back = store_from_snapshot(snapshot).unwrap();
+            assert!(
+                original.diff(&back).is_empty(),
+                "{label}: {:?}",
+                original.diff(&back)
+            );
+            let group = edges_group(&back);
+            for name in PLACEMENT {
+                let a = source
+                    .dataset(name)
+                    .unwrap_or_else(|| panic!("the fixture lacks {name}"));
+                let b = group
+                    .dataset(name)
+                    .unwrap_or_else(|| panic!("{label}: {name} lost"));
+                assert_eq!(a, b, "{label}: {name}");
+                // Values serialise as their little-endian bytes: equal
+                // serialisations are equal bits.
+                assert_eq!(
+                    serde_json::to_value(&a.values).unwrap(),
+                    serde_json::to_value(&b.values).unwrap(),
+                    "{label}: {name} bits"
+                );
+            }
+        }
+    }
+
     #[test]
     fn server_import_is_confined_to_the_root() {
         let dir = Scratch::new("fixture");

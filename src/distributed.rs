@@ -3018,6 +3018,15 @@ pub(crate) struct SpikeRouteState {
     delivered: HashMap<String, Vec<crate::layer_shard::RemoteLayerRead>>,
     /// Why routing last fell back to broadcast (logged once per reason).
     fallback_logged: Option<&'static str>,
+    /// Spike targets and when they were resolved; queued mode reuses them
+    /// for [`spike_targets_refresh`].
+    targets: Option<(std::time::Instant, Vec<(String, String)>)>,
+    /// Routing configuration and placement roles, likewise.
+    roles_cache: Option<(
+        std::time::Instant,
+        SpikeRoutingConfig,
+        HashMap<String, LayerRange>,
+    )>,
 }
 
 impl SpikeRouteState {
@@ -3051,13 +3060,188 @@ const ROUTED_WAIT_REFRESH: Duration = Duration::from_millis(250);
 const SPIKE_ROUTE_TICK: Duration = Duration::from_secs(1);
 
 /// Outbound spike traffic of this node, for heartbeats.
+///
+/// It also keeps the counters of the per-peer output queues
+/// ([`RelayLane::Output`]): plain atomics and a small mutex of its own, so the
+/// spike path never takes the cluster lock to count a drop.
 #[derive(Default)]
 pub(crate) struct SpikeOutMeter {
     bytes: std::sync::atomic::AtomicU64,
     last_sample: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+    /// Wait for every peer after each output (the behaviour before the
+    /// per-peer queues), instead of queueing (`NM_SPIKE_OUT_QUEUE=0`).
+    awaited: std::sync::atomic::AtomicBool,
+    /// Queued batches replaced by a newer batch of the same layer before they
+    /// were sent (or older than the one queued), so never sent.
+    superseded: std::sync::atomic::AtomicU64,
+    /// Batches a full output queue refused.
+    refused: std::sync::atomic::AtomicU64,
+    /// Worker output batches (queued or awaited, causal included) that no
+    /// transport delivered.
+    failed: std::sync::atomic::AtomicU64,
+    /// Orchestrator relays (source and shadow lanes) that no transport
+    /// delivered; counted apart, as they are not this node's own output.
+    relay_failed: std::sync::atomic::AtomicU64,
+    /// Per-peer counts, with when each peer last had traffic; a peer idle
+    /// past the eviction window is pruned ([`Self::prune_idle_peers`]).
+    peers: std::sync::Mutex<HashMap<String, (SpikePeerOut, std::time::Instant)>>,
+}
+
+/// This node's own spike output to one peer (worker output only, not the
+/// orchestrator's relays), since the peer was first sent to or since it was
+/// last pruned for idling past the eviction window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpikePeerOut {
+    /// Batches put in the peer's output queue.
+    pub(crate) queued: u64,
+    /// Batches taken from the queue and handed to a transport.
+    pub(crate) sent: u64,
+    pub(crate) superseded: u64,
+    pub(crate) refused: u64,
+    /// Batches no transport delivered, queued or awaited (lock-step and
+    /// causal modes, `NM_SPIKE_OUT_QUEUE=0`).
+    pub(crate) failed: u64,
+}
+
+/// Whether worker spike output goes through the per-peer queues: free-running
+/// mode only. Lock-step workers wait for each peer's boundary, and the live
+/// causal transport carries every boundary with its own acknowledgement, so
+/// both keep the awaited delivery.
+fn spike_out_queue_mode(meter: &SpikeOutMeter) -> bool {
+    !meter.awaited.load(std::sync::atomic::Ordering::Relaxed)
+        && !shard_lockstep_enabled()
+        && !live_causal_transport_enabled()
+}
+
+/// How long a routing output task reuses the spike targets (and placement
+/// roles) it resolved, so it does not read the cluster state for every
+/// output (`NM_SPIKE_TARGETS_REFRESH_MS`, 0: every output). Queued mode only.
+fn spike_targets_refresh() -> Duration {
+    static REFRESH: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *REFRESH.get_or_init(|| {
+        std::env::var("NM_SPIKE_TARGETS_REFRESH_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(Duration::from_millis(250), |ms| {
+                Duration::from_millis(ms.min(10_000))
+            })
+    })
+}
+
+/// How long a stopping node, or a retired network, waits for its output
+/// queues to send what they hold (`NM_SPIKE_OUT_FLUSH_MS`, default twice
+/// the burst send timeout: one send in flight and one more round).
+fn spike_out_flush_timeout() -> Duration {
+    std::env::var("NM_SPIKE_OUT_FLUSH_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or_else(
+            || spike_burst_timeout() * 2,
+            |ms| Duration::from_millis(ms.min(30_000)),
+        )
 }
 
 impl SpikeOutMeter {
+    fn from_env() -> Self {
+        let meter = Self::default();
+        if env_flag("NM_SPIKE_OUT_QUEUE") == Some(false) {
+            meter
+                .awaited
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        meter
+    }
+
+    fn peer(&self, key: &str, update: impl FnOnce(&mut SpikePeerOut)) {
+        let now = std::time::Instant::now();
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((peer, seen)) = peers.get_mut(key) {
+            update(peer);
+            *seen = now;
+        } else {
+            let mut peer = SpikePeerOut::default();
+            update(&mut peer);
+            peers.insert(key.to_owned(), (peer, now));
+        }
+    }
+
+    /// Forget the peers with no traffic for `idle` (the eviction window), so
+    /// the per-peer counts do not grow with every node ever sent to. The
+    /// node totals are kept.
+    fn prune_idle_peers(&self, idle: Duration) -> usize {
+        let now = std::time::Instant::now();
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = peers.len();
+        peers.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < idle);
+        before - peers.len()
+    }
+
+    /// Count the outcomes of queueing batches for peer `key`.
+    fn record_queued(&self, key: &str, queued: u64, superseded: u64, refused: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if superseded > 0 {
+            self.superseded.fetch_add(superseded, Relaxed);
+        }
+        if refused > 0 {
+            self.refused.fetch_add(refused, Relaxed);
+        }
+        self.peer(key, |peer| {
+            peer.queued = peer.queued.saturating_add(queued);
+            peer.superseded = peer.superseded.saturating_add(superseded);
+            peer.refused = peer.refused.saturating_add(refused);
+        });
+    }
+
+    fn record_sent(&self, key: &str, batches: &[SpikeBatch]) {
+        self.record(batches, 1);
+        self.peer(key, |peer| {
+            peer.sent = peer.sent.saturating_add(batches.len() as u64)
+        });
+    }
+
+    /// Batches to `key` sent on `lane` that no transport delivered: this
+    /// node's own output per peer, the orchestrator's relays apart.
+    fn record_failed(&self, lane: RelayLane, key: &str, count: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if lane != RelayLane::Output {
+            self.relay_failed.fetch_add(count, Relaxed);
+            return;
+        }
+        self.failed.fetch_add(count, Relaxed);
+        self.peer(key, |peer| peer.failed = peer.failed.saturating_add(count));
+    }
+
+    pub(crate) fn superseded_total(&self) -> u64 {
+        self.superseded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn refused_total(&self) -> u64 {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn failed_total(&self) -> u64 {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn relay_failed_total(&self) -> u64 {
+        self.relay_failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn peer_counts(&self) -> HashMap<String, SpikePeerOut> {
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(key, (peer, _))| (key.clone(), *peer))
+            .collect()
+    }
+
     fn record(&self, batches: &[SpikeBatch], targets: usize) {
         if targets == 0 {
             return;
@@ -9007,26 +9191,51 @@ struct StagedRemoteLayers {
     refused: u64,
 }
 
+/// What staging one batch did to its channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageOutcome {
+    /// The channel had nothing staged.
+    Staged,
+    /// It replaced the channel's older staged batch, which is never sent.
+    Superseded,
+    /// It is older than the channel's staged batch and was dropped.
+    Stale,
+    /// The channel cap refused it.
+    Refused,
+}
+
 impl StagedRemoteLayers {
     /// Stage `batch` as the newest state of its channel. A batch older than
     /// the one already staged for its channel is dropped, as admission would
     /// drop it after the staged one. Returns false only when the channel cap
     /// refused it.
     fn stage(&mut self, batch: SpikeBatch) -> bool {
+        self.stage_counted(batch) != StageOutcome::Refused
+    }
+
+    /// [`Self::stage`], saying what it did.
+    fn stage_counted(&mut self, batch: SpikeBatch) -> StageOutcome {
         let key = (batch.is_backward, batch.layer_index);
-        match self.batches.get(&key) {
-            Some((_, staged)) if batch.step_index < staged.step_index => return true,
-            Some(_) => {}
+        let outcome = match self.batches.get(&key) {
+            Some((_, staged)) if batch.step_index < staged.step_index => {
+                return StageOutcome::Stale;
+            }
+            Some(_) => StageOutcome::Superseded,
             None if self.batches.len() >= MAX_STAGED_REMOTE_LAYER_CHANNELS => {
                 self.refused += 1;
-                return false;
+                return StageOutcome::Refused;
             }
-            None => {}
-        }
+            None => StageOutcome::Staged,
+        };
         let arrival = self.next_arrival;
         self.next_arrival = self.next_arrival.wrapping_add(1);
         self.batches.insert(key, (arrival, batch));
-        true
+        outcome
+    }
+
+    /// Batches staged now.
+    fn len(&self) -> usize {
+        self.batches.len()
     }
 
     fn take_in_arrival_order(&mut self) -> Vec<SpikeBatch> {
@@ -9065,14 +9274,17 @@ struct SpikeRelayTarget {
     draining: bool,
 }
 
-/// Which relay queues of the orchestrator carry a batch: the source
-/// networks' own relays, or shadow-feed copies (`crate::shadow_feed`). Each
-/// lane has its own per-target queues and drain tasks, so shadow copies never
-/// wait ahead of, or delay, a source network's relays.
+/// Which per-target queues carry a batch: the orchestrator's relays of the
+/// source networks, its shadow-feed copies (`crate::shadow_feed`), or the
+/// node's own network workers' output (free-running mode). Each lane has its
+/// own per-target queues and drain tasks, so shadow copies never wait ahead
+/// of, or delay, a source network's relays, and a slow or dead peer delays
+/// only its own queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelayLane {
     Source,
     Shadow,
+    Output,
 }
 
 impl RelayLane {
@@ -9080,6 +9292,7 @@ impl RelayLane {
         match self {
             Self::Source => "spike",
             Self::Shadow => "shadow-feed spike",
+            Self::Output => "worker output spike",
         }
     }
 }
@@ -9662,10 +9875,19 @@ impl ExternalSensoryIngress {
     }
 
     fn sync_network_metadata(&mut self, net: &ManagedNetwork) {
+        let sensory_target_layer = net.runner.net.sensory_target_layer.unwrap_or(0) as u32;
+        let readiness_changed = self.playing != net.playing
+            || self.sensory_target_layer != sensory_target_layer
+            || self.assigned_layers != net.assigned_layers;
         self.sensory_width = net.runner.net.num_sensory_neurons;
-        self.sensory_target_layer = net.runner.net.sensory_target_layer.unwrap_or(0) as u32;
+        self.sensory_target_layer = sensory_target_layer;
         self.assigned_layers = net.assigned_layers.clone();
         self.playing = net.playing;
+        if readiness_changed {
+            // Counted while the ingress is still locked: a view build that
+            // reads the count then this ingress sees the change.
+            LOCAL_INGRESS_READINESS_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -12726,7 +12948,6 @@ pub struct NodeState {
     pub is_orchestrator: bool,
     spike_streams: HashMap<String, SpikeStreamHandle>,
     spike_stream_backoff: HashMap<String, std::time::Instant>,
-    spike_drop_counts: HashMap<String, u64>,
     /// Serialises durable outbox reservation and acknowledgement of each
     /// causal batch. A sender must not append the same peer concurrently.
     causal_send_guard: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -13552,10 +13773,322 @@ impl NodeState {
             }
         }
     }
+}
 
-    fn record_spike_drop(&mut self, key: &str, count: u64) {
-        let entry = self.spike_drop_counts.entry(key.to_string()).or_insert(0);
-        *entry = entry.saturating_add(count);
+/// The cluster view an orchestrator's heartbeat response carries: the
+/// address of every node heard within [`PEER_STALE_AFTER`], and each
+/// registered network's hosts, layer owners and placement roles (audit F02).
+///
+/// It is built from a read of the cluster state at most once per
+/// [`heartbeat_view_refresh`] (sooner after a join, an eviction or a
+/// placement pass), not by every heartbeat under the write lock, and every
+/// heartbeat shares it. `generation` is a hash of its content, so a worker
+/// that already holds this view is told so instead of being sent it again,
+/// and an orchestrator restart that rebuilds the same view keeps it.
+#[derive(Debug)]
+pub(crate) struct HeartbeatView {
+    pub(crate) generation: u64,
+    built_at: std::time::Instant,
+    /// The invalidations this view has seen ([`HeartbeatViewCache::stamp`]).
+    stamp: ViewStamp,
+    pub(crate) peers: HashMap<String, String>,
+    pub(crate) network_peers: HashMap<String, proto::NetworkPeerList>,
+}
+
+/// `NM_HEARTBEAT_VIEW_REFRESH_MS` (default 1000, at most 5000): how long the
+/// orchestrator reuses a heartbeat view before reading the state again. A
+/// join, an eviction, a new or returning node and a placement pass rebuild
+/// it at once; this bounds how late a change made elsewhere (a peer going
+/// stale, a backup age) reaches the workers. 0: every heartbeat (still off
+/// the write lock).
+fn heartbeat_view_refresh() -> Duration {
+    static REFRESH: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *REFRESH.get_or_init(|| {
+        std::env::var("NM_HEARTBEAT_VIEW_REFRESH_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(Duration::from_secs(1), |ms| {
+                Duration::from_millis(ms.min(5_000))
+            })
+    })
+}
+
+/// Build the heartbeat view from the cluster state at `now`: the peers and
+/// per-network routes every heartbeat used to build under its write lock.
+fn build_heartbeat_view(state: &NodeState, now: std::time::Instant) -> HeartbeatView {
+    let mut peers = HashMap::new();
+    for (node_id, addr) in &state.peers {
+        let fresh = state
+            .last_heartbeat
+            .get(node_id)
+            .map(|t| now.duration_since(*t) <= PEER_STALE_AFTER)
+            .unwrap_or(false);
+        if fresh {
+            peers.insert(node_id.clone(), addr.clone());
+        }
+    }
+    // D7: warm copies are reloaded from the owner backups by the
+    // orchestrator, so workers stop asking owners for exports.
+    let copies_refresh_from_backups = state
+        .owner_backups
+        .as_ref()
+        .is_some_and(|store| store.restores() && store.config.copy_refresh.is_some());
+    let mut network_peers = HashMap::new();
+    for (net_id, net) in &state.network_registry {
+        let nodes = net
+            .distribution
+            .keys()
+            .filter(|node_id| peers.contains_key(*node_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let sensory_ingress_node_id = resolve_network_sensory_ingress_owner(net)
+            .ok()
+            .flatten()
+            .filter(|owner| sensory_ingress_owner_is_ready(state, net_id, owner))
+            .unwrap_or_default();
+        let layer_owners =
+            active_layer_owners(&net.distribution, |node_id| peers.contains_key(node_id));
+        let peer_layers = net
+            .distribution
+            .iter()
+            .map(|(node_id, range)| {
+                (
+                    node_id.clone(),
+                    LayerRange {
+                        layers: range.layers.clone(),
+                        layer_neuron_counts: HashMap::new(),
+                        backup_layers: range.backup_layers.clone(),
+                    },
+                )
+            })
+            .collect();
+        network_peers.insert(
+            net_id.clone(),
+            proto::NetworkPeerList {
+                node_ids: nodes,
+                sensory_ingress_node_id,
+                layer_owners,
+                copies_refresh_from_backups,
+                backup_worst_age_ms: net.backup_worst_age_ms,
+                peer_layers,
+            },
+        );
+    }
+    HeartbeatView {
+        generation: heartbeat_view_generation(&peers, &network_peers),
+        built_at: now,
+        stamp: ViewStamp::default(),
+        peers,
+        network_peers,
+    }
+}
+
+/// A hash of what a worker does with a view, in a fixed order (never 0, the
+/// "no view" generation). The informational `backup_worst_age_ms` grows
+/// with time and is left out, so it alone never resends the view.
+fn heartbeat_view_generation(
+    peers: &HashMap<String, String>,
+    network_peers: &HashMap<String, proto::NetworkPeerList>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut peer_ids = peers.iter().collect::<Vec<_>>();
+    peer_ids.sort();
+    peer_ids.hash(&mut hasher);
+    let mut networks = network_peers.iter().collect::<Vec<_>>();
+    networks.sort_by(|a, b| a.0.cmp(b.0));
+    for (network_id, route) in networks {
+        network_id.hash(&mut hasher);
+        let mut nodes = route.node_ids.clone();
+        nodes.sort();
+        nodes.hash(&mut hasher);
+        route.sensory_ingress_node_id.hash(&mut hasher);
+        let mut owners = route.layer_owners.iter().collect::<Vec<_>>();
+        owners.sort();
+        owners.hash(&mut hasher);
+        route.copies_refresh_from_backups.hash(&mut hasher);
+        let mut roles = route.peer_layers.iter().collect::<Vec<_>>();
+        roles.sort_by(|a, b| a.0.cmp(b.0));
+        for (node_id, range) in roles {
+            node_id.hash(&mut hasher);
+            range.layers.hash(&mut hasher);
+            range.backup_layers.hash(&mut hasher);
+        }
+    }
+    hasher.finish() | 1
+}
+
+/// Changes, in this process, to what makes a network's own sensory ingress
+/// ready (playing, its assigned layers, its target layer): an orchestrator
+/// that hosts an ingress itself shows it in its heartbeat view
+/// ([`sensory_ingress_owner_is_ready`]), so a change rebuilds the view.
+static LOCAL_INGRESS_READINESS_CHANGES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The invalidations a heartbeat view has seen: the cache's invalidation
+/// count and the local ingress changes, read after the state read lock was
+/// taken for the build. Both only grow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ViewStamp {
+    invalidations: u64,
+    ingress: u64,
+}
+
+impl ViewStamp {
+    /// Whether a view with this stamp has seen every invalidation `wanted`
+    /// has.
+    fn covers(self, wanted: Self) -> bool {
+        self.invalidations >= wanted.invalidations && self.ingress >= wanted.ingress
+    }
+}
+
+/// The orchestrator's current heartbeat view and what rebuilds it.
+///
+/// An invalidation counts up; a view records the count it was built with,
+/// read once the build holds the state read lock, so it shows every change
+/// made before that invalidation. A heartbeat takes the view only when it
+/// has seen every invalidation made before the heartbeat asked: a rebuild
+/// waiting for the read lock (behind queued writers) never lets another
+/// heartbeat take the view from before the change, its own included.
+struct HeartbeatViewCache {
+    current: std::sync::RwLock<Option<Arc<HeartbeatView>>>,
+    /// Invalidations so far.
+    invalidations: std::sync::atomic::AtomicU64,
+    /// One rebuild at a time; the others wait for it.
+    rebuild: tokio::sync::Mutex<()>,
+    /// Build the view under each heartbeat's write lock and send it whole,
+    /// and judge evictions in heartbeats, as before the cache
+    /// (`NM_HEARTBEAT_VIEW_CACHE=0`).
+    legacy: std::sync::atomic::AtomicBool,
+}
+
+impl HeartbeatViewCache {
+    fn from_env() -> Self {
+        Self {
+            current: std::sync::RwLock::new(None),
+            invalidations: std::sync::atomic::AtomicU64::new(0),
+            rebuild: tokio::sync::Mutex::new(()),
+            legacy: std::sync::atomic::AtomicBool::new(
+                env_flag("NM_HEARTBEAT_VIEW_CACHE") == Some(false),
+            ),
+        }
+    }
+
+    fn legacy(&self) -> bool {
+        self.legacy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Something the view shows changed: the next heartbeat rebuilds it.
+    fn invalidate(&self) {
+        self.invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The invalidations made so far.
+    fn stamp(&self) -> ViewStamp {
+        ViewStamp {
+            invalidations: self.invalidations.load(std::sync::atomic::Ordering::SeqCst),
+            ingress: LOCAL_INGRESS_READINESS_CHANGES.load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    /// The current view if it has seen every invalidation in `wanted` and
+    /// is younger than `refresh`.
+    fn usable(&self, refresh: Duration, wanted: ViewStamp) -> Option<Arc<HeartbeatView>> {
+        self.current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|view| view.stamp.covers(wanted) && view.built_at.elapsed() < refresh)
+            .cloned()
+    }
+
+    fn publish(&self, view: Arc<HeartbeatView>) {
+        *self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
+    }
+}
+
+/// A worker's copy of the last full view its orchestrator sent, so that an
+/// "unchanged" heartbeat response is applied exactly as the full view was
+/// (peers refreshed, routes kept). An orchestrator without the view cache
+/// sends generation 0: the copy is then empty and every response is applied
+/// as it comes, as before.
+#[derive(Debug, Default)]
+pub struct HeartbeatViewCopy {
+    generation: u64,
+    peers: HashMap<String, String>,
+    network_peers: HashMap<String, proto::NetworkPeerList>,
+}
+
+impl HeartbeatViewCopy {
+    /// The generation to send as `known_view_generation` (0: none).
+    pub fn known_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Complete `response` from the copy when it says the view is
+    /// unchanged, or keep its full view as the new copy. Returns false when
+    /// the response says unchanged but names a view this copy does not
+    /// hold: the caller then leaves its own view as it is, and the next
+    /// heartbeat asks for the whole view.
+    pub fn resolve(&mut self, response: &mut HeartbeatResponse) -> bool {
+        if response.view_unchanged {
+            if self.generation != 0 && self.generation == response.view_generation {
+                response.peers = self.peers.clone();
+                response.network_peers = self.network_peers.clone();
+                return true;
+            }
+            *self = Self::default();
+            return false;
+        }
+        if response.view_generation == 0 {
+            *self = Self::default();
+        } else {
+            self.generation = response.view_generation;
+            self.peers = response.peers.clone();
+            self.network_peers = response.network_peers.clone();
+        }
+        true
+    }
+}
+
+/// `NM_EVICTION_JUDGE_MS` (default 1000, 100..=10000): how often the
+/// orchestrator's eviction timer judges silent workers.
+fn eviction_judge_interval() -> Duration {
+    let ms = std::env::var("NM_EVICTION_JUDGE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1_000)
+        .clamp(100, 10_000);
+    Duration::from_millis(ms)
+}
+
+/// Remove evicted workers from the orchestrator's records.
+fn evict_nodes(state: &mut NodeState, stale_nodes: Vec<String>, now: std::time::Instant) {
+    for node_id in stale_nodes {
+        state.recently_evicted.insert(node_id.clone(), now);
+        state.last_heartbeat.remove(&node_id);
+        state.nodes.remove(&node_id);
+        state.node_idle_load_memory.remove(&node_id);
+        state.peers.remove(&node_id);
+        state.clients.remove(&node_id);
+        state.pending_commands.remove(&node_id);
+        state
+            .stable_activation_results
+            .retain(|(worker, _), _| worker != &node_id);
+        state.ga_inflight_by_peer.remove(&node_id);
+        for metrics in state.network_runtime_metrics.values_mut() {
+            metrics.remove(&node_id);
+        }
+        state
+            .network_runtime_metrics
+            .retain(|_, metrics| !metrics.is_empty());
+        for net in state.network_registry.values_mut() {
+            net.distribution.remove(&node_id);
+        }
     }
 }
 
@@ -13589,8 +14122,19 @@ pub struct DistributedNode {
     spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// Relayed batches refused by a full per-target queue.
     spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
-    /// Spike batch bytes this node's network workers sent to peers.
+    /// Spike batch bytes this node's network workers sent to peers, and the
+    /// counters of their output queues.
     spike_out: Arc<SpikeOutMeter>,
+    /// Orchestrator: the cluster view heartbeat responses share (F02).
+    heartbeat_view: Arc<HeartbeatViewCache>,
+    /// Orchestrator: its eviction timer runs ([`Self::run_eviction_judge`]),
+    /// so heartbeats leave the judging of silent workers to it.
+    eviction_timer: Arc<std::sync::atomic::AtomicBool>,
+    /// The output queues of this node's network workers, one per peer node
+    /// (free-running mode, [`RelayLane::Output`]): each peer has its own
+    /// drain task, so a slow or dead peer never delays a step or another
+    /// peer.
+    spike_output_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// The orchestrator's shadow feeds (`crate::shadow_feed`): copies of
     /// source networks' external sensory input for networks whose outputs
     /// drive nothing. Empty unless configured.
@@ -14107,7 +14651,6 @@ impl DistributedNode {
                 is_orchestrator,
                 spike_streams: HashMap::new(),
                 spike_stream_backoff: HashMap::new(),
-                spike_drop_counts: HashMap::new(),
                 causal_send_guard: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 spike_transport_stats: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(feature = "openmpi")]
@@ -14154,7 +14697,10 @@ impl DistributedNode {
             load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            spike_out: Arc::new(SpikeOutMeter::default()),
+            spike_out: Arc::new(SpikeOutMeter::from_env()),
+            heartbeat_view: Arc::new(HeartbeatViewCache::from_env()),
+            eviction_timer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            spike_output_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shadow_feeds: Arc::new(std::sync::RwLock::new(
                 crate::shadow_feed::ShadowFeeds::default(),
             )),
@@ -17659,6 +18205,10 @@ impl DistributedNode {
             spike_out_bytes_per_s: self.spike_out.rate_since_last_sample(),
             loads_running,
             load_bytes_running,
+            spike_out_superseded_total: self.spike_out.superseded_total(),
+            spike_out_refused_total: self.spike_out.refused_total(),
+            spike_out_failed_total: self.spike_out.failed_total(),
+            spike_out_queued: self.spike_output_queued_now(),
         }
     }
 
@@ -18179,18 +18729,187 @@ impl DistributedNode {
             .await;
     }
 
-    /// The relay queues and drop counter of `lane`.
+    /// The per-target queues and refused-batch counter of `lane`.
     fn relay_lane(
         &self,
         lane: RelayLane,
     ) -> (
         &Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
-        &Arc<std::sync::atomic::AtomicU64>,
+        &std::sync::atomic::AtomicU64,
     ) {
         match lane {
             RelayLane::Source => (&self.spike_relay_queues, &self.spike_relays_dropped),
             RelayLane::Shadow => (&self.shadow_relay_queues, &self.shadow_relays_dropped),
+            RelayLane::Output => (&self.spike_output_queues, &self.spike_out.refused),
         }
+    }
+
+    /// Queue a network worker's output `batches` for peer `key` and start
+    /// the peer's drain task if it is idle; never waits. Only the newest
+    /// batch per layer and direction is kept, as the receiver's mailbox
+    /// keeps only the newest: when the peer falls behind, the older batch is
+    /// dropped and counted as superseded, and the step goes on.
+    fn queue_worker_spike_output(
+        &self,
+        network_id: &str,
+        key: String,
+        address: String,
+        batches: Vec<SpikeBatch>,
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+        let queued = batches.len() as u64;
+        let (mut superseded, mut refused) = (0u64, 0u64);
+        let start_drain = {
+            let mut queues = self
+                .spike_output_queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let target = queues.entry(key.clone()).or_default();
+            target.address = address;
+            let staged = target.networks.entry(network_id.to_owned()).or_default();
+            for batch in batches {
+                match staged.stage_counted(batch) {
+                    StageOutcome::Staged => {}
+                    StageOutcome::Superseded | StageOutcome::Stale => superseded += 1,
+                    StageOutcome::Refused => refused += 1,
+                }
+            }
+            !std::mem::replace(&mut target.draining, true)
+        };
+        self.spike_out
+            .record_queued(&key, queued, superseded, refused);
+        if refused > 0 {
+            let total = self.spike_out.refused_total();
+            if total.is_power_of_two() {
+                nm_err!(
+                    "[warn] dropped {} {} batches beyond the {} channel bound of a peer queue",
+                    total,
+                    RelayLane::Output.label(),
+                    MAX_STAGED_REMOTE_LAYER_CHANNELS
+                );
+            }
+        }
+        if start_drain {
+            let node = self.clone();
+            tokio::spawn(async move { node.drain_spike_relay(RelayLane::Output, key).await });
+        }
+    }
+
+    /// Log, once per step-watch window, what each peer's output queue did
+    /// in it (peers with no traffic are not logged).
+    fn spawn_spike_out_logger(&self, node_id: String, mut shutdown: watch::Receiver<bool>) {
+        let node = self.clone();
+        let every = crate::step_watch::window();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            let mut last: HashMap<String, SpikePeerOut> = HashMap::new();
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        node.spike_out.prune_idle_peers(peer_evict_after());
+                        let now = node.spike_out.peer_counts();
+                        let mut peers = now.keys().cloned().collect::<Vec<_>>();
+                        peers.sort();
+                        let queued_now = node.spike_output_queued_now();
+                        let mode = if spike_out_queue_mode(&node.spike_out) {
+                            "queued"
+                        } else {
+                            "awaited"
+                        };
+                        for peer in peers {
+                            let current = now[&peer];
+                            let before = last.get(&peer).copied().unwrap_or_default();
+                            if current == before {
+                                continue;
+                            }
+                            nm_log!(
+                                "[spike-out] node={} peer={} mode={} window_s={:.1} queued={} sent={} superseded={} refused={} failed={} queued_now_all_peers={}",
+                                node_id,
+                                peer,
+                                mode,
+                                every.as_secs_f64(),
+                                current.queued.saturating_sub(before.queued),
+                                current.sent.saturating_sub(before.sent),
+                                current.superseded.saturating_sub(before.superseded),
+                                current.refused.saturating_sub(before.refused),
+                                current.failed.saturating_sub(before.failed),
+                                queued_now
+                            );
+                        }
+                        last = now;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Wait until the per-peer output queues have sent what they hold, up to
+    /// `budget`: those of `network_id` until none of its batches is left
+    /// queued, or (`None`) all of them until every drain task has ended, so
+    /// its last send is done too. Returns the batches still queued and the
+    /// peers still being sent to (`None` only; a send in flight to a dead
+    /// peer holds its drain task until the send's own timeout).
+    ///
+    /// A worker's output task only queues, so a stopping node calls this
+    /// before it exits (the batches would be lost with the process), and a
+    /// retired or replaced network before its replacement starts (whose
+    /// first steps would otherwise read as older than the batches left).
+    async fn flush_spike_output_queues(
+        &self,
+        network_id: Option<&str>,
+        budget: Duration,
+    ) -> (u64, usize) {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let (peers, queued) = {
+                let queues = self
+                    .spike_output_queues
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match network_id {
+                    None => (
+                        queues.len(),
+                        queues
+                            .values()
+                            .flat_map(|target| target.networks.values())
+                            .map(|staged| staged.len() as u64)
+                            .sum(),
+                    ),
+                    Some(network_id) => {
+                        let queued = queues
+                            .values()
+                            .filter_map(|target| target.networks.get(network_id))
+                            .map(|staged| staged.len() as u64)
+                            .sum::<u64>();
+                        (0, queued)
+                    }
+                }
+            };
+            if (peers == 0 && queued == 0) || tokio::time::Instant::now() >= deadline {
+                return (queued, peers);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Batches waiting in the worker output queues now.
+    fn spike_output_queued_now(&self) -> u64 {
+        self.spike_output_queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .flat_map(|target| target.networks.values())
+            .map(|staged| staged.len() as u64)
+            .sum()
     }
 
     /// Queue `batch` on `lane` for every node hosting its network (but
@@ -18267,7 +18986,11 @@ impl DistributedNode {
                 (target.address.clone(), rounds)
             };
             for (network_id, batches) in rounds {
-                self.send_spike_batches_to(
+                if lane == RelayLane::Output {
+                    self.spike_out.record_sent(&key, &batches);
+                }
+                self.send_spike_batches_on(
+                    lane,
                     &network_id,
                     &batches,
                     vec![(key.clone(), address.clone())],
@@ -18629,6 +19352,11 @@ impl DistributedNode {
     /// - every host gets every batch for `NM_SPIKE_ROUTING_SETTLE_MS` after a
     ///   placement change, so hosts still on the old placement keep what
     ///   they read.
+    ///
+    /// In free-running mode ([`spike_out_queue_mode`]) each host's batches
+    /// go to its output queue ([`Self::queue_worker_spike_output`]) and this
+    /// returns at once; otherwise it waits for every host, as lock-step and
+    /// the live causal transport need.
     async fn send_worker_spike_output(
         &self,
         network_id: &str,
@@ -18636,10 +19364,10 @@ impl DistributedNode {
         route: &mut SpikeRouteState,
     ) {
         let WorkerSpikeOutput { batches, reads } = output;
-        let targets = self.spike_targets_for_network(network_id, None).await;
+        let queued = spike_out_queue_mode(&self.spike_out);
+        let targets = self.route_spike_targets(network_id, route, queued).await;
         let Some(model) = reads else {
-            self.spike_out.record(&batches, targets.len());
-            self.send_spike_batches_to(network_id, &batches, targets)
+            self.deliver_worker_spikes(network_id, &batches, targets, queued)
                 .await;
             return;
         };
@@ -18668,13 +19396,12 @@ impl DistributedNode {
                 .iter()
                 .map(|(key, _)| (key.clone(), everything.clone()))
                 .collect();
-            self.spike_out.record(&batches, targets.len());
-            self.send_spike_batches_to(network_id, &batches, targets)
+            self.deliver_worker_spikes(network_id, &batches, targets, queued)
                 .await;
             return;
         }
         route.fallback_logged = None;
-        let (config, roles) = self.spike_route_roles(network_id).await;
+        let (config, roles) = self.route_spike_roles(network_id, route, queued).await;
         let now = std::time::Instant::now();
         if route.observe_roles(spike_peer_roles(&roles), config.settle, now) {
             nm_log!(
@@ -18701,12 +19428,92 @@ impl DistributedNode {
                 sends.push((key, addr, routed));
             }
         }
-        futures_util::future::join_all(sends.into_iter().map(|(key, addr, routed)| async move {
-            self.spike_out.record(&routed, 1);
-            self.send_spike_batches_to(network_id, &routed, vec![(key, addr)])
+        self.deliver_routed_worker_spikes(network_id, sends, queued)
+            .await;
+    }
+
+    /// Send (or, `queued`, queue) the same `batches` to every target.
+    async fn deliver_worker_spikes(
+        &self,
+        network_id: &str,
+        batches: &[SpikeBatch],
+        targets: Vec<(String, String)>,
+        queued: bool,
+    ) {
+        if !queued {
+            self.spike_out.record(batches, targets.len());
+            self.send_spike_batches_to(network_id, batches, targets)
+                .await;
+            return;
+        }
+        for (key, addr) in targets {
+            self.queue_worker_spike_output(network_id, key, addr, batches.to_vec());
+        }
+    }
+
+    /// Send (or, `queued`, queue) each target its own batches.
+    async fn deliver_routed_worker_spikes(
+        &self,
+        network_id: &str,
+        sends: Vec<(String, String, Vec<SpikeBatch>)>,
+        queued: bool,
+    ) {
+        if queued {
+            for (key, addr, batches) in sends {
+                self.queue_worker_spike_output(network_id, key, addr, batches);
+            }
+            return;
+        }
+        futures_util::future::join_all(sends.into_iter().map(|(key, addr, batches)| async move {
+            self.spike_out.record(&batches, 1);
+            self.send_spike_batches_to(network_id, &batches, vec![(key, addr)])
                 .await;
         }))
         .await;
+    }
+
+    /// The network's spike targets. Queued mode reuses the last ones for
+    /// [`spike_targets_refresh`], so an output does not read the cluster
+    /// state; the awaited modes resolve them for every output, as before.
+    async fn route_spike_targets(
+        &self,
+        network_id: &str,
+        route: &mut SpikeRouteState,
+        queued: bool,
+    ) -> Vec<(String, String)> {
+        let refresh = spike_targets_refresh();
+        if queued
+            && let Some((at, targets)) = &route.targets
+            && at.elapsed() < refresh
+        {
+            return targets.clone();
+        }
+        let targets = self.spike_targets_for_network(network_id, None).await;
+        if queued {
+            route.targets = Some((std::time::Instant::now(), targets.clone()));
+        }
+        targets
+    }
+
+    /// [`Self::spike_route_roles`], reused like the targets.
+    async fn route_spike_roles(
+        &self,
+        network_id: &str,
+        route: &mut SpikeRouteState,
+        queued: bool,
+    ) -> (SpikeRoutingConfig, HashMap<String, LayerRange>) {
+        let refresh = spike_targets_refresh();
+        if queued
+            && let Some((at, config, roles)) = &route.roles_cache
+            && at.elapsed() < refresh
+        {
+            return (*config, roles.clone());
+        }
+        let (config, roles) = self.spike_route_roles(network_id).await;
+        if queued {
+            route.roles_cache = Some((std::time::Instant::now(), config, roles.clone()));
+        }
+        (config, roles)
     }
 
     /// Periodic check of a routing output task between steps. When the
@@ -18722,7 +19529,8 @@ impl DistributedNode {
         if model.broadcast_reason.is_some() || live_causal_transport_enabled() {
             return;
         }
-        let (config, roles) = self.spike_route_roles(network_id).await;
+        let queued = spike_out_queue_mode(&self.spike_out);
+        let (config, roles) = self.route_spike_roles(network_id, route, queued).await;
         let now = std::time::Instant::now();
         if !route.observe_roles(spike_peer_roles(&roles), config.settle, now) {
             return;
@@ -18732,7 +19540,7 @@ impl DistributedNode {
             network_id,
             config.settle
         );
-        let targets = self.spike_targets_for_network(network_id, None).await;
+        let targets = self.route_spike_targets(network_id, route, queued).await;
         let mut sends = Vec::new();
         for (key, addr) in targets {
             let delivered = route.delivered.get(&key);
@@ -18758,12 +19566,8 @@ impl DistributedNode {
                 sends.push((key, addr, missing));
             }
         }
-        futures_util::future::join_all(sends.into_iter().map(|(key, addr, missing)| async move {
-            self.spike_out.record(&missing, 1);
-            self.send_spike_batches_to(network_id, &missing, vec![(key, addr)])
-                .await;
-        }))
-        .await;
+        self.deliver_routed_worker_spikes(network_id, sends, queued)
+            .await;
     }
 
     async fn send_spike_batches(
@@ -18782,8 +19586,23 @@ impl DistributedNode {
             .await;
     }
 
+    /// Send this node's own output `batches` to `targets` and wait for
+    /// every send (the awaited delivery).
     async fn send_spike_batches_to(
         &self,
+        network_id: &str,
+        batches: &[SpikeBatch],
+        targets: Vec<(String, String)>,
+    ) {
+        self.send_spike_batches_on(RelayLane::Output, network_id, batches, targets)
+            .await;
+    }
+
+    /// Send `batches` to `targets` and wait for every send; failures are
+    /// counted for `lane` (own output per peer, relays apart).
+    async fn send_spike_batches_on(
+        &self,
+        lane: RelayLane,
         network_id: &str,
         batches: &[SpikeBatch],
         targets: Vec<(String, String)>,
@@ -18812,8 +19631,8 @@ impl DistributedNode {
                         key,
                         error
                     );
-                    let mut state = self.state.write().await;
-                    state.record_spike_drop(&key, batches.len() as u64);
+                    self.spike_out
+                        .record_failed(lane, &key, batches.len() as u64);
                 }
             }
             return;
@@ -19002,8 +19821,8 @@ impl DistributedNode {
                 }
 
                 if !delivered && !remaining.is_empty() {
-                    let mut state = node.state.write().await;
-                    state.record_spike_drop(&key, remaining.len() as u64);
+                    node.spike_out
+                        .record_failed(lane, &key, remaining.len() as u64);
                 }
             }));
         }
@@ -19801,6 +20620,7 @@ impl DistributedNode {
     pub async fn rebalance_networks(&self) {
         let _guard = self.rebalance_gate.clone().lock_owned().await;
         self.rebalance_networks_locked().await;
+        self.heartbeat_view.invalidate();
     }
 
     /// Orchestrator start: hold placement (and auto-registration of reported
@@ -19848,6 +20668,8 @@ impl DistributedNode {
         }
         state.layer_pins = layer_pins;
         state.release_startup_placement_hold(placement_settle_window());
+        // The registry was replaced.
+        self.heartbeat_view.invalidate();
     }
 
     /// Registers one prepared startup network (a brief write lock: nothing
@@ -19865,6 +20687,7 @@ impl DistributedNode {
             settings.playing,
             settings.distribute,
         );
+        self.heartbeat_view.invalidate();
         self.rebalance_networks().await;
         self.alert_shadow_routes_of(&network_id).await;
     }
@@ -20098,6 +20921,135 @@ impl DistributedNode {
         }
     }
 
+    /// The heartbeat view, rebuilt from a read of the cluster state when it
+    /// is older than [`heartbeat_view_refresh`] or something it shows
+    /// changed. One heartbeat rebuilds; the others wait for that rebuild.
+    async fn current_heartbeat_view(&self) -> Arc<HeartbeatView> {
+        let refresh = heartbeat_view_refresh();
+        // Every invalidation made before this heartbeat asked (its own
+        // included) must be in the view it gets.
+        let wanted = self.heartbeat_view.stamp();
+        if let Some(view) = self.heartbeat_view.usable(refresh, wanted) {
+            return view;
+        }
+        let _rebuild = self.heartbeat_view.rebuild.lock().await;
+        // A rebuild finished while this one waited may already cover it.
+        if let Some(view) = self.heartbeat_view.usable(refresh, wanted) {
+            return view;
+        }
+        let view = {
+            let state = self.state.read().await;
+            // Read under the read lock: a change made after this counts up
+            // past the view's stamp, so the next heartbeat rebuilds.
+            let stamp = self.heartbeat_view.stamp();
+            let mut view = build_heartbeat_view(&state, std::time::Instant::now());
+            view.stamp = stamp;
+            Arc::new(view)
+        };
+        self.heartbeat_view.publish(Arc::clone(&view));
+        view
+    }
+
+    /// Orchestrator: judge silent workers every [`eviction_judge_interval`]
+    /// (`NM_EVICTION_JUDGE_MS`), so they are evicted whether or not other
+    /// workers heartbeat, and heartbeats no longer scan every node under
+    /// the write lock (F02). The write lock is taken only when some worker
+    /// has been silent past the eviction window. Returns at once on a
+    /// worker, and with `NM_HEARTBEAT_VIEW_CACHE=0` (heartbeats then judge,
+    /// as before the timer).
+    pub async fn run_eviction_judge(&self, mut shutdown: watch::Receiver<bool>) {
+        if !self.state.read().await.is_orchestrator || self.heartbeat_view.legacy() {
+            return;
+        }
+        self.eviction_timer
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let interval = eviction_judge_interval();
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick is immediate; judging starts one interval in.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                scheduled = ticker.tick() => {
+                    let late = tokio::time::Instant::now().saturating_duration_since(scheduled);
+                    if self.note_late_judge_tick(late, interval) {
+                        continue;
+                    }
+                    self.judge_silent_workers_now().await;
+                }
+            }
+        }
+        self.eviction_timer
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A judge tick `late` after it was due, by more than twice the
+    /// `interval`: the orchestrator itself did not run meanwhile (a VM
+    /// pause, SIGSTOP, a swap storm), so no heartbeat could be taken. The
+    /// span is journaled as a runtime stall now, before any judging (the
+    /// tick monitor may not have journaled it yet), so the stall discount
+    /// excuses the workers' silence over it; and this tick is skipped, so
+    /// the heartbeats queued during the stall land first. Returns whether
+    /// to skip.
+    fn note_late_judge_tick(&self, late: Duration, interval: Duration) -> bool {
+        if late <= interval.saturating_mul(2) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let since = now.checked_sub(late).unwrap_or(now);
+        self.state
+            .stalls()
+            .record(since, now, crate::node_liveness::StallCause::Scheduler);
+        nm_err!(
+            "[warn] Orchestrator eviction timer woke {:.1} s late: the orchestrator did not run, so that span is not held against any worker; judging resumes at the next tick",
+            late.as_secs_f64()
+        );
+        true
+    }
+
+    /// One pass of the eviction timer.
+    async fn judge_silent_workers_now(&self) {
+        let evict_after = peer_evict_after();
+        let any_silent = {
+            let state = self.state.read().await;
+            let now = std::time::Instant::now();
+            state
+                .last_heartbeat
+                .values()
+                .any(|last| now.saturating_duration_since(*last) > evict_after)
+        };
+        if !any_silent {
+            return;
+        }
+        let fetching = self.load_payload_gate.progressing_nodes(evict_after);
+        let evicted = {
+            let mut state = self.state.write().await;
+            let now = std::time::Instant::now();
+            let stale_nodes = judge_silent_nodes(
+                &mut state,
+                self.state.stalls(),
+                crate::node_liveness::EvictionDiscount::from_env(),
+                evict_after,
+                &fetching,
+                now,
+            );
+            let evicted = !stale_nodes.is_empty();
+            if evicted {
+                evict_nodes(&mut state, stale_nodes, now);
+            }
+            evicted
+        };
+        if evicted {
+            self.heartbeat_view.invalidate();
+            self.schedule_rebalance();
+        }
+    }
+
     /// Queue a single placement pass without putting it on the worker's
     /// heartbeat response path. The gate is acquired before spawning so
     /// repeated worker reports cannot create a backlog of full placement
@@ -20110,6 +21062,7 @@ impl DistributedNode {
         tokio::spawn(async move {
             let _guard = guard;
             node.rebalance_networks_locked().await;
+            node.heartbeat_view.invalidate();
         });
     }
 
@@ -22924,6 +23877,7 @@ impl DistributedNode {
         );
         crate::step_watch::spawn_roller(node_id.clone(), shutdown.clone());
         crate::tokio_watch::ensure_started(&node_id, shutdown.clone());
+        self.spawn_spike_out_logger(node_id.clone(), shutdown.clone());
 
         loop {
             if *shutdown.borrow() {
@@ -23003,6 +23957,8 @@ impl DistributedNode {
                         let _ = handles.worker.await;
                         let _ = handles.output.await;
                         let _ = handles.autosave.await;
+                        self.flush_spike_output_queues(Some(network_id), spike_out_flush_timeout())
+                            .await;
                     }
                 }
                 let (output_tx, mut output_rx) =
@@ -23088,6 +24044,8 @@ impl DistributedNode {
                     let _ = handles.worker.await;
                     let _ = handles.output.await;
                     let _ = handles.autosave.await;
+                    self.flush_spike_output_queues(Some(&network_id), spike_out_flush_timeout())
+                        .await;
                     nm_log!(
                         "[info] Retired simulation worker for network {}",
                         network_id
@@ -23110,6 +24068,20 @@ impl DistributedNode {
             nm_log!(
                 "[info] Stopped simulation worker for network {}",
                 network_id
+            );
+        }
+        // The output tasks only queued the last steps' batches: send them
+        // before the process exits, within a bound (a dead peer's send
+        // never completes).
+        let budget = spike_out_flush_timeout();
+        let (queued, peers) = self.flush_spike_output_queues(None, budget).await;
+        if peers > 0 {
+            nm_err!(
+                "[warn] Node {} stopped with spike output to {} peers unfinished after {} ms ({} batches still queued, plus any send in flight)",
+                node_id,
+                peers,
+                budget.as_millis(),
+                queued
             );
         }
         nm_log!("[info] Node {} simulation supervisor stopped", node_id);
@@ -23141,6 +24113,7 @@ impl DistributedNode {
         // never lower its biological depth. Raises still apply.
         let mut load_hold = LoadDepthHold::default();
         let mut last_load_hold_log: Option<std::time::Instant> = None;
+        let mut last_split_log: Option<std::time::Instant> = None;
         let step_watch = crate::step_watch::register(&network_id);
         // Lock-step under routed delivery: the layers this host is sent, as
         // of (tick, derived at).
@@ -23393,6 +24366,21 @@ impl DistributedNode {
                     }
                     continue;
                 }
+            }
+
+            // Output-cell junctions need the readout layer and the output
+            // stage on this worker together; never step with them off.
+            if let Some(split) = net.runner.output_junction_split() {
+                if last_split_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    nm_err!("[error] Network {} not stepped: {}", net.id, split);
+                    last_split_log = Some(std::time::Instant::now());
+                }
+                drop(net);
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                continue;
             }
 
             if fault_panic_due(&net.id, net.runner.t) {
@@ -23849,6 +24837,9 @@ impl DistributedNeuromorphic for DistributedNode {
         if !state.is_orchestrator {
             return Err(Status::permission_denied("Not an orchestrator"));
         }
+        // A joining node changes the heartbeat view (taken under this lock,
+        // so a rebuild sees the join).
+        self.heartbeat_view.invalidate();
         // The reply needs nothing else from the state; taking the lock again
         // after scheduling placement would wait behind that placement pass.
         let manager_id = state.node_id.clone();
@@ -24012,6 +25003,8 @@ impl DistributedNeuromorphic for DistributedNode {
             )?;
         }
         let now = std::time::Instant::now();
+        let known_view_generation = req.known_view_generation;
+        let legacy_view = self.heartbeat_view.legacy();
         let reported_load_fingerprints = req
             .network_resources
             .iter()
@@ -24053,6 +25046,15 @@ impl DistributedNeuromorphic for DistributedNode {
                 .insert(registration.network_id.clone());
         }
 
+        // A node heard again after PEER_STALE_AFTER (or for the first time)
+        // joins the view.
+        let was_fresh = state
+            .last_heartbeat
+            .get(&req.node_id)
+            .is_some_and(|last| now.saturating_duration_since(*last) <= PEER_STALE_AFTER);
+        if !was_fresh {
+            self.heartbeat_view.invalidate();
+        }
         state.last_heartbeat.insert(req.node_id.clone(), now);
         // D7: a restarted primary importing its restore is alive while it
         // heartbeats (`primary_restore_in_place`).
@@ -24065,8 +25067,7 @@ impl DistributedNeuromorphic for DistributedNode {
 
         let mut commands = Vec::new();
         let mut connect_target: Option<String> = None;
-        let mut peer_map = HashMap::new();
-        let mut network_peers = HashMap::new();
+        let mut locked_view = None;
         let mut needs_rebalance = false;
         let mut new_activation_results = Vec::new();
         if state.is_orchestrator {
@@ -24123,8 +25124,11 @@ impl DistributedNeuromorphic for DistributedNode {
             // load payload (a multi-GB fetch can starve its heartbeats), or
             // the silence is one a known stall explains, up to a hard bound
             // (crate::node_liveness).
+            //
+            // With the eviction timer running ([`Self::run_eviction_judge`])
+            // a heartbeat leaves the judging to it: every heartbeat scanning
+            // every node under the write lock is O(N^2) per period (F02).
             let evict_after = peer_evict_after();
-            let fetching = self.load_payload_gate.progressing_nodes(evict_after);
             if let Some(episode) = state.eviction_discounts.remove(&req.node_id) {
                 nm_log!(
                     "[info] Node {} heard again after {:.1} s without a heartbeat; {:.1} s of it was excused ({}), so it was not evicted",
@@ -24134,37 +25138,23 @@ impl DistributedNeuromorphic for DistributedNode {
                     episode.reason
                 );
             }
-            let stale_nodes = judge_silent_nodes(
-                &mut state,
-                self.state.stalls(),
-                crate::node_liveness::EvictionDiscount::from_env(),
-                evict_after,
-                &fetching,
-                now,
-            );
-            if !stale_nodes.is_empty() {
-                needs_rebalance = true;
-                for node_id in stale_nodes {
-                    state.recently_evicted.insert(node_id.clone(), now);
-                    state.last_heartbeat.remove(&node_id);
-                    state.nodes.remove(&node_id);
-                    state.node_idle_load_memory.remove(&node_id);
-                    state.peers.remove(&node_id);
-                    state.clients.remove(&node_id);
-                    state.pending_commands.remove(&node_id);
-                    state
-                        .stable_activation_results
-                        .retain(|(worker, _), _| worker != &node_id);
-                    state.ga_inflight_by_peer.remove(&node_id);
-                    for metrics in state.network_runtime_metrics.values_mut() {
-                        metrics.remove(&node_id);
-                    }
-                    state
-                        .network_runtime_metrics
-                        .retain(|_, metrics| !metrics.is_empty());
-                    for net in state.network_registry.values_mut() {
-                        net.distribution.remove(&node_id);
-                    }
+            if !self
+                .eviction_timer
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let fetching = self.load_payload_gate.progressing_nodes(evict_after);
+                let stale_nodes = judge_silent_nodes(
+                    &mut state,
+                    self.state.stalls(),
+                    crate::node_liveness::EvictionDiscount::from_env(),
+                    evict_after,
+                    &fetching,
+                    now,
+                );
+                if !stale_nodes.is_empty() {
+                    needs_rebalance = true;
+                    evict_nodes(&mut state, stale_nodes, now);
+                    self.heartbeat_view.invalidate();
                 }
             }
 
@@ -24256,6 +25246,9 @@ impl DistributedNeuromorphic for DistributedNode {
                 if display_addr != node.address {
                     node.address = display_addr;
                 }
+                if state.peers.get(&req.node_id) != Some(&connect_addr) {
+                    self.heartbeat_view.invalidate();
+                }
                 state
                     .peers
                     .insert(req.node_id.clone(), connect_addr.clone());
@@ -24264,6 +25257,22 @@ impl DistributedNeuromorphic for DistributedNode {
                 }
             }
 
+            // A change in the networks this worker runs, or in the load it
+            // reports for them, can change who is ready to take a network's
+            // sensory input (`sensory_ingress_owner_is_ready`): the view
+            // follows at once rather than at the next refresh.
+            let previous_load_fingerprints = state
+                .network_runtime_metrics
+                .iter()
+                .filter_map(|(network_id, metrics)| {
+                    metrics
+                        .get(&req.node_id)
+                        .map(|resources| (network_id.clone(), resources.load_fingerprint))
+                })
+                .collect::<HashMap<_, _>>();
+            if previous_load_fingerprints != reported_load_fingerprints {
+                self.heartbeat_view.invalidate();
+            }
             for metrics in state.network_runtime_metrics.values_mut() {
                 metrics.remove(&req.node_id);
             }
@@ -24461,64 +25470,16 @@ impl DistributedNeuromorphic for DistributedNode {
                 }
             }
 
-            for (node_id, addr) in &state.peers {
-                let fresh = state
-                    .last_heartbeat
-                    .get(node_id)
-                    .map(|t| now.duration_since(*t) <= PEER_STALE_AFTER)
-                    .unwrap_or(false);
-                if fresh {
-                    peer_map.insert(node_id.clone(), addr.clone());
-                }
+            if needs_rebalance {
+                self.heartbeat_view.invalidate();
             }
-            // D7: warm copies are reloaded from the owner backups by the
-            // orchestrator, so workers stop asking owners for exports.
-            let copies_refresh_from_backups = state
-                .owner_backups
-                .as_ref()
-                .is_some_and(|store| store.restores() && store.config.copy_refresh.is_some());
-            for (net_id, net) in &state.network_registry {
-                let nodes = net
-                    .distribution
-                    .keys()
-                    .filter(|node_id| peer_map.contains_key(*node_id))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let sensory_ingress_node_id = resolve_network_sensory_ingress_owner(net)
-                    .ok()
-                    .flatten()
-                    .filter(|owner| sensory_ingress_owner_is_ready(&state, net_id, owner))
-                    .unwrap_or_default();
-                let layer_owners = active_layer_owners(&net.distribution, |node_id| {
-                    peer_map.contains_key(node_id)
-                });
-                let peer_layers = net
-                    .distribution
-                    .iter()
-                    .map(|(node_id, range)| {
-                        (
-                            node_id.clone(),
-                            LayerRange {
-                                layers: range.layers.clone(),
-                                layer_neuron_counts: HashMap::new(),
-                                backup_layers: range.backup_layers.clone(),
-                            },
-                        )
-                    })
-                    .collect();
-                network_peers.insert(
-                    net_id.clone(),
-                    proto::NetworkPeerList {
-                        node_ids: nodes,
-                        sensory_ingress_node_id,
-                        layer_owners,
-                        copies_refresh_from_backups,
-                        backup_worst_age_ms: net.backup_worst_age_ms,
-                        peer_layers,
-                    },
-                );
+            // The view: built here, under the write lock, only without the
+            // cache; otherwise shared, after the lock is released.
+            if legacy_view {
+                locked_view = Some(build_heartbeat_view(&state, now));
             }
         }
+        let is_orchestrator = state.is_orchestrator;
 
         let node_id = req.node_id.clone();
         if let Some(addr) = connect_target {
@@ -24550,16 +25511,37 @@ impl DistributedNeuromorphic for DistributedNode {
         } else {
             Vec::new()
         };
+        drop(state);
+        // A worker that holds the current view (it sent its generation) is
+        // told so; an older worker sends none and always gets it whole.
+        let (peers, network_peers, view_generation, view_unchanged) = if !is_orchestrator {
+            (HashMap::new(), HashMap::new(), 0, false)
+        } else if let Some(view) = locked_view {
+            (view.peers, view.network_peers, 0, false)
+        } else {
+            let view = self.current_heartbeat_view().await;
+            if known_view_generation == view.generation {
+                (HashMap::new(), HashMap::new(), view.generation, true)
+            } else {
+                (
+                    view.peers.clone(),
+                    view.network_peers.clone(),
+                    view.generation,
+                    false,
+                )
+            }
+        };
         let response = Ok(Response::new(HeartbeatResponse {
             acknowledged: true,
             commands,
-            peers: peer_map,
+            peers,
             network_peers,
             aarnn_depth_hold_networks,
             aarnn_depth_hold_all,
             aarnn_depth_permit_networks,
+            view_generation,
+            view_unchanged,
         }));
-        drop(state);
         if let Some(handler) = registration_handler {
             for registration in registration_observations {
                 let handler = Arc::clone(&handler);
@@ -31144,6 +32126,7 @@ mod tests {
                 stable_executor_capabilities: Vec::new(),
                 command_results: Vec::new(),
                 load_payload_fetch: false,
+                known_view_generation: 0,
             }))
             .await
             .expect_err("an unknown worker must rejoin");
@@ -32326,6 +33309,7 @@ mod tests {
 
         let heartbeat = |command_results| HeartbeatRequest {
             node_id: "stable-worker".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -32576,6 +33560,7 @@ mod tests {
         };
         node.heartbeat(Request::new(HeartbeatRequest {
             node_id: "stable-worker-b".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -32812,6 +33797,7 @@ mod tests {
                 stable_executor_capabilities: vec![stable_capability_wire()],
                 command_results: Vec::new(),
                 load_payload_fetch: false,
+                known_view_generation: 0,
             }))
             .await
             .expect_err("ownership cannot change without a fenced boundary");
@@ -32828,6 +33814,7 @@ mod tests {
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: Vec::new(),
             load_payload_fetch: false,
+            known_view_generation: 0,
         }))
         .await
         .expect("ownership telemetry update");
@@ -32847,6 +33834,7 @@ mod tests {
         update.fencing_token = 9;
         node.heartbeat(Request::new(HeartbeatRequest {
             node_id: "stable-worker".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -38415,6 +39403,9 @@ mod tests {
             .entry("audio-brain".to_owned())
             .or_default()
             .insert("worker-a".to_owned(), NetworkResources::default());
+        // The load report is written straight into the state here; worker-a's
+        // own heartbeat (which carries it) would invalidate the shared view.
+        orchestrator.heartbeat_view.invalidate();
         let ready = orchestrator
             .heartbeat(request())
             .await
@@ -38785,7 +39776,14 @@ mod tests {
 
         let state = node.state.read().await;
         assert!(!state.spike_streams.contains_key("peer-a"));
-        assert_eq!(state.spike_drop_counts.get("peer-a"), Some(&1));
+        assert_eq!(
+            node.spike_out
+                .peer_counts()
+                .get("peer-a")
+                .map(|peer| peer.failed),
+            Some(1)
+        );
+        assert_eq!(node.spike_out.failed_total(), 1);
         let stats = state
             .lock_spike_transport_stats()
             .get("peer-a")

@@ -941,6 +941,7 @@ async fn distributed_activation_gate_waits_for_command_and_registration_evidence
     }
     let heartbeat = |stable_executors, command_results| HeartbeatRequest {
         node_id: "target".to_owned(),
+        known_view_generation: 0,
         resources: Some(Resources::default()),
         network_resources: BTreeMap::from([(
             "migration-network".to_owned(),
@@ -1167,6 +1168,7 @@ async fn distributed_activation_gate_waits_for_all_target_workers() {
 
     let heartbeat = |node_id: &str, stable_executors, command_results| HeartbeatRequest {
         node_id: node_id.to_owned(),
+        known_view_generation: 0,
         resources: Some(Resources::default()),
         network_resources: BTreeMap::from([(
             "migration-network".to_owned(),
@@ -1499,6 +1501,7 @@ async fn remote_migration_activates_real_target_worker_and_reports_durable_regis
             }
             let request = HeartbeatRequest {
                 node_id: "target".to_owned(),
+                known_view_generation: 0,
                 resources: Some(Resources::default()),
                 network_resources: HashMap::from([(
                     "migration-network".to_owned(),

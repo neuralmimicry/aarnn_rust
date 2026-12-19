@@ -48,8 +48,8 @@ mod default_storage_regression {
     /// configured ambient drive as a field event (#188).
     ///
     /// Without `superdense_executor` (`--features growth3d,morpho`):
-    /// measured on `origin/main` d068d34b, 3e63242b, edc4014c and 403713ef,
-    /// and on 403713ef with #188. Main's own changes since 5680885e moved
+    /// measured on `origin/main` d068d34b, 3e63242b, edc4014c, 403713ef and
+    /// a69011dc, and on 403713ef with #188. Main's own changes since 5680885e moved
     /// it from 0x2c2b_4b64_f137_136f (not bisected; #166 neuron topologies
     /// and #177 route lengths both change this morphology network).
     #[cfg(not(feature = "superdense_executor"))]
@@ -57,7 +57,7 @@ mod default_storage_regression {
 
     /// With `superdense_executor` (`--features
     /// growth3d,morpho,superdense_executor`): measured on 403713ef with
-    /// #188 (tree 0ff5fc0b). Before #188 it was 0x7645_b326_da02_75fb
+    /// #188 (tree 0ff5fc0b) and on a69011dc. Before #188 it was 0x7645_b326_da02_75fb
     /// (edc4014c).
     #[cfg(feature = "superdense_executor")]
     const MAIN_GROWTH_HEAVY_HASH: u64 = 0xe35c_f0b5_d08e_a53f;
@@ -469,6 +469,42 @@ fn row_api_reads_both_storages_alike() {
     };
     assert_eq!(sums(&d), sums(&s));
     assert!(SparseRows::from_dense(&d.w_hh_rec[0]) == *s.rec_sparse(0).unwrap());
+}
+
+/// A morphology synapse has no weight of its own (the matrices are the only
+/// copy): `synapse_weight` reads sparse `w_in`, `w_hh_rec` and `w_out` rows
+/// as the dense matrices, for every synapse kind.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn synapse_weight_reads_both_storages_alike() {
+    let json = small_network(2, false, false, false);
+    let d = twin(&json, WeightStorage::Dense);
+    let s = twin(&json, WeightStorage::Sparse);
+    assert!(s.sparse_in.is_some() && s.rec_is_sparse(0) && s.sparse_out.is_some());
+    assert!(!d.morph.synapses.is_empty(), "a morphology");
+    assert_eq!(d.morph.synapses.len(), s.morph.synapses.len());
+    let mut kinds = std::collections::BTreeSet::new();
+    for (a, b) in d.morph.synapses.iter().zip(&s.morph.synapses) {
+        let ends = |x: &crate::morphology::Synapse| {
+            (x.pre_layer(), x.pre_id(), x.post_layer(), x.post_id())
+        };
+        assert_eq!(ends(a), ends(b));
+        let w = d.synapse_weight(a);
+        assert_eq!(w.to_bits(), s.synapse_weight(b).to_bits(), "{:?}", ends(a));
+        if w != 0.0 {
+            kinds.insert((a.pre_layer(), a.post_layer()));
+        }
+    }
+    // Input, recurrent and output synapses (the sparse kinds) all carried
+    // a weight.
+    let (in_l, out_l) = d.get_io_layers();
+    let layers = d.net.num_hidden_layers as isize;
+    assert!(kinds.contains(&(-1, in_l as isize)), "{kinds:?}");
+    assert!(
+        kinds.contains(&(0, 0)) && kinds.contains(&(1, 1)),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&(out_l as isize, layers)), "{kinds:?}");
 }
 
 /// The row pull keeps excitation and inhibition apart in the same pass

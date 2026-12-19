@@ -25641,8 +25641,8 @@ impl eframe::App for App {
                     match syn.kind {
                         SynKind::In => {
                             // pre_layer: -1 (sensory), post_layer: 0
-                            let i = syn.pre_id; let j = syn.post_id;
-                            let l = if syn.post_layer >= 0 { syn.post_layer as usize } else { continue };
+                            let i = syn.pre_id(); let j = syn.post_id();
+                            let l = if syn.post_layer() >= 0 { syn.post_layer() as usize } else { continue };
                             if l != in_l { continue; }
                             if l < hidden_positions.len()
                                 && j < hidden_positions[l].len()
@@ -25653,7 +25653,7 @@ impl eframe::App for App {
                                 if w.abs() <= 1.0e-8 { continue; }
                                 let p0 = sensory_positions[i];
                                 let p1 = hidden_positions[l][j];
-                                let bend = syn.bend.as_ref().map(|_| {
+                                let bend = syn.bent().then(|| {
                                     // screen-space midpoint offset (visual only)
                                     let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                     let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
@@ -25665,8 +25665,8 @@ impl eframe::App for App {
                             }
                         }
                         SynKind::HiddenFwd => {
-                            let l = syn.pre_layer as usize; // pre: l, post: l+1
-                            let i = syn.pre_id; let j = syn.post_id;
+                            let l = syn.pre_layer() as usize; // pre: l, post: l+1
+                            let i = syn.pre_id(); let j = syn.post_id();
                             if l < l_count_vis && (l+1) < l_count_vis {
                                 if i < hidden_positions[l].len()
                                     && j < hidden_positions[l+1].len()
@@ -25676,7 +25676,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_hh_fwd[l][(j, i)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l][i]; let p1 = hidden_positions[l+1][j];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -25688,8 +25688,8 @@ impl eframe::App for App {
                             }
                         }
                         SynKind::HiddenBwd => {
-                            let l = syn.post_layer as usize; // post: l, pre: l+1
-                            let i = syn.post_id; let j = syn.pre_id;
+                            let l = syn.post_layer() as usize; // post: l, pre: l+1
+                            let i = syn.post_id(); let j = syn.pre_id();
                             if l < l_count_vis && (l+1) < l_count_vis {
                                 if i < hidden_positions[l].len()
                                     && j < hidden_positions[l+1].len()
@@ -25699,7 +25699,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_hh_bwd[l][(i, j)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l+1][j]; let p1 = hidden_positions[l][i];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -25711,8 +25711,8 @@ impl eframe::App for App {
                             }
                         }
                         SynKind::HiddenRec => {
-                            let l = syn.pre_layer as usize;
-                            let i = syn.pre_id; let j = syn.post_id;
+                            let l = syn.pre_layer() as usize;
+                            let i = syn.pre_id(); let j = syn.post_id();
                             if l < l_count_vis {
                                 if i < hidden_positions[l].len()
                                     && j < hidden_positions[l].len()
@@ -25722,7 +25722,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_hh_rec[l][(j, i)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l][i]; let p1 = hidden_positions[l][j];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -25736,8 +25736,8 @@ impl eframe::App for App {
                         SynKind::Out => {
                             // pre: last hidden, post: output
                             if l_count_vis > 0 {
-                                let j = syn.pre_id; let k = syn.post_id;
-                                let l = if syn.pre_layer >= 0 { syn.pre_layer as usize } else { continue };
+                                let j = syn.pre_id(); let k = syn.post_id();
+                                let l = if syn.pre_layer() >= 0 { syn.pre_layer() as usize } else { continue };
                                 if l != out_l { continue; }
                                 if l < hidden_positions.len()
                                     && j < hidden_positions[l].len()
@@ -25747,7 +25747,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_out[(k, j)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l][j]; let p1 = output_positions[k];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -27608,7 +27608,7 @@ impl eframe::App for App {
                                                 let mut msg = format!("Dendrite Segment - Length: {:.3}, Stimuli: {:.3}", seg.length, seg.stimuli);
                                                 if let Some(sidx) = seg.syn_index {
                                                     if let Some(syn) = active_runner.morph.synapses.get(sidx) {
-                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", syn.weight, syn.delay_ms));
+                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", active_runner.synapse_weight(syn), active_runner.synapse_delay_ms(sidx)));
                                                     }
                                                 }
                                                 detail_tooltip = Some(msg);
@@ -27651,7 +27651,7 @@ impl eframe::App for App {
                                                 let mut msg = format!("Axon Segment {} - Length: {:.3}, Stimuli: {:.3}", si, seg.length, seg.stimuli);
                                                 if let Some(sidx) = seg.syn_index {
                                                     if let Some(syn) = active_runner.morph.synapses.get(sidx) {
-                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", syn.weight, syn.delay_ms));
+                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", active_runner.synapse_weight(syn), active_runner.synapse_delay_ms(sidx)));
                                                     }
                                                 }
                                                 detail_tooltip = Some(msg);
