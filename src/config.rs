@@ -599,6 +599,60 @@ impl Default for AarnnBioParams {
     }
 }
 
+/// Where a neuron's soma sits relative to its signal path. Mammalian and
+/// most vertebrate neurons are multipolar: dendrites and the axon leave the
+/// soma, which is on the path. Insect (and nematode) neurons are mostly
+/// unipolar: one primary neurite (cell body fibre) leaves a soma in the
+/// cortical rind, dendrites and axon branch off it and the spike initiation
+/// zone lies on the neurite near the arbor, so the soma is a passive side
+/// branch. Pseudo-unipolar (vertebrate DRG): one stem splitting into a
+/// peripheral and a central axon. Bipolar (retinal bipolar, olfactory
+/// receptor neurons): one dendrite and one axon at opposite poles.
+/// Anaxonal (amacrine, many insect local interneurons): no axon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuronTopology {
+    #[default]
+    Multipolar,
+    Unipolar,
+    PseudoUnipolar,
+    Bipolar,
+    Anaxonal,
+    Unknown,
+}
+
+impl NeuronTopology {
+    /// The class of a biomimicry profile's typical neuron.
+    pub fn for_profile(profile: AarnnBiomimicryProfile) -> Self {
+        match profile {
+            AarnnBiomimicryProfile::Drosophila
+            | AarnnBiomimicryProfile::Hexapod
+            | AarnnBiomimicryProfile::Celegans => Self::Unipolar,
+            AarnnBiomimicryProfile::Human | AarnnBiomimicryProfile::ZebraFish => Self::Multipolar,
+        }
+    }
+
+    /// Whether the signal path from dendrites to axon runs through the soma.
+    pub fn soma_on_path(self) -> bool {
+        !matches!(self, Self::Unipolar | Self::PseudoUnipolar)
+    }
+}
+
+/// Topology of a neuron type, with the spike initiation site as data (from
+/// a reconstructed morphology when the source has one).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NeuronTopologySpec {
+    pub class: NeuronTopology,
+    /// Path distance from the soma to the spike initiation site (um).
+    pub initiation_site_um: Option<f64>,
+    /// Path distance from the soma to where the neurites diverge (um).
+    pub junction_um: Option<f64>,
+    pub confidence: Option<f64>,
+    /// How the class was decided (inferred from morphology, profile, ...).
+    pub basis: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct NeuronTypeConfig {
     pub name: String,
@@ -635,6 +689,96 @@ pub enum AarnnLaminarAxis {
 impl AarnnLaminarAxis {
     pub fn is_auto(&self) -> bool {
         matches!(self, Self::Auto)
+    }
+}
+
+/// How the axonal conduction length behind a morphological synapse's delay
+/// is measured (`NetworkConfig::axon_delay_model`).
+///
+/// Real axons wind and branch, so a spike reaches each bouton after the
+/// length along the axon's own tree, not the chord from the soma. On 100
+/// held-out reconstructed mouse axons, length along the axon cut the
+/// arrival-time error by 54 % against the straight line (atlasbrain.org
+/// research note v3.1, 17 Dec 2026).
+///
+/// New networks use [`Self::Path`]. A snapshot written before this setting
+/// existed loads as [`Self::Straight`], so a saved or running network keeps
+/// its timing on upgrade until it is switched explicitly
+/// (`Runner::set_axon_delay_model`, `aarnn_rust network axon-delay-model`, or
+/// a configuration that names the model). [`Self::ENV`] overrides the
+/// setting for every network the process builds or loads. Layers without
+/// morphology keep the distance between somas: there is no tree to walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxonDelayModel {
+    /// Soma to bouton along the presynaptic axon tree: every ancestor
+    /// segment of the bouton's segment (followed by `parent_idx`), the part
+    /// of the bouton's segment up to the bouton, and the bouton's offset from
+    /// that segment.
+    #[default]
+    Path,
+    /// The soma-to-hillock segment plus a straight line from the hillock to
+    /// the bouton (the model before 17 Dec 2026).
+    Straight,
+}
+
+impl AxonDelayModel {
+    /// Environment variable that overrides the configured model
+    /// (`path` or `straight`).
+    pub const ENV: &'static str = "NM_AXON_DELAY_MODEL";
+
+    /// Parse `path` or `straight` (case and surrounding space ignored).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "path" => Some(Self::Path),
+            "straight" => Some(Self::Straight),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Straight => "straight",
+        }
+    }
+
+    /// The model named by [`Self::ENV`], if it is set to a valid value. An
+    /// invalid value is ignored (and reported once).
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var(Self::ENV).ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let parsed = Self::parse(&raw);
+        if parsed.is_none() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                crate::nm_err!(
+                    "[warn] {}={raw:?} is not `path` or `straight`; ignored",
+                    Self::ENV
+                );
+            });
+        }
+        parsed
+    }
+
+    /// The model a network uses: [`Self::ENV`] when set, else the configured
+    /// model, else `unset` (the model for a configuration that does not
+    /// name one in its context).
+    pub fn resolve(configured: Option<Self>, unset: Self) -> Self {
+        Self::resolve_with(Self::from_env(), configured, unset)
+    }
+
+    /// [`Self::resolve`] with the environment override given explicitly.
+    pub fn resolve_with(env: Option<Self>, configured: Option<Self>, unset: Self) -> Self {
+        env.or(configured).unwrap_or(unset)
+    }
+}
+
+impl std::fmt::Display for AxonDelayModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -2550,6 +2694,30 @@ pub fn apply_aarnn_zebrafish_biomimicry_defaults(cfg: &mut NetworkConfig) {
 }
 
 /// Infer the closest biomimicry profile from a resolved network configuration.
+impl NetworkConfig {
+    /// Topology of a cell of `type_name`: its type's entry, else the
+    /// network default, else the biomimicry profile's class.
+    pub fn neuron_topology_for(&self, type_name: Option<&str>) -> NeuronTopologySpec {
+        if let Some(spec) = type_name.and_then(|t| self.aarnn_neuron_topologies.get(t)) {
+            if spec.class != NeuronTopology::Unknown {
+                return spec.clone();
+            }
+        }
+        let (class, basis) = match self.aarnn_neuron_topology_default {
+            Some(c) if c != NeuronTopology::Unknown => (c, "network default"),
+            _ => (
+                NeuronTopology::for_profile(infer_biomimicry_profile(self)),
+                "biomimicry profile",
+            ),
+        };
+        NeuronTopologySpec {
+            class,
+            basis: basis.into(),
+            ..NeuronTopologySpec::default()
+        }
+    }
+}
+
 pub fn infer_biomimicry_profile(cfg: &NetworkConfig) -> AarnnBiomimicryProfile {
     match cfg.spike_io.profile {
         NetworkIoProfileSelector::Celegans => return AarnnBiomimicryProfile::Celegans,
@@ -3106,6 +3274,14 @@ pub struct NetworkConfig {
     pub bouton_latency_ms: f32,
     /// Magnitude of random jitter (± ms) added to the bouton latency.
     pub bouton_jitter_ms: f32,
+    /// How the axonal conduction length behind a morphological synapse's
+    /// delay is measured ([`AxonDelayModel`]). `None` (absent from the
+    /// document) is resolved where the configuration is used: a new network
+    /// takes [`AxonDelayModel::Path`], a snapshot written before this field
+    /// existed [`AxonDelayModel::Straight`], and a configuration applied to a
+    /// running network keeps the network's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axon_delay_model: Option<AxonDelayModel>,
 
     // --- Geometry & Physics Constraints ---
     /// If true, the system ensures neurons and segments do not occupy the same 3D space.
@@ -3295,6 +3471,12 @@ pub struct NetworkConfig {
     pub aarnn_dale_strictness: f32,
     /// Electrical coupling strength between neurons in the same hidden layer (gap-junction-like).
     pub aarnn_gap_junction_strength: f32,
+    /// Neuron topology of cells without a per-type entry (`None`: the
+    /// biomimicry profile's class, e.g. unipolar for the fly).
+    pub aarnn_neuron_topology_default: Option<NeuronTopology>,
+    /// Neuron topology per cell type name (imported circuits infer it from
+    /// each type's reconstructed morphologies).
+    pub aarnn_neuron_topologies: std::collections::BTreeMap<String, NeuronTopologySpec>,
     /// Locality radius for electrical coupling in normalized space; if <= 0, falls back to layer-mean coupling.
     pub aarnn_gap_junction_radius: f32,
     /// If true, electrical coupling is applied only among inhibitory-like neuron types.
@@ -3639,6 +3821,7 @@ impl Default for NetworkConfig {
             use_aarnn_delays: true,
             bouton_latency_ms: 0.5,
             bouton_jitter_ms: 0.1,
+            axon_delay_model: None,
             // Geometry defaults (conservative; normalized scene units ~ [-1,1])
             enforce_unique_geometry: true,
             min_node_sep: 0.02,
@@ -3726,6 +3909,8 @@ impl Default for NetworkConfig {
             aarnn_inhibitory_fraction: 0.2,
             aarnn_dale_strictness: 0.0,
             aarnn_gap_junction_strength: 0.0,
+            aarnn_neuron_topology_default: None,
+            aarnn_neuron_topologies: std::collections::BTreeMap::new(),
             aarnn_gap_junction_radius: 0.0,
             aarnn_gap_junction_inhibitory_only: false,
             aarnn_nmda_voltage_sensitivity: 0.0,

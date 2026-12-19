@@ -668,7 +668,7 @@
   "aarnn_myelin_min_conduction_gain": 1.0,
   "aarnn_myelin_max_conduction_gain": 1.0,
   "aarnn_myelin_initial": 0.0,
-  "aarnn_import_topology_rewire_enabled": true,
-  "aarnn_import_topology_rewire_keep_fraction": 0.78,
-  "aarnn_import_topology_rewire_region_bias": 0.24
+  "aarnn_import_topology_rewire_enabled": false,
+  "aarnn_import_topology_rewire_keep_fraction": 1.0,
+  "aarnn_import_topology_rewire_region_bias": 0.0
 }

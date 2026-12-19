@@ -103,9 +103,12 @@ pub struct PushStats {
 }
 
 impl PushStats {
+    /// The reason is recorded before the failure is counted: whoever reads
+    /// a count that includes it (`OrchestratorHandle::stats` loads the
+    /// count, then takes this lock) also reads why.
     fn fail(&self, e: String) {
-        self.errors.fetch_add(1, Ordering::Relaxed);
         *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+        self.errors.fetch_add(1, Ordering::Relaxed);
     }
 }
 

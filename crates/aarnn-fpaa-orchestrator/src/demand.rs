@@ -162,9 +162,12 @@ fn report_loop(
     stats: Arc<DemandStats>,
     stop: Arc<AtomicBool>,
 ) {
+    // The reason is recorded before the failure is counted: whoever reads a
+    // count that includes it (`OrchestratorHandle::stats` loads the count,
+    // then takes this lock) also reads why.
     let fail = |e: String| {
-        stats.failed.fetch_add(1, Ordering::Relaxed);
         *stats.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+        stats.failed.fetch_add(1, Ordering::Relaxed);
     };
     let http = match reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
