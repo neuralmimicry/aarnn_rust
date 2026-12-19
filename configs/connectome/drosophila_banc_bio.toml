@@ -79,12 +79,13 @@ monoamine_min_score = 0.8
 scale = 0.05
 izh_preset = "RS"
 use_morphology = false
-# Long-term plasticity of the imported synapses (D54): off. The runtime
-# bounds learning synapses at |w| <= 1 and a synapse above the bound can only
-# be depressed, so plasticity would ratchet every edge of more than 20
-# synapses towards 1.0 (measured: 84,767 -> 6,569 recurrent entries above 1.0
-# in 900 steps). Growth stays on; re-enable once the bound is per-network.
-plasticity_enabled = false
+# Long-term plasticity of the imported synapses (D54): on, per edge and only
+# at the [plasticity] table's sites. Under the runtime's global bound
+# (|w| <= 1) a synapse above it could only be depressed, which ratcheted every
+# edge of more than 20 synapses down to 1.0 (BANC nets_v2, 20 Hz drive:
+# 84,756 -> 6,548 recurrent entries above 1.0 in 900 steps; per-edge bound:
+# 83,222 kept, median strong edge 0.997 of its weight).
+plasticity_enabled = true
 # Transduction (channel -> each afferent it drives) and the neuromuscular
 # junction (MN -> its effector unit): the T1 extract's relay weight
 # (banc_v888_leg_t1 readout_weight 20), one presynaptic spike for one
@@ -98,6 +99,28 @@ enabled = true
 headroom_fraction = 0.05
 newborn_scale = 0.0025
 new_edge_prob = 0.002
+
+
+# Where the imported synapses learn (D54, revised). Long-term plasticity in
+# the adult fly brain is best established at the mushroom body's Kenyon cell
+# -> MBON synapses, gated compartment by compartment by the PAM/PPL1/PPL2
+# dopaminergic neurons (Aso et al. 2014; Hige et al. 2015; Handler et al.
+# 2019): only that site learns, by the order of KC activity and the dopamine
+# each MBON receives (KC then DA depresses, DA then KC potentiates). Elsewhere
+# (sensory, lateral horn, central complex, VNC) the connectome is kept innate.
+# Each synapse stays in [0.2, 1.8] x its imported efficacy, sign kept, with
+# soft bounds; growth splits keep inherited shares. Rate homeostasis is off:
+# it would rescale every imported synapse.
+[plasticity]
+bound = { mode = "per_edge", lo = 0.2, hi = 1.8, mu = 1.0 }
+sites_only = true
+rate_homeostasis_gain = 0.0
+
+[[plasticity.sites]]
+name = "mushroom body KC->MBON"
+pre_types = ["KC"]
+post_types = ["MBON"]
+modulator_types = ["PAM", "PPL1", "PPL2"]
 
 [[pathways]]
 name = "PER: labellar sugar GRN -> MN9"
