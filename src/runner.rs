@@ -385,16 +385,25 @@ fn vec_from_history_frames(history: &VecDeque<Array1<i8>>) -> Vec<Vec<i8>> {
     history.iter().map(vec_from_arr1_i8).collect()
 }
 
-/// Most connections a point-only reconstruction routes on import. The
-/// routing is serial and close to linear in connections: 0.72 M (BANC) took
-/// 111 s and 1.23 M (male CNS) 270 s, less than the full-scan version took
-/// for 48 k connections (573 s, the Seung lab zebrafish) under the old
-/// 50 000 budget. See [`point_reconstruction_budget`].
+/// Largest point-only connectome (connections) whose anatomy an import
+/// reconstructs unless a larger reconstruction is requested
+/// ([`PointReconstructionBudget`]). The same on every machine, so a
+/// snapshot's contents do not depend on where it was imported, and it keeps
+/// display-only anatomy out of large networks' snapshots (about 460 bytes of
+/// JSON per connection) and their imports fast.
+#[cfg(feature = "growth3d")]
+const POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS: usize = 50_000;
+/// Most connections a requested reconstruction at the resource tier
+/// routes. The routing is serial and close to linear in connections:
+/// 0.72 M (BANC) took 111 s and 1.23 M (male CNS) 270 s, less than the
+/// full-scan version took for 48 k connections (573 s, the Seung lab
+/// zebrafish) under the old 50 000 budget. See
+/// [`point_reconstruction_budget`].
 #[cfg(feature = "growth3d")]
 const POINT_RECONSTRUCTION_MAX_CONNECTIONS: usize = 1_250_000;
-/// Connections always allowed, whatever the memory: the old fixed budget.
+/// Connections the resource tier always allows, whatever the memory.
 #[cfg(feature = "growth3d")]
-const POINT_RECONSTRUCTION_MIN_CONNECTIONS: usize = 50_000;
+const POINT_RECONSTRUCTION_MIN_CONNECTIONS: usize = POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS;
 /// Memory a routed connection is assumed to take (its routes, its share of
 /// the route index, the stored anatomy). Measured: 0.27 KB (male CNS) to
 /// 0.4 KB (NAO Core).
@@ -404,15 +413,15 @@ const POINT_RECONSTRUCTION_BYTES_PER_CONNECTION: u64 = 1024;
 #[cfg(feature = "growth3d")]
 const POINT_RECONSTRUCTION_HEADROOM_DIVISOR: u64 = 8;
 
-/// Connections the point-only reconstruction may route, for a memory
-/// headroom (`None`: unknown) less `reserve_bytes`: an eighth of what is
-/// left at [`POINT_RECONSTRUCTION_BYTES_PER_CONNECTION`], between
-/// [`POINT_RECONSTRUCTION_MIN_CONNECTIONS`] and
+/// Connections a requested reconstruction at the resource tier may route,
+/// for a memory headroom (`None`: unknown) less `reserve_bytes`: an eighth
+/// of what is left at [`POINT_RECONSTRUCTION_BYTES_PER_CONNECTION`],
+/// between [`POINT_RECONSTRUCTION_MIN_CONNECTIONS`] and
 /// [`POINT_RECONSTRUCTION_MAX_CONNECTIONS`].
 ///
 /// The reconstruction is per-connection anatomical detail, kept for display
 /// and export (the dynamics never read it), like a deeper morphological
-/// tier: a larger import keeps every neuron and synapse and goes without
+/// tier: a larger network keeps every neuron and synapse and goes without
 /// the derived anatomy. More cores do not raise the budget, because each
 /// route reserves volume for the next and the routing is serial.
 #[cfg(feature = "growth3d")]
@@ -425,6 +434,53 @@ fn point_reconstruction_budget(headroom_bytes: Option<u64>, reserve_bytes: u64) 
         POINT_RECONSTRUCTION_MIN_CONNECTIONS,
         POINT_RECONSTRUCTION_MAX_CONNECTIONS,
     )
+}
+
+/// How a point-only reconstruction budget larger or smaller than the
+/// automatic one was requested.
+#[cfg(feature = "growth3d")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointReconstructionTier {
+    /// `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` (0 = no limit).
+    Environment,
+    /// [`Runner::request_point_reconstruction`]: from this machine's memory
+    /// headroom ([`point_reconstruction_budget`]), at most 1.25 M.
+    Resources,
+}
+
+/// An explicitly requested point-only reconstruction budget, recorded in
+/// the snapshot of a network whose reconstruction ran under it, so that a
+/// reload routes with the same budget on any machine. A network without
+/// one gets [`POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS`].
+#[cfg(feature = "growth3d")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointReconstructionBudget {
+    pub tier: PointReconstructionTier,
+    /// Connections the reconstruction may route (0 = no limit).
+    pub max_connections: usize,
+}
+
+#[cfg(feature = "growth3d")]
+impl PointReconstructionBudget {
+    /// The budget for the next reconstruction: the environment override,
+    /// else the network's recorded request, else none (the automatic
+    /// budget).
+    fn requested(env: Option<&str>, recorded: Option<Self>) -> Option<Self> {
+        env.and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|max_connections| Self {
+                tier: PointReconstructionTier::Environment,
+                max_connections,
+            })
+            .or(recorded)
+    }
+
+    /// Connections allowed by `request` (the automatic budget for none).
+    fn max_connections_of(request: Option<Self>) -> usize {
+        request.map_or(POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS, |budget| {
+            budget.max_connections
+        })
+    }
 }
 
 /// Long-term plasticity proposals for one weight matrix (rows = target
@@ -637,6 +693,11 @@ pub struct Snapshot {
     #[cfg(feature = "growth3d")]
     #[serde(default)]
     pub procedural_reconstruction_error: Option<String>,
+    /// The explicitly requested reconstruction budget the stored
+    /// reconstruction ran under; absent for the automatic budget.
+    #[cfg(feature = "growth3d")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedural_reconstruction_budget: Option<PointReconstructionBudget>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub skull_membrane: Option<crate::morphology::SkullMembrane>,
     pub w_in: Matrix2,
@@ -680,6 +741,8 @@ impl Default for Snapshot {
             procedural_reconstruction: None,
             #[cfg(feature = "growth3d")]
             procedural_reconstruction_error: None,
+            #[cfg(feature = "growth3d")]
+            procedural_reconstruction_budget: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             skull_membrane: None,
             w_in: Matrix2 {
@@ -2951,6 +3014,10 @@ pub struct Runner {
     pub procedural_reconstruction: Option<crate::morphology_contract::PointOnlyReconstruction>,
     #[cfg(feature = "growth3d")]
     pub procedural_reconstruction_error: Option<String>,
+    /// The explicitly requested budget the reconstruction ran under (see
+    /// [`PointReconstructionBudget`]); `None`: the automatic budget.
+    #[cfg(feature = "growth3d")]
+    pub procedural_reconstruction_budget: Option<PointReconstructionBudget>,
     // (removed duplicate `morph` field here; it's declared earlier)
     #[cfg(feature = "growth3d")]
     // Exponential moving-average firing rates per hidden neuron (for saturation detection)
@@ -8910,6 +8977,8 @@ impl Runner {
             procedural_reconstruction: None,
             #[cfg(feature = "growth3d")]
             procedural_reconstruction_error: None,
+            #[cfg(feature = "growth3d")]
+            procedural_reconstruction_budget: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morph: Morphology::default(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -9452,6 +9521,8 @@ impl Runner {
             procedural_reconstruction: self.procedural_reconstruction.clone(),
             #[cfg(feature = "growth3d")]
             procedural_reconstruction_error: self.procedural_reconstruction_error.clone(),
+            #[cfg(feature = "growth3d")]
+            procedural_reconstruction_budget: self.procedural_reconstruction_budget,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             skull_membrane: if self.net.use_morphology {
                 self.morph.skull_membrane
@@ -10153,6 +10224,9 @@ impl Runner {
         let snapshot_procedural_reconstruction = snap.procedural_reconstruction.take();
         #[cfg(feature = "growth3d")]
         let snapshot_procedural_reconstruction_error = snap.procedural_reconstruction_error.take();
+        #[cfg(feature = "growth3d")]
+        let snapshot_procedural_reconstruction_budget =
+            snap.procedural_reconstruction_budget.take();
         let snapshot_presence_in = snap.p_in.take();
         let snapshot_presence_fwd = snap.p_fwd.take();
         let snapshot_presence_bwd = snap.p_bwd.take();
@@ -10323,11 +10397,18 @@ impl Runner {
                 },
             );
             self.procedural_reconstruction_error = snapshot_procedural_reconstruction_error;
+            // The imported network's own request, not the previous one's.
+            self.procedural_reconstruction_budget = snapshot_procedural_reconstruction_budget;
             if self.procedural_reconstruction.is_none() {
-                match self.reconstruct_point_only_import(import_seed.max(1)) {
+                let request = self.point_reconstruction_request();
+                match self.reconstruct_point_only_import(
+                    import_seed.max(1),
+                    PointReconstructionBudget::max_connections_of(request),
+                ) {
                     Ok(reconstruction) => {
                         self.procedural_reconstruction = Some(reconstruction);
                         self.procedural_reconstruction_error = None;
+                        self.procedural_reconstruction_budget = request;
                     }
                     Err(error) => {
                         // Keep the imported connectome executable while
@@ -11701,10 +11782,15 @@ impl Runner {
         self.delay_cache_dirty = true;
         self.recalc_hist_len_and_resize();
         if self.procedural_reconstruction.is_some() {
-            match self.reconstruct_point_only_import(self.rng.get_seed().max(1)) {
+            let request = self.point_reconstruction_request();
+            match self.reconstruct_point_only_import(
+                self.rng.get_seed().max(1),
+                PointReconstructionBudget::max_connections_of(request),
+            ) {
                 Ok(reconstruction) => {
                     self.procedural_reconstruction = Some(reconstruction);
                     self.procedural_reconstruction_error = None;
+                    self.procedural_reconstruction_budget = request;
                 }
                 Err(error) => {
                     self.procedural_reconstruction = None;
@@ -12130,10 +12216,58 @@ impl Runner {
                     + self.topo.output_nodes.len()
     }
 
+    /// The budget the next point-only reconstruction runs under:
+    /// `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`, else this network's
+    /// recorded request, else none (the automatic budget).
+    #[cfg(feature = "growth3d")]
+    fn point_reconstruction_request(&self) -> Option<PointReconstructionBudget> {
+        PointReconstructionBudget::requested(
+            std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
+                .ok()
+                .as_deref(),
+            self.procedural_reconstruction_budget,
+        )
+    }
+
+    /// Explicitly requests this network's point-only reconstruction at the
+    /// resource tier: up to what this machine's memory headroom allows, at
+    /// most 1.25 M connections ([`point_reconstruction_budget`]), where an
+    /// import routes at most 50,000. Routes it now and, when it ran,
+    /// records the budget so that snapshots and reloads keep it. A hook for
+    /// the UI and MCP. Synchronous and serial (minutes for a fly
+    /// connectome): call it off the step loop.
+    #[cfg(feature = "growth3d")]
+    pub fn request_point_reconstruction(&mut self) -> Result<PointReconstructionBudget, String> {
+        let budget = PointReconstructionBudget {
+            tier: PointReconstructionTier::Resources,
+            max_connections: point_reconstruction_budget(
+                crate::monitor::resource_sample().headroom_bytes,
+                crate::monitor::memory_reserve_bytes(),
+            ),
+        };
+        let seed = self.rng.get_seed().max(1);
+        match self.reconstruct_point_only_import(seed, budget.max_connections) {
+            Ok(reconstruction) => {
+                self.procedural_reconstruction = Some(reconstruction);
+                self.procedural_reconstruction_error = None;
+                self.procedural_reconstruction_budget = Some(budget);
+                Ok(budget)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.procedural_reconstruction_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Reconstructs the point-only anatomy, unless the network has more than
+    /// `max_connections` connections (0 = no limit).
     #[cfg(feature = "growth3d")]
     fn reconstruct_point_only_import(
         &self,
         seed: u64,
+        max_connections: usize,
     ) -> Result<
         crate::morphology_contract::PointOnlyReconstruction,
         crate::morphology_contract::MorphologyError,
@@ -12306,20 +12440,10 @@ impl Runner {
         };
         let mut count = 0usize;
         visit_edges(&mut |_, _, _| count += 1)?;
-        // Above the budget (from this machine's memory headroom, see
-        // `point_reconstruction_budget`) the import stays executable without
-        // derived anatomy (the error path below logs it), as for any other
-        // unavailable reconstruction. `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`
-        // overrides it (0 = no limit).
-        let budget = std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or_else(|| {
-                point_reconstruction_budget(
-                    crate::monitor::resource_sample().headroom_bytes,
-                    crate::monitor::memory_reserve_bytes(),
-                )
-            });
+        // Above the budget the import stays executable without derived
+        // anatomy (the error path below logs it), as for any other
+        // unavailable reconstruction.
+        let budget = max_connections;
         if budget > 0 && count > budget {
             return Err(
                 crate::morphology_contract::MorphologyError::ReconstructionBudgetExceeded {
@@ -42604,11 +42728,110 @@ mod point_reconstruction_budget_tests {
         );
         // 5 GB less a 1 GB reserve: 512 MB at 1 KB a connection.
         assert_eq!(point_reconstruction_budget(Some(5 * gb), gb), 524_288);
-        // Short of memory (even below the reserve): the old fixed budget.
+        // Short of memory (even below the reserve): the automatic budget.
         assert_eq!(
             point_reconstruction_budget(Some(gb / 2), gb),
             POINT_RECONSTRUCTION_MIN_CONNECTIONS
         );
+    }
+
+    #[test]
+    fn the_environment_wins_then_the_recorded_request_then_the_automatic_budget() {
+        let recorded = PointReconstructionBudget {
+            tier: PointReconstructionTier::Resources,
+            max_connections: 700_000,
+        };
+        assert_eq!(PointReconstructionBudget::requested(None, None), None);
+        assert_eq!(
+            PointReconstructionBudget::max_connections_of(None),
+            POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            PointReconstructionBudget::requested(None, Some(recorded)),
+            Some(recorded)
+        );
+        let env = PointReconstructionBudget::requested(Some(" 0 "), Some(recorded));
+        assert_eq!(
+            env,
+            Some(PointReconstructionBudget {
+                tier: PointReconstructionTier::Environment,
+                max_connections: 0,
+            })
+        );
+        // An unreadable value is no request.
+        assert_eq!(
+            PointReconstructionBudget::requested(Some("lots"), Some(recorded)),
+            Some(recorded)
+        );
+    }
+
+    /// A small network with no stored anatomy, as an import sees it.
+    fn point_only_snapshot() -> Snapshot {
+        let mut net = NetworkConfig::default();
+        net.growth_enabled = false;
+        net.use_morphology = false;
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = 12;
+        let r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        let mut snap = r.snapshot();
+        snap.procedural_reconstruction = None;
+        snap.procedural_reconstruction_budget = None;
+        snap
+    }
+
+    fn import(snap: &Snapshot) -> Runner {
+        let json = serde_json::to_string(snap).expect("serialize snapshot");
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(&json).expect("import snapshot");
+        r
+    }
+
+    #[test]
+    fn a_requested_budget_is_recorded_and_kept_by_a_reload() {
+        if std::env::var_os("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS").is_some() {
+            return; // the environment would take precedence
+        }
+        // An automatic import records nothing, and its snapshot has no field.
+        let mut r = import(&point_only_snapshot());
+        assert!(r.procedural_reconstruction.is_some());
+        assert_eq!(r.procedural_reconstruction_budget, None);
+        let plain = serde_json::to_value(r.snapshot()).unwrap();
+        assert!(plain.get("procedural_reconstruction_budget").is_none());
+
+        let budget = r.request_point_reconstruction().expect("reconstruction");
+        assert_eq!(budget.tier, PointReconstructionTier::Resources);
+        assert!(
+            (POINT_RECONSTRUCTION_MIN_CONNECTIONS..=POINT_RECONSTRUCTION_MAX_CONNECTIONS)
+                .contains(&budget.max_connections)
+        );
+        assert_eq!(r.procedural_reconstruction_budget, Some(budget));
+
+        // A reload keeps the request, with or without the stored anatomy.
+        let snap = r.snapshot();
+        assert_eq!(import(&snap).procedural_reconstruction_budget, Some(budget));
+        let mut bare = snap.clone();
+        bare.procedural_reconstruction = None;
+        let reloaded = import(&bare);
+        assert!(reloaded.procedural_reconstruction.is_some());
+        assert_eq!(reloaded.procedural_reconstruction_budget, Some(budget));
+
+        // An automatic network imported next does not inherit it.
+        let mut next = reloaded;
+        let json = serde_json::to_string(&point_only_snapshot()).unwrap();
+        next.import_network_json(&json).unwrap();
+        assert_eq!(next.procedural_reconstruction_budget, None);
     }
 }
 
