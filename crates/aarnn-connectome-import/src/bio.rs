@@ -802,7 +802,13 @@ fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection
 
 // ------------------------------------------------------------- positions
 
-fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
+/// Cell positions in normalised scene units, and the coordinate frame that
+/// maps them back to the source's micrometres. The frame is stored in the
+/// snapshot (`topo.coordinate_frame`): the physical scale cannot be
+/// recovered from normalised positions, and the runtime's spatial
+/// parameters (volume-transmission radius, conduction velocities, growth
+/// radii) need it to be set in physical units.
+fn normalise_positions(ds: &Dataset, cells: &[u32]) -> (Vec<[f64; 3]>, Value) {
     // Missing positions: centroid of cells of the same super class.
     let mut by_class: HashMap<&str, ([f64; 3], u64)> = HashMap::new();
     for &i in cells {
@@ -864,7 +870,8 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
         (lo[2] + hi[2]) / 2.0,
     ];
     // Isotropic: the largest extent maps to [-0.95, 0.95].
-    raw.iter()
+    let pos = raw
+        .iter()
         .map(|p| {
             [
                 (p[0] - mid[0]) / span * 1.9,
@@ -872,7 +879,27 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
                 (p[2] - mid[2]) / span * 1.9,
             ]
         })
-        .collect()
+        .collect();
+    let measured = cells
+        .iter()
+        .filter(|&&i| ds.neurons[i as usize].position_nm.is_some())
+        .count();
+    let frame = json!({
+        "units": "normalised",
+        // physical = origin_um + um_per_unit * stored, in the source space.
+        "um_per_unit": span / 1.9 / 1000.0,
+        "origin_um": [mid[0] / 1000.0, mid[1] / 1000.0, mid[2] / 1000.0],
+        "extent_um": [(hi[0] - lo[0]) / 1000.0, (hi[1] - lo[1]) / 1000.0, (hi[2] - lo[2]) / 1000.0],
+        "source_space": match ds.kind {
+            Kind::Banc => "BANC `position` (4 x 4 x 45 nm voxels)",
+            Kind::MaleCns => "male CNS `somaLocation`, else `tosomaLocation` (8 nm voxels)",
+        },
+        "method": "isotropic: bounding-box centre at the origin, the largest extent over all axes to [-0.95, 0.95]",
+        "measured_cells": measured,
+        "imputed_cells": cells.len() - measured,
+        "imputation": "centroid of the measured cells of the same super class, plus a deterministic +-5 um jitter from the cell id",
+    });
+    (pos, frame)
 }
 
 fn region_of(n: &Neuron) -> &'static str {
@@ -1027,7 +1054,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
     all.extend(&sel.hidden);
     all.extend(&sel.inputs);
     all.extend(&sel.outputs);
-    let pos = normalise_positions(&ds, &all);
+    let (pos, coordinate_frame) = normalise_positions(&ds, &all);
     let mut ch_pos: Vec<([f64; 3], f64)> = vec![([0.0; 3], 0.0); s];
     for (j, feeds) in sel.member_ch.iter().enumerate() {
         for &(ch, _) in feeds {
@@ -1236,7 +1263,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         "\"topo\":{},",
         serde_json::to_string(
             &json!({"layers": [topo_hidden], "sensory_nodes": topo_sensory,
-                                      "output_nodes": topo_out})
+                    "output_nodes": topo_out, "coordinate_frame": coordinate_frame.clone()})
         )?
     )?;
     w.write_all(b"\"w_in\":")?;
@@ -1257,6 +1284,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
     // ------------------------------------------------------------ reports
     let mut report = reports(cfg, &ds, &es, &sel, &mats, &input_out, max_total)?;
     report["transmitters"] = transmitter_summary(cfg, &ds, Some(&es), &monoamines);
+    report["coordinate_frame"] = coordinate_frame;
     let tables = tables(&ds, &sel, &mats, &output_labels, &input_out);
     eprintln!("[bio] done in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(BioOutput {
@@ -1878,5 +1906,61 @@ mod tests {
         text = text.replace("monoamine_min_score = 0.8", "monoamine_min_score = 1.5");
         let err = BioConfig::parse(&text).unwrap_err().to_string();
         assert!(err.contains("transmitters.monoamine_min_score"), "{err}");
+    }
+
+    fn cell(id: u64, super_class: &str, pos: Option<[f64; 3]>) -> Neuron {
+        Neuron {
+            id,
+            super_class: super_class.into(),
+            position_nm: pos,
+            ..Neuron::default()
+        }
+    }
+
+    /// The stored frame maps every normalised position back to the source's
+    /// micrometres, and counts the cells whose position was imputed.
+    #[test]
+    fn normalised_positions_carry_their_physical_frame() {
+        let neurons = vec![
+            cell(1, "motor", Some([10_000.0, 20_000.0, 5_000.0])),
+            cell(2, "motor", Some([110_000.0, 40_000.0, 15_000.0])),
+            cell(3, "descending", Some([60_000.0, 220_000.0, 9_000.0])),
+            cell(4, "motor", None),
+        ];
+        let index = neurons
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i as u32))
+            .collect();
+        let ds = Dataset {
+            kind: Kind::Banc,
+            neurons,
+            index,
+            sources: Vec::new(),
+        };
+        let (pos, frame) = normalise_positions(&ds, &[0, 1, 2, 3]);
+        assert_eq!(frame["units"], "normalised");
+        // y spans 200 um, the largest extent, which is 1.9 units.
+        let upu = frame["um_per_unit"].as_f64().unwrap();
+        assert!((upu - 200.0 / 1.9).abs() < 1e-9, "{upu}");
+        assert!((frame["extent_um"][1].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        let origin: Vec<f64> = (0..3)
+            .map(|a| frame["origin_um"][a].as_f64().unwrap())
+            .collect();
+        for (k, n) in ds.neurons.iter().enumerate().take(3) {
+            let raw = n.position_nm.unwrap();
+            for a in 0..3 {
+                let um = origin[a] + upu * pos[k][a];
+                assert!((um - raw[a] / 1000.0).abs() < 1e-9, "cell {k} axis {a}");
+            }
+        }
+        assert_eq!(frame["measured_cells"], 3);
+        assert_eq!(frame["imputed_cells"], 1);
+        assert!(
+            frame["source_space"]
+                .as_str()
+                .unwrap()
+                .starts_with("BANC `position`")
+        );
     }
 }

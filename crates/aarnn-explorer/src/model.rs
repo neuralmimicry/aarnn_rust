@@ -18,6 +18,8 @@ use serde_json::Value;
 use crate::error::{ExplorerError, Result, invalid};
 use crate::gnat::{Adjacency, Norm};
 
+pub use aarnn_rust::topology::CoordinateFrame;
+
 pub const TOPOLOGY_SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
@@ -96,6 +98,11 @@ pub struct Topology {
     /// neuromodulation switches as declared by the source).
     pub model_flags: BTreeMap<String, Value>,
     pub limitations: Vec<String>,
+    /// Physical scale of the neuron positions, when the source records one
+    /// (`topo.coordinate_frame` of a snapshot, `units.position` of a sparse
+    /// document); positions are kept in the source's own units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_frame: Option<CoordinateFrame>,
 }
 
 impl Topology {
@@ -136,7 +143,7 @@ impl Topology {
             .synapses
             .iter()
             .filter(|s| s.class == SynClass::Chemical);
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "source_format": self.source_format,
             "capability": self.capability,
             "sensory": self.count(Role::Sensory),
@@ -150,7 +157,11 @@ impl Topology {
             "modulatory": self.synapses.iter().filter(|s| s.class == SynClass::Modulatory).count(),
             "assumptions": self.assumptions,
             "limitations": self.limitations,
-        })
+        });
+        if let Some(f) = &self.coordinate_frame {
+            v["coordinate_frame"] = serde_json::to_value(f).unwrap_or(Value::Null);
+        }
+        v
     }
 }
 
@@ -426,6 +437,13 @@ fn native_topology(v: &Value, m: &dyn Matrices) -> Result<Topology> {
             }
         });
     }
+    let coordinate_frame = match &v["topo"]["coordinate_frame"] {
+        Value::Null => None,
+        f => Some(
+            serde_json::from_value::<CoordinateFrame>(f.clone())
+                .map_err(|e| ExplorerError::InvalidInput(format!("topo.coordinate_frame: {e}")))?,
+        ),
+    };
     let mut model_flags = BTreeMap::new();
     for k in [
         "aarnn_plasticity_enabled",
@@ -466,6 +484,7 @@ fn native_topology(v: &Value, m: &dyn Matrices) -> Result<Topology> {
         ],
         model_flags,
         limitations,
+        coordinate_frame,
     };
     Ok(topo)
 }
@@ -752,6 +771,16 @@ impl SparseReader {
                 "units.delay = {du:?}: only \"ticks\" (1 ms) is supported"
             ));
         }
+        let position_um = match &self.units["position"] {
+            Value::Null => None,
+            Value::String(u) if u == "nm" => Some(("nm", 0.001)),
+            Value::String(u) if u == "um" => Some(("um", 1.0)),
+            u => {
+                return invalid(format!(
+                    "units.position = {u}: \"nm\" or \"um\" (or absent: no stated scale)"
+                ));
+            }
+        };
         let table = self
             .neurons
             .take()
@@ -873,7 +902,23 @@ impl SparseReader {
             ],
             model_flags: BTreeMap::new(),
             limitations,
+            coordinate_frame: None,
         };
+        if let Some((units, um_per_unit)) = position_um {
+            let measured = topo.neurons.iter().filter(|n| n.position.is_some()).count() as u64;
+            topo.coordinate_frame = Some(CoordinateFrame {
+                units: units.into(),
+                um_per_unit,
+                source_space: format!(
+                    "{} {} positions as supplied ({units})",
+                    dataset.name, dataset.version
+                ),
+                method: "source coordinates, not rescaled".into(),
+                measured_cells: measured,
+                imputation: "none: a neuron without a position has none".into(),
+                ..CoordinateFrame::default()
+            });
+        }
         let dense = dense_snapshot_bytes(&topo);
         let snapshot = match (&dynamics, executable) {
             (Some(_), true) if dense > DENSE_SNAPSHOT_MAX_BYTES => {
@@ -1512,6 +1557,12 @@ pub fn compile(t: &Topology, d: &SparseDynamics) -> Result<NativeSnapshot> {
             "assumption_version": d.assumption_version,
         },
     });
+    let mut head = head;
+    if let Some(f) = &t.coordinate_frame {
+        // The positions are written as they are, so the frame is too.
+        head["topo"]["coordinate_frame"] = serde_json::to_value(f)
+            .map_err(|e| ExplorerError::Internal(format!("coordinate frame: {e}")))?;
+    }
     Ok(NativeSnapshot {
         head,
         w_in: RowMatrix::build(h, s, e_in),

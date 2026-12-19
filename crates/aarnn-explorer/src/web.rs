@@ -228,7 +228,8 @@ async fn topology(
             "source": src, "total_neurons": t.neurons.len(), "total_synapses": t.synapses.len(), "offset": off, "limit": lim,
             "neurons": page.iter().map(|&i| { let n = &t.neurons[i]; json!({"index": i, "id": n.id, "role": n.role, "type": n.type_name, "region": n.region, "graded": n.graded, "position": n.position, "position_kind": n.position_kind}) }).collect::<Vec<_>>(),
             "synapses": syn, "assumptions": t.assumptions, "limitations": t.limitations, "capability": t.capability,
-            "display_note": "positions are procedural for designed circuits; the page is a bounded view, not a decimation of the analysis",
+            "coordinate_frame": t.coordinate_frame,
+            "display_note": "positions are procedural for designed circuits and in the source's units otherwise (coordinate_frame: physical = origin_um + um_per_unit x position; null: no stated scale); the page is a bounded view, not a decimation of the analysis",
         }))
     })
     .await

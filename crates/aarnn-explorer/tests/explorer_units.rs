@@ -13,6 +13,7 @@ use aarnn_explorer::model;
 use aarnn_explorer::store::{Project, sha256_file};
 use aarnn_explorer::tasks::{TaskSuite, run_trial};
 use aarnn_explorer::worker::{self, Job, JobKind, Limits};
+use aarnn_rust::topology::Topology3D;
 
 fn suite() -> TaskSuite {
     TaskSuite::parse(include_str!(
@@ -264,6 +265,71 @@ fn modulatory_edges_are_kept_and_not_compiled_as_fast_synapses() {
             .any(|l| l.contains("1 modulatory synapses"))
     );
     assert_eq!(t.summary()["modulatory"], 1);
+}
+
+/// A file without a frame loads without one and is written back
+/// without the key, so old networks keep their bytes and behaviour.
+#[test]
+fn a_runner_topology_without_a_frame_round_trips_unchanged() {
+    let text = r#"{"layers":[[{"x":0.5,"y":-0.25,"z":0.0,"layer":0,"region_name":null,"type_name":null}]],"sensory_nodes":[],"output_nodes":[],"early_cells":[]}"#;
+    let t: Topology3D = serde_json::from_str(text).unwrap();
+    assert!(t.coordinate_frame.is_none());
+    assert_eq!(serde_json::to_string(&t).unwrap(), text);
+}
+
+/// A recorded frame survives load and save and maps stored units to
+/// micrometres.
+#[test]
+fn a_recorded_frame_round_trips_and_converts() {
+    let text = r#"{"layers":[],"sensory_nodes":[],"output_nodes":[],"early_cells":[],
+        "coordinate_frame":{"units":"normalised","um_per_unit":500.0,"origin_um":[400.0,300.0,150.0],
+        "source_space":"test","measured_cells":3,"imputed_cells":1,"future_field":true}}"#;
+    let t: Topology3D = serde_json::from_str(text).unwrap();
+    let f = t.coordinate_frame.clone().unwrap();
+    assert_eq!(f.um_per_unit, 500.0);
+    assert_eq!(f.extent_um, [0.0; 3]);
+    assert_eq!(f.to_um([0.125, -0.25, 0.0]), [462.5, 175.0, 150.0]);
+    assert!((f.units_from_um(10.0) - 0.02).abs() < 1e-12);
+    let back: Topology3D = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    assert_eq!(back.coordinate_frame, Some(f));
+}
+
+/// A sparse document's position unit becomes the topology's coordinate
+/// frame and is written into the compiled snapshot, whose importer reads it
+/// back; a source without one has no frame, and nothing is added to it.
+#[test]
+fn position_units_become_a_coordinate_frame() {
+    let mut doc = demo_circuit(DemoWeights::default()).sparse();
+    let (plain, plain_snap) = model::from_sparse(&doc.to_string(), 1000, 10000).unwrap();
+    assert!(plain.coordinate_frame.is_none());
+    assert!(plain.summary().get("coordinate_frame").is_none());
+    let plain_snap = plain_snap.unwrap();
+    assert!(plain_snap["topo"].get("coordinate_frame").is_none());
+    let (plain_back, _) = model::from_native(&plain_snap.to_string()).unwrap();
+    assert!(plain_back.coordinate_frame.is_none());
+
+    doc["units"]["position"] = "nm".into();
+    let (t, snap) = model::from_sparse(&doc.to_string(), 1000, 10000).unwrap();
+    let f = t.coordinate_frame.clone().unwrap();
+    assert_eq!(f.units, "nm");
+    assert_eq!(f.um_per_unit, 0.001);
+    assert_eq!(f.origin_um, [0.0; 3]);
+    let placed = t.neurons.iter().filter(|n| n.position.is_some()).count();
+    assert_eq!(f.measured_cells as usize, placed);
+    assert_eq!(t.summary()["coordinate_frame"]["units"], "nm");
+    let snap = snap.unwrap();
+    assert_eq!(snap["topo"]["coordinate_frame"]["units"], "nm");
+    let (back, _) = model::from_native(&snap.to_string()).unwrap();
+    let b = back.coordinate_frame.unwrap();
+    assert_eq!(b.units, "nm");
+    assert!((b.um_per_unit - 0.001).abs() < 1e-15);
+    assert_eq!(b.measured_cells, f.measured_cells);
+
+    doc["units"]["position"] = "furlong".into();
+    let err = model::from_sparse(&doc.to_string(), 1000, 10000)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("units.position"), "{err}");
 }
 
 /// Review A1: objects are written and read back streamed; a corrupt object

@@ -85,6 +85,77 @@ pub struct Topology3D {
     pub sensory_nodes: Vec<Node3D>,
     pub output_nodes: Vec<Node3D>,
     pub early_cells: Vec<EarlyCell3D>,
+    /// Physical scale of the coordinates, when the importer recorded one
+    /// (absent for designed and legacy networks, and then not written).
+    #[cfg_attr(
+        any(feature = "ui", feature = "growth3d"),
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub coordinate_frame: Option<CoordinateFrame>,
+}
+
+/// How a network's stored coordinates map to physical space.
+///
+/// For every stored position `p` (hidden, sensory and output nodes, early
+/// cells, brain-region centres) the physical position in the source's own
+/// space is `origin_um + um_per_unit * p`, in micrometres; a length scales
+/// by `um_per_unit` alone. The importer that placed the cells records the
+/// frame and it is stored, never recomputed: the physical size of a
+/// normalised network cannot be recovered from its positions.
+///
+/// A network without a frame (designed circuits, legacy files) is in
+/// normalised scene units of no stated physical size, and its spatial
+/// parameters (`volume_transmission_radius`, `spawn_radius`, the conduction
+/// velocities, ...) keep their meaning in those units. The runtime does not
+/// read the frame yet; it is carried through load and save.
+#[cfg_attr(
+    any(feature = "ui", feature = "growth3d"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CoordinateFrame {
+    /// Unit of the stored coordinates: `normalised` (scaled from the
+    /// source), `um` or `nm`.
+    pub units: String,
+    /// Physical length of one stored unit, in micrometres.
+    pub um_per_unit: f64,
+    /// Physical position (source space, micrometres) of the stored origin.
+    #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
+    pub origin_um: [f64; 3],
+    /// Size of the bounding box of the placed cells, micrometres.
+    #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
+    pub extent_um: [f64; 3],
+    /// The source space, e.g. BANC `position` (4 x 4 x 45 nm voxels).
+    #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
+    pub source_space: String,
+    /// How the stored coordinates were derived from the source.
+    #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
+    pub method: String,
+    /// Cells placed at a measured position.
+    #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
+    pub measured_cells: u64,
+    /// Cells without a measured position, placed by `imputation`.
+    #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
+    pub imputed_cells: u64,
+    /// How the cells without a measured position were placed.
+    #[cfg_attr(any(feature = "ui", feature = "growth3d"), serde(default))]
+    pub imputation: String,
+}
+
+impl CoordinateFrame {
+    /// Physical position (source space, micrometres) of a stored position.
+    pub fn to_um(&self, p: [f64; 3]) -> [f64; 3] {
+        [
+            self.origin_um[0] + self.um_per_unit * p[0],
+            self.origin_um[1] + self.um_per_unit * p[1],
+            self.origin_um[2] + self.um_per_unit * p[2],
+        ]
+    }
+
+    /// A physical length (micrometres) in stored units.
+    pub fn units_from_um(&self, len_um: f64) -> f64 {
+        len_um / self.um_per_unit
+    }
 }
 
 impl Topology3D {
@@ -94,6 +165,7 @@ impl Topology3D {
             sensory_nodes: Vec::new(),
             output_nodes: Vec::new(),
             early_cells: Vec::new(),
+            coordinate_frame: None,
         }
     }
     pub fn add_layer(&mut self) {
