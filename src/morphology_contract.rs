@@ -2218,7 +2218,54 @@ impl std::hash::Hasher for CellKeyHasher {
     }
 }
 
-type CellMap = HashMap<u64, Vec<u32>, std::hash::BuildHasherDefault<CellKeyHasher>>;
+/// Item lists of grid cells, all in one arena: `heads` holds each cell's
+/// newest entry and every entry the next older entry of its cell. The route
+/// index enters each reserved segment into tens of cells, most of which hold
+/// one or two segments: a vector per cell cost about 80 bytes for that, an
+/// arena entry 8 (plus about 25 per cell in `heads`).
+#[derive(Default)]
+struct CellLists {
+    heads: HashMap<u64, u32, std::hash::BuildHasherDefault<CellKeyHasher>>,
+    entries: Vec<(u32, u32)>,
+}
+
+const NO_CELL_ENTRY: u32 = u32::MAX;
+
+impl CellLists {
+    /// Most entries the arena can index.
+    const CAPACITY: usize = NO_CELL_ENTRY as usize;
+
+    /// Adds `item` to cell `key` unless it is already that cell's newest.
+    fn push(&mut self, key: u64, item: u32) {
+        let at = self.entries.len() as u32;
+        match self.heads.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut head) => {
+                if self.entries[*head.get() as usize].0 == item {
+                    return;
+                }
+                self.entries.push((item, *head.get()));
+                *head.get_mut() = at;
+            }
+            std::collections::hash_map::Entry::Vacant(head) => {
+                self.entries.push((item, NO_CELL_ENTRY));
+                head.insert(at);
+            }
+        }
+    }
+
+    /// Whether `test` holds for an item of cell `key` (newest first).
+    fn any(&self, key: u64, mut test: impl FnMut(u32) -> bool) -> bool {
+        let mut at = self.heads.get(&key).copied().unwrap_or(NO_CELL_ENTRY);
+        while at != NO_CELL_ENTRY {
+            let (item, next) = self.entries[at as usize];
+            if test(item) {
+                return true;
+            }
+            at = next;
+        }
+        false
+    }
+}
 
 fn cell_key(x: i64, y: i64, z: i64) -> u64 {
     const AXIS: u64 = (1 << 21) - 1;
@@ -2288,7 +2335,7 @@ fn visit_segment_cells(
 /// cell both visit.
 struct OccupiedIndex {
     segments: Vec<OccupiedSegment>,
-    cells: CellMap,
+    cells: CellLists,
     cell: f64,
     clearance_mm: f64,
     max_candidate_radius_mm: f64,
@@ -2301,8 +2348,12 @@ impl OccupiedIndex {
         let usable = reach.is_finite() && max_candidate_radius_mm >= 0.0;
         Self {
             segments: Vec::new(),
-            cells: CellMap::default(),
-            cell: 2.0 * reach,
+            cells: CellLists::default(),
+            // Eight reaches: a reserved segment is entered into far fewer
+            // cells, and the walk is as fast. NAO Core import peak: 332 MB
+            // at two reaches, 91 MB at eight, 78 MB without the
+            // reconstruction. Any cell size gives the same result.
+            cell: 8.0 * reach,
             clearance_mm,
             max_candidate_radius_mm,
             broadphase: if usable {
@@ -2316,7 +2367,10 @@ impl OccupiedIndex {
     fn extend(&mut self, segments: impl IntoIterator<Item = OccupiedSegment>) {
         for segment in segments {
             let index = self.segments.len() as u32;
-            if !segment.start.is_finite() || !segment.end.is_finite() {
+            if !segment.start.is_finite()
+                || !segment.end.is_finite()
+                || self.segments.len() >= CellLists::CAPACITY
+            {
                 // Cells cannot hold it; scan everything from now on.
                 self.broadphase = Broadphase::Linear;
             }
@@ -2326,15 +2380,20 @@ impl OccupiedIndex {
             }
             let reach = segment.radius_mm + self.clearance_mm + self.max_candidate_radius_mm;
             let cells = &mut self.cells;
+            let mut full = false;
             visit_segment_cells(segment.start, segment.end, reach, self.cell, |key| {
-                let items = cells.entry(key).or_default();
-                // No other segment is entered while this one is, so a cell
-                // it already holds has it last.
-                if items.last() != Some(&index) {
-                    items.push(index);
+                if cells.entries.len() >= CellLists::CAPACITY {
+                    full = true;
+                    return true;
                 }
+                // No other segment is entered while this one is, so a cell
+                // it already holds has it as its newest item.
+                cells.push(key, index);
                 false
             });
+            if full {
+                self.broadphase = Broadphase::Linear;
+            }
             self.segments.push(segment);
         }
     }
@@ -2356,16 +2415,14 @@ impl OccupiedIndex {
         }
         candidates.iter().any(|candidate| {
             visit_segment_cells(candidate.start, candidate.end, 0.0, self.cell, |key| {
-                self.cells.get(&key).is_some_and(|items| {
-                    items.iter().any(|&index| {
-                        let existing = &self.segments[index as usize];
-                        segment_distance(
-                            &candidate.start,
-                            &candidate.end,
-                            &existing.start,
-                            &existing.end,
-                        ) <= candidate.radius_mm + existing.radius_mm + environment.clearance_mm
-                    })
+                self.cells.any(key, |index| {
+                    let existing = &self.segments[index as usize];
+                    segment_distance(
+                        &candidate.start,
+                        &candidate.end,
+                        &existing.start,
+                        &existing.end,
+                    ) <= candidate.radius_mm + existing.radius_mm + environment.clearance_mm
                 })
             })
         })
@@ -2377,7 +2434,7 @@ impl OccupiedIndex {
 /// within that reach of the segment.
 struct SomaIndex {
     positions: Vec<Vec3>,
-    cells: CellMap,
+    cells: CellLists,
     cell: f64,
     broadphase: Broadphase,
 }
@@ -2391,14 +2448,14 @@ impl SomaIndex {
         let cell = (2.0 * (config.soma_radius_mm + config.neurite_radius_mm + config.clearance_mm))
             .max(1.0e-9);
         let positions: Vec<Vec3> = connectome.neurons.iter().map(|n| n.position_mm).collect();
-        let mut cells = CellMap::default();
+        let mut cells = CellLists::default();
         for (index, p) in positions.iter().enumerate() {
             let key = cell_key(
                 (p.x / cell).floor() as i64,
                 (p.y / cell).floor() as i64,
                 (p.z / cell).floor() as i64,
             );
-            cells.entry(key).or_default().push(index as u32);
+            cells.push(key, index as u32);
         }
         Self {
             positions,
@@ -2428,14 +2485,12 @@ impl SomaIndex {
                     .any(|p| point_segment_distance(*p, segment.start, segment.end) <= reach);
             }
             visit_segment_cells(segment.start, segment.end, reach, self.cell, |key| {
-                self.cells.get(&key).is_some_and(|items| {
-                    items.iter().any(|&index| {
-                        point_segment_distance(
-                            self.positions[index as usize],
-                            segment.start,
-                            segment.end,
-                        ) <= reach
-                    })
+                self.cells.any(key, |index| {
+                    point_segment_distance(
+                        self.positions[index as usize],
+                        segment.start,
+                        segment.end,
+                    ) <= reach
                 })
             })
         })
