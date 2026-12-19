@@ -26,6 +26,8 @@
 pub mod axon_path;
 /// Current-domain and state-update primitives for AARNN signal propagation.
 pub mod dynamics;
+/// Per-edge plasticity bounds (reference efficacies) and dopamine-gated plasticity sites.
+pub mod edge_bounds;
 /// Row-parallel dense passes and the amortised slow homeostatic maintenance.
 pub mod maintenance;
 /// Dopamine / serotonin / noradrenaline / acetylcholine modulation of synaptic transmission.
