@@ -25,7 +25,12 @@
 //!
 //! Usage:
 //!   cargo run --release --features growth3d,morpho --example mem_audit -- \
-//!     <snapshot.json> [steps] [--json out.json]
+//!     <snapshot.json> [steps] [--json out.json] [--no-export] [--morph-json]
+//!
+//! `--no-export` skips phase 4 (a complete connectome with morphology
+//! exports past a laptop's memory). `--morph-json` counts the bytes the
+//! morphology takes in the export's pretty JSON (streamed into a counter,
+//! nothing held), and the bytes a copy of it holds (from the live set).
 //!
 //! Run it under a memory cap, one at a time, for multi-GB snapshots:
 //!   systemd-run --user --scope -p MemoryMax=14G -p MemorySwapMax=0 \
@@ -138,6 +143,57 @@ fn trim() -> bool {
     false
 }
 
+/// Bytes written to it; nothing is kept.
+struct CountingWriter(u64);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The morphology's share of an export: its pretty JSON at the depth the
+/// snapshot writes it (`runtime_state.morph`), streamed into a counter.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn print_morphology_json(runner: &Runner) -> anyhow::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Snapshot<'a> {
+        runtime_state: State<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct State<'a> {
+        morph: &'a aarnn_rust::morphology::Morphology,
+    }
+    let mut counter = CountingWriter(0);
+    let t = Instant::now();
+    serde_json::to_writer_pretty(
+        &mut counter,
+        &Snapshot {
+            runtime_state: State {
+                morph: &runner.morph,
+            },
+        },
+    )?;
+    let synapses = runner.morph.synapses.len().max(1) as f64;
+    println!(
+        "morphology json {:.1} MiB ({:.1} B a morphology synapse, {} synapses, {:.1} s)",
+        mib(counter.0 as i64),
+        counter.0 as f64 / synapses,
+        runner.morph.synapses.len(),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+#[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+fn print_morphology_json(_runner: &Runner) -> anyhow::Result<()> {
+    anyhow::bail!("--morph-json needs the morpho and growth3d features")
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let json_out = match args.iter().position(|a| a == "--json") {
@@ -148,8 +204,19 @@ fn main() -> anyhow::Result<()> {
         }
         _ => None,
     };
+    let mut flag = |name: &str| match args.iter().position(|a| a == name) {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
+    let no_export = flag("--no-export");
+    let morph_json = flag("--morph-json");
     let Some(path) = args.first().cloned() else {
-        anyhow::bail!("usage: mem_audit <snapshot.json> [steps] [--json out.json]");
+        anyhow::bail!(
+            "usage: mem_audit <snapshot.json> [steps] [--json out.json] [--no-export] [--morph-json]"
+        );
     };
     let steps: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
     let path = std::path::PathBuf::from(path);
@@ -278,17 +345,25 @@ fn main() -> anyhow::Result<()> {
         print_breakdown(&runner, stepped);
     }
 
+    if morph_json {
+        print_morphology_json(&runner)?;
+    }
+
     // 4. Export as a node's GetNetworkSnapshot / autosave does.
     reset_peak();
     let before_export = live();
     let t2 = Instant::now();
-    let json = runner.export_network_json()?;
+    let (export_peak, export_transient, json_len) = if no_export {
+        println!("export skipped (--no-export)");
+        (0, 0, 0)
+    } else {
+        let json = runner.export_network_json()?;
+        let json_len = json.len();
+        report("export_network_json (text held)");
+        drop(json);
+        (peak() - base, peak() - before_export, json_len)
+    };
     let export_s = t2.elapsed().as_secs_f64();
-    let json_len = json.len();
-    report("export_network_json (text held)");
-    drop(json);
-    let export_peak = peak() - base;
-    let export_transient = peak() - before_export;
     report("after export, text dropped");
     let rss_exported = rss().0;
     trim();
@@ -338,7 +413,9 @@ fn main() -> anyhow::Result<()> {
         versus("steady/steps", estimate.steady, stepped);
     }
     versus("import peak", estimate.import_peak, import_peak);
-    versus("export peak", estimate.export_peak, export_peak);
+    if !no_export {
+        versus("export peak", estimate.export_peak, export_peak);
+    }
     println!(
         "rss loaded {:.1} -> {:.1} MiB after malloc_trim ({trimmed}); after export {:.1} -> {:.1} MiB",
         mib(rss_loaded),
