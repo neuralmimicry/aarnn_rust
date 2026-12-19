@@ -512,39 +512,48 @@ Other variants gave the same snapshots and similar numbers: the arena at 2 reach
 own 254 MB), and splitting the reach between the entry and the query at 4 reaches (NAO Core
 own 21 MB, male CNS 267 s). 8 reaches without a split is the simplest.
 
-The budget, previously a fixed 50,000 connections (the old routing was quadratic), now comes
-from `point_reconstruction_budget`:
+An import still reconstructs at most 50,000 connections automatically, on every machine
+(decided 19 Dec). The three reasons:
 
-- at most 1,250,000 connections. The male CNS import (1,228,346 connections, about the new
-  value; under `heavy-slot` and `MemoryMax=12G`) routed in 270 s and imported in 306 s
-  (29 s without the reconstruction). The old worst case, the zebrafish at the old budget,
-  took 573 s. Time per connection was 0.15 to 0.3 ms on all four networks, a little
-  super-linear between BANC and male CNS;
-- at most an eighth of the memory headroom (the tighter of the cgroup limit and MemAvailable,
-  less `NM_MEM_RESERVE_MB`) at 1 KB per connection, 2.5 to 4 times the measured 0.27 to
-  0.4 KB. On a 12 GB node with 8 GB free that is about 900 k;
-- never below the old 50,000;
-- `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` still overrides it (0 = no limit).
+- A larger reconstruction would put display-only data into every snapshot, backup, owner
+  shard and transfer: about 460 bytes of JSON per connection (NAO Core: 45.4 MB to 59.1 MB),
+  so about +330 MB for BANC bio and +560 MB for male CNS.
+- A snapshot's contents must not depend on the memory headroom of the machine that imported it.
+- Routing the male CNS adds 270 s to its import, which goes against the non-blocking rule.
 
-More cores do not raise it: each route reserves volume for the next, so the routing is
-serial. It is per-connection detail for display and export, like a deeper morphological tier:
-a network above the budget keeps every neuron and synapse and goes without the derived
-anatomy.
+A larger reconstruction runs only when it is requested:
 
-Cost of the raise, for networks between 50 k and 1.25 M connections without a stored
-reconstruction:
+- `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` (0 = no limit), as before.
+- `Runner::request_point_reconstruction()`, the resource tier. It is a hook for the UI and
+  MCP (no action built yet), synchronous and serial, so it runs off the step loop. Its budget
+  comes from `point_reconstruction_budget`:
+  - at most 1,250,000 connections. The male CNS (1,228,346 connections, about that value;
+    under `heavy-slot` and `MemoryMax=12G`) routed in 270 s and imported in 306 s, against
+    29 s without the reconstruction. The old worst case, the zebrafish at the old budget,
+    took 573 s. Time per connection was 0.15 to 0.3 ms on all four networks, a little
+    super-linear between BANC and male CNS;
+  - at most an eighth of the memory headroom (the tighter of the cgroup limit and MemAvailable,
+    less `NM_MEM_RESERVE_MB`) at 1 KB per connection. That is 2.5 to 4 times the measured
+    0.27 to 0.4 KB; on a 12 GB node with 8 GB free it comes to about 900 k;
+  - never below 50,000.
+- When a requested reconstruction runs, its tier and budget are recorded in the snapshot
+  (`procedural_reconstruction_budget`; absent for the automatic budget, so those snapshots
+  are unchanged). A reload routes with the recorded budget on any machine, if the stored
+  anatomy is stale or missing; a valid stored reconstruction is reused. The environment
+  variable still wins. A network imported next does not inherit another network's request.
 
-- The first import is slower: BANC bio 22 s to 147 s, male CNS 29 s to 306 s.
-- Their snapshots then carry the reconstruction: about 460 bytes of JSON per connection
-  (NAO Core: 45.4 MB to 59.1 MB). That is about +330 MB for BANC bio and +560 MB for male CNS,
-  on every snapshot written and sent. A later import reuses the stored reconstruction instead
-  of routing again.
-- Peak memory: the "own" column, plus the larger snapshot while it is written.
+More cores do not raise the budget, because each route reserves volume for the next and the
+routing is serial. The reconstruction is per-connection detail for display and export, like
+a deeper morphological tier: a network above the budget keeps every neuron and synapse and
+goes without the derived anatomy.
 
 Tests: `point_only_reconstruction_grid_matches_the_full_scans` reconstructs a dense
 90-neuron, 700-connection network with both broad phases. That network has rejected routes,
 self-connections and soma repairs. The two reconstructions must compare equal, and their
-JSON must match. `point_reconstruction_budget_tests` checks the budget's bounds.
+JSON must match. `point_reconstruction_budget_tests` checks the resource budget's bounds,
+the order of the requests (environment, recorded, automatic), and that a requested budget
+is recorded, kept by a reload with or without the stored anatomy, and not inherited by the
+next network.
 
 ## Test matrix
 
@@ -614,8 +623,11 @@ divided by the synapse count.
     runs already differ at step 0, in `w_in`, `w_out`, `w_hh_*` and the morphology built from
     them; the topology is the same. `RAYON_NUM_THREADS=1` does not change this.
   - It is not the seedless snapshot import that #181 fixes (`UNSEEDED_SNAPSHOT_RNG_SEED`):
-    that covers `import_snapshot`, and these runs never import. Not fixed in this branch. A
-    fix would draw the initial weights from the runner's seed.
+    that covers `import_snapshot`, and these runs never import. Not fixed in this branch.
+  - `NetworkConfig` has no seed field: `rng_seed` exists only at the top level of a snapshot.
+    So the default config carries no seed, and `Runner::new` has none to use. Its own
+    generator (`fastrand::Rng::new()`) and the first sensory weight (`fastrand::f64()`) are
+    entropy-seeded too. Seeding `Runner::new` would need a new seed input.
 
 ### Myelin migration error
 
@@ -691,8 +703,9 @@ or the slack seen above (up to 2x on the record) comes back.
   reach its first step with the uniqueness pass on; this needs a decision (see the options).
 - [x] 19 Dec: a layer move keeps the plasticity-modified weight (test); an import builds its
   morphology once (hash-checked); the route index takes 13 MB instead of 491 MB on NAO Core;
-  the point-only budget follows the memory headroom, up to 1.25 M connections (measured on
-  the male CNS).
+  the automatic point-only budget stays 50,000; a requested reconstruction follows the
+  memory headroom, up to 1.25 M connections (measured on the male CNS), and is recorded in
+  the snapshot.
 - [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
 - [ ] Segment slimming (72 B to 48 B): a follow-up.
 
