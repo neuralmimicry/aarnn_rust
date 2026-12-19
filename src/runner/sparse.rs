@@ -615,9 +615,13 @@ impl Runner {
         if self.net.use_morphology {
             nm_log!(
                 "[weights] weight_storage={:?} ignored: routed morphology (use_morphology) \
-                 needs dense recurrent weights; keeping them dense",
+                 needs dense recurrent weights; keeping them dense and recording \
+                 weight_storage=dense, so this network's snapshots re-import",
                 storage
             );
+            // A snapshot carries the request on; the import would then make
+            // the matrices sparse and refuse them next to morphology.
+            self.net.weight_storage = WeightStorage::Dense;
             return;
         }
         let max = u128::from(self.net.weight_storage_dense_max_bytes);
