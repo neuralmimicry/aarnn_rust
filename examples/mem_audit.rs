@@ -168,24 +168,30 @@ fn print_morphology_json(runner: &Runner) -> anyhow::Result<()> {
     struct State<'a> {
         morph: &'a aarnn_rust::morphology::Morphology,
     }
-    let mut counter = CountingWriter(0);
-    let t = Instant::now();
-    serde_json::to_writer_pretty(
-        &mut counter,
-        &Snapshot {
-            runtime_state: State {
-                morph: &runner.morph,
-            },
+    let value = Snapshot {
+        runtime_state: State {
+            morph: &runner.morph,
         },
-    )?;
+    };
     let synapses = runner.morph.synapses.len().max(1) as f64;
-    println!(
-        "morphology json {:.1} MiB ({:.1} B a morphology synapse, {} synapses, {:.1} s)",
-        mib(counter.0 as i64),
-        counter.0 as f64 / synapses,
-        runner.morph.synapses.len(),
-        t.elapsed().as_secs_f64()
-    );
+    // Pretty, as `export_network_json` writes it; compact, as central owner
+    // backups ask for it.
+    for pretty in [true, false] {
+        let mut counter = CountingWriter(0);
+        let t = Instant::now();
+        match pretty {
+            true => serde_json::to_writer_pretty(&mut counter, &value)?,
+            false => serde_json::to_writer(&mut counter, &value)?,
+        }
+        println!(
+            "morphology json{} {:.1} MiB ({:.1} B a morphology synapse, {} synapses, {:.1} s)",
+            if pretty { "" } else { " compact" },
+            mib(counter.0 as i64),
+            counter.0 as f64 / synapses,
+            runner.morph.synapses.len(),
+            t.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
 }
 
@@ -415,6 +421,11 @@ fn main() -> anyhow::Result<()> {
     versus("import peak", estimate.import_peak, import_peak);
     if !no_export {
         versus("export peak", estimate.export_peak, export_peak);
+    } else {
+        println!(
+            "estimate export peak  {:>9.1} MiB (export not run)",
+            mib(estimate.export_peak as i64)
+        );
     }
     println!(
         "rss loaded {:.1} -> {:.1} MiB after malloc_trim ({trimmed}); after export {:.1} -> {:.1} MiB",
