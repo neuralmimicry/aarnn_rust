@@ -1,7 +1,7 @@
 # ExecPlan: morphology slimming (synapse record, myelin per axon segment)
 
 Status: Phase A implemented on branch `feat/morphology-slimming` (started off `origin/main`
-06bb6590 on 18 Dec 2026, rebased onto d068d34b on 19 Dec). Phase B is a plan only; it waits for `feat/sparse-recurrent-weights`.
+06bb6590 on 18 Dec 2026, rebased onto edc4014c on 19 Dec). Phase B is a plan only; it waits for `feat/sparse-recurrent-weights`.
 See "Progress and plan changes" for what was measured and what changed from this plan.
 
 ## Problem
@@ -352,8 +352,17 @@ connections exceed its 50,000 budget.
 |---|---|---|
 | Uniqueness pass on (the default), with the index | not reached in 60 min (timeout) | 9.46 GB |
 | `enforce_unique_geometry: false` added to the file's `net` | 244 s load, 258 s with the step | 11.1 GB |
+| 19 Dec: the file unchanged, skipped by provenance (see the decision below) | 83.6 s load, 84.4 s with the step | 5.39 GB |
 
 So the pass is all of the remaining import time.
+
+The 19 Dec row ran on a scratch merge of `feat/sparse-recurrent-weights` (396837f6), main
+edc4014c and this branch with the provenance skip, under `heavy-slot` and
+`systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0`, with a load of about 25 on
+16 cores. The load logged `[import-geometry] uniqueness skipped (connectome provenance)`, and
+the first step took 0.70 s. It is faster and smaller than the 18 Dec row for three reasons:
+the import builds the morphology once (not twice), the 48 B record, and a less loaded laptop.
+The run did not separate those three effects.
 
 An instrumented run of the pass (25 min, then the timeout) built the index in 4.7 s. It then
 processed 1,048,576 of the 13,641,085 contacts in 1,144 s:
@@ -378,13 +387,37 @@ Each conflict resolved by the first jitter try moves the contact's post site by 
 so thousands of conflicts move it far from where it started. This follows from the code; it
 was not measured. At this density the pass cannot separate the contacts in any case.
 
-Options (decision needed; none is implemented):
+Options considered:
 
 1. Complete imports set `enforce_unique_geometry: false`, as measured above. It is an existing
    network option.
 2. Bound `near_colinear_overlap` by a distance. This changes results.
 3. Place each contact on its real neurite (from the SONATA or connectome placement) rather than
    at the soma midpoint. The density problem comes from the midpoint placement.
+
+Decision (19 Dec): option 1, by provenance. A snapshot whose `connectome_labels` mark an
+imported connectome (`connectome_provenance`, from #183) and whose `net` does not name
+`enforce_unique_geometry` loads with the pass off, and the load logs
+`[import-geometry] uniqueness skipped (connectome provenance)`. It is set where #183 backfills
+the rewiring flag (`snapshot_metadata_from_raw`, from the fields present in the file). An
+explicit `true` in the file still runs the pass. Designed networks are unchanged, and the
+colinear test is not bounded. Tests: `connectome_import_geometry_tests`.
+
+#### Follow-up: contacts on real neurites
+
+The skip leaves the contacts where they are: stacked at the soma midpoints, as before. Option
+3 removes the density at its source, and would let the pass run (or become unnecessary):
+
+- Place each contact at its reconstructed position on the pre and post neurites. For BANC the
+  candidates are its per-synapse coordinates, or its neuron skeletons with each contact snapped
+  to the nearest skeleton segment of both cells. Male CNS v1.0 has the same kinds of data.
+- Both need data this repository does not hold yet. Fetching it (size, licence, where it
+  lives) is the user's decision; nothing is fetched here.
+- The import would write the sites into the stored morphology, so a reload keeps them. The
+  per-contact record (Phase B) and the lossless site codec fit this: a site on a segment costs
+  one fraction.
+- Measure the uniqueness pass again on the placed contacts before deciding whether a
+  connectome should still skip it.
 
 Tests (`morphology::tests`):
 
@@ -641,7 +674,13 @@ does not have). The head runs with `NM_MYELIN_MODEL=per_synapse_legacy`. Digests
 | NAO body, 500 steps | `0fb6b6c31c1eb87a` | `bb2810feebdb03a8` | `9beb0a80b9222488` | 4,758 of 4,758 same |
 | NAO, stage 13 Human, 500 steps | `5c55e5175e95bcd0` | `7d12fd2d40443bff` | `a27e24084d603ce7` | 4,757 of 4,757 same; attenuation ratio 1.0000 |
 
-Tests on the rebased head (`UCX_VFS_ENABLE=n`): lib 1,258 passed, 5 ignored; integration 33
+Against 3e63242b (#181), every row is again the same on both sides. Spikes and delays keep
+the digests above. The NAO state digests are `a43736f8de590200` (body) and
+`0e8b411e0f1a251b` (stage 13) on both sides: #181 seeds the import of a file without a seed,
+and the NAO file has none. #183 and the provenance skip act only on connectome imports, and
+none of these runs is one.
+
+Tests on the head rebased onto d068d34b (`UCX_VFS_ENABLE=n`): lib 1,258 passed, 5 ignored; integration 33
 binaries, 200 passed; `web_ui` 71; `aarnn-sonata` 26; `phase0_baseline` passed; doc tests and
 clippy (`--all-features --lib --bins`) clean.
 
@@ -715,15 +754,19 @@ or the slack seen above (up to 2x on the record) comes back.
 - [x] Measurements and parity (above).
 - [x] Rebased onto b1126f17 (#166 SONATA) and 79beaf17 (#177); SONATA placement test.
 - [x] Import-time morphology on a complete fly: uniqueness index, point-only reconstruction
-  grids, the onset fix, and the BANC and NAO Core measurements (above). BANC still does not
-  reach its first step with the uniqueness pass on; this needs a decision (see the options).
+  grids, the onset fix, and the BANC and NAO Core measurements (above). BANC does not reach
+  its first step with the uniqueness pass on; 19 Dec: a connectome skips it unless its file
+  names it, and BANC reaches its first step in 84 s (see the decision under the options).
+- [ ] Contacts on real neurites (BANC synapse coordinates or skeletons): a follow-up; the data
+  fetch is the user's decision.
 - [x] 19 Dec: a layer move keeps the plasticity-modified weight (test); an import builds its
   morphology once (hash-checked); the route index takes 13 MB instead of 491 MB on NAO Core;
   the automatic point-only budget stays 50,000; a requested reconstruction follows the
   memory headroom, up to 1.25 M connections (measured on the male CNS), and is recorded in
   the snapshot.
-- [x] 19 Dec: rebased onto d068d34b (#179, #180); `per_synapse_legacy` parity against it on
-  NAO and the default network (above).
+- [x] 19 Dec: rebased onto d068d34b (#179, #180), then 3e63242b (#181) and edc4014c (#183);
+  `per_synapse_legacy` parity against d068d34b and 3e63242b on NAO and the default network
+  (above).
 - [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
 - [ ] Segment slimming (72 B to 48 B): a follow-up.
 
