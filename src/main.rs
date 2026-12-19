@@ -1909,13 +1909,13 @@ fn align_startup_snapshot(
     // consuming or reseeding the process-wide random stream.
     let snapshot_seed = decoded.rng_seed;
     let seed = snapshot_seed.unwrap_or_else(|| stable_snapshot_seed(&snapshot_json));
-    let mut runner = crate::runner::Runner::new(
+    let mut runner = crate::runner::Runner::try_new(
         LIFParams::default(),
         STDPParams::default(),
         decoded.net,
         neuron_model,
         learning,
-    );
+    )?;
     if snapshot_seed.is_none() {
         // Import may reset runtime arrays before restoring the optional seed.
         // Seed first so even a legacy snapshot without `rng_seed` stays stable.
@@ -3730,13 +3730,13 @@ fn handle_axon_delay_model_command(
         LearningRule::Oja => sim::Learning::Oja,
         LearningRule::Aarnn => sim::Learning::Aarnn,
     };
-    let mut runner = Runner::new(
+    let mut runner = Runner::try_new(
         LIFParams::default(),
         STDPParams::default(),
         snapshot.net.clone(),
         neuron_model,
         learning,
-    );
+    )?;
     runner.import_snapshot(snapshot)?;
     let change = runner.set_axon_delay_model(model);
     let json = runner.export_network_json()?;
@@ -5480,7 +5480,7 @@ fn main() -> anyhow::Result<()> {
 
     // Step 4: Batch Simulation Execution
     // Perform the time-stepping simulation of the SNN.
-    let sim_out = sim::run_snn(
+    let sim_out = match sim::run_snn(
         args.simulation_time_ms,
         &lif,
         &stdp,
@@ -5489,7 +5489,14 @@ fn main() -> anyhow::Result<()> {
         &sensory_spikes,
         neuron_model,
         learning,
-    );
+    ) {
+        Ok(sim_out) => sim_out,
+        Err(msg) => {
+            return Err(anyhow::anyhow!(
+                "this network cannot run in batch mode: {msg}"
+            ));
+        }
+    };
 
     // Step 5: Post-Simulation Analysis and Reporting
     let total_h_spikes: usize = sim_out

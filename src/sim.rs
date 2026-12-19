@@ -597,6 +597,9 @@ fn disable_cl_stp(
 /// * `sensory_spikes`: Pre-generated input spike trains for the sensory layer.
 /// * `neuron_model`: The specific mathematical model to use for hidden/output neurons.
 /// * `learning`: The selected synaptic plasticity rule.
+///
+/// Returns the reason instead, without simulating, for a network this batch
+/// path cannot run ([`batch_simulator_refusal`]).
 pub fn run_snn(
     t_ms: f64,
     lif: &LIFParams,
@@ -606,33 +609,10 @@ pub fn run_snn(
     sensory_spikes: &Array2<i8>,
     neuron_model: NeuronModel,
     learning: Learning,
-) -> SimOut {
-    // This batch path integrates only the net E-I sum as a current, with
-    // the RS preset for every AARNN cell; refuse the separate channels and
-    // conductance-based inhibition loudly rather than run them as the net
-    // current-based form.
-    assert!(
-        !(matches!(neuron_model, NeuronModel::Aarnn)
-            && cfg.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate),
-        "aarnn_synaptic_integration = separate is not implemented by the batch \
-         simulator (sim::run_snn); step the network with the Runner instead"
-    );
-    let reversal_set = match neuron_model {
-        NeuronModel::Aarnn => {
-            cfg.aarnn_bio.inhibitory_reversal_mv.is_some()
-                || cfg
-                    .neuron_types
-                    .iter()
-                    .any(|t| t.bio_params.inhibitory_reversal_mv.is_some())
-        }
-        NeuronModel::Izh(p) => p.inh_reversal_mv.is_some(),
-        _ => false,
-    };
-    assert!(
-        !reversal_set,
-        "inhibitory_reversal_mv (conductance-based inhibition) is not implemented by the \
-         batch simulator (sim::run_snn); step the network with the Runner instead"
-    );
+) -> Result<SimOut, String> {
+    if let Some(msg) = batch_simulator_refusal(cfg, neuron_model) {
+        return Err(msg);
+    }
     let izh_params = match neuron_model {
         NeuronModel::Izh(p) => Some(p),
         NeuronModel::Aarnn => Some(IzhikevichParams::from_preset("RS", lif.dt)),
@@ -1689,7 +1669,7 @@ pub fn run_snn(
         }
     }
 
-    SimOut {
+    Ok(SimOut {
         spikes_h: hidden_spike_recordings,
         spikes_o: output_spike_recordings,
         weights: WeightsOut {
@@ -1700,7 +1680,45 @@ pub fn run_snn(
         },
         longterm_conn: longterm,
         total_conn: total,
+    })
+}
+
+/// Why the batch simulator ([`run_snn`]) cannot run `cfg` as a
+/// `neuron_model` network, if it cannot. It integrates only the net E-I sum
+/// as a current, with the RS preset for every AARNN cell, so it refuses the
+/// separate channels and conductance-based inhibition rather than run them
+/// as the net current-based form. A cell type's own reversal counts only in
+/// a `growth3d` build, as for the runner
+/// ([`crate::runner::synaptic_reversal_refusal`]).
+pub fn batch_simulator_refusal(cfg: &NetworkConfig, neuron_model: NeuronModel) -> Option<String> {
+    let mut asked = Vec::new();
+    if matches!(neuron_model, NeuronModel::Aarnn)
+        && cfg.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate
+    {
+        asked.push("aarnn_synaptic_integration = separate");
     }
+    let reversal_set = match neuron_model {
+        NeuronModel::Aarnn => {
+            cfg.aarnn_bio.inhibitory_reversal_mv.is_some()
+                || (cfg!(feature = "growth3d")
+                    && cfg
+                        .neuron_types
+                        .iter()
+                        .any(|t| t.bio_params.inhibitory_reversal_mv.is_some()))
+        }
+        NeuronModel::Izh(p) => p.inh_reversal_mv.is_some(),
+        _ => false,
+    };
+    if reversal_set {
+        asked.push("inhibitory_reversal_mv (conductance-based inhibition)");
+    }
+    (!asked.is_empty()).then(|| {
+        format!(
+            "{} is not implemented by the batch simulator (sim::run_snn); step the network \
+             with the Runner instead (`--continuous`, the UI or a distributed node)",
+            asked.join(" and ")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1800,7 +1818,8 @@ mod tests {
             &sensory_spikes,
             NeuronModel::Lif,
             Learning::Stdp,
-        );
+        )
+        .expect("a LIF network runs");
 
         assert_eq!(out.spikes_h.len(), cfg.num_hidden_layers);
         assert_eq!(out.spikes_o.shape(), &[10, cfg.num_output_neurons]);
@@ -1818,7 +1837,7 @@ mod tests {
         let built = build_network(&cfg, &mut rng);
         let sensory_spikes = Array2::<i8>::zeros((5, cfg.num_sensory_neurons));
         let before = GLOBAL_START_REQUESTS.with(std::cell::Cell::get);
-        let _ = run_snn(
+        run_snn(
             5.0,
             &LIFParams::default(),
             &STDPParams::default(),
@@ -1827,7 +1846,8 @@ mod tests {
             &sensory_spikes,
             NeuronModel::Aarnn,
             Learning::Aarnn,
-        );
+        )
+        .expect("the default AARNN network runs in batch mode");
         assert_eq!(GLOBAL_START_REQUESTS.with(std::cell::Cell::get), before);
     }
 }

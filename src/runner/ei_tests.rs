@@ -172,25 +172,40 @@ fn separate_integration_blocks_the_device_core() {
     assert_ne!(r.device_blocker(), Some("separate_synaptic_integration"));
 }
 
-/// The batch simulator has no separate channels: it refuses them.
+/// The batch simulator has no separate channels: it refuses them with the
+/// reason, without simulating.
 #[test]
-#[should_panic(expected = "not implemented by the batch simulator")]
 fn batch_simulator_refuses_separate_integration() {
     let mut cfg = NetworkConfig::default();
     cfg.aarnn_synaptic_integration = SynapticIntegration::Separate;
+    let msg = run_batch(&cfg, NeuronModel::Aarnn).expect_err("refused");
+    assert!(
+        msg.contains("separate") && msg.contains("not implemented by the batch simulator"),
+        "{msg}"
+    );
+    // another model does not use the AARNN channels
+    assert!(run_batch(&cfg, NeuronModel::Lif).is_ok());
+}
+
+/// One batch run of `cfg` as a `model` network.
+fn run_batch(cfg: &NetworkConfig, model: NeuronModel) -> Result<crate::sim::SimOut, String> {
     use rand::SeedableRng;
-    let built = crate::network::build_network(&cfg, &mut rand::rngs::StdRng::seed_from_u64(1));
+    let built = crate::network::build_network(cfg, &mut rand::rngs::StdRng::seed_from_u64(1));
     let spikes = Array2::<i8>::zeros((2, cfg.num_sensory_neurons));
-    let _ = crate::sim::run_snn(
+    let learning = match model {
+        NeuronModel::Aarnn => Learning::Aarnn,
+        _ => Learning::Stdp,
+    };
+    crate::sim::run_snn(
         2.0,
         &LIFParams::default(),
         &STDPParams::default(),
-        &cfg,
+        cfg,
         built,
         &spikes,
-        NeuronModel::Aarnn,
-        Learning::Aarnn,
-    );
+        model,
+        learning,
+    )
 }
 
 /// The mode survives a snapshot round trip and defaults to `net` for a
@@ -313,14 +328,13 @@ fn a_typed_reversal_is_checked_against_its_own_rest() {
     assert_eq!(synaptic_reversal_refusal(&net), None);
 }
 
-/// Every way in refuses such a network: a new runner (it has no error
-/// return, so it panics with the reason), a JSON configuration, a snapshot
-/// and a live configuration change (which keeps the running one).
+/// Every way in refuses such a network: a new runner (`Runner::new`
+/// panics with the reason, `Runner::try_new` returns it), a JSON
+/// configuration, a snapshot and a live configuration change (which keeps
+/// the running one).
 #[test]
 fn every_entry_point_refuses_reversals_without_driving_force() {
-    let mut bad = NetworkConfig::default();
-    bad.aarnn_bio.izh_preset = "RS".into();
-    bad.aarnn_bio.inhibitory_reversal_mv = Some(-60.0);
+    let bad = rs_with_reversal_above_rest();
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Runner::new(
             LIFParams::default(),
@@ -331,6 +345,16 @@ fn every_entry_point_refuses_reversals_without_driving_force() {
         )
     }));
     assert!(built.is_err(), "Runner::new accepted the configuration");
+    let refused = Runner::try_new(
+        LIFParams::default(),
+        STDPParams::default(),
+        bad.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    )
+    .err()
+    .expect("Runner::try_new accepted the configuration");
+    assert!(refused.to_string().contains("refused"), "{refused}");
     let mut r = paired_runner(1, SynapticIntegration::Net);
     let json = serde_json::to_string(&bad).unwrap();
     assert!(r.import_config_json(&json).is_err());
@@ -341,6 +365,62 @@ fn every_entry_point_refuses_reversals_without_driving_force() {
     assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
     r.apply_config(bad);
     assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
+}
+
+/// An RS network (rest -70 mV) with an inhibitory reversal of -60 mV,
+/// above its rest: the AARNN model refuses it.
+fn rs_with_reversal_above_rest() -> NetworkConfig {
+    let mut net = NetworkConfig::default();
+    net.aarnn_bio.izh_preset = "RS".into();
+    net.aarnn_bio.inhibitory_reversal_mv = Some(-60.0);
+    net
+}
+
+/// The one rule for every way in: the reversals are refused where they are
+/// used, by the AARNN model. A LIF runner does not use them, so it builds
+/// such a network (reporting them), restores its own snapshot and takes the
+/// configuration again; switching that runner to AARNN is refused and
+/// leaves it as it was, and an AARNN runner refuses the snapshot.
+#[test]
+fn a_lif_runner_restores_a_network_only_aarnn_refuses() {
+    let bad = rs_with_reversal_above_rest();
+    let lif = |net: NetworkConfig| {
+        Runner::try_new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        )
+    };
+    let mut r = lif(bad.clone()).expect("a LIF runner builds it");
+    let snapshot = r.export_network_json().expect("snapshot");
+    let mut restored = lif(NetworkConfig::default()).expect("LIF runner");
+    restored
+        .import_network_json(&snapshot)
+        .expect("a LIF runner restores its own snapshot");
+    assert_eq!(restored.net.aarnn_bio.inhibitory_reversal_mv, Some(-60.0));
+    restored
+        .import_config_json(&serde_json::to_string(&bad).unwrap())
+        .expect("and its configuration");
+    r.apply_config(bad.clone());
+    assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, Some(-60.0));
+    assert!(!r.set_model(NeuronModel::Aarnn), "AARNN uses the reversal");
+    assert!(matches!(r.neuron_model, NeuronModel::Lif));
+    let mut aarnn = paired_runner(1, SynapticIntegration::Net);
+    assert!(aarnn.import_network_json(&snapshot).is_err());
+    assert_eq!(aarnn.net.aarnn_bio.inhibitory_reversal_mv, None);
+}
+
+/// A reason is logged once per process, however often a runner is built
+/// for the same network (warm-copy refreshes rebuild one every few
+/// seconds).
+#[test]
+fn each_report_is_logged_once() {
+    let msg = format!("report-{}", fastrand::u64(..));
+    assert!(first_report(&msg));
+    assert!(!first_report(&msg));
+    assert!(first_report(&format!("{msg}-other")));
 }
 
 /// The net integration's conductance-based inhibition acts on synaptic
@@ -390,25 +470,28 @@ fn net_reversal_shunts_only_synaptic_inhibition() {
 }
 
 /// Nor does it have conductance-based inhibition: a reversal refuses too.
+/// A cell type's own reversal counts only where the build honours per-type
+/// biology (`growth3d`), as for the runner.
 #[test]
-#[should_panic(
-    expected = "inhibitory_reversal_mv (conductance-based inhibition) is not implemented"
-)]
 fn batch_simulator_refuses_inhibitory_reversals() {
     let mut cfg = NetworkConfig::default();
     cfg.aarnn_bio.inhibitory_reversal_mv = Some(-75.0);
-    use rand::SeedableRng;
-    let built = crate::network::build_network(&cfg, &mut rand::rngs::StdRng::seed_from_u64(1));
-    let spikes = Array2::<i8>::zeros((2, cfg.num_sensory_neurons));
-    let _ = crate::sim::run_snn(
-        2.0,
-        &LIFParams::default(),
-        &STDPParams::default(),
-        &cfg,
-        built,
-        &spikes,
-        NeuronModel::Aarnn,
-        Learning::Aarnn,
+    let msg = run_batch(&cfg, NeuronModel::Aarnn).expect_err("refused");
+    assert!(
+        msg.contains("inhibitory_reversal_mv (conductance-based inhibition) is not implemented"),
+        "{msg}"
+    );
+    cfg.aarnn_bio.inhibitory_reversal_mv = None;
+    cfg.neuron_types = vec![crate::config::NeuronTypeConfig {
+        name: "Inhibited".to_string(),
+        bio_params: crate::config::AarnnBioParams {
+            inhibitory_reversal_mv: Some(-75.0),
+            ..cfg.aarnn_bio.clone()
+        },
+    }];
+    assert_eq!(
+        crate::sim::batch_simulator_refusal(&cfg, NeuronModel::Aarnn).is_some(),
+        cfg!(feature = "growth3d")
     );
 }
 

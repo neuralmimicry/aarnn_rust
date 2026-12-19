@@ -8610,6 +8610,10 @@ impl Runner {
     ///   output neurons are formed dynamically, while the explicitly configured
     ///   hidden topology is preserved as the starting point for growth.
     /// - Morphology is (re)built automatically when available and needed.
+    ///
+    /// Panics on a network whose synaptic reversal potentials this model
+    /// cannot run ([`synaptic_refusal`]); a configuration or snapshot from
+    /// outside the program is built with [`Self::try_new`].
     pub fn new(
         lif: LIFParams,
         stdp: STDPParams,
@@ -8617,13 +8621,37 @@ impl Runner {
         neuron_model: NeuronModel,
         learning: Learning,
     ) -> Self {
+        Self::try_new(lif, stdp, net, neuron_model, learning)
+            .unwrap_or_else(|error| panic!("[error] {error}"))
+    }
+
+    /// [`Self::new`], refusing with an error, not a panic, a network whose
+    /// synaptic reversal potentials this model cannot run
+    /// ([`synaptic_refusal`]).
+    pub fn try_new(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+    ) -> anyhow::Result<Self> {
+        if let Some(msg) = refuse_synaptic_reversals(&net, neuron_model) {
+            anyhow::bail!("[synaptic] {msg}");
+        }
         if matches!(neuron_model, NeuronModel::Aarnn) {
             warn_per_type_biology_ignored(&net);
-            if let Some(msg) = refuse_synaptic_reversals(&net) {
-                panic!("[error] [synaptic] {msg}");
-            }
         }
         warn_synaptic_integration_unsupported(&net, neuron_model);
+        Ok(Self::build(lif, stdp, net, neuron_model, learning))
+    }
+
+    fn build(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+    ) -> Self {
         let mut net_actual = net.clone();
         // A new network measures axonal delays along the axon tree unless
         // its configuration (or NM_AXON_DELAY_MODEL) says otherwise.
@@ -9283,7 +9311,7 @@ impl Runner {
     #[allow(dead_code)]
     pub fn import_config_json(&mut self, s: &str) -> anyhow::Result<()> {
         let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(s)?;
-        if let Some(msg) = refuse_synaptic_reversals(&cfg) {
+        if let Some(msg) = refuse_synaptic_reversals(&cfg, self.neuron_model) {
             anyhow::bail!(msg);
         }
         cfg.deployment.migrate_legacy_import();
@@ -10104,13 +10132,15 @@ impl Runner {
     /// The decode and rebuild transients are handed back to the kernel
     /// afterwards ([`crate::monitor::release_free_heap`]).
     pub fn import_snapshot(&mut self, snap: Snapshot) -> anyhow::Result<()> {
-        if let Some(msg) = refuse_synaptic_reversals(&snap.net) {
+        if let Some(msg) = refuse_synaptic_reversals(&snap.net, self.neuron_model) {
             anyhow::bail!(msg);
         }
         let imported = self.import_snapshot_inner(snap);
         crate::monitor::release_free_heap(false);
         if imported.is_ok() {
-            warn_per_type_biology_ignored(&self.net);
+            if matches!(self.neuron_model, NeuronModel::Aarnn) {
+                warn_per_type_biology_ignored(&self.net);
+            }
             warn_synaptic_integration_unsupported(&self.net, self.neuron_model);
         }
         imported
@@ -10550,14 +10580,12 @@ impl Runner {
     /// (like sensory/output counts) are correctly handled via resizes and that
     /// the internal state remains consistent with the new parameters.
     ///
-    /// A configuration whose synaptic reversal potentials cannot run (see
-    /// [`synaptic_reversal_refusal`]) is refused: logged as an error and not
+    /// A configuration whose synaptic reversal potentials this model cannot
+    /// run (see [`synaptic_refusal`]) is refused: logged as an error and not
     /// applied, the running configuration stays.
     pub fn apply_config(&mut self, mut new_net: NetworkConfig) {
         observe_time!("Runner::apply_config");
-        if matches!(self.neuron_model, NeuronModel::Aarnn)
-            && refuse_synaptic_reversals(&new_net).is_some()
-        {
+        if refuse_synaptic_reversals(&new_net, self.neuron_model).is_some() {
             return;
         }
         warn_synaptic_integration_unsupported(&new_net, self.neuron_model);
@@ -10927,9 +10955,19 @@ impl Runner {
         self.clear_traces();
     }
     /// Switch neuron model and perform a full reset (membranes, histories, morph).
-    pub fn set_model(&mut self, m: NeuronModel) {
+    ///
+    /// Returns `false`, with the reason logged and the runner unchanged, for
+    /// a model that cannot run this network's synaptic reversal potentials
+    /// ([`synaptic_refusal`]): a network another model accepted (it does not
+    /// use them) is refused by the AARNN model, which does.
+    pub fn set_model(&mut self, m: NeuronModel) -> bool {
+        if refuse_synaptic_reversals(&self.net, m).is_some() {
+            return false;
+        }
+        warn_synaptic_integration_unsupported(&self.net, m);
         self.neuron_model = m;
         self.reset();
+        true
     }
 
     /// Update simulation time step Δt and recompute dependent integration constants and delays.
@@ -29289,11 +29327,29 @@ pub fn per_type_biology_ignored(net: &crate::config::NetworkConfig) -> Option<St
     })
 }
 
-/// Log [`per_type_biology_ignored`] loudly (stderr and the runtime log).
+/// Whether `msg` is new to this process; each distinct message is logged
+/// once, however often a runner is built or imported for the same network
+/// (warm-copy refreshes rebuild one every few seconds).
+fn first_report(msg: &str) -> bool {
+    static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reported.iter().any(|seen| seen == msg) {
+        return false;
+    }
+    reported.push(msg.to_owned());
+    true
+}
+
+/// Log [`per_type_biology_ignored`] loudly (stderr and the runtime log),
+/// once per process for each network it describes.
 fn warn_per_type_biology_ignored(net: &crate::config::NetworkConfig) {
     if let Some(msg) = per_type_biology_ignored(net) {
-        eprintln!("[error] [biology] {msg}");
-        nm_log!("[error] [biology] {msg}");
+        if first_report(&msg) {
+            eprintln!("[error] [biology] {msg}");
+            nm_log!("[error] [biology] {msg}");
+        }
     }
 }
 
@@ -29434,18 +29490,38 @@ pub fn synaptic_integration_unsupported(
 }
 
 /// Log [`synaptic_integration_unsupported`] loudly (stderr and the runtime
-/// log).
+/// log), once per process for each network it describes.
 fn warn_synaptic_integration_unsupported(net: &crate::config::NetworkConfig, model: NeuronModel) {
     if let Some(msg) = synaptic_integration_unsupported(net, model) {
-        eprintln!("[error] [synaptic] {msg}");
-        nm_log!("[error] [synaptic] {msg}");
+        if first_report(&msg) {
+            eprintln!("[error] [synaptic] {msg}");
+            nm_log!("[error] [synaptic] {msg}");
+        }
     }
 }
 
-/// [`synaptic_reversal_refusal`] logged loudly (stderr and the runtime
-/// log), as an error for the caller to refuse the network with.
-fn refuse_synaptic_reversals(net: &crate::config::NetworkConfig) -> Option<String> {
-    let msg = synaptic_reversal_refusal(net)?;
+/// Why a `model` runner cannot run `net`, if it cannot: the one rule every
+/// way in (a new runner, a configuration, a snapshot, a model switch)
+/// applies. The synaptic reversal potentials are refused
+/// ([`synaptic_reversal_refusal`]) where they are used, by the AARNN
+/// model; another model does not use them, so it accepts the network and
+/// reports them ([`synaptic_integration_unsupported`]). A network accepted
+/// by one model can therefore be refused when its runner switches to AARNN.
+pub fn synaptic_refusal(net: &crate::config::NetworkConfig, model: NeuronModel) -> Option<String> {
+    if matches!(model, NeuronModel::Aarnn) {
+        synaptic_reversal_refusal(net)
+    } else {
+        None
+    }
+}
+
+/// [`synaptic_refusal`] logged loudly (stderr and the runtime log), as an
+/// error for the caller to refuse the network with.
+fn refuse_synaptic_reversals(
+    net: &crate::config::NetworkConfig,
+    model: NeuronModel,
+) -> Option<String> {
+    let msg = synaptic_refusal(net, model)?;
     eprintln!("[error] [synaptic] {msg}");
     nm_log!("[error] [synaptic] {msg}");
     Some(msg)

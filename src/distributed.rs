@@ -10596,13 +10596,15 @@ struct RunnerParameters {
 }
 
 impl RunnerParameters {
-    /// A fresh runner for `net` with these parameters, ready for an import.
-    fn new_runner(self, net: NetworkConfig) -> Runner {
+    /// A fresh runner for `net` with these parameters, ready for an import;
+    /// the reason when this model cannot run `net` ([`Runner::try_new`]).
+    fn new_runner(self, net: NetworkConfig) -> Result<Runner, String> {
         #[allow(unused_mut)]
-        let mut runner = Runner::new(self.lif, self.stdp, net, self.model, self.learning);
+        let mut runner = Runner::try_new(self.lif, self.stdp, net, self.model, self.learning)
+            .map_err(|error| error.to_string())?;
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         runner.set_morpho_async(self.morpho_async);
-        runner
+        Ok(runner)
     }
 }
 
@@ -10628,7 +10630,9 @@ fn build_warm_copy_runner(
         .map_err(|error| format!("owner {source} snapshot does not decode: {error}"))?;
     drop(snapshot_json);
     let owner_step = snapshot.t as u64;
-    let mut runner = parameters.new_runner(snapshot.net.clone());
+    let mut runner = parameters
+        .new_runner(snapshot.net.clone())
+        .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
     runner
         .import_snapshot(snapshot)
         .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
@@ -22295,11 +22299,14 @@ impl DistributedNode {
                         let has_snapshot_topo = false;
                         let built = crate::node_loads::run_background(move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
-                            let mut runner = runner_parameters.new_runner(snapshot.net.clone());
-                            runner
-                                .import_snapshot(*snapshot)
-                                .map(|()| runner)
-                                .map_err(|error| error.to_string())
+                            runner_parameters.new_runner(snapshot.net.clone()).and_then(
+                                |mut runner| {
+                                    runner
+                                        .import_snapshot(*snapshot)
+                                        .map(|()| runner)
+                                        .map_err(|error| error.to_string())
+                                },
+                            )
                         })
                         .await
                         .unwrap_or_else(|error| Err(format!("the import task failed: {error}")));
@@ -22442,8 +22449,9 @@ impl DistributedNode {
                     }
                     if !cmd.neuron_model.is_empty() {
                         if let Some(m) = NeuronModel::from_str(&cmd.neuron_model) {
-                            if net.runner.neuron_model != m {
-                                net.runner.set_model(m);
+                            // A model that cannot run this network is
+                            // refused (logged); the running one stays.
+                            if net.runner.neuron_model != m && net.runner.set_model(m) {
                                 #[cfg(feature = "superdense_executor")]
                                 net.superdense.reset();
                             }
@@ -22582,8 +22590,18 @@ impl DistributedNode {
                         let active_layers = active_layers.clone();
                         crate::node_loads::run_background(move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
-                            let mut runner =
-                                Runner::new(lif, stdp, net_cfg.clone(), model, learning);
+                            // A network this model cannot run is refused
+                            // with its reason, before any import.
+                            let mut runner = match Runner::try_new(
+                                lif,
+                                stdp,
+                                net_cfg.clone(),
+                                model,
+                                learning,
+                            ) {
+                                Ok(runner) => runner,
+                                Err(error) => return Err(error.to_string()),
+                            };
                             let import_error = snapshot.and_then(|snapshot| {
                                 runner
                                     .import_snapshot(*snapshot)
@@ -22608,13 +22626,21 @@ impl DistributedNode {
                                     runner.rebuild_default_topology();
                                 }
                             }
-                            (runner, import_error)
+                            Ok((runner, import_error))
                         })
                         .await
                     };
                     #[cfg_attr(not(feature = "replicated_durability"), allow(unused_mut))]
                     let (mut runner, import_error) = match built {
-                        Ok(built) => built,
+                        Ok(Ok(built)) => built,
+                        Ok(Err(error)) => {
+                            nm_err!(
+                                "[error] LoadNetwork for {} not applied: {}",
+                                cmd.network_id,
+                                error
+                            );
+                            return;
+                        }
                         Err(error) => {
                             nm_err!(
                                 "[error] LoadNetwork for {} not applied: building its runner failed: {}",
@@ -44698,5 +44724,47 @@ fn release_stale_device_now(net_arc: &Arc<RwLock<ManagedNetwork>>) {
         .is_ok_and(|net| net.runner.device_stale());
     if stale && let Ok(mut net) = net_arc.try_write() {
         net.runner.release_stale_device();
+    }
+}
+
+/// Background imports refuse, with the reason, a snapshot whose synaptic
+/// reversal potentials the node's model cannot run, instead of panicking
+/// while building the runner for it.
+#[cfg(test)]
+mod synaptic_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_warm_copy_of_a_network_the_model_cannot_run_is_refused() {
+        // An RS network with an inhibitory reversal above its -70 mV rest:
+        // a LIF runner holds it (it does not use the reversal), AARNN
+        // refuses it.
+        let mut net = NetworkConfig::default();
+        net.aarnn_bio.izh_preset = "RS".into();
+        net.aarnn_bio.inhibitory_reversal_mv = Some(-60.0);
+        let owner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let json = owner.export_network_json().expect("snapshot");
+        let aarnn = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        let error = build_warm_copy_runner(runner_parameters(&aarnn), "owner", json.clone())
+            .err()
+            .expect("refused");
+        assert!(
+            error.contains("synaptic reversal potentials refused"),
+            "{error}"
+        );
+        let lif = runner_parameters(&owner);
+        assert!(build_warm_copy_runner(lif, "owner", json).is_ok());
     }
 }
