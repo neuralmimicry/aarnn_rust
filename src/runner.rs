@@ -707,6 +707,14 @@ pub struct SnapshotRuntimeState {
     pub metabolic_accumulated_dt: f32,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub morpho_async_seq: u64,
+    /// The network's `Morphology::evolve` state; absent for a network that
+    /// has never evolved (and in older snapshots): the initial state.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::morphology::EvolveState::is_initial"
+    )]
+    pub morpho_evolve: crate::morphology::EvolveState,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub released_events: Vec<crate::morphology::ReleasedEvent>,
     #[cfg(any(feature = "ui", feature = "growth3d"))]
@@ -3492,6 +3500,10 @@ pub struct Runner {
     morpho_async_rx: Option<std::sync::Arc<std::sync::Mutex<Receiver<MorphoAsyncResult>>>>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_seq: u64,
+    /// This network's own `Morphology::evolve` state (call count and
+    /// contact-search tuning); never shared with another runner.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    morpho_evolve: crate::morphology::EvolveState,
     /// Built by [`Runner::import_shell`] and not yet imported into.
     import_shell: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -3987,6 +3999,8 @@ struct RealtimeIpcPolicy {
 struct MorphoAsyncResult {
     seq: u64,
     morph: Morphology,
+    /// The worker's evolve state, after its call.
+    evolve: crate::morphology::EvolveState,
     res: EvolutionResult,
 }
 
@@ -4492,6 +4506,12 @@ impl Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub(crate) fn morpho_async(&self) -> bool {
         self.morpho_async_enabled
+    }
+
+    /// This network's `Morphology::evolve` state.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    pub fn morpho_evolve_state(&self) -> crate::morphology::EvolveState {
+        self.morpho_evolve
     }
 
     /// Evolve morphology on the stepping thread (`false`) or in the
@@ -9871,6 +9891,8 @@ impl Runner {
             morpho_async_rx: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: 0,
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            morpho_evolve: crate::morphology::EvolveState::default(),
             import_shell: false,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             released_events: Vec::with_capacity(256),
@@ -10284,6 +10306,8 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: self.morpho_async_seq,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            morpho_evolve: self.morpho_evolve.for_snapshot(),
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
             released_events: self.released_events.clone(),
             #[cfg(any(feature = "ui", feature = "growth3d"))]
             last_i_h0: self.last_i_h0.as_ref().map(vec_from_arr1_f64),
@@ -10494,6 +10518,7 @@ impl Runner {
             self.morpho_accumulated_dt = state.morpho_accumulated_dt;
             self.metabolic_accumulated_dt = state.metabolic_accumulated_dt;
             self.morpho_async_seq = state.morpho_async_seq;
+            self.morpho_evolve = state.morpho_evolve;
             self.released_events = state.released_events;
             self.settle_loaded_myelin(state.morph_format);
         }
@@ -11140,6 +11165,13 @@ impl Runner {
         let snapshot_step = snap.t;
         let snapshot_time_ms = snap.t_ms.max(0.0);
         let snapshot_runtime_state = snap.runtime_state.take();
+        // The imported network evolves from its own state (its runtime
+        // state's, restored below, or the initial one), never from the one
+        // the previous network left in this runner.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            self.morpho_evolve = crate::morphology::EvolveState::default();
+        }
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         let has_snapshot_morphology = snapshot_runtime_state
             .as_ref()
@@ -24683,6 +24715,7 @@ impl Runner {
                 return;
             }
             self.morph = done.morph;
+            self.morpho_evolve = done.evolve;
             self.apply_morpho_evolution_result(done.res);
             self.morpho_async_seq = done.seq;
         }
@@ -24696,6 +24729,9 @@ impl Runner {
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
         let net_view = self.build_morpho_net_view(sleep_active);
         let morph = self.morph.clone();
+        // The worker evolves this network's state; a result that is
+        // discarded (the topology changed meanwhile) leaves it as it was.
+        let mut evolve = self.morpho_evolve;
         #[cfg(feature = "opencl")]
         let cl = self.cl.clone();
         let seq = self.morpho_async_seq.wrapping_add(1);
@@ -24714,16 +24750,17 @@ impl Runner {
             let res = {
                 #[cfg(feature = "opencl")]
                 {
-                    morph_local.evolve(&net_view, is_aarnn, dt, cl.as_ref())
+                    morph_local.evolve(&mut evolve, &net_view, is_aarnn, dt, cl.as_ref())
                 }
                 #[cfg(not(feature = "opencl"))]
                 {
-                    morph_local.evolve(&net_view, is_aarnn, dt)
+                    morph_local.evolve(&mut evolve, &net_view, is_aarnn, dt)
                 }
             };
             let _ = tx.send(MorphoAsyncResult {
                 seq,
                 morph: morph_local,
+                evolve,
                 res,
             });
         });
@@ -24738,6 +24775,7 @@ impl Runner {
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
         let net_view = self.build_morpho_net_view(sleep_active);
         let res = self.morph.evolve(
+            &mut self.morpho_evolve,
             &net_view,
             is_aarnn,
             dt,
@@ -32300,6 +32338,7 @@ mod tests {
         let stale = MorphoAsyncResult {
             seq: runner.morpho_async_seq,
             morph: runner.morph.clone(),
+            evolve: runner.morpho_evolve,
             res: EvolutionResult::default(),
         };
         runner.resize_sensory(runner.net.num_sensory_neurons + 1);
@@ -38063,6 +38102,7 @@ mod tests {
 
         // Run evolve
         let res = r.morph.evolve(
+            &mut r.morpho_evolve,
             &r.net,
             false,
             1.0,
@@ -43796,6 +43836,7 @@ mod axon_delay_model_tests {
         tx.send(MorphoAsyncResult {
             seq: r.morpho_async_seq,
             morph: evolved,
+            evolve: r.morpho_evolve,
             res: EvolutionResult::default(),
         })
         .unwrap();
@@ -45476,6 +45517,182 @@ mod morphology_slimming_tests {
             r.w_hh_fwd.iter().map(mass).collect::<Vec<_>>(),
             r.w_hh_bwd.iter().map(mass).collect::<Vec<_>>()
         );
+    }
+}
+
+/// Each network evolves its morphology from its own state: two networks
+/// evolving in turn in one process each grow as they do alone.
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+mod evolve_state_isolation_tests {
+    use super::*;
+    use crate::morphology::EvolveState;
+
+    /// Evolve calls per network: the tuning adapts on call 99.
+    const CALLS: u64 = 110;
+    /// Evolve calls for the check that the state changes growth.
+    const SENSITIVITY_CALLS: u64 = 50;
+
+    /// A small growing AARNN network, as a snapshot (imports of it are
+    /// identical: the import seeds its generator from the snapshot).
+    fn network() -> String {
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.io_channels_are_biological = false;
+        net.num_sensory_neurons = 8;
+        net.num_output_neurons = 4;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 16;
+        net.growth_enabled = true;
+        net.use_morphology = true;
+        net.morpho_growth_enabled = true;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.rng = fastrand::Rng::with_seed(0x5eed);
+        r.export_network_json().expect("export")
+    }
+
+    fn import(json: &str) -> Runner {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(json).expect("import");
+        r.set_morpho_async(false);
+        r
+    }
+
+    /// One evolve call, its draws from a stream fixed by `seed` and `call`.
+    fn evolve(r: &mut Runner, seed: u64, call: u64) {
+        fastrand::seed(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ call);
+        r.apply_morpho_evolution(10.0, false);
+    }
+
+    fn morphology(r: &Runner) -> String {
+        serde_json::to_string(&r.morph).expect("morphology")
+    }
+
+    #[test]
+    fn two_networks_evolving_in_turn_grow_as_each_does_alone() {
+        let json = network();
+        let mut alone = import(&json);
+        for call in 0..CALLS {
+            evolve(&mut alone, 1, call);
+        }
+        assert_eq!(alone.morpho_evolve.calls(), CALLS);
+        assert!(
+            alone.morpho_evolve.tuning_adapted(),
+            "the run must reach a tuning update"
+        );
+
+        let (mut first, mut second) = (import(&json), import(&json));
+        for call in 0..CALLS {
+            evolve(&mut first, 1, call);
+            evolve(&mut second, 2, call);
+        }
+        assert_eq!(first.morpho_evolve, alone.morpho_evolve);
+        assert_eq!(morphology(&first), morphology(&alone));
+        assert_eq!(second.morpho_evolve.calls(), CALLS);
+
+        // The state is what decides: the same network handed a tuning that
+        // raises the skip threshold above its tips' energy and caps each tip
+        // at one candidate grows differently. (A small shift, such as a count
+        // 50 calls on, moves no threshold in a network this small.)
+        let mut starved = import(&json);
+        starved.morpho_evolve = EvolveState::with_tuning(1000.0, 0.0, 0.3, 2.0);
+        let mut reference = import(&json);
+        for call in 0..SENSITIVITY_CALLS {
+            evolve(&mut starved, 1, call);
+            evolve(&mut reference, 1, call);
+        }
+        assert_ne!(morphology(&starved), morphology(&reference));
+    }
+
+    /// An import restores the network's own state from its snapshot, or
+    /// starts it from the initial state when the snapshot has none, whatever
+    /// the runner's previous network left.
+    #[test]
+    fn an_import_restores_the_networks_own_state() {
+        let json = network();
+        assert!(
+            !json.contains("\"morpho_evolve\""),
+            "a network that never evolved writes no state"
+        );
+        let mut r = import(&json);
+        for call in 0..CALLS {
+            evolve(&mut r, 1, call);
+        }
+        assert!(r.morpho_evolve.tuning_adapted());
+        let evolved = r.morpho_evolve;
+        let evolved_json = r.export_network_json().expect("export");
+
+        // A snapshot without state: the initial one, not the runner's.
+        r.import_network_json(&json).expect("import");
+        assert_eq!(r.morpho_evolve, EvolveState::default());
+
+        // A snapshot with state, into a runner that evolved another network.
+        let mut other = import(&json);
+        for call in 0..CALLS / 3 {
+            evolve(&mut other, 2, call);
+        }
+        other.import_network_json(&evolved_json).expect("import");
+        assert_eq!(other.morpho_evolve, evolved);
+    }
+
+    /// A network re-imported from its own snapshot before every step (as a
+    /// durable worker refreshes from its owner, which serves the snapshot
+    /// the worker committed) evolves on as one that is never re-imported:
+    /// the same calls, past the tuning update on call 99.
+    #[test]
+    fn a_network_refreshed_from_its_snapshot_every_step_evolves_on() {
+        const STEPS: usize = 260;
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.io_channels_are_biological = false;
+        net.num_sensory_neurons = 4;
+        net.num_output_neurons = 2;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 8;
+        net.growth_enabled = true;
+        net.use_morphology = true;
+        net.morpho_growth_enabled = true;
+        // 10 ms steps: an evolve call every one or two steps.
+        let mut lif = LIFParams::default();
+        lif.dt = 10.0;
+        let runner = || {
+            let mut r = Runner::new(
+                lif.clone(),
+                STDPParams::default(),
+                net.clone(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            r.set_morpho_async(false);
+            r
+        };
+        let (mut refreshed, mut plain) = (runner(), runner());
+        for _ in 0..STEPS {
+            let snapshot = refreshed.export_network_json().expect("export");
+            refreshed.import_network_json(&snapshot).expect("import");
+            refreshed.step(None);
+            plain.step(None);
+        }
+        eprintln!(
+            "refreshed {:?}\nnever re-imported {:?}",
+            refreshed.morpho_evolve, plain.morpho_evolve
+        );
+        assert!(refreshed.morpho_evolve.calls() >= 100);
+        assert_eq!(refreshed.morpho_evolve.calls(), plain.morpho_evolve.calls());
+        assert!(refreshed.morpho_evolve.tuning_adapted());
     }
 }
 

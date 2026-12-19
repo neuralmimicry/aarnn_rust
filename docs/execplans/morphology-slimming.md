@@ -634,6 +634,87 @@ the order of the requests (environment, recorded, automatic), and that a request
 is recorded, kept by a reload with or without the stored anatomy, and not inherited by the
 next network.
 
+## Follow-up: per-network evolve state (19 Dec)
+
+`Morphology::evolve` kept its call count (which paces the contact-search tuning update and
+its log, every 100th call) and the tuning itself (`ema`, `dev`, `cap_scale`, `skip_bias`) in
+process-wide statics. Every network in a process advanced and adapted the same copy, so a
+network's growth depended on what else evolved beside it: GA individuals, the networks of a
+multi-network node, a UI copy beside a worker. That breaks the isolated-networks rule.
+
+The state is now `morphology::EvolveState`, one per `Runner`, passed to `evolve` by the
+caller. The background (async) evolve takes a copy and returns it with its result, and the
+runner adopts it only with an accepted result, so state and morphology stay together.
+
+It is saved in the snapshot's runtime state (`runtime_state.morpho_evolve`), not reset on
+import. A durable worker re-imports its network from the shard owner before every
+transition (`step_and_commit_durable_with_outbox`), and the owner stores and serves exactly
+the bytes the worker committed after the previous one (its transition is the committed
+payload). Reset on import, the count would never reach 99 there and the tuning would never
+adapt; persisted, the next refresh restores the worker's own latest state. An import
+without the field (a configuration, a network that never evolved, a snapshot from an older
+build) starts from the initial state, never from the state the runner's previous network
+left. A network that never evolved writes no field, so such snapshots are byte-identical to
+before. A non-finite tuning is written as the initial one (JSON would write `null`, which
+no load accepts). `snapshot_fingerprint` ignores the runtime state, so the field never
+looks like a configuration change.
+
+Differences from the statics, single network:
+
+- None in a process with one network evolving on the stepping thread (parity below).
+- A network restored in a new process (a restarted worker, a reloaded snapshot) resumes
+  its count and tuning; the statics restarted from zero and the initial tuning.
+- Async evolve: an evolve whose result is discarded (the topology changed meanwhile) no
+  longer advances the count. Async evolution is timing-dependent and not bit-reproducible
+  either way.
+
+`with_private_evolve_state` (from #188, also on `fix/synaptic-ei-channels`) is kept as a
+plain call, so its callers need no change; it no longer has state to isolate.
+
+Tests:
+
+- `runner::evolve_state_isolation_tests::two_networks_evolving_in_turn_grow_as_each_does_alone`:
+  two networks evolving in turn for 110 calls each match the one evolving alone, in state and
+  morphology, past the tuning update on call 99. The same network handed a starved tuning
+  grows differently, which checks that the state decides growth. A 50-call shift of the
+  count changes nothing in a network this small.
+- `runner::evolve_state_isolation_tests::an_import_restores_the_networks_own_state`: a
+  snapshot without the field gives the initial state, and one with it restores it into a
+  runner that evolved another network.
+- `runner::evolve_state_isolation_tests::a_network_refreshed_from_its_snapshot_every_step_evolves_on`:
+  260 steps of 10 ms, each one exporting the network, importing it back and then stepping.
+  The count reaches 100 or more, equals that of a network that is never re-imported (what
+  the statics gave a lone network), and the tuning adapts. Both runs reached 260 calls. The
+  tuning values differ a little (`ema` 3.23 against 3.02). The reference network is never
+  imported, and its growth differs from the imported one's. The state itself round-trips
+  exactly: in the durable test below, where both networks start from an import, the states
+  are identical.
+- `distributed::tests::durable_refreshes_keep_the_networks_evolve_state`: a durable managed
+  network and one without an owner start from the same snapshot, 97 calls in, and run 8
+  refresh, step and commit cycles. The durable count passes 100 and equals the owner-less
+  one, and the update on call 99 happens under the owner. An import of the owner's served
+  snapshot restores the same state. With 16 cycles from 95 calls, the durable and
+  owner-less states were identical, tuning included (111 calls). There are 8 cycles, not
+  hundreds, because the legacy owner rewrites its whole store on every commit, and the
+  store grows by the snapshot on every commit: 15 commits of a 0.66 MB network took 18
+  minutes and 78 MB in a debug build.
+
+Parity, main da2fd580 against this branch, `runner_equivalence`, 2000 steps,
+`NM_MORPHO_ASYNC=0`, the same model on both sides:
+
+| Network | Spikes | State | Delays | Snapshot (base / head without `morpho_evolve`) | Evolve calls |
+|---|---|---|---|---|---|
+| Default config, 2 × 48 hidden, growth and morphology | `2388235cdaf22adc` | `71f898bd87d0dee6` | `f328ac08e986c2b6` | `d7130931baf7c895` | 222 |
+| NAO (`nao_webots_body.network.json`) | `51e930f249d9454c` | `e12a8d70728a7477` | `431a83b9888623ad` | `6e18588c558a5b33` | 222 |
+| NAO, per-segment myelin | `bb93c8c8d5e59746` | `095a9ae0f245b070` | `1dedf9b2c0c2ff9e` | `b41a2fa916fba015` | 153 |
+
+Every digest is the same on both sides. The head snapshot differs from the base one only by
+the added field (110 bytes, 104 on the myelin run). Removing it gives the base bytes and
+digest. Each run passes at least one tuning update (calls 99 and 199), and the tuning it
+writes matches the logged values. A first version, which reset the state on import and did
+not save it, also matched the base snapshot digests exactly. It was replaced because of
+the durable refresh.
+
 ## Test matrix
 
 | What | How |
@@ -832,6 +913,9 @@ or the slack seen above (up to 2x on the record) comes back.
   NAO Core and the zebrafish): a follow-up.
 - [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
 - [ ] Segment slimming (72 B to 48 B): a follow-up.
+- [x] 19 Dec, branch `fix/per-network-evolve-state` (local; waits for the user's approval):
+  `Morphology::evolve`'s call count and tuning are per network and saved in the runtime
+  state (see "Follow-up: per-network evolve state").
 
 ### Changes from the brief
 
