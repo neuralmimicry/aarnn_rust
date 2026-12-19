@@ -25,7 +25,8 @@
 //! ```text
 //! { "eye_background": 120,                      // graded level of every eye channel
 //!   "lattice": "tools/fly-pair-mujoco/lattice/drosophila_eye_lattice_banc_v888.json",
-//!   "groups": { "L1": "L1", "T4": "T4*", "GF": "DNp01", "JO-AB": "JO-A*,JO-B*" },
+//!   "groups": { "L1": "L1", "T4": "T4*", "GF": "DNp01", "JO-AB": "JO-A*,JO-B*",
+//!               "LPLC2 right": "LPLC2@R" },
 //!   "blocks": [
 //!     { "name": "settle", "ms": 200 },
 //!     { "name": "loom", "ms": 400, "eye": { "pattern": "loom", "eye": "r",
@@ -156,9 +157,22 @@ fn glob(p: &str, s: &str) -> bool {
     true
 }
 
-/// Cell type of a hidden label `region:type:side:id`.
-fn cell_type(label: &str) -> &str {
-    label.split(':').nth(1).unwrap_or("")
+/// Whether a hidden label `region:type:side:id` matches `patterns`: comma
+/// separated type globs, each optionally restricted to one side
+/// (`LPLC2@R`).
+fn label_matches(patterns: &str, label: &str) -> bool {
+    let mut f = label.split(':');
+    let _region = f.next();
+    let t = f.next().unwrap_or("");
+    let side = f.next().unwrap_or("");
+    patterns
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|p| match p.split_once('@') {
+            Some((tp, sd)) => sd == side && glob(tp, t),
+            None => glob(p, t),
+        })
 }
 
 struct Args {
@@ -396,7 +410,7 @@ fn main() -> Result<(), String> {
                 .hidden_nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, l)| glob_any(pat, cell_type(l)))
+                .filter(|(_, l)| label_matches(pat, l))
                 .map(|(j, _)| j)
                 .filter(|&j| j < hidden0)
                 .collect();
@@ -460,7 +474,7 @@ fn main() -> Result<(), String> {
                     .hidden_nodes
                     .iter()
                     .enumerate()
-                    .filter(|(j, l)| *j < hidden0 && glob_any(&d.types, cell_type(l)))
+                    .filter(|(j, l)| *j < hidden0 && label_matches(&d.types, l))
                     .map(|(j, _)| j)
                     .collect();
                 (cells, d.hz)
