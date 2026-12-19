@@ -9875,10 +9875,19 @@ impl ExternalSensoryIngress {
     }
 
     fn sync_network_metadata(&mut self, net: &ManagedNetwork) {
+        let sensory_target_layer = net.runner.net.sensory_target_layer.unwrap_or(0) as u32;
+        let readiness_changed = self.playing != net.playing
+            || self.sensory_target_layer != sensory_target_layer
+            || self.assigned_layers != net.assigned_layers;
         self.sensory_width = net.runner.net.num_sensory_neurons;
-        self.sensory_target_layer = net.runner.net.sensory_target_layer.unwrap_or(0) as u32;
+        self.sensory_target_layer = sensory_target_layer;
         self.assigned_layers = net.assigned_layers.clone();
         self.playing = net.playing;
+        if readiness_changed {
+            // Counted while the ingress is still locked: a view build that
+            // reads the count then this ingress sees the change.
+            LOCAL_INGRESS_READINESS_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -13766,6 +13775,323 @@ impl NodeState {
     }
 }
 
+/// The cluster view an orchestrator's heartbeat response carries: the
+/// address of every node heard within [`PEER_STALE_AFTER`], and each
+/// registered network's hosts, layer owners and placement roles (audit F02).
+///
+/// It is built from a read of the cluster state at most once per
+/// [`heartbeat_view_refresh`] (sooner after a join, an eviction or a
+/// placement pass), not by every heartbeat under the write lock, and every
+/// heartbeat shares it. `generation` is a hash of its content, so a worker
+/// that already holds this view is told so instead of being sent it again,
+/// and an orchestrator restart that rebuilds the same view keeps it.
+#[derive(Debug)]
+pub(crate) struct HeartbeatView {
+    pub(crate) generation: u64,
+    built_at: std::time::Instant,
+    /// The invalidations this view has seen ([`HeartbeatViewCache::stamp`]).
+    stamp: ViewStamp,
+    pub(crate) peers: HashMap<String, String>,
+    pub(crate) network_peers: HashMap<String, proto::NetworkPeerList>,
+}
+
+/// `NM_HEARTBEAT_VIEW_REFRESH_MS` (default 1000, at most 5000): how long the
+/// orchestrator reuses a heartbeat view before reading the state again. A
+/// join, an eviction, a new or returning node and a placement pass rebuild
+/// it at once; this bounds how late a change made elsewhere (a peer going
+/// stale, a backup age) reaches the workers. 0: every heartbeat (still off
+/// the write lock).
+fn heartbeat_view_refresh() -> Duration {
+    static REFRESH: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *REFRESH.get_or_init(|| {
+        std::env::var("NM_HEARTBEAT_VIEW_REFRESH_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(Duration::from_secs(1), |ms| {
+                Duration::from_millis(ms.min(5_000))
+            })
+    })
+}
+
+/// Build the heartbeat view from the cluster state at `now`: the peers and
+/// per-network routes every heartbeat used to build under its write lock.
+fn build_heartbeat_view(state: &NodeState, now: std::time::Instant) -> HeartbeatView {
+    let mut peers = HashMap::new();
+    for (node_id, addr) in &state.peers {
+        let fresh = state
+            .last_heartbeat
+            .get(node_id)
+            .map(|t| now.duration_since(*t) <= PEER_STALE_AFTER)
+            .unwrap_or(false);
+        if fresh {
+            peers.insert(node_id.clone(), addr.clone());
+        }
+    }
+    // D7: warm copies are reloaded from the owner backups by the
+    // orchestrator, so workers stop asking owners for exports.
+    let copies_refresh_from_backups = state
+        .owner_backups
+        .as_ref()
+        .is_some_and(|store| store.restores() && store.config.copy_refresh.is_some());
+    let mut network_peers = HashMap::new();
+    for (net_id, net) in &state.network_registry {
+        let nodes = net
+            .distribution
+            .keys()
+            .filter(|node_id| peers.contains_key(*node_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let sensory_ingress_node_id = resolve_network_sensory_ingress_owner(net)
+            .ok()
+            .flatten()
+            .filter(|owner| sensory_ingress_owner_is_ready(state, net_id, owner))
+            .unwrap_or_default();
+        let layer_owners =
+            active_layer_owners(&net.distribution, |node_id| peers.contains_key(node_id));
+        let peer_layers = net
+            .distribution
+            .iter()
+            .map(|(node_id, range)| {
+                (
+                    node_id.clone(),
+                    LayerRange {
+                        layers: range.layers.clone(),
+                        layer_neuron_counts: HashMap::new(),
+                        backup_layers: range.backup_layers.clone(),
+                    },
+                )
+            })
+            .collect();
+        network_peers.insert(
+            net_id.clone(),
+            proto::NetworkPeerList {
+                node_ids: nodes,
+                sensory_ingress_node_id,
+                layer_owners,
+                copies_refresh_from_backups,
+                backup_worst_age_ms: net.backup_worst_age_ms,
+                peer_layers,
+            },
+        );
+    }
+    HeartbeatView {
+        generation: heartbeat_view_generation(&peers, &network_peers),
+        built_at: now,
+        stamp: ViewStamp::default(),
+        peers,
+        network_peers,
+    }
+}
+
+/// A hash of what a worker does with a view, in a fixed order (never 0, the
+/// "no view" generation). The informational `backup_worst_age_ms` grows
+/// with time and is left out, so it alone never resends the view.
+fn heartbeat_view_generation(
+    peers: &HashMap<String, String>,
+    network_peers: &HashMap<String, proto::NetworkPeerList>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut peer_ids = peers.iter().collect::<Vec<_>>();
+    peer_ids.sort();
+    peer_ids.hash(&mut hasher);
+    let mut networks = network_peers.iter().collect::<Vec<_>>();
+    networks.sort_by(|a, b| a.0.cmp(b.0));
+    for (network_id, route) in networks {
+        network_id.hash(&mut hasher);
+        let mut nodes = route.node_ids.clone();
+        nodes.sort();
+        nodes.hash(&mut hasher);
+        route.sensory_ingress_node_id.hash(&mut hasher);
+        let mut owners = route.layer_owners.iter().collect::<Vec<_>>();
+        owners.sort();
+        owners.hash(&mut hasher);
+        route.copies_refresh_from_backups.hash(&mut hasher);
+        let mut roles = route.peer_layers.iter().collect::<Vec<_>>();
+        roles.sort_by(|a, b| a.0.cmp(b.0));
+        for (node_id, range) in roles {
+            node_id.hash(&mut hasher);
+            range.layers.hash(&mut hasher);
+            range.backup_layers.hash(&mut hasher);
+        }
+    }
+    hasher.finish() | 1
+}
+
+/// Changes, in this process, to what makes a network's own sensory ingress
+/// ready (playing, its assigned layers, its target layer): an orchestrator
+/// that hosts an ingress itself shows it in its heartbeat view
+/// ([`sensory_ingress_owner_is_ready`]), so a change rebuilds the view.
+static LOCAL_INGRESS_READINESS_CHANGES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The invalidations a heartbeat view has seen: the cache's invalidation
+/// count and the local ingress changes, read after the state read lock was
+/// taken for the build. Both only grow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ViewStamp {
+    invalidations: u64,
+    ingress: u64,
+}
+
+impl ViewStamp {
+    /// Whether a view with this stamp has seen every invalidation `wanted`
+    /// has.
+    fn covers(self, wanted: Self) -> bool {
+        self.invalidations >= wanted.invalidations && self.ingress >= wanted.ingress
+    }
+}
+
+/// The orchestrator's current heartbeat view and what rebuilds it.
+///
+/// An invalidation counts up; a view records the count it was built with,
+/// read once the build holds the state read lock, so it shows every change
+/// made before that invalidation. A heartbeat takes the view only when it
+/// has seen every invalidation made before the heartbeat asked: a rebuild
+/// waiting for the read lock (behind queued writers) never lets another
+/// heartbeat take the view from before the change, its own included.
+struct HeartbeatViewCache {
+    current: std::sync::RwLock<Option<Arc<HeartbeatView>>>,
+    /// Invalidations so far.
+    invalidations: std::sync::atomic::AtomicU64,
+    /// One rebuild at a time; the others wait for it.
+    rebuild: tokio::sync::Mutex<()>,
+    /// Build the view under each heartbeat's write lock and send it whole,
+    /// and judge evictions in heartbeats, as before the cache
+    /// (`NM_HEARTBEAT_VIEW_CACHE=0`).
+    legacy: std::sync::atomic::AtomicBool,
+}
+
+impl HeartbeatViewCache {
+    fn from_env() -> Self {
+        Self {
+            current: std::sync::RwLock::new(None),
+            invalidations: std::sync::atomic::AtomicU64::new(0),
+            rebuild: tokio::sync::Mutex::new(()),
+            legacy: std::sync::atomic::AtomicBool::new(
+                env_flag("NM_HEARTBEAT_VIEW_CACHE") == Some(false),
+            ),
+        }
+    }
+
+    fn legacy(&self) -> bool {
+        self.legacy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Something the view shows changed: the next heartbeat rebuilds it.
+    fn invalidate(&self) {
+        self.invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The invalidations made so far.
+    fn stamp(&self) -> ViewStamp {
+        ViewStamp {
+            invalidations: self.invalidations.load(std::sync::atomic::Ordering::SeqCst),
+            ingress: LOCAL_INGRESS_READINESS_CHANGES.load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    /// The current view if it has seen every invalidation in `wanted` and
+    /// is younger than `refresh`.
+    fn usable(&self, refresh: Duration, wanted: ViewStamp) -> Option<Arc<HeartbeatView>> {
+        self.current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|view| view.stamp.covers(wanted) && view.built_at.elapsed() < refresh)
+            .cloned()
+    }
+
+    fn publish(&self, view: Arc<HeartbeatView>) {
+        *self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
+    }
+}
+
+/// A worker's copy of the last full view its orchestrator sent, so that an
+/// "unchanged" heartbeat response is applied exactly as the full view was
+/// (peers refreshed, routes kept). An orchestrator without the view cache
+/// sends generation 0: the copy is then empty and every response is applied
+/// as it comes, as before.
+#[derive(Debug, Default)]
+pub struct HeartbeatViewCopy {
+    generation: u64,
+    peers: HashMap<String, String>,
+    network_peers: HashMap<String, proto::NetworkPeerList>,
+}
+
+impl HeartbeatViewCopy {
+    /// The generation to send as `known_view_generation` (0: none).
+    pub fn known_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Complete `response` from the copy when it says the view is
+    /// unchanged, or keep its full view as the new copy. Returns false when
+    /// the response says unchanged but names a view this copy does not
+    /// hold: the caller then leaves its own view as it is, and the next
+    /// heartbeat asks for the whole view.
+    pub fn resolve(&mut self, response: &mut HeartbeatResponse) -> bool {
+        if response.view_unchanged {
+            if self.generation != 0 && self.generation == response.view_generation {
+                response.peers = self.peers.clone();
+                response.network_peers = self.network_peers.clone();
+                return true;
+            }
+            *self = Self::default();
+            return false;
+        }
+        if response.view_generation == 0 {
+            *self = Self::default();
+        } else {
+            self.generation = response.view_generation;
+            self.peers = response.peers.clone();
+            self.network_peers = response.network_peers.clone();
+        }
+        true
+    }
+}
+
+/// `NM_EVICTION_JUDGE_MS` (default 1000, 100..=10000): how often the
+/// orchestrator's eviction timer judges silent workers.
+fn eviction_judge_interval() -> Duration {
+    let ms = std::env::var("NM_EVICTION_JUDGE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1_000)
+        .clamp(100, 10_000);
+    Duration::from_millis(ms)
+}
+
+/// Remove evicted workers from the orchestrator's records.
+fn evict_nodes(state: &mut NodeState, stale_nodes: Vec<String>, now: std::time::Instant) {
+    for node_id in stale_nodes {
+        state.recently_evicted.insert(node_id.clone(), now);
+        state.last_heartbeat.remove(&node_id);
+        state.nodes.remove(&node_id);
+        state.node_idle_load_memory.remove(&node_id);
+        state.peers.remove(&node_id);
+        state.clients.remove(&node_id);
+        state.pending_commands.remove(&node_id);
+        state
+            .stable_activation_results
+            .retain(|(worker, _), _| worker != &node_id);
+        state.ga_inflight_by_peer.remove(&node_id);
+        for metrics in state.network_runtime_metrics.values_mut() {
+            metrics.remove(&node_id);
+        }
+        state
+            .network_runtime_metrics
+            .retain(|_, metrics| !metrics.is_empty());
+        for net in state.network_registry.values_mut() {
+            net.distribution.remove(&node_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DistributedNode {
     /// The cluster state, behind the hold-time watchdog
@@ -13799,6 +14125,11 @@ pub struct DistributedNode {
     /// Spike batch bytes this node's network workers sent to peers, and the
     /// counters of their output queues.
     spike_out: Arc<SpikeOutMeter>,
+    /// Orchestrator: the cluster view heartbeat responses share (F02).
+    heartbeat_view: Arc<HeartbeatViewCache>,
+    /// Orchestrator: its eviction timer runs ([`Self::run_eviction_judge`]),
+    /// so heartbeats leave the judging of silent workers to it.
+    eviction_timer: Arc<std::sync::atomic::AtomicBool>,
     /// The output queues of this node's network workers, one per peer node
     /// (free-running mode, [`RelayLane::Output`]): each peer has its own
     /// drain task, so a slow or dead peer never delays a step or another
@@ -14367,6 +14698,8 @@ impl DistributedNode {
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             spike_out: Arc::new(SpikeOutMeter::from_env()),
+            heartbeat_view: Arc::new(HeartbeatViewCache::from_env()),
+            eviction_timer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             spike_output_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shadow_feeds: Arc::new(std::sync::RwLock::new(
                 crate::shadow_feed::ShadowFeeds::default(),
@@ -20287,6 +20620,7 @@ impl DistributedNode {
     pub async fn rebalance_networks(&self) {
         let _guard = self.rebalance_gate.clone().lock_owned().await;
         self.rebalance_networks_locked().await;
+        self.heartbeat_view.invalidate();
     }
 
     /// Orchestrator start: hold placement (and auto-registration of reported
@@ -20334,6 +20668,8 @@ impl DistributedNode {
         }
         state.layer_pins = layer_pins;
         state.release_startup_placement_hold(placement_settle_window());
+        // The registry was replaced.
+        self.heartbeat_view.invalidate();
     }
 
     /// Registers one prepared startup network (a brief write lock: nothing
@@ -20351,6 +20687,7 @@ impl DistributedNode {
             settings.playing,
             settings.distribute,
         );
+        self.heartbeat_view.invalidate();
         self.rebalance_networks().await;
         self.alert_shadow_routes_of(&network_id).await;
     }
@@ -20584,6 +20921,135 @@ impl DistributedNode {
         }
     }
 
+    /// The heartbeat view, rebuilt from a read of the cluster state when it
+    /// is older than [`heartbeat_view_refresh`] or something it shows
+    /// changed. One heartbeat rebuilds; the others wait for that rebuild.
+    async fn current_heartbeat_view(&self) -> Arc<HeartbeatView> {
+        let refresh = heartbeat_view_refresh();
+        // Every invalidation made before this heartbeat asked (its own
+        // included) must be in the view it gets.
+        let wanted = self.heartbeat_view.stamp();
+        if let Some(view) = self.heartbeat_view.usable(refresh, wanted) {
+            return view;
+        }
+        let _rebuild = self.heartbeat_view.rebuild.lock().await;
+        // A rebuild finished while this one waited may already cover it.
+        if let Some(view) = self.heartbeat_view.usable(refresh, wanted) {
+            return view;
+        }
+        let view = {
+            let state = self.state.read().await;
+            // Read under the read lock: a change made after this counts up
+            // past the view's stamp, so the next heartbeat rebuilds.
+            let stamp = self.heartbeat_view.stamp();
+            let mut view = build_heartbeat_view(&state, std::time::Instant::now());
+            view.stamp = stamp;
+            Arc::new(view)
+        };
+        self.heartbeat_view.publish(Arc::clone(&view));
+        view
+    }
+
+    /// Orchestrator: judge silent workers every [`eviction_judge_interval`]
+    /// (`NM_EVICTION_JUDGE_MS`), so they are evicted whether or not other
+    /// workers heartbeat, and heartbeats no longer scan every node under
+    /// the write lock (F02). The write lock is taken only when some worker
+    /// has been silent past the eviction window. Returns at once on a
+    /// worker, and with `NM_HEARTBEAT_VIEW_CACHE=0` (heartbeats then judge,
+    /// as before the timer).
+    pub async fn run_eviction_judge(&self, mut shutdown: watch::Receiver<bool>) {
+        if !self.state.read().await.is_orchestrator || self.heartbeat_view.legacy() {
+            return;
+        }
+        self.eviction_timer
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let interval = eviction_judge_interval();
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick is immediate; judging starts one interval in.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                scheduled = ticker.tick() => {
+                    let late = tokio::time::Instant::now().saturating_duration_since(scheduled);
+                    if self.note_late_judge_tick(late, interval) {
+                        continue;
+                    }
+                    self.judge_silent_workers_now().await;
+                }
+            }
+        }
+        self.eviction_timer
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A judge tick `late` after it was due, by more than twice the
+    /// `interval`: the orchestrator itself did not run meanwhile (a VM
+    /// pause, SIGSTOP, a swap storm), so no heartbeat could be taken. The
+    /// span is journaled as a runtime stall now, before any judging (the
+    /// tick monitor may not have journaled it yet), so the stall discount
+    /// excuses the workers' silence over it; and this tick is skipped, so
+    /// the heartbeats queued during the stall land first. Returns whether
+    /// to skip.
+    fn note_late_judge_tick(&self, late: Duration, interval: Duration) -> bool {
+        if late <= interval.saturating_mul(2) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let since = now.checked_sub(late).unwrap_or(now);
+        self.state
+            .stalls()
+            .record(since, now, crate::node_liveness::StallCause::Scheduler);
+        nm_err!(
+            "[warn] Orchestrator eviction timer woke {:.1} s late: the orchestrator did not run, so that span is not held against any worker; judging resumes at the next tick",
+            late.as_secs_f64()
+        );
+        true
+    }
+
+    /// One pass of the eviction timer.
+    async fn judge_silent_workers_now(&self) {
+        let evict_after = peer_evict_after();
+        let any_silent = {
+            let state = self.state.read().await;
+            let now = std::time::Instant::now();
+            state
+                .last_heartbeat
+                .values()
+                .any(|last| now.saturating_duration_since(*last) > evict_after)
+        };
+        if !any_silent {
+            return;
+        }
+        let fetching = self.load_payload_gate.progressing_nodes(evict_after);
+        let evicted = {
+            let mut state = self.state.write().await;
+            let now = std::time::Instant::now();
+            let stale_nodes = judge_silent_nodes(
+                &mut state,
+                self.state.stalls(),
+                crate::node_liveness::EvictionDiscount::from_env(),
+                evict_after,
+                &fetching,
+                now,
+            );
+            let evicted = !stale_nodes.is_empty();
+            if evicted {
+                evict_nodes(&mut state, stale_nodes, now);
+            }
+            evicted
+        };
+        if evicted {
+            self.heartbeat_view.invalidate();
+            self.schedule_rebalance();
+        }
+    }
+
     /// Queue a single placement pass without putting it on the worker's
     /// heartbeat response path. The gate is acquired before spawning so
     /// repeated worker reports cannot create a backlog of full placement
@@ -20596,6 +21062,7 @@ impl DistributedNode {
         tokio::spawn(async move {
             let _guard = guard;
             node.rebalance_networks_locked().await;
+            node.heartbeat_view.invalidate();
         });
     }
 
@@ -24351,6 +24818,9 @@ impl DistributedNeuromorphic for DistributedNode {
         if !state.is_orchestrator {
             return Err(Status::permission_denied("Not an orchestrator"));
         }
+        // A joining node changes the heartbeat view (taken under this lock,
+        // so a rebuild sees the join).
+        self.heartbeat_view.invalidate();
         // The reply needs nothing else from the state; taking the lock again
         // after scheduling placement would wait behind that placement pass.
         let manager_id = state.node_id.clone();
@@ -24514,6 +24984,8 @@ impl DistributedNeuromorphic for DistributedNode {
             )?;
         }
         let now = std::time::Instant::now();
+        let known_view_generation = req.known_view_generation;
+        let legacy_view = self.heartbeat_view.legacy();
         let reported_load_fingerprints = req
             .network_resources
             .iter()
@@ -24555,6 +25027,15 @@ impl DistributedNeuromorphic for DistributedNode {
                 .insert(registration.network_id.clone());
         }
 
+        // A node heard again after PEER_STALE_AFTER (or for the first time)
+        // joins the view.
+        let was_fresh = state
+            .last_heartbeat
+            .get(&req.node_id)
+            .is_some_and(|last| now.saturating_duration_since(*last) <= PEER_STALE_AFTER);
+        if !was_fresh {
+            self.heartbeat_view.invalidate();
+        }
         state.last_heartbeat.insert(req.node_id.clone(), now);
         // D7: a restarted primary importing its restore is alive while it
         // heartbeats (`primary_restore_in_place`).
@@ -24567,8 +25048,7 @@ impl DistributedNeuromorphic for DistributedNode {
 
         let mut commands = Vec::new();
         let mut connect_target: Option<String> = None;
-        let mut peer_map = HashMap::new();
-        let mut network_peers = HashMap::new();
+        let mut locked_view = None;
         let mut needs_rebalance = false;
         let mut new_activation_results = Vec::new();
         if state.is_orchestrator {
@@ -24625,8 +25105,11 @@ impl DistributedNeuromorphic for DistributedNode {
             // load payload (a multi-GB fetch can starve its heartbeats), or
             // the silence is one a known stall explains, up to a hard bound
             // (crate::node_liveness).
+            //
+            // With the eviction timer running ([`Self::run_eviction_judge`])
+            // a heartbeat leaves the judging to it: every heartbeat scanning
+            // every node under the write lock is O(N^2) per period (F02).
             let evict_after = peer_evict_after();
-            let fetching = self.load_payload_gate.progressing_nodes(evict_after);
             if let Some(episode) = state.eviction_discounts.remove(&req.node_id) {
                 nm_log!(
                     "[info] Node {} heard again after {:.1} s without a heartbeat; {:.1} s of it was excused ({}), so it was not evicted",
@@ -24636,37 +25119,23 @@ impl DistributedNeuromorphic for DistributedNode {
                     episode.reason
                 );
             }
-            let stale_nodes = judge_silent_nodes(
-                &mut state,
-                self.state.stalls(),
-                crate::node_liveness::EvictionDiscount::from_env(),
-                evict_after,
-                &fetching,
-                now,
-            );
-            if !stale_nodes.is_empty() {
-                needs_rebalance = true;
-                for node_id in stale_nodes {
-                    state.recently_evicted.insert(node_id.clone(), now);
-                    state.last_heartbeat.remove(&node_id);
-                    state.nodes.remove(&node_id);
-                    state.node_idle_load_memory.remove(&node_id);
-                    state.peers.remove(&node_id);
-                    state.clients.remove(&node_id);
-                    state.pending_commands.remove(&node_id);
-                    state
-                        .stable_activation_results
-                        .retain(|(worker, _), _| worker != &node_id);
-                    state.ga_inflight_by_peer.remove(&node_id);
-                    for metrics in state.network_runtime_metrics.values_mut() {
-                        metrics.remove(&node_id);
-                    }
-                    state
-                        .network_runtime_metrics
-                        .retain(|_, metrics| !metrics.is_empty());
-                    for net in state.network_registry.values_mut() {
-                        net.distribution.remove(&node_id);
-                    }
+            if !self
+                .eviction_timer
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let fetching = self.load_payload_gate.progressing_nodes(evict_after);
+                let stale_nodes = judge_silent_nodes(
+                    &mut state,
+                    self.state.stalls(),
+                    crate::node_liveness::EvictionDiscount::from_env(),
+                    evict_after,
+                    &fetching,
+                    now,
+                );
+                if !stale_nodes.is_empty() {
+                    needs_rebalance = true;
+                    evict_nodes(&mut state, stale_nodes, now);
+                    self.heartbeat_view.invalidate();
                 }
             }
 
@@ -24758,6 +25227,9 @@ impl DistributedNeuromorphic for DistributedNode {
                 if display_addr != node.address {
                     node.address = display_addr;
                 }
+                if state.peers.get(&req.node_id) != Some(&connect_addr) {
+                    self.heartbeat_view.invalidate();
+                }
                 state
                     .peers
                     .insert(req.node_id.clone(), connect_addr.clone());
@@ -24766,6 +25238,22 @@ impl DistributedNeuromorphic for DistributedNode {
                 }
             }
 
+            // A change in the networks this worker runs, or in the load it
+            // reports for them, can change who is ready to take a network's
+            // sensory input (`sensory_ingress_owner_is_ready`): the view
+            // follows at once rather than at the next refresh.
+            let previous_load_fingerprints = state
+                .network_runtime_metrics
+                .iter()
+                .filter_map(|(network_id, metrics)| {
+                    metrics
+                        .get(&req.node_id)
+                        .map(|resources| (network_id.clone(), resources.load_fingerprint))
+                })
+                .collect::<HashMap<_, _>>();
+            if previous_load_fingerprints != reported_load_fingerprints {
+                self.heartbeat_view.invalidate();
+            }
             for metrics in state.network_runtime_metrics.values_mut() {
                 metrics.remove(&req.node_id);
             }
@@ -24963,64 +25451,16 @@ impl DistributedNeuromorphic for DistributedNode {
                 }
             }
 
-            for (node_id, addr) in &state.peers {
-                let fresh = state
-                    .last_heartbeat
-                    .get(node_id)
-                    .map(|t| now.duration_since(*t) <= PEER_STALE_AFTER)
-                    .unwrap_or(false);
-                if fresh {
-                    peer_map.insert(node_id.clone(), addr.clone());
-                }
+            if needs_rebalance {
+                self.heartbeat_view.invalidate();
             }
-            // D7: warm copies are reloaded from the owner backups by the
-            // orchestrator, so workers stop asking owners for exports.
-            let copies_refresh_from_backups = state
-                .owner_backups
-                .as_ref()
-                .is_some_and(|store| store.restores() && store.config.copy_refresh.is_some());
-            for (net_id, net) in &state.network_registry {
-                let nodes = net
-                    .distribution
-                    .keys()
-                    .filter(|node_id| peer_map.contains_key(*node_id))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let sensory_ingress_node_id = resolve_network_sensory_ingress_owner(net)
-                    .ok()
-                    .flatten()
-                    .filter(|owner| sensory_ingress_owner_is_ready(&state, net_id, owner))
-                    .unwrap_or_default();
-                let layer_owners = active_layer_owners(&net.distribution, |node_id| {
-                    peer_map.contains_key(node_id)
-                });
-                let peer_layers = net
-                    .distribution
-                    .iter()
-                    .map(|(node_id, range)| {
-                        (
-                            node_id.clone(),
-                            LayerRange {
-                                layers: range.layers.clone(),
-                                layer_neuron_counts: HashMap::new(),
-                                backup_layers: range.backup_layers.clone(),
-                            },
-                        )
-                    })
-                    .collect();
-                network_peers.insert(
-                    net_id.clone(),
-                    proto::NetworkPeerList {
-                        node_ids: nodes,
-                        sensory_ingress_node_id,
-                        layer_owners,
-                        copies_refresh_from_backups,
-                        backup_worst_age_ms: net.backup_worst_age_ms,
-                        peer_layers,
-                    },
-                );
+            // The view: built here, under the write lock, only without the
+            // cache; otherwise shared, after the lock is released.
+            if legacy_view {
+                locked_view = Some(build_heartbeat_view(&state, now));
             }
         }
+        let is_orchestrator = state.is_orchestrator;
 
         let node_id = req.node_id.clone();
         if let Some(addr) = connect_target {
@@ -25052,16 +25492,37 @@ impl DistributedNeuromorphic for DistributedNode {
         } else {
             Vec::new()
         };
+        drop(state);
+        // A worker that holds the current view (it sent its generation) is
+        // told so; an older worker sends none and always gets it whole.
+        let (peers, network_peers, view_generation, view_unchanged) = if !is_orchestrator {
+            (HashMap::new(), HashMap::new(), 0, false)
+        } else if let Some(view) = locked_view {
+            (view.peers, view.network_peers, 0, false)
+        } else {
+            let view = self.current_heartbeat_view().await;
+            if known_view_generation == view.generation {
+                (HashMap::new(), HashMap::new(), view.generation, true)
+            } else {
+                (
+                    view.peers.clone(),
+                    view.network_peers.clone(),
+                    view.generation,
+                    false,
+                )
+            }
+        };
         let response = Ok(Response::new(HeartbeatResponse {
             acknowledged: true,
             commands,
-            peers: peer_map,
+            peers,
             network_peers,
             aarnn_depth_hold_networks,
             aarnn_depth_hold_all,
             aarnn_depth_permit_networks,
+            view_generation,
+            view_unchanged,
         }));
-        drop(state);
         if let Some(handler) = registration_handler {
             for registration in registration_observations {
                 let handler = Arc::clone(&handler);
@@ -31646,6 +32107,7 @@ mod tests {
                 stable_executor_capabilities: Vec::new(),
                 command_results: Vec::new(),
                 load_payload_fetch: false,
+                known_view_generation: 0,
             }))
             .await
             .expect_err("an unknown worker must rejoin");
@@ -32828,6 +33290,7 @@ mod tests {
 
         let heartbeat = |command_results| HeartbeatRequest {
             node_id: "stable-worker".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -33078,6 +33541,7 @@ mod tests {
         };
         node.heartbeat(Request::new(HeartbeatRequest {
             node_id: "stable-worker-b".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -33314,6 +33778,7 @@ mod tests {
                 stable_executor_capabilities: vec![stable_capability_wire()],
                 command_results: Vec::new(),
                 load_payload_fetch: false,
+                known_view_generation: 0,
             }))
             .await
             .expect_err("ownership cannot change without a fenced boundary");
@@ -33330,6 +33795,7 @@ mod tests {
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: Vec::new(),
             load_payload_fetch: false,
+            known_view_generation: 0,
         }))
         .await
         .expect("ownership telemetry update");
@@ -33349,6 +33815,7 @@ mod tests {
         update.fencing_token = 9;
         node.heartbeat(Request::new(HeartbeatRequest {
             node_id: "stable-worker".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -38917,6 +39384,9 @@ mod tests {
             .entry("audio-brain".to_owned())
             .or_default()
             .insert("worker-a".to_owned(), NetworkResources::default());
+        // The load report is written straight into the state here; worker-a's
+        // own heartbeat (which carries it) would invalidate the shared view.
+        orchestrator.heartbeat_view.invalidate();
         let ready = orchestrator
             .heartbeat(request())
             .await
