@@ -690,11 +690,12 @@ Tests:
   exactly: in the durable test below, where both networks start from an import, the states
   are identical.
 - `distributed::tests::durable_refreshes_keep_the_networks_evolve_state`: a durable managed
-  network and one without an owner start from the same snapshot, 97 calls in, and run 8
-  refresh, step and commit cycles. The durable count passes 100 and equals the owner-less
+  network and one without an owner start from the same snapshot, whose count is set to 97,
+  and run 8 refresh, step and commit cycles. The durable count passes 100 and equals the owner-less
   one, and the update on call 99 happens under the owner. An import of the owner's served
-  snapshot restores the same state. With 16 cycles from 95 calls, the durable and
-  owner-less states were identical, tuning included (111 calls). There are 8 cycles, not
+  snapshot restores the same state. The durable and owner-less states were identical,
+  tuning included: 105 calls here, and 111 in an earlier run of 16 cycles from 95 calls
+  reached by stepping. There are 8 cycles, not
   hundreds, because the legacy owner rewrites its whole store on every commit, and the
   store grows by the snapshot on every commit: 15 commits of a 0.66 MB network took 18
   minutes and 78 MB in a debug build.

@@ -4514,6 +4514,12 @@ impl Runner {
         self.morpho_evolve
     }
 
+    /// Test-only: replace this network's evolve state.
+    #[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+    pub(crate) fn set_morpho_evolve_state(&mut self, state: crate::morphology::EvolveState) {
+        self.morpho_evolve = state;
+    }
+
     /// Evolve morphology on the stepping thread (`false`) or in the
     /// background (`true`, the UI default). Bit-identical comparisons need
     /// the stepping thread. Snapshots do not carry the choice, so a runner

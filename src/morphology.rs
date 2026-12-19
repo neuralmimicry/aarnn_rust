@@ -2446,6 +2446,15 @@ impl EvolveState {
         }
     }
 
+    /// Test-only: the initial tuning, `calls` calls in.
+    #[cfg(test)]
+    pub(crate) fn after_calls(calls: u64) -> Self {
+        Self {
+            calls,
+            ..Self::default()
+        }
+    }
+
     /// Test-only: a state at call 0 with the given tuning.
     #[cfg(test)]
     pub(crate) fn with_tuning(ema: f32, dev: f32, cap_scale: f32, skip_bias: f32) -> Self {

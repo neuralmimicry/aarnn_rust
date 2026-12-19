@@ -34156,9 +34156,9 @@ mod tests {
     /// initial state by each refresh, and the tuning update on the 100th call
     /// happens under the owner.
     ///
-    /// The network starts a few calls short of that update: the owner
-    /// rewrites its whole store on every commit, so hundreds of owner-backed
-    /// steps would take this test tens of minutes.
+    /// The network starts a few calls short of that update (its count set
+    /// directly): the owner rewrites its whole store on every commit, so
+    /// hundreds of owner-backed steps would take this test tens of minutes.
     /// `runner::evolve_state_isolation_tests` refreshes a network from its
     /// own snapshot every step for 260 steps.
     #[cfg(all(
@@ -34171,8 +34171,8 @@ mod tests {
         // 10 ms steps: an evolve call every one or two steps (every 10 ms of
         // biological time at this depth, scaled by the development stage).
         const CYCLES: usize = 8;
-        // Evolve calls before the owner takes over: the tuning updates on
-        // the 100th (call 99).
+        // The count the network starts from: the tuning updates on the
+        // 100th call (call 99).
         const START_CALLS: u64 = 97;
         let root =
             std::env::temp_dir().join(format!("aarnn-durable-evolve-state-{}", std::process::id()));
@@ -34194,13 +34194,7 @@ mod tests {
         let (model, learning) = (NeuronModel::Aarnn, Learning::Aarnn);
         let json = {
             let mut r = Runner::new(lif.clone(), stdp.clone(), config.clone(), model, learning);
-            r.set_morpho_async(false);
-            for _ in 0..4 * START_CALLS {
-                if r.morpho_evolve_state().calls() == START_CALLS {
-                    break;
-                }
-                r.step(None);
-            }
+            r.set_morpho_evolve_state(crate::morphology::EvolveState::after_calls(START_CALLS));
             r.export_network_json().expect("export")
         };
         let runner = || {
