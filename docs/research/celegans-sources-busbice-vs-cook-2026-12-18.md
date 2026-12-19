@@ -395,9 +395,64 @@ All four networks wriggle on 23/23 joints and drive 96/96 outputs. None
 shows a travelling wave: the median lag between neighbouring joints is
 0 s, so the motion is not biological undulation.
 
-The closed loop is not deterministic: spontaneous kicks draw from the
-unseeded thread-local RNG. One run per network therefore cannot separate
-the passive cells' effect from run-to-run variation. A plausible mechanism
-exists: the single hypodermis cell joins 55 neurons through gap junctions
-(312 contacts), with assumed membrane parameters, and so couples all 55.
-Replicates are needed before drawing a conclusion.
+These single runs used the snapshot's RNG seed. The replicates below
+show that a fixed seed reproduces a run exactly, and that the seed alone
+changes the distance travelled by up to 67 times (0.010 to 0.655 body
+lengths in one arm). One run per network
+therefore says little about the network.
+
+## Seeded replicates (19 Dec 2026)
+
+`NM_RUNNER_STEP_SEED` (probe `--seed`) reseeds the stepping thread's RNG
+after import: spontaneous kicks and stochastic release. Each network ran
+with seeds 1, 2 and 3: 15,000 lockstep steps, memory-capped, one run at a
+time, no tuning. Arms:
+
+- **pre:** Cook `12fe68cc…`, no passive cells.
+- **uniform:** `c49dada0…`, 45 passive cells with the placeholder membrane
+  (R 5, tau 50 ms).
+- **derived:** `c38aca34…`, area-derived membranes, on the old unit-
+  capacitance gap solve.
+- **caware:** the same file on the capacitance-aware gap solve.
+
+Mean ± sd over the three seeds:
+
+| Arm | Net body lengths | Speed (mm/s) | Head cells | Frequency (Hz) | Output spikes | Move check |
+|---|---|---|---|---|---|---|
+| pre | 0.287 ± 0.122 | 3.26 ± 1.38 | 41.0 ± 16.5 | 0.50 ± 0.25 | 185,674 ± 1,588 | 2/3 |
+| uniform | 0.235 ± 0.266 | 2.67 ± 3.02 | 38.7 ± 1.2 | 0.59 ± 0.12 | 182,616 ± 1,225 | 1/3 |
+| derived | 0.209 ± 0.203 | 2.37 ± 2.30 | 36.7 ± 5.5 | 0.22 ± 0.21 | 181,734 ± 939 | 1/3 |
+| caware | 0.246 ± 0.356 | 2.79 ± 4.04 | 33.3 ± 13.6 | 0.33 ± 0.13 | 179,368 ± 1,303 | 1/3 |
+
+- **Neighbour lag:** the median lag between neighbouring joints is 0 s in
+  all 12 runs, with no same-sign lag fraction. No arm shows a travelling
+  wave.
+- **Every failed check is `move`.** Sense, wriggle and explore pass in
+  every run.
+- **Reproducible:** a repeat of uniform seed 1 is identical in every
+  metric. Pre seed 1 on the capacitance-aware build is identical to pre
+  seed 1 on the old build, as expected: that network has no graded cell.
+
+Paired differences from pre, by seed (1, 2, 3):
+
+| Arm − pre | Net body lengths | Output spikes |
+|---|---|---|
+| uniform | −0.193, +0.118, −0.082 | −2,648, −1,536, −4,990 |
+| derived | −0.092, +0.009, −0.152 | −4,486, −1,429, −5,904 |
+| caware | −0.242, +0.233, −0.115 | −7,901, −2,973, −8,044 |
+
+**Does post-B5 differ from pre-B5?** Not in movement, at this sample size.
+
+- **Movement:** the paired differences in distance change sign. Seed 2 is
+  each arm's best run, and the seed effect is larger than the arm effect.
+  With three pairs, even a consistent sign gives at best p = 0.25 (exact
+  sign-flip, two-sided), so movement differences need far more seeds.
+  About 30 seeds are needed for a 0.08 body-length effect at the observed
+  0.15 sd.
+- **Output spikes:** these do differ consistently. Passive cells lower the
+  output spike count in all nine pairs: 1.7 % (uniform), 2.1 % (derived)
+  and 3.4 % (capacitance-aware). The order follows how strongly the
+  passive cells act as sinks.
+
+The earlier single run of `12fe68cc…` at 1.42 body lengths used another
+seed and an older runtime. It lies outside this seeded range.
