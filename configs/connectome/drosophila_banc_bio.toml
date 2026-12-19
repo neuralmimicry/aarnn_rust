@@ -129,11 +129,14 @@ when = [{ field = "cell_class", values = ["antennal_lobe_projection_neuron"] }]
 
 # Vision (complete): every optic-lobe cell is a neuron. The eye places its
 # input: each Mi1 is a medulla column, the other place types and the
-# photoreceptors join columns by their synapses, and every column is matched
-# one-to-one to the eye lattice (vision.rs). Columns beyond the lattice's 721
-# ommatidia get no eye channel (reported; their cells stay).
+# photoreceptors join columns by their synapses (vision.rs). The eye is this
+# fly's own: one ommatidium per cartridge column of this connectome, laid out
+# retinotopically, each naming its column's Mi1 (eye_lattice.rs; regenerate
+# with `aarnn-connectome-import eye-lattice ... --individual banc_v888`, see
+# docs/execplans/biomimetic-drosophila.md). Medulla-only columns get no eye
+# channel (reported; their cells stay).
 [vision]
-lattice = "tools/fly-pair-mujoco/lattice/drosophila_eye_lattice.json"
+lattice = "tools/fly-pair-mujoco/lattice/drosophila_eye_lattice_banc_v888.json"
 anchor_type = "Mi1"
 place_types = ["L1", "L2", "L3", "Mi1", "Tm3", "Mi4", "Mi9", "Tm1", "Tm2", "Tm4", "Tm9", "Tm20", "T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d", "T2", "T2a", "T3", "TmY3", "Y3", "TmY5a", "L4", "L5", "C2", "C3", "T1", "Tm5a", "Tm5b", "Tm5c"]
 # Report only: input of these cells by presynaptic type.
@@ -144,6 +147,13 @@ r16_template = { L1 = 40.0, L2 = 42.0, L3 = 10.0 }
 r16_terminals = 6.0
 r16_transmitter = "histamine"
 min_votes = 5
+# BANC assigns no hex columns: a column's position is the per-axis median of
+# its medulla column cells' points (the Mi1 skeleton roots alone are noisy).
+position_types = ["Mi1", "Tm1", "Tm2", "Tm3", "Tm4", "Tm9", "Tm20", "Mi4", "Mi9", "L5"]
+# The left optic lobe is only partly typed (Mi1 in 558 of about 870
+# columns); L5 is typed across both (805 left, 878 right), so the L5 cells
+# give each eye's whole sheet: the typed columns keep their place on it.
+sheet_types = ["L5"]
 
 # Non-spiking (graded) neuron classes, first match wins. Photoreceptors are
 # graded (R1-R8; Hardie & Juusola 2015). LMCs are graded (Laughlin 1981;
