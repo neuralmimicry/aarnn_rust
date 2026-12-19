@@ -1,0 +1,1101 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Weight storage: the default (dense) runtime is unchanged, and sparse
+//! storage (recurrent layers, `w_in`, `w_out`) gives the dense results.
+
+use super::*;
+
+/// FNV-1a over every weight's bits, the morphology synapse count and the
+/// neuron count (the plasticity-branch regression hash).
+#[cfg(all(feature = "growth3d", feature = "morpho"))]
+fn legacy_weights_hash(r: &Runner) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |x: u64| {
+        for b in x.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mats = std::iter::once(&r.w_in)
+        .chain(r.w_hh_fwd.iter())
+        .chain(r.w_hh_bwd.iter())
+        .chain(r.w_hh_rec.iter())
+        .chain(std::iter::once(&r.w_out));
+    for m in mats {
+        eat(m.nrows() as u64);
+        eat(m.ncols() as u64);
+        for w in m.iter() {
+            eat(w.to_bits());
+        }
+    }
+    eat(r.morph.synapses.len() as u64);
+    eat(r.total_neurons() as u64);
+    h
+}
+
+#[cfg(all(feature = "growth3d", feature = "morpho"))]
+mod default_storage_regression {
+    use super::*;
+    use crate::runner::ownership_tests::{drive, growth_heavy_snapshot, runner_from_snapshot};
+
+    /// Hash of the growth-heavy network (growth, morphology, pruning,
+    /// plasticity, homeostat, neuromodulation) after 400 steps on main,
+    /// which has no weight storage, measured there with this test's run
+    /// (its own morphology evolve state). It is pinned per build because a
+    /// direct `Runner::step` of a `superdense_executor` build admits the
+    /// configured ambient drive as a field event (#188).
+    ///
+    /// Without `superdense_executor` (`--features growth3d,morpho`):
+    /// measured on `origin/main` d068d34b, 3e63242b, edc4014c, 403713ef and
+    /// a69011dc, and on 403713ef with #188. Main's own changes since 5680885e moved
+    /// it from 0x2c2b_4b64_f137_136f (not bisected; #166 neuron topologies
+    /// and #177 route lengths both change this morphology network).
+    #[cfg(not(feature = "superdense_executor"))]
+    const MAIN_GROWTH_HEAVY_HASH: u64 = 0x4097_b4b5_9b6b_4bff;
+
+    /// With `superdense_executor` (`--features
+    /// growth3d,morpho,superdense_executor`): measured on 403713ef with
+    /// #188 (tree 0ff5fc0b) and on a69011dc. Before #188 it was 0x7645_b326_da02_75fb
+    /// (edc4014c).
+    #[cfg(feature = "superdense_executor")]
+    const MAIN_GROWTH_HEAVY_HASH: u64 = 0xe35c_f0b5_d08e_a53f;
+
+    /// The default storage ("dense") runs the code it ran before sparse
+    /// storage existed: the weights after 400 steps are bit-identical. The
+    /// run has its own morphology evolve state, fresh as at process start
+    /// ([`crate::morphology::with_private_evolve_state`]), so the tests
+    /// running alongside do not adapt its contact search.
+    #[test]
+    fn default_storage_is_bit_identical_to_main() {
+        let hash = crate::morphology::with_private_evolve_state(|| {
+            let json = growth_heavy_snapshot();
+            let mut r = runner_from_snapshot(&json, None);
+            for step in 0..400 {
+                r.step(Some(&drive(step, 6)));
+            }
+            legacy_weights_hash(&r)
+        });
+        eprintln!("[regression] growth-heavy 400-step weights hash {hash:#018x}");
+        assert_eq!(hash, MAIN_GROWTH_HEAVY_HASH);
+    }
+}
+
+// ---------------------------------------------------------------- parity
+
+use crate::aarnn::sparse::{RowView, RowsRef, SparseRows};
+use crate::config::WeightStorage;
+
+/// Canonical bits of a weight: an absent synapse reads `+0.0` whatever
+/// the sign of a dense zero (both are "no synapse" to every kernel).
+fn bits(w: f64) -> u64 {
+    if w == 0.0 { 0 } else { w.to_bits() }
+}
+
+/// Every weight matrix in dense form (`rows`, `cols`, canonical bits).
+fn all_weights(r: &Runner) -> Vec<(usize, usize, Vec<u64>)> {
+    let dense = |m: &Array2<f64>| (m.nrows(), m.ncols(), m.iter().map(|&w| bits(w)).collect());
+    let either = |m: &Array2<f64>, sparse: Option<&SparseRows>| match sparse {
+        Some(sm) => dense(&sm.to_dense()),
+        None => dense(m),
+    };
+    let mut out = vec![either(&r.w_in, r.sparse_in.as_ref())];
+    out.extend(r.w_hh_fwd.iter().map(dense));
+    out.extend(r.w_hh_bwd.iter().map(dense));
+    for l in 0..r.w_hh_rec.len() {
+        out.push(either(&r.w_hh_rec[l], r.rec_sparse(l)));
+    }
+    out.push(either(&r.w_out, r.sparse_out.as_ref()));
+    out
+}
+
+/// Which matrices are sparse: (`w_in`, recurrent layers, `w_out`).
+fn storage_of(r: &Runner) -> (bool, Vec<bool>, bool) {
+    (
+        r.sparse_in.is_some(),
+        (0..r.w_hh_rec.len()).map(|l| r.rec_is_sparse(l)).collect(),
+        r.sparse_out.is_some(),
+    )
+}
+
+/// Spikes of every population after a step.
+fn spikes(r: &Runner) -> (Vec<Vec<i8>>, Vec<i8>) {
+    (
+        r.last_spk_h.iter().map(|a| a.to_vec()).collect(),
+        r.last_spk_o.to_vec(),
+    )
+}
+
+/// Membrane voltages (bits), to see drive differences below threshold.
+fn voltages(r: &Runner) -> Vec<Vec<u64>> {
+    r.v_h
+        .iter()
+        .map(|v| v.iter().map(|x| x.to_bits()).collect())
+        .collect()
+}
+
+/// A runner restored from `json` with every recurrent layer stored as
+/// `storage`.
+fn twin(json: &str, storage: WeightStorage) -> Runner {
+    let mut v: serde_json::Value = serde_json::from_str(json).expect("snapshot json");
+    v["net"]["weight_storage"] = serde_json::to_value(storage).expect("storage");
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    r.import_network_json(&v.to_string()).expect("import twin");
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    r.set_morpho_async(false);
+    r
+}
+
+fn input(step: usize, n: usize) -> Vec<i8> {
+    (0..n)
+        .map(|i| i8::from((step * 7 + i * 3) % 5 < 2))
+        .collect()
+}
+
+/// Step a dense and a sparse twin of `json` in lock-step, asserting the
+/// same spikes, voltages and neuron count every step and the same weights
+/// every `weights_every` steps and at the end. Returns the steps on which
+/// the network changed size (growth or removal happened).
+fn assert_parity(json: &str, steps: usize, weights_every: usize) -> usize {
+    let d = twin(json, WeightStorage::Dense);
+    let s = twin(json, WeightStorage::Sparse);
+    assert!(
+        s.sparse_in.is_some() && s.sparse_out.is_some(),
+        "the sparse twin stores w_in and w_out sparse"
+    );
+    assert_runners_match(d, s, steps, weights_every)
+}
+
+/// [`assert_parity`] for a dense runner `d` and a sparse runner `s`.
+fn assert_runners_match(mut d: Runner, mut s: Runner, steps: usize, weights_every: usize) -> usize {
+    assert!(!d.any_sparse_weights());
+    assert!(
+        s.any_sparse_weights(),
+        "the sparse twin stores something sparse"
+    );
+    let storage = storage_of(&s);
+    assert_eq!(all_weights(&d), all_weights(&s), "imported weights");
+    let n_in = d.net.num_sensory_neurons;
+    let mut size_changes = 0;
+    let mut last_size = d.total_neurons();
+    for step in 0..steps {
+        let x = input(step, n_in);
+        d.step(Some(&x));
+        s.step(Some(&x));
+        assert_eq!(spikes(&d), spikes(&s), "spikes at step {step}");
+        assert_eq!(voltages(&d), voltages(&s), "voltages at step {step}");
+        assert_eq!(d.total_neurons(), s.total_neurons(), "size at step {step}");
+        if d.total_neurons() != last_size {
+            size_changes += 1;
+            last_size = d.total_neurons();
+        }
+        if step % weights_every == 0 || step + 1 == steps {
+            assert_eq!(all_weights(&d), all_weights(&s), "weights at step {step}");
+        }
+        assert_eq!(storage_of(&s).0, storage.0, "w_in keeps its storage");
+        assert_eq!(storage_of(&s).2, storage.2, "w_out keeps its storage");
+        assert!(
+            storage
+                .1
+                .iter()
+                .zip(&storage_of(&s).1)
+                .all(|(a, b)| !a || *b),
+            "sparse layers stay sparse"
+        );
+    }
+    assert_eq!(
+        d.calculate_longterm_connections(),
+        s.calculate_longterm_connections()
+    );
+    assert_eq!(d.connection_counts(), s.connection_counts());
+    size_changes
+}
+
+/// A small AARNN network: dense enough recurrence, neuromodulated
+/// transmission, `layers` hidden layers.
+fn small_network(layers: usize, growth: bool, plasticity: bool, graded: bool) -> String {
+    let mut net = NetworkConfig::default();
+    net.num_sensory_neurons = 6;
+    net.num_output_neurons = 4;
+    net.num_hidden_layers = layers;
+    net.max_layers = layers;
+    net.num_hidden_per_layer_initial = 24;
+    net.p_hidden = 0.3;
+    net.use_morphology = false;
+    net.morpho_growth_enabled = false;
+    net.growth_enabled = growth;
+    net.aarnn_plasticity_enabled = plasticity;
+    net.aarnn_neuromod_transmission_enabled = true;
+    net.aarnn_neuromod_env_enabled = true;
+    net.aarnn_bio.graded_enabled = graded;
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        net,
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    r.set_dt(1.0);
+    r.rng = fastrand::Rng::with_seed(0x5eed);
+    serde_json::to_string(&r.snapshot()).expect("snapshot")
+}
+
+/// Phase 1: load, step and snapshot. A sparse twin gives the dense
+/// spikes, voltages and weights (one and two hidden layers).
+#[test]
+fn sparse_layers_step_like_dense_ones() {
+    for layers in [1, 2] {
+        let json = small_network(layers, false, false, false);
+        assert_parity(&json, 120, 20);
+    }
+}
+
+/// Graded (non-spiking) presynaptic cells drive a sparse layer as they
+/// drive the dense one.
+#[test]
+fn graded_drive_of_a_sparse_layer_matches_dense() {
+    let json = small_network(1, false, false, true);
+    let d = twin(&json, WeightStorage::Dense);
+    let s = twin(&json, WeightStorage::Sparse);
+    let gd = d.graded_drive_hidden(0);
+    let gs = s.graded_drive_hidden(0);
+    assert_eq!(
+        gd.as_ref()
+            .map(|a| a.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+        gs.as_ref()
+            .map(|a| a.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+    );
+    assert_parity(&json, 60, 20);
+}
+
+/// Dopamine above baseline scales transmission onto a sparse layer as it
+/// does onto the dense one, and the modulation is real (the drive
+/// changes).
+#[test]
+fn neuromodulation_scales_sparse_transmission() {
+    let json = small_network(1, false, false, false);
+    let run = |storage: WeightStorage, dopamine: Option<f32>| {
+        let mut r = twin(&json, storage);
+        let mut trace = Vec::new();
+        for step in 0..60 {
+            if let Some(da) = dopamine {
+                r.neuromod_dopamine = da;
+            }
+            r.step(Some(&input(step, 6)));
+            trace.push(voltages(&r));
+        }
+        trace
+    };
+    let dense_da = run(WeightStorage::Dense, Some(2.5));
+    let sparse_da = run(WeightStorage::Sparse, Some(2.5));
+    let sparse_base = run(WeightStorage::Sparse, None);
+    assert_eq!(dense_da, sparse_da, "dopamine-modulated drive");
+    assert_ne!(
+        sparse_da, sparse_base,
+        "dopamine modulates the sparse layer"
+    );
+}
+
+/// Snapshots of a sparse layer are CSR (no dense data) and lose nothing a
+/// dense snapshot keeps: the CSR snapshot of a sparse runner restores the
+/// same weights and presence as the dense snapshot of its dense twin, in
+/// either storage, and the restored runners step alike. (JSON itself does
+/// not round-trip every `f64`, in either form; both read the same
+/// decimal strings.)
+#[test]
+fn sparse_snapshot_round_trip_is_bit_identical() {
+    let json = small_network(1, false, false, false);
+    let mut s = twin(&json, WeightStorage::Sparse);
+    let mut d = twin(&json, WeightStorage::Dense);
+    for step in 0..30 {
+        s.step(Some(&input(step, 6)));
+        d.step(Some(&input(step, 6)));
+    }
+    let snap = s.snapshot();
+    for m in [&snap.w_in, &snap.w_hh_rec[0], &snap.w_out] {
+        assert!(m.data.is_empty() && m.csr.is_some(), "weights as CSR");
+    }
+    let p_rec = snap.p_rec.as_ref().expect("presence")[0].clone();
+    let p_in = snap.p_in.clone().expect("input presence");
+    let p_out = snap.p_out.clone().expect("output presence");
+    for p in [p_in, p_rec, p_out] {
+        assert!(p.data.is_empty() && p.csr.is_some(), "presence as CSR");
+    }
+    let text = serde_json::to_string(&snap).expect("snapshot json");
+    let text_dense = serde_json::to_string(&d.snapshot()).expect("snapshot json");
+    assert!(!text_dense.contains("\"csr\""));
+    let mut back = twin(&text, WeightStorage::Auto);
+    let mut back_dense = twin(&text_dense, WeightStorage::Auto);
+    let csr_as_dense = twin(&text, WeightStorage::Dense);
+    assert!(back.rec_is_sparse(0), "auto keeps a CSR matrix sparse");
+    assert!(back.sparse_in.is_some() && back.sparse_out.is_some());
+    assert!(!back_dense.any_sparse_weights() && !csr_as_dense.any_sparse_weights());
+    assert_eq!(all_weights(&back), all_weights(&back_dense));
+    assert_eq!(all_weights(&csr_as_dense), all_weights(&back_dense));
+    assert_eq!(
+        back.calculate_longterm_connections(),
+        back_dense.calculate_longterm_connections()
+    );
+    for step in 30..60 {
+        back.step(Some(&input(step, 6)));
+        back_dense.step(Some(&input(step, 6)));
+        assert_eq!(
+            spikes(&back),
+            spikes(&back_dense),
+            "restored run, step {step}"
+        );
+        assert_eq!(
+            voltages(&back),
+            voltages(&back_dense),
+            "restored run, step {step}"
+        );
+    }
+    assert_eq!(all_weights(&back), all_weights(&back_dense));
+}
+
+/// The import agent's parity pair (a real BANC subset written once dense
+/// and once as CSR, growth and plasticity on): the CSR file loads sparse
+/// and runs exactly as the dense file. Set `NM_SPARSE_PARITY_DIR` to the
+/// directory holding `parity_dense.snapshot.json` and
+/// `parity_csr.snapshot.json`; skipped (with a note) when unset.
+/// `NM_SPARSE_PARITY_STEPS` sets the steps (default 300). The pair's
+/// 43,690 connections are under the point-only reconstruction budget, whose
+/// serial pass alone takes over 20 min in release; run it in release with
+/// `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1` so both twins skip it alike.
+#[test]
+fn imported_parity_pair_runs_identically() {
+    let Some(dir) = std::env::var_os("NM_SPARSE_PARITY_DIR") else {
+        eprintln!("[sparse] NM_SPARSE_PARITY_DIR unset: parity-pair check skipped");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect("parity file");
+    let load = |text: &str| {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(text).expect("import parity file");
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        r.set_morpho_async(false);
+        r
+    };
+    let d = load(&read("parity_dense.snapshot.json"));
+    let s = load(&read("parity_csr.snapshot.json"));
+    assert!(d.net.growth_enabled && d.net.aarnn_plasticity_enabled);
+    let steps = std::env::var("NM_SPARSE_PARITY_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let changes = assert_runners_match(d, s, steps, 25);
+    eprintln!("[sparse] parity pair: {steps} steps bit-identical, {changes} size changes");
+}
+
+/// The importer contract: a CSR matrix with a bad invariant is refused at
+/// import, and a sparse network with routed morphology is refused.
+#[test]
+fn bad_csr_and_sparse_morphology_are_refused() {
+    let json = small_network(1, false, false, false);
+    let s = twin(&json, WeightStorage::Sparse);
+    let mut snap = s.snapshot();
+    if let Some(csr) = snap.w_hh_rec[0].csr.as_mut() {
+        csr.indices.reverse();
+    }
+    let text = serde_json::to_string(&snap).unwrap();
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    assert!(
+        r.import_network_json(&text).is_err(),
+        "unsorted CSR refused"
+    );
+    let mut snap = s.snapshot();
+    snap.net.use_morphology = true;
+    let text = serde_json::to_string(&snap).unwrap();
+    assert!(
+        r.import_network_json(&text).is_err(),
+        "sparse + morphology refused"
+    );
+}
+
+/// The dense default: a network that asks for nothing is dense, and its
+/// snapshot does not mention weight storage.
+#[test]
+fn dense_is_the_default_and_is_not_written() {
+    let json = small_network(1, false, false, false);
+    let d = twin(&json, WeightStorage::Dense);
+    assert!(!d.any_sparse_weights());
+    let text = serde_json::to_string(&d.snapshot()).unwrap();
+    assert!(!text.contains("weight_storage"));
+    assert!(!text.contains("\"csr\""));
+}
+
+/// The row API reads both storages alike.
+#[test]
+fn row_api_reads_both_storages_alike() {
+    let json = small_network(1, false, false, false);
+    let d = twin(&json, WeightStorage::Dense);
+    let s = twin(&json, WeightStorage::Sparse);
+    assert_eq!(d.rec_dim(0), s.rec_dim(0));
+    let n = d.rec_dim(0).0;
+    for post in 0..n {
+        let a: Vec<_> = d.rec_row(0, post).iter().collect();
+        let b: Vec<_> = s.rec_row(0, post).iter().collect();
+        assert_eq!(a, b, "row {post}");
+        for pre in 0..n {
+            assert_eq!(d.rec_weight(0, post, pre), s.rec_weight(0, post, pre));
+        }
+    }
+    let sums = |r: &Runner| {
+        let out = std::sync::Mutex::new(vec![0.0f64; n]);
+        r.for_each_rec_row(0, true, |post, row: RowView<'_>| {
+            out.lock().unwrap()[post] = row.iter().map(|(_, w)| w).sum();
+        });
+        out.into_inner().unwrap()
+    };
+    assert_eq!(sums(&d), sums(&s));
+    assert!(SparseRows::from_dense(&d.w_hh_rec[0]) == *s.rec_sparse(0).unwrap());
+}
+
+/// A morphology synapse has no weight of its own (the matrices are the only
+/// copy): `synapse_weight` reads sparse `w_in`, `w_hh_rec` and `w_out` rows
+/// as the dense matrices, for every synapse kind.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn synapse_weight_reads_both_storages_alike() {
+    let json = small_network(2, false, false, false);
+    let d = twin(&json, WeightStorage::Dense);
+    let s = twin(&json, WeightStorage::Sparse);
+    assert!(s.sparse_in.is_some() && s.rec_is_sparse(0) && s.sparse_out.is_some());
+    assert!(!d.morph.synapses.is_empty(), "a morphology");
+    assert_eq!(d.morph.synapses.len(), s.morph.synapses.len());
+    let mut kinds = std::collections::BTreeSet::new();
+    for (a, b) in d.morph.synapses.iter().zip(&s.morph.synapses) {
+        let ends = |x: &crate::morphology::Synapse| {
+            (x.pre_layer(), x.pre_id(), x.post_layer(), x.post_id())
+        };
+        assert_eq!(ends(a), ends(b));
+        let w = d.synapse_weight(a);
+        assert_eq!(w.to_bits(), s.synapse_weight(b).to_bits(), "{:?}", ends(a));
+        if w != 0.0 {
+            kinds.insert((a.pre_layer(), a.post_layer()));
+        }
+    }
+    // Input, recurrent and output synapses (the sparse kinds) all carried
+    // a weight.
+    let (in_l, out_l) = d.get_io_layers();
+    let layers = d.net.num_hidden_layers as isize;
+    assert!(kinds.contains(&(-1, in_l as isize)), "{kinds:?}");
+    assert!(
+        kinds.contains(&(0, 0)) && kinds.contains(&(1, 1)),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&(out_l as isize, layers)), "{kinds:?}");
+}
+
+/// The row pull keeps excitation and inhibition apart in the same pass
+/// when asked (`SplitDrive`), and the net mode is the plain sum.
+#[test]
+fn sparse_row_pull_splits_excitation_and_inhibition() {
+    use crate::aarnn::sparse::SplitDrive;
+    let json = small_network(1, false, false, false);
+    let mut s = twin(&json, WeightStorage::Sparse);
+    let n = s.rec_dim(0).0;
+    s.last_spk_h[0] = Array1::from_elem(n, 1i8);
+    // Make every third synapse inhibitory.
+    for row in &mut s.rec_sparse_mut(0).unwrap().rows {
+        row.with_weights_mut(|_, w| {
+            for w in w.iter_mut().step_by(3) {
+                *w = -*w;
+            }
+        });
+    }
+    let mut checked = 0;
+    for j in 0..n {
+        let net: f64 = s.sparse_rec_drive(0, j, 0.0f64, false, &[]).unwrap();
+        let split: SplitDrive = s
+            .sparse_rec_drive(0, j, SplitDrive::default(), false, &[])
+            .unwrap();
+        let (mut exc, mut inh, mut sum) = (0.0f64, 0.0f64, 0.0f64);
+        for (_, w) in s.rec_row(0, j).iter() {
+            sum += w;
+            if w < 0.0 { inh += w } else { exc += w }
+        }
+        assert_eq!(net.to_bits(), sum.to_bits(), "net row {j}");
+        assert_eq!(
+            (split.exc.to_bits(), split.inh.to_bits()),
+            (exc.to_bits(), inh.to_bits())
+        );
+        checked += usize::from(exc > 0.0 && inh < 0.0);
+    }
+    assert!(checked > 0, "some rows mix excitation and inhibition");
+}
+
+/// Graded drive of a sparse matrix can route inhibitory contributions to a
+/// separate vector; without it the net drive is unchanged.
+#[test]
+fn sparse_graded_drive_splits_inhibition_on_request() {
+    let mut w = SparseRows::zeros(2, 3);
+    w.set(0, 0, 0.5);
+    w.set(0, 1, -0.25);
+    w.set(1, 1, -1.0);
+    w.set(1, 2, 3.0);
+    let events = [(0usize, 2.0f64), (1, 4.0)];
+    let mut net = Array1::zeros(2);
+    assert!(super::sparse::add_graded_drive_sparse(
+        &w, None, &events, &mut net, None
+    ));
+    assert_eq!(net.to_vec(), vec![0.0, -4.0]);
+    let (mut exc, mut inh) = (Array1::zeros(2), Array1::zeros(2));
+    assert!(super::sparse::add_graded_drive_sparse(
+        &w,
+        None,
+        &events,
+        &mut exc,
+        Some(&mut inh)
+    ));
+    assert_eq!(exc.to_vec(), vec![1.0, 0.0]);
+    assert_eq!(inh.to_vec(), vec![-1.0, -4.0]);
+}
+
+/// Phase 4: `w_in` and `w_out` read alike in both storages, by row and
+/// by weight, and the graded sensory entry (`add_graded_drive_in`, the
+/// path of graded afferents such as fly photoreceptors) gives the dense
+/// drive bit for bit.
+#[test]
+fn io_rows_and_graded_sensory_drive_read_both_storages_alike() {
+    let json = small_network(1, false, false, false);
+    let d = twin(&json, WeightStorage::Dense);
+    let s = twin(&json, WeightStorage::Sparse);
+    assert!(s.sparse_in.is_some() && s.sparse_out.is_some());
+    assert_eq!(d.in_dim(), s.in_dim());
+    assert_eq!(d.out_dim(), s.out_dim());
+    let entries = |r: RowsRef<'_>| r.entries().collect::<Vec<_>>();
+    assert_eq!(entries(d.in_rows()), entries(s.in_rows()));
+    assert_eq!(entries(d.out_rows()), entries(s.out_rows()));
+    let (h, n_s) = d.in_dim();
+    for j in 0..h {
+        for i in 0..=n_s {
+            assert_eq!(bits(d.in_weight(j, i)), bits(s.in_weight(j, i)));
+        }
+    }
+    let (o, h_out) = d.out_dim();
+    for k in 0..o {
+        for j in 0..=h_out {
+            assert_eq!(bits(d.out_weight(k, j)), bits(s.out_weight(k, j)));
+        }
+    }
+    let events: Vec<(usize, f64)> = (0..n_s).map(|i| (i, 0.0354 * (i + 1) as f64)).collect();
+    let (mut a, mut b) = (Array1::zeros(h), Array1::zeros(h));
+    let any = d.add_graded_drive_in(None, &events, &mut a);
+    assert!(any, "the sensory channels reach the ingress layer");
+    assert_eq!(any, s.add_graded_drive_in(None, &events, &mut b));
+    assert_eq!(
+        a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+/// Phase 4: seeded resizes of the sensory and output populations (up and
+/// down) leave sparse `w_in` and `w_out` equal to the dense matrices, and
+/// the resized twins step alike.
+#[cfg(feature = "growth3d")]
+#[test]
+fn sensory_and_output_resizes_match_dense() {
+    let json = small_network(1, false, false, false);
+    let mut d = twin(&json, WeightStorage::Dense);
+    let mut s = twin(&json, WeightStorage::Sparse);
+    for (n_s, n_o, seed) in [(9, 7, 7u64), (5, 3, 11)] {
+        for r in [&mut d, &mut s] {
+            r.resize_sensory_seeded(n_s, seed);
+            r.resize_output_seeded(n_o, seed + 1);
+        }
+        assert_eq!(all_weights(&d), all_weights(&s), "resized to {n_s} x {n_o}");
+        assert_eq!((s.in_dim().1, s.out_dim().0), (n_s, n_o));
+        assert!(s.sparse_in.is_some() && s.sparse_out.is_some());
+    }
+    for step in 0..40 {
+        let x = input(step, 5);
+        d.step(Some(&x));
+        s.step(Some(&x));
+        assert_eq!(spikes(&d), spikes(&s), "spikes at step {step}");
+        assert_eq!(voltages(&d), voltages(&s), "voltages at step {step}");
+    }
+    assert_eq!(all_weights(&d), all_weights(&s));
+}
+
+/// Phase 2: growth (new cells and their synapses), removal and plasticity
+/// on a sparse layer give the dense results, step for step.
+#[cfg(all(feature = "growth3d", feature = "morpho"))]
+mod growth_parity {
+    use super::*;
+
+    /// The growth-heavy fixture (growth, pruning, plasticity, homeostat,
+    /// neuromodulation) without routed morphology, as connectome imports
+    /// run: newborns carry no morphology, so pruning removes them again,
+    /// and the network grows and shrinks all run.
+    fn growth_heavy_without_morphology() -> String {
+        let json = crate::runner::ownership_tests::growth_heavy_snapshot();
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["net"]["use_morphology"] = false.into();
+        v["net"]["morpho_growth_enabled"] = false.into();
+        v["net"]["use_aarnn_delays"] = false.into();
+        v.to_string()
+    }
+
+    #[test]
+    fn growth_removal_and_plasticity_match_dense() {
+        let json = growth_heavy_without_morphology();
+        let changes = assert_parity(&json, 400, 25);
+        assert!(
+            changes >= 2,
+            "the network grew and shrank ({changes} size changes)"
+        );
+    }
+
+    /// A single-layer network that grows quickly in layer 0.
+    fn fast_growing_layer_zero() -> String {
+        let json = small_network(1, true, true, false);
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["net"]["saturation_threshold"] = 0.01.into();
+        v["net"]["saturation_window_ms"] = 10.0.into();
+        v["net"]["growth_cooldown_ms"] = 0.0.into();
+        v["net"]["global_growth_cooldown_ms"] = 0.0.into();
+        v["net"]["spontaneous_neuron_interval_ms"] = 15.0.into();
+        v.to_string()
+    }
+
+    /// A single-layer network growing in layer 0 (the connectome case):
+    /// newborns get `w_in` rows and `w_out` columns as well as recurrent
+    /// synapses.
+    #[test]
+    fn layer_zero_growth_matches_dense() {
+        let changes = assert_parity(&fast_growing_layer_zero(), 300, 25);
+        assert!(changes >= 1, "layer 0 grew ({changes} size changes)");
+    }
+
+    /// Each matrix keeps its own storage: sparse recurrence with dense
+    /// I/O, and dense recurrence with sparse I/O, grow and learn as the
+    /// dense network does.
+    #[test]
+    fn mixed_storage_grows_like_dense() {
+        let json = fast_growing_layer_zero();
+        // The conversions restart the presence ledger; so does the
+        // reference's, so both count presence from the same point.
+        let reference = || {
+            let mut d = twin(&json, WeightStorage::Dense);
+            d.flush_connection_presence();
+            d.reset_presence_ledger();
+            d
+        };
+        let mut rec_only = twin(&json, WeightStorage::Dense);
+        rec_only.rec_to_sparse(0);
+        assert_eq!(storage_of(&rec_only), (false, vec![true], false));
+        let changes = assert_runners_match(reference(), rec_only, 200, 25);
+        assert!(changes >= 1, "sparse recurrence, dense I/O: grew");
+        let mut io_only = twin(&json, WeightStorage::Dense);
+        io_only.io_to_sparse();
+        assert_eq!(storage_of(&io_only), (true, vec![false], true));
+        let changes = assert_runners_match(reference(), io_only, 200, 25);
+        assert!(changes >= 1, "dense recurrence, sparse I/O: grew");
+    }
+}
+
+/// The step's per-cell passes on Rayon (graded release and the sparse
+/// graded drive, the synaptic filter, short-term plasticity, threshold and
+/// homeostat decay, active dendrites, the sparse row walks) give the serial
+/// state bit for bit, in fixed blocks of `SPARSE_ROW_BLOCK` cells (8 in
+/// tests, so these 24-cell layers run several), on a sparse network with
+/// growth and plasticity on. Each runner steps under its own forced
+/// decision; the whole snapshot is compared after every step.
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_per_cell_passes_match_serial() {
+    struct Forced(Option<SimParallelStatus>);
+    impl Forced {
+        fn set(status: SimParallelStatus) -> Self {
+            Self(FORCED_SIM_PARALLEL.with(|f| f.replace(Some(status))))
+        }
+    }
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED_SIM_PARALLEL.with(|f| f.set(self.0));
+        }
+    }
+    let parallel = SimParallelStatus {
+        enabled: true,
+        worker_budget: 2,
+        max_workers: 2,
+        ramp_ratio: 1.0,
+        health_ratio: 1.0,
+        light_neuron_threshold: 1,
+        heavy_neuron_threshold: 1,
+        matrix_ops_threshold: usize::MAX,
+    };
+    let mut v: serde_json::Value =
+        serde_json::from_str(&small_network(2, true, true, true)).expect("json");
+    let bio = &mut v["net"]["aarnn_bio"];
+    bio["stp_enabled"] = true.into();
+    bio["adaptive_threshold_enabled"] = true.into();
+    bio["dendritic_active_enabled"] = true.into();
+    bio["homeostasis_gain"] = 0.05.into();
+    let json = v.to_string();
+    let mut serial = twin(&json, WeightStorage::Sparse);
+    let mut par = twin(&json, WeightStorage::Sparse);
+    assert!(par.any_sparse_weights());
+    let state = |r: &Runner| serde_json::to_string(&r.snapshot()).expect("snapshot");
+    let n_in = serial.net.num_sensory_neurons;
+    let mut spiked = 0usize;
+    for step in 0..200 {
+        let x = input(step, n_in);
+        {
+            let _serial = Forced::set(SimParallelStatus::default());
+            serial.step(Some(&x));
+        }
+        {
+            let _parallel = Forced::set(parallel);
+            par.step(Some(&x));
+        }
+        spiked += serial
+            .last_spk_h
+            .iter()
+            .map(|s| s.iter().filter(|&&b| b != 0).count())
+            .sum::<usize>();
+        assert_eq!(spikes(&serial), spikes(&par), "spikes at step {step}");
+        assert_eq!(state(&serial), state(&par), "state at step {step}");
+    }
+    assert!(spiked > 0, "the comparison saw activity");
+}
+
+// ------------------------------------------------ snapshot format
+
+/// A CSR matrix is written without `data`, so a binary from before CSR
+/// snapshots (whose `Matrix2` needs `data`) refuses the file instead of
+/// loading an all-zero brain. Dense matrices are written as before, and
+/// only a snapshot holding CSR carries `format_version`.
+#[test]
+fn csr_snapshot_matrices_carry_no_data_key() {
+    /// `Matrix2` / `Matrix2U32` as binaries before CSR snapshots read them.
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyMatrix<T> {
+        rows: usize,
+        cols: usize,
+        data: Vec<T>,
+    }
+    let json = small_network(1, false, false, false);
+    let v = serde_json::to_value(twin(&json, WeightStorage::Sparse).snapshot()).unwrap();
+    assert_eq!(v["format_version"], sparse::SNAPSHOT_FORMAT_CSR);
+    let csr = [
+        &v["w_in"],
+        &v["w_hh_rec"][0],
+        &v["w_out"],
+        &v["p_in"],
+        &v["p_rec"][0],
+        &v["p_out"],
+    ];
+    for (k, m) in csr.into_iter().enumerate() {
+        assert!(m.get("csr").is_some(), "matrix {k} is CSR");
+        assert!(m.get("data").is_none(), "matrix {k} has no `data`");
+        let refused = if k < 3 {
+            serde_json::from_value::<LegacyMatrix<f64>>(m.clone()).err()
+        } else {
+            serde_json::from_value::<LegacyMatrix<u32>>(m.clone()).err()
+        };
+        let refused = refused.expect("a legacy reader refuses the matrix");
+        assert!(
+            refused.to_string().contains("missing field `data`"),
+            "{refused}"
+        );
+    }
+    // This binary reads it back as the same sparse network.
+    let mut r = twin(&v.to_string(), WeightStorage::Sparse);
+    assert!(r.sparse_in.is_some() && r.rec_is_sparse(0) && r.sparse_out.is_some());
+    r.step(Some(&input(0, r.net.num_sensory_neurons)));
+
+    // A dense snapshot is unchanged: `data`, no `csr`, no format.
+    let d = serde_json::to_value(twin(&json, WeightStorage::Dense).snapshot()).unwrap();
+    assert!(d.get("format_version").is_none());
+    for m in [&d["w_in"], &d["w_hh_rec"][0], &d["w_out"], &d["p_rec"][0]] {
+        assert!(m["data"].is_array() && m.get("csr").is_none());
+    }
+    let reread: Matrix2 = serde_json::from_value(d["w_hh_rec"][0].clone()).unwrap();
+    assert_eq!(serde_json::to_value(&reread).unwrap(), d["w_hh_rec"][0]);
+
+    // A matrix with neither form, or a newer format, is refused.
+    let bare = serde_json::json!({ "rows": 2, "cols": 2 });
+    let err = serde_json::from_value::<Matrix2>(bare)
+        .err()
+        .expect("refused");
+    assert!(
+        err.to_string().contains("neither `data` nor `csr`"),
+        "{err}"
+    );
+    let mut newer = v.clone();
+    newer["format_version"] = (sparse::SNAPSHOT_FORMAT_VERSION + 1).into();
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    let err = r
+        .import_network_json(&newer.to_string())
+        .err()
+        .expect("refused");
+    assert!(
+        format!("{err:#}").contains("newer than this binary reads"),
+        "{err:#}"
+    );
+}
+
+/// A built network with routed morphology keeps its weights dense when
+/// sparse (or auto) storage is asked for, and records `dense`, so its own
+/// snapshot re-imports (it was refused: sparse matrices with morphology).
+#[test]
+fn ignored_sparse_request_is_recorded_as_dense() {
+    for storage in [WeightStorage::Sparse, WeightStorage::Auto] {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 6;
+        net.num_output_neurons = 4;
+        net.num_hidden_layers = 1;
+        net.max_layers = 1;
+        net.num_hidden_per_layer_initial = 24;
+        net.p_hidden = 0.3;
+        net.use_morphology = true;
+        net.weight_storage = storage;
+        // Auto: every matrix is over the dense budget.
+        net.weight_storage_dense_max_bytes = 0;
+        let r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert!(!r.any_sparse_weights(), "{storage:?}: kept dense");
+        assert_eq!(r.net.weight_storage, WeightStorage::Dense, "{storage:?}");
+        let json = serde_json::to_string(&r.snapshot()).expect("snapshot");
+        let mut back = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        back.import_network_json(&json)
+            .unwrap_or_else(|e| panic!("{storage:?}: own snapshot re-imports: {e:#}"));
+        assert!(!back.any_sparse_weights());
+        assert_eq!(back.net.weight_storage, WeightStorage::Dense);
+    }
+}
+
+/// `apply_config` refuses to turn on routed morphology for a runner with
+/// sparse layers (the next step indexed the empty dense placeholder, and
+/// layer 0 lost its recurrent drive): the old configuration stays and the
+/// runner steps as its untouched twin does.
+#[test]
+fn apply_config_refuses_morphology_for_sparse_layers() {
+    let json = small_network(1, false, false, false);
+    let mut kept = twin(&json, WeightStorage::Sparse);
+    let mut refused = twin(&json, WeightStorage::Sparse);
+    let mut cfg = refused.net.clone();
+    cfg.use_morphology = true;
+    cfg.aarnn_neuromod_decay = 0.5;
+    assert!(!refused.apply_config(cfg), "the caller is told");
+    assert!(!refused.net.use_morphology, "morphology stays off");
+    assert_eq!(
+        refused.net.aarnn_neuromod_decay,
+        kept.net.aarnn_neuromod_decay
+    );
+    assert!(refused.rec_is_sparse(0));
+    let n_in = kept.net.num_sensory_neurons;
+    let mut spiked = 0usize;
+    for step in 0..60 {
+        let x = input(step, n_in);
+        kept.step(Some(&x));
+        refused.step(Some(&x));
+        assert_eq!(spikes(&kept), spikes(&refused), "spikes at step {step}");
+        assert_eq!(
+            voltages(&kept),
+            voltages(&refused),
+            "voltages at step {step}"
+        );
+        spiked += kept.last_spk_h[0].iter().filter(|&&s| s != 0).count();
+    }
+    assert!(spiked > 0, "the comparison saw activity");
+
+    // A dense runner takes the same configuration.
+    let mut dense = twin(&json, WeightStorage::Dense);
+    let mut cfg = dense.net.clone();
+    cfg.use_morphology = true;
+    assert!(dense.apply_config(cfg));
+    assert!(dense.net.use_morphology);
+}
+
+/// A refused import (sparse layers next to routed morphology, or a
+/// rewiring import) leaves the runner exactly as it was: configuration,
+/// labels, weights and state.
+#[test]
+fn refused_import_leaves_the_runner_unchanged() {
+    let json = small_network(1, false, false, false);
+    let mut r = twin(&json, WeightStorage::Dense);
+    r.connectome_labels = Some(serde_json::json!({"dataset": "kept"}));
+    let before = serde_json::to_value(r.snapshot()).expect("snapshot");
+    let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+    v["net"]["weight_storage"] = serde_json::to_value(WeightStorage::Sparse).expect("storage");
+    v["connectome_labels"] = serde_json::json!({"dataset": "refused"});
+    v["net"]["num_hidden_per_layer_initial"] = 7.into();
+    let mut refused = Vec::new();
+    let mut morphology = v.clone();
+    morphology["net"]["use_morphology"] = true.into();
+    refused.push(("routed morphology", morphology));
+    #[cfg(feature = "growth3d")]
+    {
+        let mut rewiring = v.clone();
+        rewiring["runtime_state"] = serde_json::Value::Null;
+        rewiring["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+        rewiring["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.78.into();
+        refused.push(("import topology rewiring", rewiring));
+    }
+    for (reason, v) in refused {
+        let err = r
+            .import_network_json(&v.to_string())
+            .err()
+            .unwrap_or_else(|| panic!("{reason}: refused"));
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        assert_eq!(
+            serde_json::to_value(r.snapshot()).expect("snapshot"),
+            before,
+            "{reason}: the runner is unchanged"
+        );
+    }
+}
+
+/// A configuration import keeps the weights: for sparse layers it refuses
+/// routed morphology and keeps the configuration. A sparse request next to
+/// morphology, applied or imported on a dense runner, is recorded dense, so
+/// the runner's snapshots re-import.
+#[test]
+fn config_paths_apply_the_sparse_rules() {
+    let json = small_network(1, false, false, false);
+    let mut s = twin(&json, WeightStorage::Sparse);
+    let before = serde_json::to_value(&s.net).expect("net");
+    let mut cfg = s.net.clone();
+    cfg.use_morphology = true;
+    cfg.aarnn_neuromod_decay = 0.5;
+    let err = s
+        .import_config_json(&serde_json::to_string(&cfg).expect("cfg"))
+        .err()
+        .expect("refused");
+    assert!(format!("{err:#}").contains("routed morphology"), "{err:#}");
+    assert_eq!(serde_json::to_value(&s.net).expect("net"), before);
+    assert!(s.rec_is_sparse(0));
+
+    let mut cfg = twin(&json, WeightStorage::Dense).net.clone();
+    cfg.use_morphology = true;
+    cfg.weight_storage = WeightStorage::Sparse;
+    let mut applied = twin(&json, WeightStorage::Dense);
+    assert!(applied.apply_config(cfg.clone()));
+    let mut imported = twin(&json, WeightStorage::Dense);
+    imported
+        .import_config_json(&serde_json::to_string(&cfg).expect("cfg"))
+        .expect("config import");
+    for r in [&applied, &imported] {
+        assert!(r.net.use_morphology);
+        assert_eq!(r.net.weight_storage, WeightStorage::Dense);
+        let mut back = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        back.import_network_json(&serde_json::to_string(&r.snapshot()).expect("snapshot"))
+            .unwrap_or_else(|e| panic!("own snapshot re-imports: {e:#}"));
+        assert!(!back.any_sparse_weights());
+    }
+}
+
+/// Import rewiring has no sparse form (review finding 5): a designed
+/// network the import would rewire (the flag on, no runtime state) is
+/// refused sparse and rewired dense. With runtime state, or with the
+/// identity parameters, the sparse import goes ahead.
+#[cfg(feature = "growth3d")]
+#[test]
+fn sparse_import_refuses_topology_rewiring() {
+    let import = |json: &str, storage: WeightStorage| -> anyhow::Result<Runner> {
+        let mut v: serde_json::Value = serde_json::from_str(json)?;
+        v["net"]["weight_storage"] = serde_json::to_value(storage)?;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(&v.to_string())?;
+        Ok(r)
+    };
+    let synapses = |r: &Runner| -> usize {
+        let weights = all_weights(r);
+        weights
+            .iter()
+            .map(|(_, _, w)| w.iter().filter(|&&b| b != 0).count())
+            .sum()
+    };
+    let mut v: serde_json::Value =
+        serde_json::from_str(&small_network(1, false, false, false)).expect("json");
+    v["runtime_state"] = serde_json::Value::Null;
+    let plain = v.to_string();
+    v["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+    v["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.78.into();
+    v["net"]["aarnn_import_topology_rewire_region_bias"] = 0.24.into();
+    v["net"]["aarnn_distance_attenuation_per_unit"] = 0.2.into();
+    let rewired = v.to_string();
+
+    let err = import(&rewired, WeightStorage::Sparse)
+        .err()
+        .expect("refused");
+    assert!(
+        format!("{err:#}").contains("import topology rewiring"),
+        "{err:#}"
+    );
+    let dense = import(&rewired, WeightStorage::Dense).expect("dense import");
+    let whole = import(&plain, WeightStorage::Dense).expect("dense import");
+    assert!(
+        synapses(&dense) < synapses(&whole),
+        "the dense import rewired"
+    );
+
+    // Identity parameters change nothing: the sparse import goes ahead.
+    v["net"]["aarnn_import_topology_rewire_keep_fraction"] = 1.0.into();
+    v["net"]["aarnn_import_topology_rewire_region_bias"] = 0.0.into();
+    v["net"]["aarnn_distance_attenuation_per_unit"] = 0.0.into();
+    let r = import(&v.to_string(), WeightStorage::Sparse).expect("identity rewiring");
+    assert!(r.rec_is_sparse(0));
+    assert_eq!(synapses(&r), synapses(&whole));
+
+    // A resumed snapshot (runtime state) is never rewired.
+    let mut resumed: serde_json::Value =
+        serde_json::from_str(&small_network(1, false, false, false)).expect("json");
+    resumed["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+    resumed["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.78.into();
+    let r = import(&resumed.to_string(), WeightStorage::Sparse).expect("resumed import");
+    assert!(r.rec_is_sparse(0));
+}

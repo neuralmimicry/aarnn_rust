@@ -10148,8 +10148,11 @@ impl App {
             if let Some(source) = source {
                 net_guard.runner.attach_layer_field_source(source);
             }
-        } else {
-            net_guard.runner.apply_config(net.clone());
+        } else if !net_guard.runner.apply_config(net.clone()) {
+            return Err(
+                "Configuration refused: this network's sparse weights cannot run it (see the log)"
+                    .to_string(),
+            );
         }
         net_guard.initial_config = net;
         if matches!(&self.view_source, ViewSource::LocalManaged(id) if id == network_id) {
@@ -12564,11 +12567,13 @@ mod topology_presentation_tests {
             rows: 1,
             cols: 2,
             data: vec![0.5, 0.0],
+            csr: None,
         };
         snapshot.w_out = crate::runner::Matrix2 {
             rows: 1,
             cols: 1,
             data: vec![0.75],
+            csr: None,
         };
 
         let (edges, _, layer_counts, output_count) = App::compute_edges_from_snapshot(1, &snapshot);
