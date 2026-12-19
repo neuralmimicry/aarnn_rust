@@ -4,7 +4,14 @@
 #
 # Licensed under the MIT License. See LICENSE in the project root.
 """
-Build a Runner-compatible network snapshot JSON from celegans.py connectome code.
+Build a Runner-compatible network snapshot JSON of the C. elegans connectome.
+
+Source (default): Cook et al. (2019), Nature 571, 63-71, adult
+hermaphrodite (not the male), from the OpenWorm c302 edge list
+``herm_full_edgelist.csv``: chemical synapses, gap junctions and
+neuromuscular junctions. The 302-neuron set and the body's 96 muscle
+outputs come from ``celegans.py`` (Busbice 2014), whose own chemical
+wiring is used only with ``--chemical-source busbice``.
 
 The generated file follows the `Snapshot` schema used by `Runner::import_network_json`:
   - net
@@ -14,6 +21,9 @@ The generated file follows the `Snapshot` schema used by `Runner::import_network
 Mapping strategy:
   - Presynaptic neuron functions (uppercase names) -> the 302 biological neurons
     in a single hidden layer
+  - Non-neuronal cells that electrical synapses (Cook et al. 2019) join to the
+    network (hypodermis, pharyngeal, uterine and anal muscles, marginal cells,
+    intestine) -> passive (graded, non-spiking) cells after the 302 neurons
   - Postsynaptic targets that are never presynaptic functions -> external muscle
     readout channels; they are not additional biological neurons
   - Webots Celegans sensory channels (24) -> label-aware projections into known
@@ -29,7 +39,7 @@ import math
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import sys
 
@@ -806,6 +816,29 @@ def anatomical_position(name: str) -> Tuple[float, float, float]:
     return (x + jx, y + jy, z + jz)
 
 
+def passive_region(name: str) -> str:
+    """NematodeWorm region of a passive cell from its schematic AP fraction."""
+    ap = float(anatomy.non_neuronal_anatomy(name)["ap"])
+    if ap >= 0.885:
+        return "tail_ganglia"
+    return "head_ganglia" if ap < 0.17 else "ventral_nerve_cord"
+
+
+def passive_position(name: str) -> Tuple[float, float, float]:
+    """Topology coordinates of a passive cell (schematic placement, assumed;
+    same axes as :func:`anatomical_position`). Pharyngeal cells sit on the
+    pharynx axis, half as far off it as the head neurons."""
+    info = anatomy.non_neuronal_anatomy(name)
+    scale = 0.5 if str(info["family"]).startswith("pharyngeal") else 1.0
+    x = {"left": -0.07, "right": 0.07}.get(str(info["side"]), 0.0) * scale
+    z = {"dorsal": 0.06, "ventral": -0.06}.get(str(info["dorsoventral"]), 0.0) * scale
+    y = 0.92 - 1.90 * float(info["ap"])
+    jx = (stable_u01(name, "jx") - 0.5) * 0.02
+    jy = (stable_u01(name, "jy") - 0.5) * 0.02
+    jz = (stable_u01(name, "jz") - 0.5) * 0.02
+    return (x + jx, y + jy, z + jz)
+
+
 def build_celegans_topology(hidden_nodes: List[str], output_nodes: List[str],
                             sensory_channels: List[str] | None = None) -> Tuple[dict, Dict[str, int]]:
     region_counts: Counter[str] = Counter()
@@ -814,8 +847,12 @@ def build_celegans_topology(hidden_nodes: List[str], output_nodes: List[str],
     hidden_layer: List[dict] = []
     for node_id in hidden_nodes:
         type_name = cell_type_name(node_id)
-        region_name = anatomical_region(node_id)
-        x, y, z = anatomical_position(node_id)
+        if anatomy.non_neuronal_family(node_id):
+            region_name = passive_region(node_id)
+            x, y, z = passive_position(node_id)
+        else:
+            region_name = anatomical_region(node_id)
+            x, y, z = anatomical_position(node_id)
         hidden_layer.append(
             {
                 "x": x,
@@ -936,6 +973,149 @@ def parse_connectome_edges(celegans_path: Path) -> Tuple[List[str], List[str], C
     if unknown:
         raise SystemExit(f"Non-muscle postsynaptic targets outside the neuron set: {unknown}")
     return hidden_nodes, output_nodes, edges, added_hidden_nodes
+
+
+def cook_chemical_target(name: str, neurons: set) -> Optional[str]:
+    """A Cook et al. (2019) chemical target -> the network's cell: a neuron,
+    a body-wall muscle (``dBWML1`` -> ``MDL01``) or the vulval muscle unit
+    (``vm1*``/``vm2*`` -> ``MVULVA``, the Busbice output); None for a cell
+    the network does not hold."""
+    if name in neurons:
+        return name
+    m = cook_body_wall_muscle(name)
+    if m:
+        return m
+    if name.startswith(("vm1", "vm2")):
+        return "MVULVA"
+    return None
+
+
+def cook_chemical_passive_cells(edgelist: Path, neuron_nodes: List[str]) -> List[str]:
+    """Non-neuronal Cook et al. (2019) chemical targets the network holds no
+    other way (not a neuron, body-wall muscle or MVULVA), sorted: they are
+    held as passive cells. Fails on an unknown endpoint."""
+    import csv
+
+    neurons = set(neuron_nodes)
+    cells = set()
+    with edgelist.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            if row["Type"].strip() != "chemical":
+                continue
+            for x in (normalise_cook_name(row["Source"]), normalise_cook_name(row["Target"])):
+                if cook_chemical_target(x, neurons) is not None:
+                    continue
+                if anatomy.non_neuronal_family(x) is None:
+                    raise SystemExit(f"chemical synapse endpoint {x!r} is neither a held neuron nor a known non-neuronal cell")
+                cells.add(x)
+    return sorted(cells)
+
+
+def parse_cook_chemical(edgelist: Path, celegans_path: Path, hidden_nodes: List[str],
+                        passive_nodes: Optional[List[str]] = None):
+    """Chemical synapses of Cook et al. (2019), adult hermaphrodite, from the
+    OpenWorm c302 edge list: the same rules as the ``celegans-gnat`` branch
+    (``celegans_gnat.rs cook-connectome``). The neuron set is the 302 of
+    ``celegans.py``; neuromuscular synapses of GABAergic neurons are
+    negative (McIntire et al. 1993), and so are their synapses onto passive
+    (non-neuronal) cells; neuron-to-neuron signs follow ``--polarity``.
+    Synapses onto passive cells (``passive_nodes``: hypodermis, pharyngeal
+    muscle, marginal cells, intestine) are simulated in ``w_hh_rec``. Every
+    chemical record is ledgered: kept, or accounted (not simulated) when its
+    target is a cell the network does not hold. Also compares the Busbice
+    2014 pairs of ``celegans.py``.
+    """
+    import csv
+
+    neurons = set(hidden_nodes)
+    passive = set(passive_nodes or [])
+    edges: Counter = Counter()
+    accounted: Dict[str, List[int]] = {}
+    rows = 0
+    synapses = 0
+    gap_pairs = set()
+    with edgelist.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            a, b = (re.sub(r"^([A-Z]+)0(\d)$", r"\1\2", row[k].strip()) for k in ("Source", "Target"))
+            kind, w = row["Type"].strip(), int(row["Weight"])
+            if kind == "electrical":
+                if a in neurons and b in neurons and a != b:
+                    gap_pairs.add(tuple(sorted((a, b))))
+                continue
+            if kind != "chemical":
+                raise SystemExit(f"{edgelist}: synapse type {kind!r}")
+            rows += 1
+            synapses += w
+            src = a if a in neurons else None
+            dst = cook_chemical_target(b, neurons) or (b if b in passive else None)
+            if src is None or dst is None:
+                fam = "-".join(("neuron" if x in neurons else cook_cell_family(x)) for x in (a, b))
+                e = accounted.setdefault(fam, [0, 0])
+                e[0] += 1
+                e[1] += w
+                continue
+            if dst not in neurons and anatomy.is_gabaergic(src):
+                w = -w
+            edges[(src, dst)] += w
+    nn = {k: v for k, v in edges.items() if k[1] in neurons}
+    npc = {k: v for k, v in edges.items() if k[1] in passive}
+    nmj = {k: v for k, v in edges.items() if k[1] not in neurons and k[1] not in passive}
+    ledger = {
+        "neuron->neuron": {"pairs": len(nn), "synapses": int(sum(abs(v) for v in nn.values())),
+                           "status": "simulated (w_hh_rec)"},
+        "neuron->muscle": {"pairs": len(nmj), "synapses": int(sum(abs(v) for v in nmj.values())),
+                           "status": "simulated (w_out; body-wall muscles and MVULVA)"},
+    }
+    by_family: Dict[str, List[int]] = {}
+    for (_, dst), v in npc.items():
+        e = by_family.setdefault(cook_cell_family(dst), [0, 0])
+        e[0] += 1
+        e[1] += abs(v)
+    for fam, (n, c) in sorted(by_family.items()):
+        ledger[f"neuron->{fam}"] = {"pairs": n, "synapses": c, "status": "simulated (w_hh_rec, passive cells)"}
+    for fam, (n, c) in sorted(accounted.items()):
+        ledger[fam] = {"records": n, "synapses": c,
+                       "status": "accounted, not simulated: a cell this network does not hold"}
+    kept_syn = ledger["neuron->neuron"]["synapses"] + ledger["neuron->muscle"]["synapses"] + sum(
+        c for _, c in by_family.values())
+    acc_syn = sum(c for _, c in accounted.values())
+    if kept_syn + acc_syn != synapses:
+        raise SystemExit(f"Cook chemical ledger: {kept_syn + acc_syn} of {synapses} synapses accounted")
+    # Busbice 2014 against Cook 2019 (pairs, by the network's cell names).
+    _, _, busbice, _ = parse_connectome_edges(celegans_path)
+    b_pairs, c_pairs = set(busbice), set(edges)
+    b_only = b_pairs - c_pairs
+    b_only_gap = {k for k in b_only if k[1] in neurons and tuple(sorted(k)) in gap_pairs}
+    outputs = sorted(t for t in {k[1] for k in nmj})
+    meta = {
+        "schema": "celegans-cook2019-chemical-v1",
+        "dataset": "Cook et al. 2019 adult hermaphrodite connectome (chemical), doi:10.1038/s41586-019-1352-7, via OpenWorm c302",
+        "source": str(edgelist),
+        "url": GAP_EDGELIST_URL,
+        "sha256": hashlib.sha256(edgelist.read_bytes()).hexdigest(),
+        "licence": "none stated: research use only",
+        "rules": "same as celegans-gnat cook-connectome: names DA01 -> DA1; body-wall muscles -> MDL/MDR/MVL/MVR01-24; vm1/vm2 -> MVULVA; GABAergic neuromuscular synapses negative",
+        "chemical_records": rows,
+        "chemical_synapses": synapses,
+        "ledger": ledger,
+        "gabaergic_onto_passive_cells": sorted([pre, post, v] for (pre, post), v in npc.items() if v < 0),
+        "gabaergic_onto_passive_cells_note": "negative by the neuromuscular rule; AVL/DVB act on enteric "
+                                             "muscles through the excitatory EXP-1 channel in vivo (Beg & "
+                                             "Jorgensen 2003), a receptor-level exception not modelled",
+        "busbice_2014_comparison": {
+            "source": str(celegans_path),
+            "busbice_pairs": len(b_pairs),
+            "cook_pairs": len(c_pairs),
+            "shared_pairs": len(b_pairs & c_pairs),
+            "cook_only_pairs": len(c_pairs - b_pairs),
+            "busbice_only_pairs": len(b_only),
+            "busbice_only_pairs_that_are_cook_gap_junctions": len(b_only_gap),
+            "busbice_only_cell_pairs_that_are_cook_gap_junctions": len({tuple(sorted(k)) for k in b_only_gap}),
+            "busbice_only_pairs_absent_from_cook": len(b_only) - len(b_only_gap),
+            "note": "Busbice-only neuron pairs that Cook lists as gap junctions are held once here, as gap junctions only (w_gap); in the Busbice build they were also chemical synapses",
+        },
+    }
+    return edges, outputs, meta
 
 
 def apply_polarity(edges: Counter, hidden_nodes: List[str], mode: str) -> Tuple[Dict[Tuple[str, str], int], List[list]]:
@@ -1158,33 +1338,246 @@ GAP_EDGELIST_URL = "https://raw.githubusercontent.com/openworm/c302/master/c302/
 GAP_UNIT_DEFAULT = 0.025
 
 
-def load_electrical_synapses(path: Path, hidden_nodes: List[str]) -> Tuple[Dict[Tuple[str, str], int], dict]:
+def cook_body_wall_muscle(name: str) -> Optional[str]:
+    """Cook et al. (2019) body-wall muscle name -> the network's output name
+    (``dBWML1`` -> ``MDL01``, ``vBWMR12`` -> ``MVR12``); None otherwise."""
+    m = re.match(r"^([dv])BWM([LR])(\d+)$", name)
+    return f"M{m.group(1).upper()}{m.group(2)}{int(m.group(3)):02d}" if m else None
+
+
+def cook_cell_family(name: str) -> str:
+    """Cell family of a Cook et al. (2019) endpoint that is not a neuron."""
+    return anatomy.non_neuronal_family(name) or "other"
+
+
+# Non-neuronal cells that synapses join to the network (muscles, epithelia,
+# gut) are simulated as passive cells, as glia are in the BANC import
+# (Glia:passive): a graded, non-spiking leaky membrane that releases no
+# transmitter. The coupling conductances are the connectome's contact
+# counts, as for the neurons.
+#
+# Membrane parameters come from each cell type's membrane area (biomimicry,
+# not tuning). With a neuron's specific membrane resistance and capacitance
+# (C. elegans neurons: capacitance proportional to area at ~1 uF/cm^2,
+# Goodman et al. 1998, doi:10.1016/s0896-6273(00)81014-4), a cell of area A
+# has capacitance C = C_neuron * A / A_neuron and input resistance
+# R = R_neuron * A_neuron / A, so its time constant is the neuron's. In the
+# kernel's current unit a spiking neuron has C = 1 (the current is dV/dt)
+# and a graded cell C = tau / R, so a passive cell gets tau = the neuron's
+# and R = tau / (A / A_neuron). Reference neuron: 0.65 pF = 65 um^2, the
+# mean whole-cell capacitance of AVA (0.77 pF) and AVE (0.53 pF), and
+# tau 0.85 ms, AVA's membrane time constant (Lindsay et al. 2011,
+# doi:10.1038/ncomms1304).
+NEURON_MEMBRANE_UM2 = 65.0
+NEURON_TAU_MS = 0.85
+# Adult hermaphrodite about 1 mm long (Corsi, Wightman & Chalfie 2015,
+# doi:10.1534/genetics.115.176099); mid-body width 0.083 of the length
+# (60.3 um at 725 um, N2 at 48 h, Moore, Jordan & Baugh 2013, Table 1,
+# doi:10.1371/journal.pone.0057142).
+BODY_UM = {"length": 1000.0, "width": 1000.0 * 60.3 / 725.0}
+# Pharynx about 100 um long, ~20 um wide at the posterior bulb; 20 muscle
+# cells in 8 segments (pm1-pm8) and 9 marginal cells in 3 groups (WormAtlas,
+# Alimentary System - Pharynx).
+PHARYNX_UM = {"length": 100.0, "max_diameter": 20.0, "segments": 8, "marginal_groups": 3}
+# Geometric assumptions where no measurement was found (each listed in the
+# network's labels): mean pharynx diameter 0.65 of its maximum (narrow
+# procorpus and isthmus); tail hypodermis (hyp8-11) 50 um; uterus 0.6 of the
+# body width, uterine muscle bands 10 um wide; posterior intestine 0.35 and
+# intestine 0.4 of the body width; stomatointestinal muscles 20 um long;
+# anal depressor two 15 x 10 um sheets; sphincter a 5 um band round a 10 um
+# junction.
+PASSIVE_ASSUMED = {
+    "pharynx_mean_diameter_fraction": 0.65, "tail_hypodermis_um": 50.0, "uterus_width_fraction": 0.6,
+    "uterine_band_width_um": 10.0, "posterior_intestine_width_fraction": 0.35,
+    "intestine_width_fraction": 0.4, "stomatointestinal_length_um": 20.0,
+    "anal_depressor_sheet_um": (15.0, 10.0), "sphincter_um": {"junction_diameter": 10.0, "band_width": 5.0},
+}
+
+
+def passive_membrane_areas() -> Dict[str, dict]:
+    """Membrane area (um^2) of one cell of each passive family, with how it
+    was estimated. Sheets and plates count both faces."""
+    import math
+
+    a = PASSIVE_ASSUMED
+    length, width = BODY_UM["length"], BODY_UM["width"]
+    r = a["pharynx_mean_diameter_fraction"] * PHARYNX_UM["max_diameter"] / 2.0
+    seg = PHARYNX_UM["length"] / PHARYNX_UM["segments"]
+    covered = length - PHARYNX_UM["length"] - a["tail_hypodermis_um"]
+    sheet_l, sheet_w = a["anal_depressor_sheet_um"]
+    sph = a["sphincter_um"]
+    return {
+        "hypodermis": {
+            "area_um2": 2.0 * math.pi * width * covered,
+            "basis": "hyp7 syncytium (139 nuclei) envelops the body except the extreme head and tail (WormAtlas, "
+                     "Hypodermis): a sheet with apical and basal membranes over the body between the pharynx "
+                     "and the tail hypodermis"},
+        "pharyngeal_muscle": {
+            "area_um2": 2.0 * math.pi * r * seg / 3.0 + 2.0 * r * seg + 2.0 * math.pi * r * r / 3.0,
+            "basis": "one third of a pharynx segment (wedge): outer surface, two radial faces, two end faces"},
+        "pharyngeal_marginal_cell": {
+            "area_um2": 2.0 * (PHARYNX_UM["length"] / PHARYNX_UM["marginal_groups"]) * r,
+            "basis": "thin plate at a lumen apex spanning one third of the pharynx, pharynx radius deep, two faces"},
+        "vulval_uterine_muscle": {
+            "area_um2": 2.0 * (math.pi * a["uterus_width_fraction"] * width / 2.0) * a["uterine_band_width_um"],
+            "basis": "uterine muscle: one side (half the circumference) of a band round a uterus lobe, two per band "
+                     "(WormAtlas, Egg-laying Apparatus), two faces"},
+        "stomatointestinal_muscle": {
+            "area_um2": 2.0 * (math.pi * a["posterior_intestine_width_fraction"] * width / 2.0)
+                        * a["stomatointestinal_length_um"],
+            "basis": "one of the pair of sheets that wrap the posterior intestine (WormAtlas, Muscle System - "
+                     "Nonstriated), half its circumference, two faces"},
+        "anal_depressor_muscle": {
+            "area_um2": 2.0 * 2.0 * sheet_l * sheet_w,
+            "basis": "H-shaped muscle from the dorsal rectum wall to the dorsal hypodermis (WormAtlas, Muscle "
+                     "System - Nonstriated): two parallel sheets, two faces each"},
+        "anal_sphincter_muscle": {
+            "area_um2": 2.0 * math.pi * sph["junction_diameter"] * sph["band_width"],
+            "basis": "ring round the intestine-rectum junction (WormAtlas, Muscle System - Nonstriated), two faces"},
+        "intestine": {
+            "area_um2": 2.0 * math.pi * a["intestine_width_fraction"] * width * covered,
+            "basis": "Cook's lumped intestine: a tube of 20 epithelial cells along the body (WormAtlas, Intestine), "
+                     "apical and basal surfaces without microvilli (a lower bound); no electrical synapses"},
+    }
+
+
+def passive_membranes(mode: str = "area") -> Dict[str, dict]:
+    """Membrane parameters of each passive family. ``area`` (default): the
+    capacitance is the membrane area in neuron areas (a spiking neuron's
+    C = 1 in the kernel's current unit), tau is the neuron's and R = tau / C.
+    ``uniform`` is the earlier placeholder (R 5, tau 50 ms for every family).
+    ``capacitance_rel_neuron`` is the kernel capacitance tau / R."""
+    out = {}
+    for family, info in passive_membrane_areas().items():
+        area = info["area_um2"]
+        if mode == "uniform":
+            params = {"tau_ms": 50.0, "release_hz": 0.0, "input_resistance": 5.0}
+        else:
+            capacitance = area / NEURON_MEMBRANE_UM2
+            params = {"tau_ms": NEURON_TAU_MS, "release_hz": 0.0, "input_resistance": NEURON_TAU_MS / capacitance}
+        params["capacitance_rel_neuron"] = params["tau_ms"] / params["input_resistance"]
+        out[family] = {**params, "area_um2": round(area, 1), "area_rel_neuron": round(area / NEURON_MEMBRANE_UM2, 2),
+                       "basis": info["basis"]}
+    return out
+
+
+PASSIVE_MEMBRANE: Dict[str, dict] = {}
+PASSIVE_CELL_WHY = ("Cook et al. 2019 records synapses from neurons to these cells; every synapse is simulated, so "
+                    "the cells are held. Capacitance and input resistance scale with each type's membrane area "
+                    "against a neuron's (same specific membrane, so the neuron's time constant); the areas "
+                    "combine literature sizes with the geometric assumptions listed.")
+# Cells that are held as one model cell: the eight vulval muscles drive the
+# single MVULVA output (the 96-output contract).
+MERGED_OUTPUT_CELLS = ((r"^vm\d", "MVULVA"),)
+
+
+def normalise_cook_name(name: str) -> str:
+    """``DA01`` -> ``DA1`` (Busbice naming); other names unchanged."""
+    return re.sub(r"^([A-Z]+)0(\d)$", r"\1\2", name.strip())
+
+
+def cook_model_cell(name: str, hidden: set, outputs: set) -> Optional[str]:
+    """The network cell a Cook et al. (2019) endpoint is simulated by: a held
+    neuron or passive cell, a body-wall muscle output, or the merged MVULVA
+    output for a vulval muscle; None if the network does not hold it."""
+    if name in hidden:
+        return name
+    bwm = cook_body_wall_muscle(name)
+    if bwm is not None:
+        return bwm if bwm in outputs else None
+    for pattern, cell in MERGED_OUTPUT_CELLS:
+        if re.match(pattern, name) and cell in outputs:
+            return cell
+    return None
+
+
+def electrical_raw_pairs(path: Path) -> Tuple[Dict[Tuple[str, str], int], int, int]:
+    """Electrical pairs of the Cook et al. (2019) edge list: ``{(a, b) sorted:
+    contacts}``. Each pair is listed in both directions; the contact count
+    is the larger listing. Returns (pairs, electrical records, self records)."""
+    import csv
+
+    raw: Dict[Tuple[str, str], int] = {}
+    records = self_records = 0
+    with path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            if row["Type"].strip() != "electrical":
+                continue
+            records += 1
+            a, b = normalise_cook_name(row["Source"]), normalise_cook_name(row["Target"])
+            if a == b:
+                self_records += 1
+                continue
+            key = (a, b) if a < b else (b, a)
+            raw[key] = max(raw.get(key, 0), int(row["Weight"]))
+    return raw, records, self_records
+
+
+def electrical_passive_cells(path: Path, neuron_nodes: List[str], output_nodes: List[str]) -> List[str]:
+    """Non-neuronal cells with an electrical synapse that the network holds
+    no other way (not a neuron, a body-wall muscle or the merged vulval
+    output), sorted. Fails on an endpoint that is neither a known neuron nor
+    a known non-neuronal cell."""
+    held, outputs = set(neuron_nodes), set(output_nodes)
+    cells = set()
+    raw, _, _ = electrical_raw_pairs(path)
+    for pair in raw:
+        for x in pair:
+            if cook_model_cell(x, held, outputs) is not None:
+                continue
+            if anatomy.non_neuronal_family(x) is None:
+                raise SystemExit(f"electrical synapse endpoint {x!r} is neither a held neuron nor a known non-neuronal cell")
+            cells.add(x)
+    return sorted(cells)
+
+
+def load_electrical_synapses(path: Path, hidden_nodes: List[str], output_nodes: Optional[List[str]] = None):
     """Electrical synapses (gap junctions) from the Cook et al. (2019)
     hermaphrodite edge list distributed with OpenWorm c302.
 
     Each pair is listed in both directions; the contact count of a pair is
     the larger listing. Neuron names are normalised (``DA01`` -> ``DA1``).
-    Muscle-muscle and neuron-muscle electrical contacts are excluded: the
-    muscles are external readout channels, not simulated cells.
+    Returns ``(cell pairs, cell-muscle pairs, muscle-muscle pairs, meta)``:
+    pairs between held cells (neurons and passive cells, ``w_gap``), between
+    a held cell and an output muscle (``w_gap_out[0]``, solved with the
+    neurons) and between body-wall muscles (``w_gap_out[1]``). Junctions of
+    several source cells that are one model cell (the vulval muscles in
+    MVULVA) sum into that cell's pair; a junction between two of them
+    carries no current and is ledgered as merged. Every record is accounted
+    in ``meta["ledger"]``; a junction to a cell the network does not hold
+    fails the import.
     """
-    import csv
-
     hidden = set(hidden_nodes)
+    outputs = set(output_nodes or [])
     pairs: Dict[Tuple[str, str], int] = {}
-    excluded = Counter()
-    with path.open(newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            if row["Type"].strip() != "electrical":
-                continue
-            a, b = (re.sub(r"^([A-Z]+)0(\d)$", r"\1\2", row[k].strip()) for k in ("Source", "Target"))
-            if a not in hidden or b not in hidden:
-                excluded["non_neuron_endpoint"] += 1
-                continue
-            if a == b:
-                excluded["self"] += 1
-                continue
-            key = tuple(sorted((a, b)))
-            pairs[key] = max(pairs.get(key, 0), int(row["Weight"]))
+    nm_pairs: Dict[Tuple[str, str], int] = {}
+    mm_pairs: Dict[Tuple[str, str], int] = {}
+    raw, records, self_records = electrical_raw_pairs(path)
+    ledger: Dict[str, Dict[str, Dict[str, int]]] = {}
+    unheld = []
+    merged = 0
+    for (ra, rb), c in sorted(raw.items()):
+        a, b = cook_model_cell(ra, hidden, outputs), cook_model_cell(rb, hidden, outputs)
+        fam = "-".join(sorted(cook_cell_family(x) if anatomy.non_neuronal_family(x) else "neuron" for x in (ra, rb)))
+        if a is None or b is None:
+            unheld.append((ra, rb))
+            continue
+        if a == b:
+            where = f"merged in {a} (no current)"
+            merged += 1
+        elif a in hidden and b in hidden:
+            where, key, bucket = "w_gap", ((a, b) if a < b else (b, a)), pairs
+        elif a in hidden or b in hidden:
+            where, key, bucket = "w_gap_out[0]", ((a, b) if a in hidden else (b, a)), nm_pairs
+        else:
+            where, key, bucket = "w_gap_out[1]", ((a, b) if a < b else (b, a)), mm_pairs
+        if a != b:
+            bucket[key] = bucket.get(key, 0) + c
+        e = ledger.setdefault(fam, {}).setdefault(where, {"pairs": 0, "contacts": 0})
+        e["pairs"] += 1
+        e["contacts"] += c
+    if unheld:
+        raise SystemExit(f"electrical synapses to {len(unheld)} cell pairs the network does not hold, e.g. {unheld[:3]}")
     meta = {
         "source": str(path),
         "url": GAP_EDGELIST_URL,
@@ -1192,9 +1585,59 @@ def load_electrical_synapses(path: Path, hidden_nodes: List[str]) -> Tuple[Dict[
         "dataset": "Cook et al. 2019 hermaphrodite connectome (electrical), via OpenWorm c302",
         "pairs": len(pairs),
         "contacts": int(sum(pairs.values())),
-        "excluded_records": dict(excluded),
+        "output_pairs": len(nm_pairs),
+        "muscle_pairs": len(mm_pairs),
+        "records": records,
+        "self_records": self_records,
+        "self_records_note": "a cell listed as coupled to itself carries no current in a one-compartment cell",
+        "ledger": ledger,
+        "ledger_note": "source pairs by cell family and where they are simulated; 'merged' pairs join two source "
+                       "cells that are one model cell (the vulval muscles in MVULVA) and carry no current",
+        "merged_pairs": merged,
+        "source_pairs": len(raw),
+        "source_contacts": int(sum(raw.values())),
     }
-    return pairs, meta
+    accounted = sum(e["pairs"] for fam in ledger.values() for e in fam.values())
+    if accounted != len(raw):
+        raise SystemExit(f"electrical ledger: {accounted} of {len(raw)} pairs accounted")
+    return pairs, nm_pairs, mm_pairs, meta
+
+
+def chemical_electrical_overlap(path: Path, signed: Dict[Tuple[str, str], int], hidden_nodes: List[str],
+                                output_nodes: List[str]) -> dict:
+    """Busbice chemical synapses on a cell pair that Cook et al. (2019)
+    records as electrical but not chemical (in that direction): such an
+    entry may be a gap junction the source also counts as chemical. They are
+    kept as listed (the source's wiring) and ledgered here."""
+    import csv
+
+    hidden, outputs = set(hidden_nodes), set(output_nodes)
+    raw, _, _ = electrical_raw_pairs(path)
+    gap = set()
+    for ra, rb in raw:
+        a, b = cook_model_cell(ra, hidden, outputs), cook_model_cell(rb, hidden, outputs)
+        if a and b and a != b:
+            gap.add((a, b) if a < b else (b, a))
+    chem = set()
+    with path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            if row["Type"].strip() != "chemical":
+                continue
+            a = cook_model_cell(normalise_cook_name(row["Source"]), hidden, outputs)
+            b = cook_model_cell(normalise_cook_name(row["Target"]), hidden, outputs)
+            if a and b:
+                chem.add((a, b))
+    on_gap = [(pre, post, w) for (pre, post), w in sorted(signed.items())
+              if ((pre, post) if pre < post else (post, pre)) in gap]
+    gap_only = [[pre, post, w] for pre, post, w in on_gap if (pre, post) not in chem]
+    return {
+        "chemical_pairs_on_electrical_pairs": len(on_gap),
+        "chemical_pairs_electrical_only_in_cook": len(gap_only),
+        "contacts_electrical_only_in_cook": int(sum(abs(w) for _, _, w in gap_only)),
+        "pairs": gap_only,
+        "status": "kept as chemical synapses (source wiring) and simulated as electrical synapses too; possible "
+                  "double count of a gap junction in the Busbice source",
+    }
 
 
 TRANSDUCER_ADAPTATION = {"stp_u": 0.3, "stp_tau_rec_ms": 1500.0, "stp_tau_facil_ms": 50.0}
@@ -1274,14 +1717,21 @@ BBC_MINIMAL_EDGES = {("VB", "DD"), ("DB", "VD"), ("VD", "VB"), ("DD", "DB")}
 ISOLATE: Dict[str, object] = {"mode": None, "add": []}
 
 
+def isolation_class(name: str) -> Optional[str]:
+    """Neuron class for the isolation rules; None for a non-neuronal cell."""
+    return None if anatomy.non_neuronal_family(name) else anatomy.neuron_class(name)
+
+
 def isolation_keeps_edge(pre: str, post: str, to_muscle: bool) -> bool:
     if ISOLATE["mode"] is None:
         return True
     added = set(ISOLATE["add"])
-    cpre = anatomy.neuron_class(pre)
+    cpre = isolation_class(pre)
+    if cpre is None:
+        return True  # a non-neuronal cell's junction is not neural input
     if to_muscle:
         return cpre in set(BBC_CIRCUIT) | added
-    cpost = anatomy.neuron_class(post)
+    cpost = isolation_class(post)
     if cpost not in BBC_CIRCUIT:
         return True
     if cpre in added:
@@ -1295,7 +1745,7 @@ def isolation_keeps_gap(a: str, b: str) -> bool:
     if ISOLATE["mode"] is None:
         return True
     added = set(ISOLATE["add"])
-    ca, cb = anatomy.neuron_class(a), anatomy.neuron_class(b)
+    ca, cb = isolation_class(a), isolation_class(b)
     if ca not in BBC_CIRCUIT and cb not in BBC_CIRCUIT:
         return True
     if ca in added or cb in added:
@@ -1303,6 +1753,22 @@ def isolation_keeps_gap(a: str, b: str) -> bool:
     if ISOLATE["mode"] == "bbc-minimal":
         return False
     return ca in BBC_CIRCUIT and cb in BBC_CIRCUIT
+
+
+def isolate_electrical(gap_pairs: Dict[Tuple[str, str], int], gap_nm: Dict[Tuple[str, str], int],
+                       removed: Counter) -> Tuple[Dict[Tuple[str, str], int], Dict[Tuple[str, str], int]]:
+    """``--isolate`` for electrical synapses, by the chemical rules: gap
+    junctions between cells follow :func:`isolation_keeps_gap`, and a
+    neuron's junctions onto muscle are kept only for circuit (and added-back)
+    classes, like its neuromuscular chemical synapses. Muscle-muscle
+    coupling is not neural input and is kept."""
+    if ISOLATE["mode"] is None:
+        return gap_pairs, gap_nm
+    kept = {k: c for k, c in gap_pairs.items() if isolation_keeps_gap(*k)}
+    kept_nm = {(n, m): c for (n, m), c in gap_nm.items() if isolation_keeps_edge(n, m, True)}
+    removed["electrical_pairs"] += len(gap_pairs) - len(kept)
+    removed["electrical_neuromuscular_pairs"] += len(gap_nm) - len(kept_nm)
+    return kept, kept_nm
 
 
 def is_graded_motor(name: str) -> bool:
@@ -1318,7 +1784,11 @@ def cell_type_name(name: str) -> str:
     """AARNN type name. Graded motor neurons are ``<type>:graded`` (B-type
     ``:graded_b`` and SMD/RMD ``:graded_head`` when given a plateau); spiking
     head-oscillator motor neurons (SMD, RMD) get ``:head_oscillator`` so their
-    Izhikevich preset can be set independently."""
+    Izhikevich preset can be set independently. A passive (non-neuronal)
+    cell is ``Passive:<family>``."""
+    family = anatomy.non_neuronal_family(name)
+    if family is not None:
+        return f"Passive:{family}"
     base = anatomy.type_name(name)
     cls = anatomy.neuron_class(name)
     if cls in GRADED_CLASSES or cls in TONIC:
@@ -1361,9 +1831,20 @@ def neuron_type_table(net: dict, hidden_nodes: List[str], gain: float, muscle_ga
     # Every member of a type shares the class-derived parameters below, so
     # one representative cell defines the type.
     representative: Dict[str, str] = {}
+    passive: Dict[str, str] = {}
     for n in hidden_nodes:
-        representative.setdefault(cell_type_name(n), n)
+        (passive if anatomy.non_neuronal_family(n) else representative).setdefault(cell_type_name(n), n)
     out = []
+    for name in sorted(passive):
+        # Passive cells: graded, non-spiking, no transmitter release.
+        bio = dict(base)
+        bio["izh_preset"] = "RS"
+        bio["synaptic_gain"] = gain
+        membrane = PASSIVE_MEMBRANE[name.split(":", 1)[1]]
+        bio.update(graded_bio(membrane["tau_ms"], membrane["release_hz"],
+                              resistance=membrane["input_resistance"]))
+        bio["tonic_current"] = 0.0
+        out.append({"name": name, "bio_params": bio})
     for name in sorted(representative):
         cell = representative[name]
         cls = anatomy.neuron_class(cell)
@@ -1427,6 +1908,13 @@ def main() -> None:
                         help="Neuromuscular junction efficacy relative to neuron-neuron synapses")
     parser.add_argument("--muscle-preset", default=MUSCLE_PRESET_DEFAULT,
                         help="Izhikevich preset of the muscle readout cells")
+    parser.add_argument("--chemical-source", choices=("cook", "busbice"), default="cook",
+                        help="Chemical synapses: Cook et al. 2019 adult hermaphrodite (default; the --cook-edgelist, "
+                             "default the --gap-junctions file) or Busbice 2014 celegans.py (only to reproduce results "
+                             "from before 18 Dec 2026: it also lists gap junctions as chemical synapses). The neuron "
+                             "set and the output order are celegans.py's either way")
+    parser.add_argument("--cook-edgelist", default=None,
+                        help="Cook 2019 edge list for --chemical-source cook (default: --gap-junctions)")
     parser.add_argument("--gap-junctions", default=GAP_EDGELIST_DEFAULT,
                         help="Electrical synapse edge list (Cook 2019 CSV); 'none' to omit")
     parser.add_argument("--gap-unit", type=float, default=None,
@@ -1498,6 +1986,10 @@ def main() -> None:
                         help="Also write the matching run configuration (the snapshot's net block)")
     parser.add_argument("--input-scale", type=float, default=1.0,
                         help="Scale applied to the sensory projection gains")
+    parser.add_argument("--passive-membrane", choices=("area", "uniform"), default="area",
+                        help="Passive-cell membranes: 'area' scales input resistance and capacitance with each "
+                             "cell type's membrane area (default); 'uniform' is the earlier placeholder "
+                             "(neuron resistance, tau 50 ms, for every type)")
     args = parser.parse_args()
 
     HEAD.update(preset=args.head_motor_preset)
@@ -1507,6 +1999,8 @@ def main() -> None:
                   release_v_half_mv=args.graded_v_half, release_hz=args.graded_release_hz,
                   muscle_tau_ms=args.muscle_tau, b_plateau_mv=args.b_plateau_mv,
                   head_plateau_mv=args.head_plateau_mv)
+    PASSIVE_MEMBRANE.clear()
+    PASSIVE_MEMBRANE.update(passive_membranes(args.passive_membrane))
     known = set(anatomy.CLASSES)
     GRADED_CLASSES[:] = [c.strip() for c in args.graded_classes.split(",") if c.strip()]
     TONIC.clear()
@@ -1539,10 +2033,29 @@ def main() -> None:
         raise SystemExit(f"Missing template JSON: {template_path}")
 
     hidden_nodes, output_nodes, edges, added_hidden_nodes = parse_connectome_edges(connectome_path)
+    # Every non-neuronal cell a synapse joins to the network is held as a
+    # passive cell after the 302 neurons (neuron indices unchanged).
+    gap_path = Path(args.gap_junctions) if args.gap_junctions and args.gap_junctions != "none" else None
+    if gap_path is not None and not gap_path.exists():
+        raise SystemExit(f"Missing electrical synapse edge list {gap_path}; fetch {GAP_EDGELIST_URL} or pass --gap-junctions none")
+    passive_nodes = electrical_passive_cells(gap_path, hidden_nodes, output_nodes) if gap_path is not None else []
+    chemical_meta: dict = {"source": str(connectome_path), "dataset": "Busbice 2014 celegans.py"}
+    chemical_path = connectome_path
+    if args.chemical_source == "cook":
+        chemical_path = Path(args.cook_edgelist or args.gap_junctions)
+        if not chemical_path.exists():
+            raise SystemExit(f"Missing Cook 2019 edge list {chemical_path}; fetch {GAP_EDGELIST_URL}")
+        passive_nodes = sorted(set(passive_nodes) | set(cook_chemical_passive_cells(chemical_path, hidden_nodes)))
+        edges, cook_outputs, chemical_meta = parse_cook_chemical(chemical_path, connectome_path, hidden_nodes,
+                                                                 passive_nodes)
+        if cook_outputs != output_nodes:
+            raise SystemExit(f"Cook outputs differ from the body contract: {sorted(set(cook_outputs) ^ set(output_nodes))}")
     if not hidden_nodes:
         raise SystemExit("No connectome neuron functions detected.")
     anatomy.validate(hidden_nodes)
     signed, polarity_overrides = apply_polarity(edges, hidden_nodes, args.polarity)
+    neuron_nodes = list(hidden_nodes)
+    hidden_nodes = neuron_nodes + passive_nodes
 
     hidden_index = {name: i for i, name in enumerate(hidden_nodes)}
     output_index = {name: i for i, name in enumerate(output_nodes)}
@@ -1556,8 +2069,15 @@ def main() -> None:
     if len(body_wall) != 95 or output_nodes[95] != "MVULVA":
         raise SystemExit(f"Expected 95 body-wall muscles then MVULVA at index 95, got {output_nodes[:3]}... {output_nodes[94:]}")
 
-    max_count = max(abs(w) for w in signed.values())
+    # The unit is set by the synapses onto neurons and muscles, so adding a
+    # passive cell never rescales the neural wiring. Synapses onto passive
+    # cells use the same unit and may exceed |w| = 1 (SABD -> hyp, 142):
+    # plasticity, Dale and synaptic scaling are off for the connectome, and
+    # nothing else clamps a weight.
+    passive_set = set(passive_nodes)
+    max_count = max(abs(w) for (_, d), w in signed.items() if d not in passive_set)
     unit = args.weight_per_synapse if args.weight_per_synapse is not None else 1.0 / float(max_count)
+    over_unit = sorted([s_, d, w, round(w * unit, 6)] for (s_, d), w in signed.items() if abs(w * unit) > 1.0)
     gain = args.synaptic_gain if args.synaptic_gain is not None else SYNAPTIC_GAIN_DEFAULT
 
     ACTUATION_AP.clear()
@@ -1568,7 +2088,9 @@ def main() -> None:
     for src, pts in nmj.items():
         ACTUATION_AP[src] = sum(a * w for a, w in pts) / sum(w for _, w in pts)
     w_in, p_in, sensory_target_map = build_sensory_projection(
-        hidden_nodes, sensory_channels, args.sensor_map, args.input_scale)
+        neuron_nodes, sensory_channels, args.sensor_map, args.input_scale)
+    w_in += make_matrix(len(passive_nodes), sensory_count)  # passive cells have no sensory input
+    p_in += [[0] * sensory_count for _ in passive_nodes]
     topo, topo_region_counts = build_celegans_topology(hidden_nodes, output_nodes, sensory_channels)
     w_rec = make_matrix(hidden_count, hidden_count)
     p_rec = [[0 for _ in range(hidden_count)] for _ in range(hidden_count)]
@@ -1598,18 +2120,22 @@ def main() -> None:
             raise SystemExit(f"unrouted synapse {src}->{dst}")
 
     gap_pairs: Dict[Tuple[str, str], int] = {}
+    gap_nm: Dict[Tuple[str, str], int] = {}
+    gap_mm: Dict[Tuple[str, str], int] = {}
     gap_meta: dict = {"source": None, "note": "no electrical synapses imported"}
-    gap_path = Path(args.gap_junctions) if args.gap_junctions and args.gap_junctions != "none" else None
     if gap_path is not None:
-        if not gap_path.exists():
-            raise SystemExit(f"Missing electrical synapse edge list {gap_path}; fetch {GAP_EDGELIST_URL} or pass --gap-junctions none")
-        gap_pairs, gap_meta = load_electrical_synapses(gap_path, hidden_nodes)
+        gap_pairs, gap_nm, gap_mm, gap_meta = load_electrical_synapses(gap_path, hidden_nodes, output_nodes)
+        gap_meta["passive_cells"] = len(passive_nodes)
+        gap_meta["chemical_overlap"] = chemical_electrical_overlap(gap_path, signed, neuron_nodes, output_nodes)
+        if args.chemical_source == "cook":
+            gap_meta["chemical_overlap"]["status"] = ("Cook 2019 lists chemical and electrical synapses separately: "
+                                                      "no gap junction is counted as chemical")
         if ISOLATE["mode"] is not None:
-            before = len(gap_pairs)
-            gap_pairs = {k: c for k, c in gap_pairs.items() if isolation_keeps_gap(*k)}
-            removed["electrical_pairs"] = before - len(gap_pairs)
+            gap_pairs, gap_nm = isolate_electrical(gap_pairs, gap_nm, removed)
             gap_meta["pairs"] = len(gap_pairs)
             gap_meta["contacts"] = int(sum(gap_pairs.values()))
+            gap_meta["output_pairs"] = len(gap_nm)
+            gap_meta["isolation_removed"] = {k: removed[k] for k in ("electrical_pairs", "electrical_neuromuscular_pairs")}
     w_gap = make_matrix(hidden_count, hidden_count)
     gap_unit = 0.0
     if gap_pairs:
@@ -1625,6 +2151,19 @@ def main() -> None:
         gap_meta.update(unit_per_contact=gap_unit, max_summed_contacts=max_row,
                         max_summed_conductance_per_ms=gap_unit * max_row,
                         rule="g_ij = contacts * unit; runtime integrates the coupling implicitly (backward Euler), stable for any g")
+    # Neuron-muscle and muscle-muscle junctions of the output (body-wall
+    # muscle) cells: solved with the neurons as one implicit system.
+    w_gap_ho = make_matrix(output_count, hidden_count)
+    w_gap_oo = make_matrix(output_count, output_count)
+    if gap_nm or gap_mm:
+        out_unit = args.gap_unit if args.gap_unit is not None else GAP_UNIT_DEFAULT
+        for (n, m), c in gap_nm.items():
+            w_gap_ho[output_index[m]][hidden_index[n]] = c * out_unit
+        for (a, b), c in gap_mm.items():
+            ia, ib = output_index[a], output_index[b]
+            w_gap_oo[ia][ib] = w_gap_oo[ib][ia] = c * out_unit
+        gap_meta.update(output_unit_per_contact=out_unit,
+                        output_rule="g = contacts * unit, the neurons' unit (no separate muscle measurement)")
 
     template = json.loads(template_path.read_text(encoding="utf-8"))
     net = dict(template.get("net", {}))
@@ -1634,7 +2173,8 @@ def main() -> None:
     net["num_hidden_per_layer_initial"] = hidden_count
     net["num_output_neurons"] = output_count
     # Sensory inputs and muscle targets are external adapter/readout channels.
-    # The biological population is exactly the imported 302-neuron connectome.
+    # The biological population is the imported 302-neuron connectome plus
+    # the passive (non-neuronal) cells its electrical synapses reach.
     net["io_channels_are_biological"] = False
     sensory_target_layer, output_source_layer = aarnn_laminar_io_layers(net["num_hidden_layers"])
     net["sensory_target_layer"] = sensory_target_layer
@@ -1677,7 +2217,7 @@ def main() -> None:
     # heuristic and clamp |w| to the STDP bound every step, so it is off.
     net["aarnn_dale_strictness"] = 0.0
     net["aarnn_inhibitory_fraction"] = round(
-        sum(1 for n in hidden_nodes if anatomy.is_gabaergic(n)) / float(hidden_count), 4)
+        sum(1 for n in neuron_nodes if anatomy.is_gabaergic(n)) / float(len(neuron_nodes)), 4)
     # Measured electrical synapses replace the proximity-based mean-field
     # gap coupling, which would couple every cell within 0.28 of another
     # regardless of the connectome.
@@ -1747,6 +2287,10 @@ def main() -> None:
         ],
         "w_out": {"rows": output_count, "cols": hidden_count, "data": flatten_row_major(w_out)},
         "w_gap": [{"rows": hidden_count, "cols": hidden_count, "data": flatten_row_major(w_gap)}] if gap_pairs else [],
+        "w_gap_out": [
+            {"rows": output_count, "cols": hidden_count, "data": flatten_row_major(w_gap_ho)},
+            {"rows": output_count, "cols": output_count, "data": flatten_row_major(w_gap_oo)},
+        ] if (gap_nm or gap_mm) else [],
         "p_in": {"rows": hidden_count, "cols": sensory_count, "data": flatten_row_major_u32(p_in)},
         "p_fwd": [],
         "p_bwd": [],
@@ -1768,6 +2312,8 @@ def main() -> None:
             },
             "sensory_nodes": sensory_channels,
             "hidden_nodes": hidden_nodes,
+            "neuron_nodes": neuron_nodes,
+            "passive_cell_nodes": passive_nodes,
             "output_nodes": output_nodes,
             "sensory_projection": sensory_target_map,
             "sensory_map_version": "celegans-sensory-map-" + args.sensor_map,
@@ -1785,22 +2331,43 @@ def main() -> None:
                     "dorsoventral": anatomy.dorsoventral(n),
                     "ganglion": anatomy.class_info(n).ganglion,
                 }
-                for n in hidden_nodes
+                for n in neuron_nodes
+            },
+            "passive_cells": {
+                "model": "graded non-spiking leaky membrane, no transmitter release (Passive:<family> types)",
+                "assumed": True,
+                "why": PASSIVE_CELL_WHY,
+                "membrane_mode": args.passive_membrane,
+                "reference_neuron": {"area_um2": NEURON_MEMBRANE_UM2, "capacitance_pf": NEURON_MEMBRANE_UM2 / 100.0,
+                                     "kernel_capacitance": 1.0, "tau_ms": NEURON_TAU_MS,
+                                     "source": "AVA/AVE capacitance and AVA time constant, Lindsay et al. 2011"},
+                "body_um": {k: round(v, 2) for k, v in BODY_UM.items()},
+                "pharynx_um": dict(PHARYNX_UM),
+                "geometric_assumptions": PASSIVE_ASSUMED,
+                "parameters": {f: PASSIVE_MEMBRANE[f] for f in sorted(
+                    {anatomy.non_neuronal_family(n) for n in passive_nodes})},
+                "families": dict(sorted(Counter(anatomy.non_neuronal_family(n) for n in passive_nodes).items())),
+                "anatomy": {n: {**anatomy.non_neuronal_anatomy(n), "placement": "schematic (assumed)"}
+                            for n in passive_nodes},
             },
             "weights": {
                 "unit_per_synapse": unit,
                 "synaptic_gain": gain,
                 "max_abs_synapse_count": max_count,
-                "rule": "w = signed synapse count * unit_per_synapse; |w| <= 1 so STDP bounds never clip imported values",
+                "rule": "w = signed synapse count * unit_per_synapse; the unit is 1 / the largest count onto a neuron or "
+                        "muscle, so those |w| <= 1 and STDP bounds never clip them. Synapses onto passive cells "
+                        "share the unit and may exceed 1; nothing clamps a non-plastic weight (plasticity, Dale and "
+                        "synaptic scaling are off), but enabling plasticity on them would clip them to w_max",
+                "weights_over_1": over_unit,
                 "nmj_gain": args.nmj_gain,
                 "proprioception": dict(PROPRIO),
                 "head_oscillator_preset": HEAD["preset"],
                 "motor_model": args.motor_model,
                 "muscle_model": args.muscle_model,
                 "graded": dict(GRADED),
-                "graded_motor_neurons": sorted(n for n in hidden_nodes if is_graded_motor(n)),
+                "graded_motor_neurons": sorted(n for n in neuron_nodes if is_graded_motor(n)),
                 "graded_classes": list(GRADED_CLASSES),
-                "graded_neurons": sorted(n for n in hidden_nodes if is_graded(n)),
+                "graded_neurons": sorted(n for n in neuron_nodes if is_graded(n)),
                 "tonic_current": dict(TONIC),
                 "isolation": {"mode": ISOLATE["mode"], "circuit": list(BBC_CIRCUIT) if ISOLATE["mode"] else [],
                               "added_back": list(ISOLATE["add"]), "removed": dict(removed)},
@@ -1811,11 +2378,13 @@ def main() -> None:
                 "source_negative_pairs": sum(1 for w in edges.values() if w < 0),
                 "inhibitory_pairs": sum(1 for w in signed.values() if w < 0),
                 "overrides": polarity_overrides,
-                "gabaergic_neurons": sorted(n for n in hidden_nodes if anatomy.is_gabaergic(n)),
+                "gabaergic_neurons": sorted(n for n in neuron_nodes if anatomy.is_gabaergic(n)),
                 "excitatory_gaba_targets_note": "DVB->MANAL is EXP-1 excitatory in vivo but kept with its source sign; no robot actuator",
             },
             "io_semantics": {
-                "biological_neuron_count": hidden_count,
+                "biological_neuron_count": len(neuron_nodes),
+                "passive_cell_count": len(passive_nodes),
+                "hidden_cell_count": hidden_count,
                 "sensory_input_channel_count": sensory_count,
                 "proprioceptive_channel_count": 0 if args.no_proprioception else len(BEND_CHANNELS),
                 "motor_readout_channel_count": output_count,
@@ -1830,8 +2399,9 @@ def main() -> None:
                 "sensory_layer_name": "L4" if sensory_target_layer == 1 else "fallback",
                 "output_layer_name": "L5" if output_source_layer == 4 else "fallback",
             },
-            "source_file": str(connectome_path),
-            "source_sha256": hashlib.sha256(connectome_path.read_bytes()).hexdigest(),
+            "source_file": str(chemical_path),
+            "source_sha256": hashlib.sha256(chemical_path.read_bytes()).hexdigest(),
+            "chemical_synapses": chemical_meta,
             "edge_count": len(signed),
             "total_weight": int(sum(abs(w) for w in signed.values())),
             "signed_total_weight": int(sum(signed.values())),
@@ -1862,7 +2432,8 @@ def main() -> None:
         Path(args.config_out).write_text(json.dumps(net, indent=2) + "\n", encoding="utf-8")
 
     print(
-        f"Wrote {output_path} | sensory={sensory_count} hidden={hidden_count} output={output_count} "
+        f"Wrote {output_path} | sensory={sensory_count} hidden={hidden_count} (neurons={len(neuron_nodes)} "
+        f"passive={len(passive_nodes)}) output={output_count} "
         f"edges={len(signed)} inhibitory={sum(1 for w in signed.values() if w < 0)} gap_pairs={len(gap_pairs)} gap_unit={gap_unit:.5f} "
         f"total_|weight|={sum(abs(w) for w in signed.values())} unit={unit:.5f} gain={gain:.3f} "
         f"isolated_added={len(added_hidden_nodes)}"
