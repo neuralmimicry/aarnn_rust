@@ -378,6 +378,16 @@ was run on the new and deployed files:
 
 No contract changes.
 
+**After #183 (19 Dec 2026).** The builder also writes
+`connectome_labels.provenance` (`kind: "connectome"`), so a build from
+main has new hashes. That label is the only difference from the files
+above:
+
+| File | Size (bytes) | sha256 |
+|---|---|---|
+| `network_celegans.json` | 6,403,139 | `5ff0ee6977a11445f443d372deccbc7b76c3ea286004488cae755c9258569135` |
+| `network_celegans_webots.json` | 6,228,792 | `7b6e8823966a103a6f483fd3853f3d9c335f39b8bf2140984491a29b274fa7bf` |
+
 ## MuJoCo smoke test (18 Dec 2026)
 
 `scripts/qa/probe_celegans_mujoco_behaviour.py`: 15,000 lockstep steps
