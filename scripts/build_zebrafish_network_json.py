@@ -473,8 +473,8 @@ def select_nodes(
 
     - output_nodes: exactly NUM_OUTPUT neurons from OUTPUT_REGIONS, ranked by
       in-degree (they act as motor-command neurons driving Webots actuators).
-    - hidden_nodes: up to max_hidden neurons from all other regions, ranked by
-      total degree, stratified by region.
+    - hidden_nodes: every other neuron, ranked by total degree (none is
+      dropped; a max_hidden below the population is an error).
     """
     # Map each neuron to a brain region
     region_map: Dict[int, str] = {}
@@ -495,20 +495,15 @@ def select_nodes(
     # Sort by total degree descending (most-connected neurons first)
     all_others.sort(key=lambda n: out_deg[n] + in_deg[n], reverse=True)
 
-    if len(all_others) <= max_hidden:
-        hidden_nodes = all_others
-    else:
-        # Stratified subsample across regions for balanced coverage
-        by_region: Dict[str, List[int]] = defaultdict(list)
-        for nid in all_others:
-            by_region[region_map[nid]].append(nid)
-        region_counts = Counter(region_map[n] for n in all_others)
-        total = len(all_others)
-        hidden_nodes = []
-        for region, members in by_region.items():
-            quota = max(1, round(max_hidden * region_counts[region] / total))
-            hidden_nodes.extend(members[:quota])
-        hidden_nodes = hidden_nodes[:max_hidden]
+    # Complete import (owner rule, 18 Dec 2026): every neuron is kept. A
+    # --max-hidden below the population is refused instead of subsampling.
+    if max_hidden and len(all_others) > max_hidden:
+        raise SystemExit(
+            f"--max-hidden {max_hidden} would drop {len(all_others) - max_hidden} of "
+            f"{len(all_others)} neurons; connectome imports keep every neuron "
+            "(leave --max-hidden at 0)"
+        )
+    hidden_nodes = all_others
 
     if verbose:
         reg_summary = Counter(region_map[n] for n in hidden_nodes)
@@ -659,8 +654,9 @@ def main() -> None:
     parser.add_argument("--output",
         default="network_zebrafish.json",
         help="Output snapshot JSON (default: network_zebrafish.json)")
-    parser.add_argument("--max-hidden", type=int, default=2000,
-        help="Max hidden neurons to select (default: 2000)")
+    parser.add_argument("--max-hidden", type=int, default=0,
+        help="Refuse to build if there are more hidden neurons than this "
+             "(default 0: no limit; neurons are never subsampled)")
     parser.add_argument("--chunk-size", type=int, default=200_000,
         help="Pandas chunk size for streaming CSV (default: 200000)")
     parser.add_argument("--quiet", action="store_true",

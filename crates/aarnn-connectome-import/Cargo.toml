@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Converts published connectome releases (BANC v888 Arrow feather files) into the explorer's aarnn-explorer-sparse-v1 interchange, with a recorded selection, sign rules and contract"
+description = "Converts published connectome releases (BANC v888, male CNS v1.0 Arrow feather files) into complete runner networks and the explorer's aarnn-explorer-sparse-v1 interchange, with sign rules, contracts and a retention check"
 
 [[bin]]
 name = "aarnn-connectome-import"
@@ -36,6 +36,7 @@ aarnn-explorer = { path = "../aarnn-explorer", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+arrow-select = "57"
 
 [[example]]
 name = "calibrate_scale"

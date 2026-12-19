@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+# closed_loop.sh OUT_DIR SECONDS FEMALE_NET MALE_NET [WORLD_BIN] [extra brains args...]
+set -u
+W=${W:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+out=$1; secs=$2; fnet=$3; mnet=$4; world=${5:-$W/target/flyshow/bin/fly_pair_world}
+shift 5 2>/dev/null || shift $#
+mkdir -p "$out/neuromod_trace"
+cd "$W" || exit 1
+RAYON_NUM_THREADS=${THREADS:-8} NM_NEUROMOD_TRACE_DIR="$out/neuromod_trace" NM_AUTO_AARNN_DEPTH=0 NM_DISABLE_OPENCL=1 \
+systemd-run --user --scope -q -p MemoryMax=${MEM:-24G} nice -n 10 timeout ${TMO:-36000} \
+  "${CARGO_TARGET_DIR:-$W/target}/release/examples/fly_pair_brains" \
+  --female "$fnet" --male "$mnet" --world "$world" \
+  --model sim/mujoco/drosophila_melanogaster/fly_pair_arena.xml \
+  --female-labels "${LABELS:-target/flyshow}/female_labels.json" --male-labels "${LABELS:-target/flyshow}/male_labels.json" \
+  --out "$out" --seconds "$secs" --seed 7 --placement 0 0 0 -0.0215 0.002 0 "$@" > "$out/brains.log" 2>&1
+echo "rc=$?" >> "$out/brains.log"

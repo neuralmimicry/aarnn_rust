@@ -4,18 +4,28 @@
 #   aarnn-connectome-import bio --config configs/connectome/drosophila_banc_bio.toml \
 #     --kind banc --meta <banc_888_meta.feather> --edges <banc_888_edgelist_simple_v3.feather> \
 #     --channels docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv \
+#     --matrix-format auto \
 #     --out network_drosophila_banc_bio.json \
 #     --report docs/research/drosophila-network-m4-2026-12-14/banc_bio.report.json \
 #     --tables docs/research/drosophila-network-m4-2026-12-14/banc
 #
-# Outputs are the motor neurons of the body's effectors. Inputs are the
-# channels of the sensory contract (drosophila_senses_v1), each driven by the
-# real afferents assigned to it. Hidden cells: every descending neuron, the
-# named feeding (PER) cells, then the VNC, ascending and central-brain cells
-# that exchange the most synapses with the selection, up to the size the dense
-# runner can execute with growth on (D35).
+# COMPLETE import (owner rule, 18 Dec 2026): every neuron and every synapse
+# of the release is in the network, of every type; the import fails if the
+# written network holds fewer neurons or synapses than the source. There is
+# no cell selection, budget, Kenyon cell subsampling, column reduction,
+# synapse threshold or coarse-graining gain. Depth tiers change per-neuron
+# and per-synapse detail, never counts; networks too large for one node run
+# on the distributed engine.
+#
+# Layout: every neuron is a hidden cell (sensory afferents and motor neurons
+# included). Sensory nodes are the body's transducers: each contract channel
+# drives its afferents, the eyes have R7/R8/R1-R6 channels per ommatidium,
+# and every sensory cell type the contract does not name has its own channel
+# (one per type and side). Outputs are one effector unit per motor neuron
+# whose effector the body has (the neuromuscular junction). The matrices are
+# CSR (crates/aarnn-connectome-import/src/csr.rs).
 
-schema_version = 1
+schema_version = 2
 name = "drosophila_banc_bio"
 
 [dataset]
@@ -26,51 +36,17 @@ licence = "CC BY 4.0"
 citation = "Bates et al. 2026, Nature 656:957-970, doi:10.1038/s41586-026-10735-w; data doi:10.7910/DVN/7WTH1N"
 source_prefix = "banc_888"
 
-[selection]
-proofread_only = true
-# The body (DrosophilaMelanogaster PROTO) has legs, wings, neck, proboscis
-# (with pharynx pump) and abdomen pitch. No haltere, antenna, eye, crop,
-# uterus or salivary joints: those MNs are listed in the report (D36).
+[io]
+# The body (DrosophilaMelanogaster PROTO) has these effectors; MNs of
+# other effectors (haltere, antenna, eye, crop, uterus, salivary gland) are
+# neurons without an effector unit, listed in the report (D36).
 output_effectors = ["front_leg", "middle_leg", "hind_leg", "wing", "neck", "proboscis", "pharynx", "abdomen"]
-hidden_super_classes = ["descending"]
-# PER chain (sugar GRN -> second order -> Fdg -> premotor -> MN9) and the leg
-# sugar relay AN13B002 (M1c).
-hidden_types = ["CB0616", "ANXXX462a", "CB0192", "CB0366", "CB0008", "CB0062", "DNg67", "CB0499", "CB0038", "CB0553", "DNge080", "CB0493", "AN13B002"]
-
-# Fill (D35): first the premotor cells (the most synapses onto the output
-# MNs: VNC, ascending and SEZ cells), then the VNC and ascending cells coupled
-# to the selection (afferent targets, DN targets), then the brain cells coupled
-# to it (DN inputs, antennal-lobe, AMMC and SEZ relays). Total hidden 12,000:
-# the dense runner's limit with growth on in an 8 GB worker.
-[[selection.fill]]
-name = "premotor"
-super_classes = ["ventral_nerve_cord_intrinsic", "ascending", "central_brain_intrinsic"]
-couple_to = "outputs"
-budget = 6000
-min_count = 3
-rounds = 12
-
-[[selection.fill]]
-name = "vnc"
-super_classes = ["ventral_nerve_cord_intrinsic", "ascending"]
-budget = 2000
-min_count = 3
-rounds = 8
-
-[[selection.fill]]
-name = "brain"
-super_classes = ["central_brain_intrinsic"]
-budget = 2669
-min_count = 3
-rounds = 12
+# Every sensory cell type outside the contract is an input channel.
+type_channels = true
 
 [channels]
 sex = "female"
-exclude_groups = ["eye_"]
-exclude_reason = "the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)"
-
-[edges]
-min_count = 3
+exclude_groups = []
 
 # Sign per presynaptic transmitter (verified, else predicted). Aminergic cells
 # also act through the runner's neuromodulation (type Neuromodulatory:<nt>);
@@ -109,6 +85,13 @@ use_morphology = false
 # synapses towards 1.0 (measured: 84,767 -> 6,569 recurrent entries above 1.0
 # in 900 steps). Growth stays on; re-enable once the bound is per-network.
 plasticity_enabled = false
+# Transduction (channel -> each afferent it drives) and the neuromuscular
+# junction (MN -> its effector unit): the T1 extract's relay weight
+# (banc_v888_leg_t1 readout_weight 20), one presynaptic spike for one
+# postsynaptic spike. Not connectome synapses; to be checked on the sparse
+# runner (afferent rate against channel rate).
+transduction_weight = 20.0
+nmj_weight = 20.0
 
 [growth]
 enabled = true
@@ -154,3 +137,140 @@ types = ["ORN_DM1", "ORN_VA2", "ORN_DM4", "ORN_V", "HRN_VP5", "HRN_VP4", "ORN_VM
 [[pathways.stages]]
 name = "antennal lobe projection neuron"
 when = [{ field = "cell_class", values = ["antennal_lobe_projection_neuron"] }]
+
+# Vision (complete): every optic-lobe cell is a neuron. The eye places its
+# input: each Mi1 is a medulla column, the other place types and the
+# photoreceptors join columns by their synapses (vision.rs). The eye is this
+# fly's own: one ommatidium per cartridge column of this connectome, laid out
+# retinotopically, each naming its column's Mi1 (eye_lattice.rs; regenerate
+# with `aarnn-connectome-import eye-lattice ... --individual banc_v888`, see
+# docs/execplans/biomimetic-drosophila.md). Medulla-only columns get no eye
+# channel (reported; their cells stay).
+[vision]
+lattice = "tools/fly-pair-mujoco/lattice/drosophila_eye_lattice_banc_v888.json"
+anchor_type = "Mi1"
+place_types = ["L1", "L2", "L3", "Mi1", "Tm3", "Mi4", "Mi9", "Tm1", "Tm2", "Tm4", "Tm9", "Tm20", "T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d", "T2", "T2a", "T3", "TmY3", "Y3", "TmY5a", "L4", "L5", "C2", "C3", "T1", "Tm5a", "Tm5b", "Tm5c"]
+# Report only: input of these cells by presynaptic type.
+report_types = ["LC10a", "LC9", "LC11", "LPLC2", "LC4"]
+# R1-R6 completion (D43, reconstruction): per traced terminal onto its
+# cartridge's L1, L2, L3 (male CNS medians), six terminals per cartridge.
+r16_template = { L1 = 40.0, L2 = 42.0, L3 = 10.0 }
+r16_terminals = 6.0
+r16_transmitter = "histamine"
+min_votes = 5
+# BANC assigns no hex columns: a column's position is the per-axis median of
+# its medulla column cells' points (the Mi1 skeleton roots alone are noisy).
+position_types = ["Mi1", "Tm1", "Tm2", "Tm3", "Tm4", "Tm9", "Tm20", "Mi4", "Mi9", "L5"]
+# The left optic lobe is only partly typed (Mi1 in 558 of about 870
+# columns); L5 is typed across both (805 left, 878 right), so the L5 cells
+# give each eye's whole sheet: the typed columns keep their place on it.
+sheet_types = ["L5"]
+
+# Non-spiking (graded) neuron classes, first match wins. Photoreceptors are
+# graded (R1-R8; Hardie & Juusola 2015). LMCs are graded (Laughlin 1981;
+# Juusola et al. 1995) and release tonically in light. The medulla and
+# lobula-plate column cells (Mi, Tm, T4, T5) are graded (Behnia et al. 2014;
+# Yang et al. 2016). Lamina amacrine/centrifugal/wide-field cells (C2, C3,
+# T1, Lawf) and the lobula columns (T2, T2a, T3, TmY, Y) have no or few
+# intracellular recordings: ASSUMED graded like their neighbours.
+[[vision.graded]]
+name = "Visual:photoreceptor"
+type_prefixes = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"]
+super_classes = ["sensory"]
+tonic_current = 3.0
+tau_ms = 10.0
+release_max_hz = 50.0
+why = "graded photoreceptors with tonic histamine release in the dark (Hardie & Juusola 2015)"
+
+[[vision.graded]]
+name = "Visual:LMC"
+types = ["L1", "L2", "L3", "L4", "L5"]
+super_classes = ["optic_lobe_intrinsic"]
+tonic_current = 6.0
+tau_ms = 10.0
+release_max_hz = 50.0
+why = "graded lamina monopolar cells with tonic release (Laughlin 1981; Juusola et al. 1995)"
+
+[[vision.graded]]
+name = "Visual:lamina-other"
+types = ["C2", "C3", "T1"]
+type_prefixes = ["Lawf"]
+super_classes = ["optic_lobe_intrinsic"]
+tonic_current = 3.0
+tau_ms = 20.0
+release_max_hz = 50.0
+assumed = true
+why = "lamina centrifugal, amacrine-target and wide-field cells: assumed graded like the LMCs (T1 non-spiking, Takemura et al. 2011)"
+
+[[vision.graded]]
+name = "Visual:lobula-column"
+type_prefixes = ["TmY", "T2", "T3", "Y"]
+super_classes = ["optic_lobe_intrinsic"]
+tonic_current = 3.0
+tau_ms = 20.0
+release_max_hz = 50.0
+assumed = true
+why = "lobula columns without intracellular recordings: assumed graded like their medulla neighbours"
+
+[[vision.graded]]
+name = "Visual:column"
+type_prefixes = ["Mi", "Tm", "T4", "T5"]
+super_classes = ["optic_lobe_intrinsic"]
+tonic_current = 3.0
+tau_ms = 20.0
+release_max_hz = 50.0
+why = "graded medulla and lobula-plate column cells (Behnia et al. 2014; Yang et al. 2016)"
+
+[[pathways]]
+name = "Vision: lamina -> medulla -> lobula plate / lobula projection"
+[[pathways.stages]]
+name = "lamina monopolar cells"
+types = ["L1", "L2", "L3"]
+[[pathways.stages]]
+name = "medulla ON/OFF columns"
+types = ["Mi1", "Tm3", "Mi4", "Mi9", "Tm1", "Tm2", "Tm4", "Tm9", "Tm20"]
+[[pathways.stages]]
+name = "T4/T5"
+types = ["T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d"]
+[[pathways.stages]]
+name = "lobula columns (LC inputs)"
+types = ["T2", "T2a", "T3", "TmY3", "Y3", "TmY5a"]
+[[pathways.stages]]
+name = "LPLC2 (looming)"
+types = ["LPLC2"]
+
+[[pathways]]
+name = "Vision: medulla columns -> object-detecting lobula columnar neurons"
+[[pathways.stages]]
+name = "medulla columns"
+types = ["Tm1", "Tm2", "Tm4", "Tm9", "Tm20", "Mi1", "Tm3"]
+[[pathways.stages]]
+name = "LC10a, LC9, LC11, LC4"
+types = ["LC10a", "LC9", "LC11", "LC4"]
+
+[[pathways]]
+name = "Mushroom body: PN -> KC -> MBON, DAN onto KC/MBON"
+[[pathways.stages]]
+name = "antennal lobe projection neurons"
+when = [{ field = "cell_sub_class", values = ["uniglomerular_projection_neuron"] }]
+[[pathways.stages]]
+name = "Kenyon cells"
+types = ["KC", "KCa'b'", "KCa'b'-ap1", "KCa'b'-ap2", "KCa'b'-m", "KCab", "KCab-c", "KCab-m", "KCab-p", "KCab-s", "KCapbp-ap1", "KCapbp-ap2", "KCapbp-m", "KCg", "KCg-d", "KCg-m", "KCg-s1", "KCg-s2"]
+[[pathways.stages]]
+name = "MBON"
+types = ["MBON01", "MBON02", "MBON03", "MBON04", "MBON05", "MBON06", "MBON07", "MBON09", "MBON10", "MBON11", "MBON12", "MBON13", "MBON14", "MBON15", "MBON15-like", "MBON16", "MBON17", "MBON17-like", "MBON18", "MBON19", "MBON20", "MBON21", "MBON22", "MBON23", "MBON24", "MBON25,MBON34", "MBON26", "MBON27", "MBON28", "MBON29", "MBON30", "MBON31", "MBON32", "MBON33", "MBON35"]
+
+# Glia (owner decision via the coordinator, 18 Dec 2026): every glial cell
+# of the release is imported as a cell with all its synapses, but not as a
+# spiking neuron. AARNN has no glia model (astrocyte Ca2+ dynamics,
+# gliotransmission, K+ buffering, myelinating/ensheathing roles); until it
+# has one, glia are passive graded cells: they integrate their inputs and
+# never fire an action potential. A declared gap, not biology.
+[[graded]]
+name = "Glia:passive"
+super_classes = ["glia"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+assumed = true
+why = "no glia model in AARNN (astrocyte Ca2+ / gliotransmission / K+ buffering): passive graded placeholder"

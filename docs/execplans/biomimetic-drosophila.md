@@ -1058,6 +1058,94 @@ So halving the render resolution would change what about a seventh of the photor
 
 The 14 December swap OOM (the legacy fly) did not recur with the new body. This was two workers and one fly, not the soak topology.
 
+### Per-individual eye lattices (2026-12-19, laptop)
+
+Each complete fly import now has its own eye: one ommatidium per cartridge
+column of its connectome, laid out retinotopically
+(`crates/aarnn-connectome-import/src/eye_lattice.rs`). The import used to
+match its medulla columns one-to-one to the generic 721-ommatidium eye by
+standardised distance. That kept the global layout but scrambled
+neighbourhoods: neighbouring columns' ommatidia were p95 9.4 spacings apart
+on the BANC right eye and 2.3-3.3 on the male CNS.
+
+- **Lattice.** A cartridge column holds R7/R8 or L1/L2/L3. Columns the
+  generic match paired keep that id; other cartridge columns get ids from
+  721 up. Axes come from a cubic map of the column's hex coordinate (male
+  CNS) or sheet position (BANC), fitted to the matched generic axes. The
+  spacing comes from the eye's outline. Then five smoothing passes over
+  the neighbouring columns and a relaxation on the sphere.
+- **BANC column positions.** BANC assigns no hex columns. A column's
+  position is the per-axis median of its medulla cells' points (Mi1, Tm1-4,
+  Tm9, Tm20, Mi4, Mi9, L5). The sheet frame comes from all L5 cells of
+  that side, which are typed across both optic lobes. Against the
+  synapse-ranked neighbours, these positions agree for 73 % of pairs on the
+  right; Mi1 skeleton roots alone agree for 38 %.
+- **Neighbouring columns.** Male CNS: the six hex neighbours. BANC: the six
+  columns with the most synapses x exp(-(d/3s)^2), kept when both columns
+  list each other.
+- **Check.** The import maps columns by each ommatidium's anchor id. It
+  fails if neighbouring columns' ommatidia are p95 over 1.6 spacings apart
+  (`vision::RETINOTOPY_P95_LIMIT`). `tests/eye_lattice_files.rs` checks the
+  same on the committed lattices.
+- **Channels.** The eye groups take one channel per lattice ommatidium in
+  the contract's pattern `dros_s_eye_{l|r}_{id}_{r16|r7|r8}`. New
+  ommatidia get the R1-R6 template (D43). The report counts them under
+  `eye_channels_beyond_the_contract_eye`.
+
+| Eye | Ommatidia | New ids | p95 (spacings) | Spacing |
+|---|---|---|---|---|
+| male CNS left | 883 | 162 | 1.29 | 4.42 deg |
+| male CNS right | 882 | 161 | 1.27 | 4.36 deg |
+| BANC right | 874 | 153 | 1.48 | 4.28 deg |
+| BANC left | 721 (generic, fallback) | 0 | 8.44 (not enforced) | 4.24 deg |
+
+**BANC left is kept generic.** The data do not support a left lattice:
+
+- Mi1 types 558 columns, against 878 on the right.
+- A column shares a median 60 synapses with its best partner column and 10
+  with its sixth (right: 391 and 128).
+- 40 % of the listed neighbour pairs are one-sided (right: 18 %).
+- Positions and synapses agree on 24-43 % of left neighbours.
+- A left eye seeded with the right eye's mirror image, with the 558 columns
+  matched on the whole L5 sheet and the uncolumned ommatidia left where the
+  mirror puts them, failed the check at p95 2.5 spacings.
+
+The reason is in the lattice file (`summary.fallback`). The import maps the
+left eye by its anchors and reports its retinotopy without failing.
+
+Regenerated networks, in `target/complete-eye/` of this worktree. Every
+neuron and connection is kept, and retention is 100.000 % in every
+category:
+
+| Network | Neurons | Connections | Synapses | Sensory channels | Eye channels | sha256 |
+|---|---|---|---|---|---|---|
+| BANC v888 | 188,508 | 13,620,865 | 42,309,621 | 5,657 | 4,785 | `064f9b7f44428b1855882c587aaa42b2b2f199f88a677a318dc96062b5ef4e57` |
+| male CNS v1.0 | 211,577 | 26,028,386 | 125,365,933 | 6,153 | 5,295 | `efd191d302aa0fd4538235caaae4b04af22bb8794dcd2bd2887903ec8b51635a` |
+
+Regenerate a lattice (BANC; the male CNS takes `--kind male-cns`, `--nts`,
+its weights and `--individual malecns_v1`, with no `--keep-generic`):
+
+```bash
+aarnn-connectome-import eye-lattice \
+  --config configs/connectome/drosophila_banc_bio.toml --kind banc \
+  --meta banc_888_meta.feather --edges banc_888_edgelist_simple_v3.feather \
+  --channels docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv \
+  --generic tools/fly-pair-mujoco/lattice/drosophila_eye_lattice.json \
+  --individual banc_v888 --keep-generic 'left=REASON' \
+  --out tools/fly-pair-mujoco/lattice/drosophila_eye_lattice_banc_v888.json
+```
+
+`--mirror left` seeds the left eye with the mirrored right eye. The bio
+configs name the individual lattices.
+
+**Open.**
+
+- BANC has no pale/yellow R7/R8 typing, so new BANC ommatidia draw pale at
+  the generic fraction.
+- The Webots and simulation_environment fly bodies still have 721 facets.
+  Ids 721 and up get channels in the network but no light until the bodies
+  use the individual lattices.
+
 ## Validation and acceptance
 
 - **Biomimicry audit.** A script lists every output and its muscle, joint and direction, and every input and its sense organ. It fails if any output has no muscle, any device or sense organ has no neuron, any body motion has a non-neural source, or feeding or ingestion happens without MN activity.

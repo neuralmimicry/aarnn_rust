@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use aarnn_connectome_import::config::{ExtractConfig, SignRule};
 use aarnn_connectome_import::{
-    bio, body, closed_loop, dataset, extract, feather, inspect, photoreceptors, suite,
+    bio, body, closed_loop, csr, dataset, extract, eye_lattice, feather, inspect, photoreceptors,
+    suite, vision,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -126,6 +127,48 @@ enum Cmd {
         /// Directory for the CSV tables and the channel-label file.
         #[arg(long)]
         tables: PathBuf,
+        /// Weight matrices: dense, csr, or auto (dense up to 16 M entries
+        /// per matrix, CSR above; a complete fly is CSR).
+        #[arg(long, default_value = "auto")]
+        matrix_format: String,
+    },
+    /// One individual's eye lattice (aarnn-ommatidia-lattice-v2) from its
+    /// complete import's medulla columns: one ommatidium per cartridge
+    /// column, laid out retinotopically (eye_lattice.rs). The bio import then
+    /// maps each column to its ommatidium by the anchor ids it names.
+    EyeLattice {
+        #[arg(long)]
+        config: PathBuf,
+        /// banc or male-cns
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        meta: PathBuf,
+        #[arg(long)]
+        nts: Option<PathBuf>,
+        #[arg(long)]
+        edges: PathBuf,
+        /// The sensory channel contract (its eye groups select the
+        /// photoreceptors).
+        #[arg(long)]
+        channels: PathBuf,
+        /// The generic eye (aarnn-ommatidia-lattice-v1) that seeds the map.
+        #[arg(long)]
+        generic: PathBuf,
+        /// Individual name written into the lattice (e.g. banc_v888).
+        #[arg(long)]
+        individual: String,
+        /// Keep this eye generic with the import's one-to-one match:
+        /// SIDE=REASON (left or right), repeatable.
+        #[arg(long = "keep-generic")]
+        keep_generic: Vec<String>,
+        /// Seed this eye (left or right) with the mirror image of the fly's
+        /// other eye, its columns matched on the whole optic-lobe sheet
+        /// (`vision.sheet_types`): for an optic lobe only partly typed.
+        #[arg(long)]
+        mirror: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Sign classes and transmitter sources of a whole dataset under a bio
     /// config's transmitter rules: every cell (and, with --edges, every
@@ -357,7 +400,9 @@ fn main() -> Result<()> {
             out,
             report,
             tables,
+            matrix_format,
         } => {
+            let fmt = csr::MatrixFormat::parse(&matrix_format)?;
             let cfg = bio::BioConfig::parse(
                 &std::fs::read_to_string(&config)
                     .with_context(|| format!("read {}", config.display()))?,
@@ -378,6 +423,7 @@ fn main() -> Result<()> {
                     xref_banc: xref_banc.as_deref(),
                 },
                 &out,
+                fmt,
             )?;
             let mut rep = x.report;
             rep["network_file"] = out
@@ -411,10 +457,10 @@ fn main() -> Result<()> {
                     "network_sha256": rep["network_sha256"],
                     "network_bytes": rep["network_bytes"],
                     "counts": rep["counts"],
-                    "edges": rep["edges"],
+                    "retention": rep["retention"],
+                    "matrices": rep["matrices"],
                     "checks": {
                         "devices_pass": rep["checks"]["devices_pass"],
-                        "mn_premotor_input_retention": rep["checks"]["mn_premotor_input_retention"],
                         "dn_total": rep["checks"]["dn_total"],
                         "dn_with_path_to_mn": rep["checks"]["dn_with_path_to_mn"],
                         "devices_failing": rep["checks"]["devices_failing"],
@@ -511,6 +557,117 @@ fn main() -> Result<()> {
                     "monoamine_predictions_below_score": summary["monoamine_predictions_below_score"],
                 }))?
             );
+        }
+        Cmd::EyeLattice {
+            config,
+            kind,
+            meta,
+            nts,
+            edges,
+            channels,
+            generic,
+            individual,
+            keep_generic,
+            mirror,
+            out,
+        } => {
+            let cfg = bio::BioConfig::parse(
+                &std::fs::read_to_string(&config)
+                    .with_context(|| format!("read {}", config.display()))?,
+            )?;
+            let kind = match kind.as_str() {
+                "banc" => dataset::Kind::Banc,
+                "male-cns" => dataset::Kind::MaleCns,
+                k => anyhow::bail!("--kind {k:?}: banc or male-cns"),
+            };
+            let side_of = |s: &str| match s {
+                "left" => Ok(0usize),
+                "right" => Ok(1usize),
+                _ => Err(anyhow::anyhow!("{s:?}: left or right")),
+            };
+            let mut fallback: [Option<String>; 2] = [None, None];
+            for k in &keep_generic {
+                let (side, why) = k.split_once('=').unwrap_or((k.as_str(), ""));
+                fallback[side_of(side)?] = Some(why.to_string());
+            }
+            let mirrored = mirror.as_deref().map(side_of).transpose()?;
+            let (ds, es) = bio::load_release(&bio::Sources {
+                kind,
+                channels: &channels,
+                meta: &meta,
+                nts: nts.as_deref(),
+                edges: &edges,
+                xref_banc: None,
+            })?;
+            let generic_path = generic.to_str().context("--generic path")?;
+            let generic_eye = vision::load_lattice(&generic)?;
+            let plan = bio::vision_plan(&cfg, &ds, &es, &channels, generic_path)?;
+            let cols = plan.lattice_columns(&ds);
+            let mut eyes: [Option<eye_lattice::Eye>; 2] = [None, None];
+            let mut seeds = ["generic", "generic"];
+            for s in 0..2 {
+                if Some(s) != mirrored {
+                    eyes[s] = Some(eye_lattice::build_eye(
+                        &generic_eye.eyes[s],
+                        "generic",
+                        &cols[s],
+                        &individual,
+                        s,
+                        fallback[s].as_deref(),
+                    )?);
+                }
+            }
+            let mut seed_report = serde_json::Value::Null;
+            if let Some(s) = mirrored {
+                // This eye is seeded with the mirror image of the fly's other
+                // eye: its columns are matched to it on the whole sheet.
+                let other = eyes[1 - s].as_ref().context("the other eye")?;
+                let mirror_eye = eye_lattice::mirror(&other.ommatidia);
+                let mut both: [&[vision::Omm]; 2] = [&generic_eye.eyes[0], &generic_eye.eyes[1]];
+                both[s] = &mirror_eye;
+                let seed = eye_lattice::seed_lattice(&generic_eye, both);
+                let seed_path = out.with_extension("seed.json");
+                write_atomic(&seed_path, serde_json::to_string(&seed)?.as_bytes())?;
+                let plan2 = bio::vision_plan(
+                    &cfg,
+                    &ds,
+                    &es,
+                    &channels,
+                    seed_path.to_str().context("seed path")?,
+                )?;
+                std::fs::remove_file(&seed_path)?;
+                seed_report = plan2.report["sides"][s].clone();
+                seeds[s] = "mirror of the other eye";
+                eyes[s] = Some(eye_lattice::build_eye(
+                    &mirror_eye,
+                    "mirrored",
+                    &plan2.lattice_columns(&ds)[s],
+                    &individual,
+                    s,
+                    None,
+                )?);
+            }
+            let source = serde_json::json!({
+                "generic": generic_path,
+                "generic_source": generic_eye.json["source"],
+                "config": config,
+                "dataset": cfg.dataset,
+                "source_files": ds.sources,
+                "seeds": seeds,
+                "fallback": fallback,
+                "vision_sides": plan.report["sides"].as_array().map(|v| v.iter().map(|s| serde_json::json!({
+                    "side": s["side"], "columns": s["columns"], "neighbours": s["neighbours"],
+                    "column_position": s["column_position"], "sheet_frame": s["sheet_frame"],
+                    "generic_match_retinotopy": s["retinotopy"]})).collect::<Vec<_>>()),
+                "mirrored_seed_match": seed_report.get("retinotopy"),
+                "method": "one ommatidium per cartridge column (R7/R8 or L1/L2/L3 present); columns the seed eye's one-to-one match paired keep that id, new ones count up in column order; axes from a cubic map of the column's hex (or sheet) coordinate fitted to the matched seed axes, spacing from the eye's outline, misplaced columns regrafted to their neighbours, smoothed over the neighbouring columns, then relaxed on the sphere to one spacing from them; neighbouring columns are hex neighbours (male CNS) or the synapse-weighted columns both list (BANC) (crates/aarnn-connectome-import/src/eye_lattice.rs, vision::neighbour_rule). A mirrored eye is seeded with the mirror image of the fly's other eye; its seed ommatidia without a column stay where the mirror puts them",
+            });
+            let [Some(l), Some(r)] = eyes else {
+                anyhow::bail!("both eyes needed");
+            };
+            let lat = eye_lattice::assemble(&generic_eye, [l, r], &individual, source);
+            write_atomic(&out, (serde_json::to_string(&lat)? + "\n").as_bytes())?;
+            eprintln!("[lattice] wrote {}", out.display());
         }
         Cmd::Inspect {
             file,

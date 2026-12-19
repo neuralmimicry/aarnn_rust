@@ -25,6 +25,7 @@ mod fly;
 mod math;
 mod mesh;
 mod mjcf;
+mod mjcf_out;
 mod muscle;
 mod proto;
 mod texture;
@@ -55,6 +56,8 @@ struct Args {
     physical_hinge2: bool,
     /// Body variants to write: both for a full run, the female alone with --proto-only.
     sexes: Vec<Sex>,
+    /// Also write the MuJoCo MJCF of each variant into this directory (mjcf_out.rs).
+    mjcf_out: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -70,6 +73,7 @@ fn parse_args() -> Result<Args, String> {
         report: false,
         physical_hinge2: true,
         sexes: Vec::new(),
+        mjcf_out: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -93,6 +97,7 @@ fn parse_args() -> Result<Args, String> {
             // accepted for old command lines: it is the default now
             "--physical-hinge2" => a.physical_hinge2 = true,
             "--hinge-pairs" => a.physical_hinge2 = false,
+            "--mjcf-out" => a.mjcf_out = Some(PathBuf::from(val()?)),
             "--sex" => {
                 a.sexes = match val()?.as_str() {
                     "female" => vec![Sex::Female],
@@ -104,7 +109,7 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 return Err("usage: drosophila-body --assets DIR --repo DIR [--scale S] \
                      [--mass-rule l2|l3] [--proto-name N] [--proto-out FILE] [--proto-only] [--tethered] [--report] \
-                     [--hinge-pairs] [--sex female|male|both]"
+                     [--hinge-pairs] [--sex female|male|both] [--mjcf-out DIR]"
                     .into())
             }
             o => return Err(format!("unknown argument {o}")),
@@ -630,6 +635,36 @@ fn emit(
         .clone()
         .unwrap_or_else(|| protos.join(format!("{proto_name}.proto")));
     write_with_sidecar(&ppath, text.as_bytes(), PROTO_SIDECAR)?;
+    if let Some(dir) = &args.mjcf_out {
+        // MuJoCo body (mjcf_out.rs): same parts, joints and appearances as the PROTO. Names
+        // carry a per-sex prefix and the collision bits keep each body off itself while it
+        // touches the world (contype 1) and the other sex, so both can share one world.
+        fs::create_dir_all(dir)?;
+        let (prefix, contype, conaffinity) = match sex {
+            Sex::Female => ("f_", 2, 1 | 4),
+            Sex::Male => ("m_", 4, 1 | 2),
+        };
+        let mesh_dir = relative_dir(dir, &protos.join(MESH_SUBDIR))?;
+        let text = mjcf_out::write(
+            &root,
+            &out.apps,
+            cfg,
+            &mjcf_out::MjcfText {
+                model: &proto_name,
+                header: &header,
+                prefix,
+                stand_z,
+                mesh_dir: &mesh_dir,
+                vis_scale: lr,
+                contype,
+                conaffinity,
+                description: cuticle_description(sex),
+            },
+        );
+        let mpath = dir.join(format!("{proto_name}.xml"));
+        write_with_sidecar(&mpath, text.as_bytes(), PROTO_SIDECAR)?;
+        eprintln!("wrote {}", mpath.display());
+    }
     eprintln!(
         "wrote {} ({} meshes, {} textures{})",
         ppath.display(),
@@ -971,4 +1006,22 @@ fn notice(commit: &str) -> String {
            flybody (DeepMind / HHMI Janelia), the source of the joint ranges and passive\n\
              parameters, as packaged in flygym.\n"
     )
+}
+
+/// `to` relative to `from` (both directories; created or existing), with '/' separators.
+fn relative_dir(from: &Path, to: &Path) -> io::Result<String> {
+    let a = fs::canonicalize(from)?;
+    let b = fs::canonicalize(to)?;
+    let ac: Vec<_> = a.components().collect();
+    let bc: Vec<_> = b.components().collect();
+    let common = ac.iter().zip(bc.iter()).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = vec!["..".to_string(); ac.len() - common];
+    for c in &bc[common..] {
+        parts.push(c.as_os_str().to_string_lossy().to_string());
+    }
+    Ok(if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    })
 }

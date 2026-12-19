@@ -67,6 +67,15 @@ pub struct Neuron {
     /// `nt` comes from elsewhere or the prediction is not taken.
     pub nt_predicted: Option<String>,
     pub position_nm: Option<[f64; 3]>,
+    /// The skeleton root (BANC `root_position`: the soma, or for optic-lobe
+    /// columnar cells mostly a point in their column), nm. Male CNS: None.
+    pub root_nm: Option<[f64; 3]>,
+    /// Optic-lobe column on the hexagonal medulla lattice (male CNS
+    /// `assignedOlHex1/2`). BANC: None.
+    pub ol_hex: Option<[f64; 2]>,
+    /// Male CNS `status` (Traced, Orphan, Glia, Unimportant, ...). BANC:
+    /// None.
+    pub status: Option<String>,
 }
 
 impl Neuron {
@@ -89,6 +98,7 @@ impl Neuron {
             "cell_function" => self.cell_function.as_deref(),
             "cell_function_detailed" => self.cell_function_detailed.as_deref(),
             "nt" => self.nt.as_deref(),
+            "status" => self.status.as_deref(),
             _ => None,
         }
     }
@@ -179,8 +189,21 @@ pub struct EdgeStore {
     pub post: Vec<u32>,
     pub count: Vec<u32>,
     pub rows: u64,
+    /// Rows naming no synapse (count 0): not connections, reported.
+    pub zero_count_rows: u64,
     pub unknown_endpoint_rows: u64,
     pub unknown_endpoint_synapses: u64,
+    /// Distinct body IDs named by edge rows but absent from the neuron
+    /// table (segmentation fragments in the male CNS full weights).
+    pub unknown_bodies: u64,
+    /// Rows from a neuron to a body outside the table: (neuron index,
+    /// fragment body, synapses). Kept for the lossless fragment sidecar.
+    pub frag_out: Vec<(u32, u64, u32)>,
+    /// Rows from a body outside the table to a neuron.
+    pub frag_in: Vec<(u32, u64, u32)>,
+    /// Rows with both ends outside the table (no neuron involved).
+    pub frag_frag_rows: u64,
+    pub frag_frag_synapses: u64,
 }
 
 impl EdgeStore {
@@ -305,6 +328,7 @@ pub fn load_banc(meta: &Path) -> Result<Dataset> {
         let ntv = col_text(b, "neurotransmitter_verified");
         let score = feather::floats(b, "neurotransmitter_score")?;
         let pos = col_text(b, "position");
+        let root = col_text(b, "root_position");
         for i in 0..b.num_rows() {
             let Some(raw) = id[i].as_deref() else {
                 bail!("BANC row without banc_888_id");
@@ -348,6 +372,11 @@ pub fn load_banc(meta: &Path) -> Result<Dataset> {
                 nt_score: score[i].filter(|x| x.is_finite()),
                 nt_predicted: norm_nt(ntp[i].clone()),
                 position_nm,
+                root_nm: root[i]
+                    .as_deref()
+                    .and_then(|p| crate::banc::parse_position_nm(p).ok()),
+                ol_hex: None,
+                status: None,
             });
         }
         Ok(())
@@ -363,22 +392,48 @@ pub fn load_banc_edges(ds: &mut Dataset, edges: &Path) -> Result<EdgeStore> {
         post: Vec::new(),
         count: Vec::new(),
         rows: 0,
+        zero_count_rows: 0,
         unknown_endpoint_rows: 0,
         unknown_endpoint_synapses: 0,
+        unknown_bodies: 0,
+        frag_out: Vec::new(),
+        frag_in: Vec::new(),
+        frag_frag_rows: 0,
+        frag_frag_synapses: 0,
     };
+    let mut unknown: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let rows = crate::banc::scan_edges(edges, |e| {
+        if e.count == 0 {
+            st.zero_count_rows += 1;
+            return;
+        }
         match (ds.index.get(&e.pre), ds.index.get(&e.post)) {
             (Some(&a), Some(&b)) => {
                 st.pre.push(a);
                 st.post.push(b);
                 st.count.push(e.count);
             }
-            _ => {
+            (a, b) => {
                 st.unknown_endpoint_rows += 1;
                 st.unknown_endpoint_synapses += e.count as u64;
+                match (a, b) {
+                    (Some(&i), None) => st.frag_out.push((i, e.post, e.count)),
+                    (None, Some(&j)) => st.frag_in.push((j, e.pre, e.count)),
+                    _ => {
+                        st.frag_frag_rows += 1;
+                        st.frag_frag_synapses += e.count as u64;
+                    }
+                }
+                if a.is_none() {
+                    unknown.insert(e.pre);
+                }
+                if b.is_none() {
+                    unknown.insert(e.post);
+                }
             }
         }
     })?;
+    st.unknown_bodies = unknown.len() as u64;
     st.rows = rows;
     ds.sources.push(source("connections", edges, rows)?);
     Ok(st)
@@ -450,14 +505,27 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
         let exit = col_text(b, "exitNerve");
         let receptor = col_text(b, "receptorType");
         let soma = b.column_by_name("somaLocation").cloned();
+        let hex1 =
+            feather::floats(b, "assignedOlHex1").unwrap_or_else(|_| vec![None; b.num_rows()]);
+        let hex2 =
+            feather::floats(b, "assignedOlHex2").unwrap_or_else(|_| vec![None; b.num_rows()]);
         let tosoma = b.column_by_name("tosomaLocation").cloned();
         for i in 0..b.num_rows() {
-            let Some(id) = ids[i] else { continue };
+            // Every row is a neuron of the release: a row without an id
+            // cannot be imported, so it fails the import.
+            let Some(id) = ids[i] else {
+                bail!("male CNS annotation row {i} without a bodyId");
+            };
             if id < 0 {
                 bail!("negative bodyId {id}");
             }
             let raw_sc = sc[i].clone();
-            let super_class = malecns_super_class(raw_sc.as_deref());
+            // Glia have no superclass; their status says what they are.
+            let super_class = if status[i].as_deref() == Some("Glia") {
+                "glia".to_string()
+            } else {
+                malecns_super_class(raw_sc.as_deref())
+            };
             let effector = malecns_effector(raw_sc.as_deref(), sub[i].as_deref());
             let sensory = super_class.starts_with("sensory");
             // Male CNS voxels are 8 nm isotropic.
@@ -498,6 +566,12 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
                 nt_score: None,
                 nt_predicted: None,
                 position_nm: pos,
+                root_nm: None,
+                ol_hex: match (hex1[i], hex2[i]) {
+                    (Some(a), Some(c)) if a.is_finite() && c.is_finite() => Some([a, c]),
+                    _ => None,
+                },
+                status: status[i].clone(),
             });
         }
         Ok(())
@@ -546,18 +620,29 @@ pub fn load_malecns_edges(ds: &mut Dataset, weights: &Path) -> Result<EdgeStore>
         post: Vec::new(),
         count: Vec::new(),
         rows: 0,
+        zero_count_rows: 0,
         unknown_endpoint_rows: 0,
         unknown_endpoint_synapses: 0,
+        unknown_bodies: 0,
+        frag_out: Vec::new(),
+        frag_in: Vec::new(),
+        frag_frag_rows: 0,
+        frag_frag_synapses: 0,
     };
+    let mut unknown: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let rows = feather::for_each_batch(weights, |b| {
         let pre = feather::integers(b, "body_pre")?;
         let post = feather::integers(b, "body_post")?;
         let w = feather::integers(b, "weight")?;
         for i in 0..b.num_rows() {
             let (Some(p), Some(q), Some(c)) = (pre[i], post[i], w[i]) else {
-                continue;
+                bail!("male CNS weights row {i}: null body_pre, body_post or weight");
             };
-            if c <= 0 || c > u32::MAX as i64 {
+            if c < 0 || c > u32::MAX as i64 {
+                bail!("male CNS weights row {i}: weight {c} out of range");
+            }
+            if c == 0 {
+                st.zero_count_rows += 1;
                 continue;
             }
             match (ds.index.get(&(p as u64)), ds.index.get(&(q as u64))) {
@@ -566,15 +651,30 @@ pub fn load_malecns_edges(ds: &mut Dataset, weights: &Path) -> Result<EdgeStore>
                     st.post.push(bb);
                     st.count.push(c as u32);
                 }
-                _ => {
+                (a, b) => {
                     st.unknown_endpoint_rows += 1;
                     st.unknown_endpoint_synapses += c as u64;
+                    match (a, b) {
+                        (Some(&i), None) => st.frag_out.push((i, q as u64, c as u32)),
+                        (None, Some(&j)) => st.frag_in.push((j, p as u64, c as u32)),
+                        _ => {
+                            st.frag_frag_rows += 1;
+                            st.frag_frag_synapses += c as u64;
+                        }
+                    }
+                    if a.is_none() {
+                        unknown.insert(p as u64);
+                    }
+                    if b.is_none() {
+                        unknown.insert(q as u64);
+                    }
                 }
             }
         }
         Ok(())
     })
     .with_context(|| format!("read {}", weights.display()))?;
+    st.unknown_bodies = unknown.len() as u64;
     st.rows = rows;
     ds.sources.push(source("connections", weights, rows)?);
     Ok(st)

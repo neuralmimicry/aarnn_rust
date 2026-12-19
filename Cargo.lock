@@ -95,6 +95,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "arrow-select",
  "clap",
  "hex",
  "serde",
