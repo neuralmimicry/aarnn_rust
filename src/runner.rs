@@ -42172,7 +42172,7 @@ mod myelin_model_tests {
         r
     }
 
-    fn chain(model: Option<MyelinModel>) -> Runner {
+    pub(super) fn chain(model: Option<MyelinModel>) -> Runner {
         let mut r = load(&chain_json(&chain_net(
             model,
             crate::config::ClumpingDesign::None,
@@ -42182,7 +42182,7 @@ mod myelin_model_tests {
         r
     }
 
-    fn rec_synapse(r: &Runner) -> usize {
+    pub(super) fn rec_synapse(r: &Runner) -> usize {
         r.recv_rec[0][1]
             .first()
             .expect("routed recurrent synapse")
@@ -42853,6 +42853,34 @@ mod morphology_slimming_tests {
                 r.step(Some(&input));
             }
         }
+    }
+
+    /// A neuron that moves to the next layer keeps the weights plasticity
+    /// gave its synapses. The matrices used to be refilled from each
+    /// synapse's creation weight, which undid learning and revived pruned
+    /// contacts.
+    #[test]
+    fn a_layer_move_keeps_the_learned_weight() {
+        let mut r = super::myelin_model_tests::chain(None);
+        let si = super::myelin_model_tests::rec_synapse(&r);
+        let syn = r.morph.synapses[si];
+        assert_eq!((syn.pre_layer(), syn.post_layer()), (0, 0));
+        let created = r.synapse_weight(&syn);
+        // Plasticity moved the weight away from its creation value.
+        let learned = created * 0.37 + 0.011;
+        r.w_hh_rec[0][(syn.post_id(), syn.pre_id())] = learned;
+        assert_eq!(r.synapse_weight(&syn).to_bits(), learned.to_bits());
+
+        let moved = syn.pre_id();
+        r.move_neuron_to_next_layer(0, moved);
+        assert_eq!(
+            r.net.num_hidden_layers, 2,
+            "the neuron moved to a new layer"
+        );
+        let after = r.morph.synapses[si];
+        assert_eq!((after.pre_layer(), after.post_layer()), (1, 0));
+        assert_eq!(r.synapse_weight(&after).to_bits(), learned.to_bits());
+        assert_ne!(learned, created);
     }
 
     #[test]
