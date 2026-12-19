@@ -1463,7 +1463,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(c.omm, Some(k));
                 // neighbours from the synapses between columns: the hex ones
-                assert!(c.neighbours.len() >= 3 && c.neighbours.len() <= 6);
+                // (the two corners with two take back a third, which gives
+                // that column a seventh)
+                let n = c.neighbours.len();
+                assert!((MIN_NEIGHBOURS..=7).contains(&n), "{n} neighbours");
                 // the column's L1 joined it
                 assert!(c.cells.contains_key("L1"));
             }
