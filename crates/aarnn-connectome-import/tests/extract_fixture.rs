@@ -128,7 +128,7 @@ fn fixture_rows() -> Vec<Row> {
     vec![
         // Motor neurons are predicted GABA (score 0.9) unless stated: MN2
         // has a verified transmitter, MN3 a confident monoamine prediction
-        // (an aminergic efferent), MN4 one below aminergic_min_score.
+        // (an aminergic efferent), MN4 one below modulatory_min_score.
         mn(MN1, "left", "front_leg"),
         Row {
             verified: "glutamate",
@@ -256,9 +256,9 @@ fn write(path: &Path, batch: RecordBatch, lz4: bool) {
 
 fn write_fixture(
     dir: &Path,
+    rows: &[Row],
     extra: &[(&'static str, &'static str, i32)],
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    let rows = fixture_rows();
     let mut fields: Vec<Field> = COLS
         .iter()
         .map(|c| Field::new(*c, DataType::Utf8, true))
@@ -345,7 +345,16 @@ fn try_run(
     dir: &Path,
     extra: &[(&'static str, &'static str, i32)],
 ) -> anyhow::Result<extract::Extract> {
-    let (meta, edges) = write_fixture(dir, extra);
+    try_run_rows(cfg, dir, &fixture_rows(), extra)
+}
+
+fn try_run_rows(
+    cfg: &ExtractConfig,
+    dir: &Path,
+    rows: &[Row],
+    extra: &[(&'static str, &'static str, i32)],
+) -> anyhow::Result<extract::Extract> {
+    let (meta, edges) = write_fixture(dir, rows, extra);
     extract::run(
         cfg,
         &extract::Sources {
@@ -598,6 +607,12 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
     assert_eq!(m["by_basis"]["assumed-motor-neuron"]["glutamate"], 2);
     assert_eq!(m["predictions_not_used"]["gaba"], 1);
     assert_eq!(m["predictions_not_used"]["serotonin"], 1);
+    let md = &r["sign_classes"]["modulatory"];
+    assert_eq!(md["min_score"], 0.8);
+    assert_eq!(md["cells_by_basis"]["predicted"]["dopamine"], 1);
+    assert_eq!(md["cells_by_basis"]["predicted"]["octopamine"], 1);
+    assert_eq!(md["cells_by_basis"]["predicted-aminergic"]["octopamine"], 1);
+    assert_eq!(md["predictions_below_min_score"], serde_json::json!({}));
     assert_eq!(m["sign_classes"]["inhibitory-provisional"], 2);
     assert_eq!(m["nmj"]["sign"], 1);
     let total: u64 = c
@@ -644,7 +659,7 @@ fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
         "{av}"
     );
     assert!(
-        av.contains("mn-glutamate(provisional)-amine0.8-nmj-exc"),
+        av.contains("+tyramine-score0.8,mn-glutamate(provisional)-nmj-exc"),
         "{av}"
     );
     let types: Vec<&String> = dy["cell_types"].as_object().unwrap().keys().collect();
@@ -926,13 +941,14 @@ fn explorer_importer_accepts_and_compiles_the_extract() {
 
 /// Motor neurons are all kept; only a verified transmitter or a confident
 /// monoamine prediction moves one off the assumed glutamate, and the
-/// neuromuscular junction sign is separate from the central one.
+/// neuromuscular junction sign is separate from the central one. The
+/// monoamine score threshold applies to every cell.
 #[test]
 fn motor_neurons_take_verified_or_confident_aminergic_transmitters() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config();
-    // Above MN3's 0.9: its octopamine prediction is no longer taken.
-    cfg.signs.motor.aminergic_min_score = 0.95;
+    // Above the 0.9 of MN3, P5 and O1: no monoamine prediction is taken.
+    cfg.signs.modulatory_min_score = 0.95;
     let x = run(&cfg, dir.path());
     let n = by_id(&x.doc());
     assert_eq!(n[MN3]["nt_source"], "assumed-motor-neuron");
@@ -940,6 +956,48 @@ fn motor_neurons_take_verified_or_confident_aminergic_transmitters() {
     assert_eq!(n[MN3]["type"], "MN:Glu");
     assert_eq!(x.report["motor"]["cells"], 4);
     assert_eq!(x.report["retention"]["neurons: motor"]["output"], 4);
+    // Every other cell too: a monoamine prediction below the score names no
+    // transmitter. The cell is kept, provisional under signs.other, and
+    // records the prediction; its type is not named after the monoamine.
+    for (id, p) in [(P5, "dopamine"), (O1, "octopamine")] {
+        assert_eq!(n[id]["nt"], "unknown", "{id}");
+        assert_eq!(n[id]["nt_source"], "predicted-monoamine-below-score");
+        assert_eq!(n[id]["nt_predicted"], p);
+        assert_eq!(n[id]["nt_score"], 0.9);
+        assert_eq!(n[id]["sign_class"], "excitatory-provisional");
+        assert_eq!(n[id]["transmission"], "fast");
+        assert!(
+            n[id]["type"].as_str().unwrap().ends_with(":unknown"),
+            "{id}"
+        );
+        assert!(
+            n[id]["sign_source"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("prediction {p} below signs.modulatory_min_score")),
+            "{id}"
+        );
+    }
+    let md = &x.report["sign_classes"]["modulatory"];
+    assert_eq!(md["predictions_below_min_score"]["dopamine"], 1);
+    assert_eq!(md["predictions_below_min_score"]["octopamine"], 1);
+    let c = &x.report["sign_classes"]["classes"];
+    assert_eq!(c["modulatory"]["neurons"], 0);
+    assert_eq!(c["modulatory"]["synapses"], 0);
+    // A verified monoamine is taken whatever its score.
+    let mut cfg = config();
+    cfg.signs.modulatory_min_score = 1.0;
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = fixture_rows();
+    for r in &mut rows {
+        if r.id == P5 {
+            r.verified = "dopamine";
+            r.score = 0.1;
+        }
+    }
+    let n = by_id(&try_run_rows(&cfg, dir.path(), &rows, &[]).unwrap().doc());
+    assert_eq!(n[P5]["nt_source"], "verified");
+    assert_eq!(n[P5]["sign_class"], "modulatory");
     // An inhibitory NMJ flips the readout relay, not the central sign. With
     // the middle leg recorded too, MN3 (an aminergic efferent) gets a
     // readout that records its spikes whatever the NMJ rule.

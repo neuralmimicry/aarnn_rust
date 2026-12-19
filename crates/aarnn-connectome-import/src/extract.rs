@@ -13,7 +13,9 @@
 //! - modulatory transmitters (`signs.modulatory`: the monoamines dopamine,
 //!   serotonin, octopamine, tyramine) give `class = "modulatory"` edges
 //!   with the count and the transmitter tag and no sign: they are
-//!   metabotropic, not fast synapses;
+//!   metabotropic, not fast synapses. A predicted monoamine counts only at
+//!   `signs.modulatory_min_score` or above; below it the transmitter is
+//!   unknown;
 //! - an unknown transmitter takes `signs.other`, marked provisional.
 //!
 //! Motor neurons ([`crate::config::MotorSigns`]): their central synapses
@@ -110,8 +112,9 @@ pub enum NtRule {
 pub struct NtDecision {
     /// Lower-case transmitter name, or `unknown`.
     pub nt: String,
-    /// `verified`, `predicted`, `predicted-below-min-score`, `missing`, or
-    /// for a motor neuron `predicted-aminergic` or `assumed-motor-neuron`.
+    /// `verified`, `predicted`, `predicted-below-min-score`,
+    /// `predicted-monoamine-below-score`, `missing`, or for a motor neuron
+    /// `predicted-aminergic` or `assumed-motor-neuron`.
     pub source: &'static str,
     pub score: Option<f64>,
     pub rule: NtRule,
@@ -194,6 +197,11 @@ fn fast_rule(s: &crate::config::Signs, nt: &str) -> Option<SignRule> {
 pub fn nt_decision(c: &Cell, cfg: &ExtractConfig) -> NtDecision {
     let s = &cfg.signs;
     let is_modulatory = |nt: &str| s.modulatory.iter().any(|m| m == nt);
+    // A monoamine prediction is taken at signs.modulatory_min_score or above
+    // (at 0, every prediction is, with or without a score).
+    let confident = |score: Option<f64>| {
+        s.modulatory_min_score <= 0.0 || score.is_some_and(|x| x >= s.modulatory_min_score)
+    };
     let rule_of = |nt: &str| match fast_rule(s, nt) {
         Some(r) => NtRule::Fast(r),
         None if is_modulatory(nt) => NtRule::Modulatory,
@@ -236,7 +244,7 @@ pub fn nt_decision(c: &Cell, cfg: &ExtractConfig) -> NtDecision {
         let m = &s.motor;
         if let Some(p) = predicted.as_deref()
             && is_modulatory(p)
-            && c.nt_score.is_some_and(|x| x >= m.aminergic_min_score)
+            && confident(c.nt_score)
         {
             return NtDecision {
                 nt: p.to_string(),
@@ -259,6 +267,17 @@ pub fn nt_decision(c: &Cell, cfg: &ExtractConfig) -> NtDecision {
                 NtDecision {
                     nt,
                     source: "predicted-below-min-score",
+                    score: c.nt_score,
+                    rule: NtRule::Other(s.other),
+                }
+            } else if is_modulatory(&nt) && !confident(c.nt_score) {
+                // A monoamine prediction names no fast transmitter: below
+                // the score the transmitter is unknown (`nt_predicted` keeps
+                // the prediction), so the cell is neither modulatory nor
+                // named after the monoamine.
+                NtDecision {
+                    nt: "unknown".into(),
+                    source: "predicted-monoamine-below-score",
                     score: c.nt_score,
                     rule: NtRule::Other(s.other),
                 }
@@ -714,6 +733,10 @@ pub fn convert(
             NtRule::Fast(r) => format!("{r:?}"),
             NtRule::Modulatory if motor => "Modulatory (aminergic efferent)".to_string(),
             NtRule::Modulatory => "Modulatory".to_string(),
+            NtRule::Other(r) if n.nt.source == "predicted-monoamine-below-score" => format!(
+                "{r:?} (signs.other, provisional; prediction {} below signs.modulatory_min_score)",
+                c.nt_predicted.as_deref().unwrap_or("none")
+            ),
             NtRule::Other(r) => format!("{r:?} (signs.other, provisional)"),
             NtRule::Assumed(r) => format!(
                 "{r:?} (signs.motor.assumed_transmitter, provisional; prediction {} not used)",
@@ -1111,6 +1134,24 @@ pub fn convert(
             *motor_unused.entry(p).or_insert(0) += 1;
         }
     }
+    // Modulatory cells by the basis of their transmitter, and the monoamine
+    // predictions left below signs.modulatory_min_score.
+    let mut modulatory_basis: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut monoamine_below: BTreeMap<String, u64> = BTreeMap::new();
+    for (c, n) in meta.cells.iter().zip(&neurons) {
+        if n.class == SignClass::Modulatory {
+            *modulatory_basis
+                .entry(n.nt.source)
+                .or_default()
+                .entry(n.nt.nt.clone())
+                .or_insert(0) += 1;
+        } else if n.nt.source == "predicted-monoamine-below-score" {
+            let p = c.nt_predicted.as_deref().unwrap_or("none");
+            *monoamine_below
+                .entry(p.trim().to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+    }
     let provisional_other = neurons
         .iter()
         .filter(|n| matches!(n.nt.rule, NtRule::Other(_)))
@@ -1143,14 +1184,18 @@ pub fn convert(
             "by_transmitter": by_nt.iter().map(|(k, (n, c))| (k.clone(), json!({"neurons": n, "sign_classes": c}))).collect::<serde_json::Map<_, _>>(),
             "provisional": {"rule": cfg.signs.other, "neurons": neurons.iter().filter(|n| n.class.provisional()).count(),
                             "transmitter_unknown": provisional_other, "motor_assumed": provisional_motor,
-                            "note": "transmitter unknown (no prediction, a prediction of unknown, below min_nt_score or an unlisted transmitter): these cells keep signs.other, provisionally; motor neurons with no verified transmitter and no confident monoamine prediction take signs.motor.assumed_transmitter's rule, provisionally"},
-            "modulatory": {"transmitters": cfg.signs.modulatory, "connections": modulatory_edges},
+                            "note": "transmitter unknown (no prediction, a prediction of unknown, below min_nt_score, a monoamine prediction below modulatory_min_score or an unlisted transmitter): these cells keep signs.other, provisionally; motor neurons with no verified transmitter and no confident monoamine prediction take signs.motor.assumed_transmitter's rule, provisionally"},
+            "modulatory": {"transmitters": cfg.signs.modulatory, "connections": modulatory_edges,
+                           "cells_by_basis": modulatory_basis,
+                           "min_score": cfg.signs.modulatory_min_score,
+                           "predictions_below_min_score": monoamine_below,
+                           "note": "a predicted monoamine counts at signs.modulatory_min_score or above; below it the cell's transmitter is unknown (signs.other, provisional) and its nt_predicted keeps the prediction. Verified transmitters are taken whatever the score"},
         },
         "motor": {
-            "definition": "motor neurons (super_class = view.motor_super_class). Central synapses: the verified transmitter, else a predicted monoamine with score >= aminergic_min_score (an aminergic efferent: modulatory), else assumed_transmitter's rule (provisional); a motor neuron's other predictions are not used. The neuromuscular junction (readout relay) sign is signs.motor.nmj, recorded separately on each cell as nmj_sign; an aminergic efferent has no fast junction (nmj_sign null, its readout relay records its spikes)",
+            "definition": "motor neurons (super_class = view.motor_super_class). Central synapses: the verified transmitter, else a predicted monoamine with score >= signs.modulatory_min_score (an aminergic efferent: modulatory), else assumed_transmitter's rule (provisional); a motor neuron's other predictions are not used. The neuromuscular junction (readout relay) sign is signs.motor.nmj, recorded separately on each cell as nmj_sign; an aminergic efferent has no fast junction (nmj_sign null, its readout relay records its spikes)",
             "cells": motor_cells,
             "assumed_transmitter": cfg.signs.motor.assumed_transmitter,
-            "aminergic_min_score": cfg.signs.motor.aminergic_min_score,
+            "modulatory_min_score": cfg.signs.modulatory_min_score,
             "nmj": {"rule": cfg.signs.motor.nmj, "sign": cfg.signs.motor.nmj.sign()},
             "by_basis": motor_basis,
             "sign_classes": motor_classes,

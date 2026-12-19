@@ -127,6 +127,37 @@ enum Cmd {
         #[arg(long)]
         tables: PathBuf,
     },
+    /// Sign classes and transmitter sources of a whole dataset under a bio
+    /// config's transmitter rules: every cell (and, with --edges, every
+    /// edge), no selection.
+    Transmitters {
+        #[arg(long)]
+        config: PathBuf,
+        /// banc or male-cns
+        #[arg(long)]
+        kind: String,
+        /// BANC meta feather, or male CNS body annotations.
+        #[arg(long)]
+        meta: PathBuf,
+        /// Male CNS body neurotransmitters.
+        #[arg(long)]
+        nts: Option<PathBuf>,
+        /// BANC edge list, or male CNS connectome weights (edge and synapse
+        /// counts per class).
+        #[arg(long)]
+        edges: Option<PathBuf>,
+        /// Replace transmitters.monoamine_min_score (0 takes every
+        /// prediction).
+        #[arg(long)]
+        monoamine_min_score: Option<f64>,
+        /// Summary JSON to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// Per-cell CSV: id, super_class, nt, nt_source, nt_score,
+        /// nt_predicted, class.
+        #[arg(long)]
+        cells_csv: Option<PathBuf>,
+    },
     /// Male CNS R1-R6 completion by lamina cartridge (reconstruction, not
     /// connectome; M4).
     MalecnsR1r6 {
@@ -412,6 +443,74 @@ fn main() -> Result<()> {
                 x.template_csv.as_bytes(),
             )?;
             println!("{}", serde_json::to_string_pretty(&x.report)?);
+        }
+        Cmd::Transmitters {
+            config,
+            kind,
+            meta,
+            nts,
+            edges,
+            monoamine_min_score,
+            out,
+            cells_csv,
+        } => {
+            let mut cfg = bio::BioConfig::parse(
+                &std::fs::read_to_string(&config)
+                    .with_context(|| format!("read {}", config.display()))?,
+            )?;
+            if let Some(m) = monoamine_min_score {
+                anyhow::ensure!(
+                    (0.0..=1.0).contains(&m),
+                    "--monoamine-min-score must be in [0, 1]"
+                );
+                cfg.transmitters.monoamine_min_score = m;
+            }
+            let mut ds = match kind.as_str() {
+                "banc" => dataset::load_banc(&meta)?,
+                "male-cns" => dataset::load_malecns(
+                    &meta,
+                    nts.as_deref().context("the male CNS needs --nts")?,
+                )?,
+                k => anyhow::bail!("--kind {k:?}: banc or male-cns"),
+            };
+            let cut = ds.apply_monoamine_min_score(cfg.transmitters.monoamine_min_score);
+            let es = match edges.as_deref() {
+                None => None,
+                Some(e) if ds.kind == dataset::Kind::Banc => {
+                    Some(dataset::load_banc_edges(&mut ds, e)?)
+                }
+                Some(e) => Some(dataset::load_malecns_edges(&mut ds, e)?),
+            };
+            let mut summary = bio::transmitter_summary(&cfg, &ds, es.as_ref(), &cut);
+            summary["config"] = config.display().to_string().into();
+            summary["sources"] = serde_json::to_value(&ds.sources)?;
+            write_atomic(&out, &serde_json::to_vec_pretty(&summary)?)?;
+            if let Some(path) = cells_csv {
+                let mut t =
+                    String::from("id,super_class,nt,nt_source,nt_score,nt_predicted,class\n");
+                for n in &ds.neurons {
+                    t.push_str(&format!(
+                        "{},{},{},{},{},{},{}\n",
+                        n.id,
+                        n.super_class,
+                        n.nt.as_deref().unwrap_or(""),
+                        n.nt_source,
+                        n.nt_score.map(|x| x.to_string()).unwrap_or_default(),
+                        n.nt_predicted.as_deref().unwrap_or(""),
+                        bio::sign_class(&cfg, n)
+                    ));
+                }
+                write_atomic(&path, t.as_bytes())?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "out": out.display().to_string(),
+                    "classes": summary["classes"],
+                    "monoamine_min_score": summary["monoamine_min_score"],
+                    "monoamine_predictions_below_score": summary["monoamine_predictions_below_score"],
+                }))?
+            );
         }
         Cmd::Inspect {
             file,

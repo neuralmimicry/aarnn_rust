@@ -190,6 +190,17 @@ pub struct Signs {
     pub other: SignRule,
     /// Predictions below this score count as unknown (`other`).
     pub min_nt_score: f64,
+    /// Smallest `neurotransmitter_score` at which a predicted
+    /// `signs.modulatory` transmitter (a monoamine) is taken, for every
+    /// cell. Monoamine predictions are unreliable at low scores: on the BANC
+    /// cells with a verified transmitter they are right 16-40 % of the time
+    /// over all scores, and 90-94 % at 0.8 or more (octopamine 48/51,
+    /// serotonin 39/42, dopamine 214/239). Below it the cell's transmitter is
+    /// unknown (`other`, provisional), since the prediction names no fast
+    /// transmitter; the cell keeps its `nt_predicted` and score. A verified
+    /// transmitter is taken whatever its score, and a fast-transmitter
+    /// prediction is not affected.
+    pub modulatory_min_score: f64,
     /// Motor neurons: their central synapses and their neuromuscular
     /// junctions, recorded separately.
     pub motor: MotorSigns,
@@ -203,7 +214,7 @@ pub struct Signs {
 /// sign. Its central synapses take, in order:
 /// 1. its verified transmitter (`neurotransmitter_verified`), if any;
 /// 2. a predicted monoamine (`signs.modulatory`) at least
-///    `aminergic_min_score` confident: an aminergic efferent (for example
+///    `signs.modulatory_min_score` confident: an aminergic efferent (for example
 ///    octopaminergic abdominal efferents or serotonergic pharyngeal motor
 ///    neurons), modulatory like every other monoamine cell;
 /// 3. otherwise `assumed_transmitter`'s rule, marked provisional.
@@ -213,9 +224,6 @@ pub struct MotorSigns {
     /// The fast transmitter assumed for a motor neuron with neither a
     /// verified transmitter nor a confident monoamine prediction.
     pub assumed_transmitter: String,
-    /// Smallest `neurotransmitter_score` at which a motor neuron's
-    /// predicted monoamine is taken.
-    pub aminergic_min_score: f64,
     /// Sign of the neuromuscular junction (the motor neuron -> readout
     /// relay). Insect skeletal NMJs are glutamatergic and excitatory
     /// (ionotropic glutamate receptors). An aminergic efferent has no fast
@@ -260,8 +268,8 @@ fn schema_message(version: Option<i64>, v1_keys: &[&str]) -> String {
          the complete release and keeps the circuit as a view. To migrate: rename [selection] \
          to [view] ([selection.hidden] and [selection.inputs] to [view.hidden] and \
          [view.inputs]), drop motor_mode and [edges], give signs.other a sign, replace \
-         signs.motor_outputs with [signs.motor] (assumed_transmitter, aminergic_min_score, \
-         nmj), add signs.histamine and signs.modulatory, and declare the non-neuron classes \
+         signs.motor_outputs with [signs.motor] (assumed_transmitter, nmj), add \
+         signs.histamine, signs.modulatory and signs.modulatory_min_score, and declare the non-neuron classes \
          in [[passive]] (configs/connectome/banc_v888_leg_t1.toml is a version-2 example)"
     )
 }
@@ -309,6 +317,9 @@ impl ExtractConfig {
         if !(0.0..=1.0).contains(&self.signs.min_nt_score) {
             bail!("signs.min_nt_score must be in [0, 1]");
         }
+        if !(0.0..=1.0).contains(&self.signs.modulatory_min_score) {
+            bail!("signs.modulatory_min_score must be in [0, 1]");
+        }
         let g = &self.signs;
         for (k, r) in [
             ("acetylcholine", g.acetylcholine),
@@ -346,9 +357,6 @@ impl ExtractConfig {
                 crate::extract::FAST.join(", ")
             );
         }
-        if !(m.aminergic_min_score.is_finite() && m.aminergic_min_score >= 0.0) {
-            bail!("signs.motor.aminergic_min_score must be finite and >= 0");
-        }
         let mut names = std::collections::BTreeSet::new();
         for p in &self.passive {
             if p.super_classes.is_empty() {
@@ -382,7 +390,7 @@ impl ExtractConfig {
             .collect();
         passive.sort_unstable();
         format!(
-            "{}/{}:ach-{},gaba-{},glu-{},gly-{},his-{},other-{}(provisional),mod-{},mn-{}(provisional)-amine{}-nmj-{},nt-{},score-{}/complete/scale-{}/relay-{}-{}/passive-{}",
+            "{}/{}:ach-{},gaba-{},glu-{},gly-{},his-{},other-{}(provisional),mod-{}-score{},mn-{}(provisional)-nmj-{},nt-{},score-{}/complete/scale-{}/relay-{}-{}/passive-{}",
             self.dynamics.assumption_base,
             g.rule_set,
             g.acetylcholine.label(),
@@ -396,8 +404,8 @@ impl ExtractConfig {
             } else {
                 modulatory.join("+")
             },
+            g.modulatory_min_score,
             g.motor.assumed_transmitter,
-            g.motor.aminergic_min_score,
             g.motor.nmj.label(),
             match g.nt_source {
                 NtSource::Predicted => "pred",

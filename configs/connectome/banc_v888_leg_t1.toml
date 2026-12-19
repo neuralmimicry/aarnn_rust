@@ -69,6 +69,15 @@ modulatory = ["dopamine", "serotonin", "octopamine", "tyramine"]
 # marked PROVISIONAL in the document, the retention ledger and the report.
 other = "excitatory"
 min_nt_score = 0.0
+# A predicted monoamine (signs.modulatory) is taken, for every cell, only at
+# this neurotransmitter_score or above. On all BANC cells with a verified
+# transmitter, monoamine predictions at score >= 0.8 are right 90-94 % of the
+# time (octopamine 48/51, serotonin 39/42, dopamine 214/239), against 16-40 %
+# over all scores. Below it the cell's transmitter is unknown (signs.other,
+# PROVISIONAL), since the prediction names no fast transmitter; nt_predicted
+# keeps it. A verified transmitter is taken whatever its score, and
+# fast-transmitter predictions are not affected. Every cell is kept.
+modulatory_min_score = 0.8
 
 # Motor neurons. Every motor cell and all its central synapses are kept.
 # Insect skeletal motor neurons are glutamatergic, and their transmitter
@@ -76,15 +85,11 @@ min_nt_score = 0.0
 # transmitter are glutamatergic, and 28 of them are predicted something
 # else (22 GABA, scores up to 0.84). A motor neuron's central synapses
 # therefore take its verified transmitter; else a predicted monoamine at
-# least aminergic_min_score confident (an aminergic efferent, modulatory);
+# least modulatory_min_score confident (an aminergic efferent, modulatory);
 # else the assumed transmitter's rule (glutamate: inhibitory under GluCl),
-# marked PROVISIONAL. aminergic_min_score 0.8: on all BANC cells with a
-# verified transmitter, monoamine predictions at score >= 0.8 are right
-# 90-94 % of the time (octopamine 48/51, serotonin 39/42, dopamine
-# 214/239), against 16-40 % over all scores.
+# marked PROVISIONAL.
 [signs.motor]
 assumed_transmitter = "glutamate"
-aminergic_min_score = 0.8
 # The neuromuscular junction (motor neuron -> readout relay), recorded
 # separately from the central sign: insect skeletal NMJs are glutamatergic
 # and excitatory (ionotropic glutamate receptors). An aminergic efferent
