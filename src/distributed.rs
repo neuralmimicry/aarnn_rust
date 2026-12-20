@@ -34618,6 +34618,153 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A durable worker re-imports its network from the owner before every
+    /// transition, and the owner serves the snapshot the worker committed
+    /// after the previous one. The network's evolve state rides in that
+    /// snapshot, so it advances as on a worker without an owner (and as the
+    /// process-wide state did for a lone network): it is not reset to the
+    /// initial state by each refresh, and the tuning update on the 100th call
+    /// happens under the owner.
+    ///
+    /// The network starts a few calls short of that update (its count set
+    /// directly): the owner rewrites its whole store on every commit, so
+    /// hundreds of owner-backed steps would take this test tens of minutes.
+    /// `runner::evolve_state_isolation_tests` refreshes a network from its
+    /// own snapshot every step for 260 steps.
+    #[cfg(all(
+        feature = "replicated_durability",
+        feature = "morpho",
+        feature = "growth3d"
+    ))]
+    #[test]
+    fn durable_refreshes_keep_the_networks_evolve_state() {
+        // 10 ms steps: an evolve call every one or two steps (every 10 ms of
+        // biological time at this depth, scaled by the development stage).
+        const CYCLES: usize = 8;
+        // The count the network starts from: the tuning updates on the
+        // 100th call (call 99).
+        const START_CALLS: u64 = 97;
+        let root =
+            std::env::temp_dir().join(format!("aarnn-durable-evolve-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut config = NetworkConfig::default();
+        config.clumping_design = crate::config::ClumpingDesign::None;
+        config.brain_regions = Vec::new();
+        config.io_channels_are_biological = false;
+        config.num_sensory_neurons = 4;
+        config.num_output_neurons = 2;
+        config.num_hidden_layers = 2;
+        config.num_hidden_per_layer_initial = 8;
+        config.growth_enabled = true;
+        config.use_morphology = true;
+        config.morpho_growth_enabled = true;
+        let mut lif = LIFParams::default();
+        lif.dt = 10.0;
+        let stdp = STDPParams::default();
+        let (model, learning) = (NeuronModel::Aarnn, Learning::Aarnn);
+        let json = {
+            let mut r = Runner::new(lif.clone(), stdp.clone(), config.clone(), model, learning);
+            r.set_morpho_evolve_state(crate::morphology::EvolveState::after_calls(START_CALLS));
+            r.export_network_json().expect("export")
+        };
+        let runner = || {
+            let mut r = Runner::new(lif.clone(), stdp.clone(), config.clone(), model, learning);
+            r.import_network_json(&json).expect("import");
+            r.set_morpho_async(false);
+            r
+        };
+        let managed =
+            |runner: Runner, owner: Option<crate::managed_durability::ManagedDurability>| {
+                let ingress = Arc::new(std::sync::Mutex::new(ExternalSensoryIngress::new(
+                    runner.net.num_sensory_neurons,
+                    runner.net.sensory_target_layer.unwrap_or(0) as u32,
+                    Vec::new(),
+                    true,
+                )));
+                ManagedNetwork {
+                    id: "durable-evolve".to_owned(),
+                    runner,
+                    shard_runtime: None,
+                    #[cfg(feature = "stable_executor_live")]
+                    stable_executor: None,
+                    durable_owner: owner,
+                    #[cfg(feature = "superdense_executor")]
+                    superdense: SuperdenseController::new(),
+                    assigned_layers: Vec::new(),
+                    redundant_layers: Vec::new(),
+                    remote_spikes_fwd: HashMap::new(),
+                    remote_spikes_bwd: HashMap::new(),
+                    remote_spike_steps_fwd: HashMap::new(),
+                    remote_spike_steps_bwd: HashMap::new(),
+                    remote_membrane_v: HashMap::new(),
+                    shard_lockstep_origin: None,
+                    external_sensory_spikes: None,
+                    external_sensory_ingress: ingress,
+                    display_activity: DisplayActivityHistory::default(),
+                    avg_step_time_ms: 0.0,
+                    desired_aarnn_depth: 0,
+                    playing: true,
+                    resource_paused: false,
+                    initial_config: config.clone(),
+                    initial_model: model,
+                    initial_learning: learning,
+                    initial_lif: lif.clone(),
+                    initial_stdp: stdp.clone(),
+                    last_config_fingerprint: None,
+                    workspace_binding: None,
+                    fpaa_link: FpaaLinkState::default(),
+                    capacity: NetworkCapacityStats::default(),
+                    warm_copy: WarmCopyState::default(),
+                }
+            };
+
+        let durable_runner = runner();
+        let start = durable_runner.morpho_evolve_state();
+        assert!((START_CALLS..99).contains(&start.calls()), "{start:?}");
+        assert!(!start.tuning_adapted());
+        let owner = crate::managed_durability::ManagedDurability::open(
+            &root,
+            "durable-evolve",
+            "node-a",
+            &durable_runner,
+            LeaseTerm::INITIAL,
+            Some(&root.join("warm")),
+        )
+        .expect("durable owner");
+        let mut durable = managed(durable_runner, Some(owner));
+        let mut plain = managed(runner(), None);
+        for _ in 0..CYCLES {
+            for network in [&mut durable, &mut plain] {
+                let channel_state = capture_channel_state(network);
+                network
+                    .step_and_commit_durable(None, channel_state)
+                    .expect("managed step");
+            }
+        }
+
+        let state = durable.runner.morpho_evolve_state();
+        let reference = plain.runner.morpho_evolve_state();
+        eprintln!("durable {state:?}\nwithout owner {reference:?}");
+        assert!(state.calls() >= 100, "{} evolve calls", state.calls());
+        assert_eq!(state.calls(), reference.calls());
+        assert!(
+            state.tuning_adapted(),
+            "the tuning must adapt under the owner"
+        );
+        // What the next refresh will see: the owner serves this state.
+        let served = durable
+            .durable_owner
+            .as_ref()
+            .expect("owner")
+            .authoritative_snapshot()
+            .expect("authoritative read")
+            .expect("committed snapshot");
+        let mut refreshed = runner();
+        refreshed.import_network_json(&served).expect("import");
+        assert_eq!(refreshed.morpho_evolve_state(), state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(feature = "replicated_durability")]
     #[test]
     fn durable_snapshot_projection_does_not_read_ahead_of_the_authoritative_owner() {

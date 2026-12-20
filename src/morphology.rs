@@ -46,7 +46,6 @@ pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<NoHasher>>;
 use rayon::prelude::*;
 #[cfg(feature = "opencl")]
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "opencl")]
 use crate::cl_compute::OpenCLManager;
@@ -2372,7 +2371,7 @@ struct MorphoStats {
     contact_tip_energy_count: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MorphoEnergyTuning {
     ema: f32,
     dev: f32,
@@ -2389,61 +2388,99 @@ impl MorphoEnergyTuning {
     };
 }
 
-/// The contact-search tuning that every 100th `Morphology::evolve` call
-/// adapts. Process-wide: every network evolving in the process reads and
-/// adapts the same tuning.
-fn morpho_energy_tuning() -> &'static Mutex<MorphoEnergyTuning> {
-    #[cfg(test)]
-    if let Some((tuning, _)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
-        return tuning;
-    }
-    static TUNING: OnceLock<Mutex<MorphoEnergyTuning>> = OnceLock::new();
-    TUNING.get_or_init(|| Mutex::new(MorphoEnergyTuning::INITIAL))
+/// A network's [`Morphology::evolve`] state: its evolve-call count, which
+/// paces the contact-search tuning updates and their log (every 100th
+/// call), and that tuning.
+///
+/// Each network (each `Runner`) owns one, so one network's growth never
+/// adapts another's: GA individuals, the networks of a multi-network node
+/// and a UI copy beside a worker each keep their own. It was process-wide
+/// before, so a network's growth depended on what else evolved in the
+/// process. A process with one network evolves exactly as it did then.
+/// Saved in the snapshot's runtime state, so a restored network evolves on
+/// as it would have (a durable worker re-imports its network before every
+/// step); a network without one (a config, an older snapshot) starts from
+/// the initial state.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EvolveState {
+    calls: u64,
+    tuning: MorphoEnergyTuning,
 }
 
-/// `Morphology::evolve` calls so far, which pace the tuning updates and
-/// their log (every 100th call). Process-wide, as the tuning.
-fn morpho_evolve_calls() -> &'static std::sync::atomic::AtomicU64 {
-    #[cfg(test)]
-    if let Some((_, calls)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
-        return calls;
-    }
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    &CALLS
-}
-
-#[cfg(test)]
-type PrivateEvolveState = (
-    &'static Mutex<MorphoEnergyTuning>,
-    &'static std::sync::atomic::AtomicU64,
-);
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only evolve state of this thread ([`with_private_evolve_state`]).
-    static PRIVATE_EVOLVE_STATE: std::cell::Cell<Option<PrivateEvolveState>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test-only: run `f` with its own contact-search tuning and evolve-call
-/// count, fresh as at process start, in place of the process-wide ones that
-/// every network evolving at the same time (tests run in parallel) also
-/// advances. A bit-exact comparison of growing networks needs it, with
-/// morphology evolved on this thread (`Runner::set_morpho_async(false)`).
-#[cfg(test)]
-pub(crate) fn with_private_evolve_state<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<PrivateEvolveState>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PRIVATE_EVOLVE_STATE.with(|state| state.set(self.0));
+impl Default for EvolveState {
+    fn default() -> Self {
+        Self {
+            calls: 0,
+            tuning: MorphoEnergyTuning::INITIAL,
         }
     }
-    // Leaked: a few bytes per scope, test builds only.
-    let private: PrivateEvolveState = (
-        Box::leak(Box::new(Mutex::new(MorphoEnergyTuning::INITIAL))),
-        Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0))),
-    );
-    let _restore = Restore(PRIVATE_EVOLVE_STATE.with(|state| state.replace(Some(private))));
+}
+
+impl EvolveState {
+    /// `Morphology::evolve` calls so far.
+    pub fn calls(&self) -> u64 {
+        self.calls
+    }
+
+    /// Whether this is the state of a network that has never evolved.
+    pub fn is_initial(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The state to write to a snapshot: a non-finite tuning (JSON has no
+    /// NaN, and would write `null`, which no snapshot load accepts) goes
+    /// back to the initial one.
+    pub fn for_snapshot(self) -> Self {
+        let t = self.tuning;
+        if [t.ema, t.dev, t.cap_scale, t.skip_bias]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            self
+        } else {
+            Self {
+                calls: self.calls,
+                tuning: MorphoEnergyTuning::INITIAL,
+            }
+        }
+    }
+
+    /// Test-only: the initial tuning, `calls` calls in.
+    #[cfg(test)]
+    pub(crate) fn after_calls(calls: u64) -> Self {
+        Self {
+            calls,
+            ..Self::default()
+        }
+    }
+
+    /// Test-only: a state at call 0 with the given tuning.
+    #[cfg(test)]
+    pub(crate) fn with_tuning(ema: f32, dev: f32, cap_scale: f32, skip_bias: f32) -> Self {
+        Self {
+            calls: 0,
+            tuning: MorphoEnergyTuning {
+                ema,
+                dev,
+                cap_scale,
+                skip_bias,
+            },
+        }
+    }
+
+    /// Test-only: whether the tuning has moved from its initial value.
+    #[cfg(test)]
+    pub(crate) fn tuning_adapted(&self) -> bool {
+        self.tuning != MorphoEnergyTuning::INITIAL
+    }
+}
+
+/// Test-only: run `f`. Each runner now has its own evolve state
+/// ([`EvolveState`]), so a bit-exact comparison of growing networks no
+/// longer needs a private scope; kept for the tests that use it.
+#[cfg(test)]
+pub(crate) fn with_private_evolve_state<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
@@ -5789,13 +5826,14 @@ impl Morphology {
     /// Evolve morphology: grow towards energy, detect axon contact, and shrink inactive components.
     pub fn evolve(
         &mut self,
+        state: &mut EvolveState,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
         dt: f32,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
-        let should_log =
-            morpho_evolve_calls().fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 99;
+        let should_log = state.calls % 100 == 99;
+        state.calls = state.calls.wrapping_add(1);
         let is_trace = std::env::var("NM_TRACE").is_ok();
         let mut stats = MorphoStats::default();
         let mut phase_start = std::time::Instant::now();
@@ -5814,9 +5852,7 @@ impl Morphology {
         }
 
         let (t_ema, t_dev, t_skip, t_cap) = if is_aarnn {
-            let tuning = morpho_energy_tuning()
-                .lock()
-                .expect("morpho tuning lock poisoned");
+            let tuning = state.tuning;
             (tuning.ema, tuning.dev, tuning.skip_bias, tuning.cap_scale)
         } else {
             (0.0, 0.0, 1.0, 1.0)
@@ -9371,9 +9407,7 @@ impl Morphology {
                 stats.contact_tip_energy_sum / stats.contact_tip_energy_count as f32
             };
             if is_aarnn && stats.contact_tip_energy_count > 0 {
-                let mut tuning = morpho_energy_tuning()
-                    .lock()
-                    .expect("morpho tuning lock poisoned");
+                let tuning = &mut state.tuning;
                 let alpha = 0.05;
                 let prev = tuning.ema;
                 tuning.ema = prev * (1.0 - alpha) + tip_avg * alpha;
@@ -9419,16 +9453,14 @@ impl Morphology {
                 }
             }
             let (t_ema, t_dev, t_cap, t_skip) = if is_aarnn {
-                let tuning = morpho_energy_tuning()
-                    .lock()
-                    .expect("morpho tuning lock poisoned");
+                let tuning = state.tuning;
                 (tuning.ema, tuning.dev, tuning.cap_scale, tuning.skip_bias)
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
             nm_log!(
                 "[morpho] evolve {} - Axons: {} (sprouted {}/{}), Dendrites: {} (sprouted {}/{}, too_near {}, low_e {}), Synapses: {} (checks {}, candidates {}, incompatible {}, too_far {}, successes {}, rejected_cap {}, rejected_close {}, self_skips {}, exist_skips {}, post_cap_skips {}, probe_checks {}, skipped_low_e {}, cap_hits {}, tip_e avg {:.3} min {:.3} max {:.3}, tune_ema {:.3} tune_dev {:.3} cap_scale {:.2} skip_bias {:.2}, pair_cap {})",
-                morpho_evolve_calls().load(std::sync::atomic::Ordering::Relaxed),
+                state.calls,
                 total_axons,
                 stats.axon_sprout_successes,
                 stats.axon_sprout_attempts,
@@ -10491,6 +10523,7 @@ mod tests {
             let old_axon = m.axons[0][0].segments[1].to;
             let old_dendrite = m.dendrites[0][0].tree.branches[1].from;
             m.evolve(
+                &mut EvolveState::default(),
                 &config,
                 false,
                 1000.0,
