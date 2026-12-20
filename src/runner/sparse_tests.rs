@@ -1224,6 +1224,7 @@ fn sparse_estimate_follows_the_loaded_runner() {
     let modeled = estimate.steady
         - cells * ESTIMATE_BYTES_PER_CELL_SPARSE
         - synapses * ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING
+        - estimate_morphology_synapses(&meta) * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
         - ESTIMATE_BASE_BYTES;
     let held = connection_heap_bytes(&r);
     let error = modeled as f64 / held as f64 - 1.0;
@@ -1275,16 +1276,82 @@ fn connectome_scale_csr_snapshot_is_not_estimated_dense() {
     assert_eq!(meta.w_hh_rec[0].csr_entries, Some(synapses));
     let estimate = estimate_runner_memory(&meta, text.len() as u64);
     let rows = sparse::sparse_rows_bytes(n, synapses);
-    assert!(estimate.steady > rows, "{estimate:?}");
-    assert!(estimate.steady < 2 << 30, "{estimate:?}");
-    assert!(estimate.import_peak < 3 << 30, "{estimate:?}");
-    assert!(estimate.export_peak < 4 << 30, "{estimate:?}");
+    // Its morphology (when the import builds one) is charged per synapse:
+    // 5 GiB more held, and its copy and JSON in an export.
+    let morph = estimate_morphology_synapses(&meta);
+    let held = morph * ESTIMATE_MORPH_BYTES_PER_SYNAPSE;
+    let exported =
+        morph * (ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE + ESTIMATE_PRETTY_BYTES_PER_MORPH_SYNAPSE);
+    assert!(estimate.steady > rows + held, "{estimate:?}");
+    assert!(estimate.steady < (2 << 30) + held, "{estimate:?}");
+    assert!(estimate.import_peak < (3 << 30) + 2 * held, "{estimate:?}");
+    assert!(
+        estimate.export_peak > estimate.steady + exported,
+        "{estimate:?}"
+    );
+    assert!(
+        estimate.export_peak < (4 << 30) + 4 * (held + exported),
+        "{estimate:?}"
+    );
 
     // Dense storage of the same shape densifies it at import.
     net.weight_storage = WeightStorage::Dense;
     let meta = decode_snapshot_metadata_from_slice(payload(&net).as_bytes()).expect("metadata");
     assert!(!meta.loads_sparse());
     assert!(estimate_runner_memory(&meta, 0).steady > n * n * 8);
+}
+
+/// The estimate charges the morphology a network that loads sparse ends up
+/// holding: built at import unless the realtime policy skips the build,
+/// restored when the snapshot stores one (the policy aside); never for a
+/// dense load.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn estimate_charges_the_morphology_a_sparse_import_holds() {
+    let built = twin(&small_network(1, true, true, false), WeightStorage::Sparse);
+    let skip = |on: bool| FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(on));
+    let mut snap = built.snapshot();
+    let synapses = built.morpho_synapse_upper_bound() as u64;
+    assert!(synapses > 0);
+    let stored = serde_json::to_string(&snap).expect("snapshot json");
+    snap.runtime_state = None;
+    let unstored = serde_json::to_string(&snap).expect("snapshot json");
+    let meta = |text: &str| decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    let (stored, unstored) = (meta(&stored), meta(&unstored));
+    assert!(stored.stores_morphology && !unstored.stores_morphology);
+    assert!(stored.loads_sparse() && unstored.loads_sparse());
+
+    // Built at import: the estimate grows by the morphology term.
+    assert_eq!(estimate_morphology_synapses(&unstored), synapses);
+    let with = estimate_runner_memory(&unstored, 0);
+    skip(true);
+    assert_eq!(estimate_morphology_synapses(&unstored), 0);
+    let without = estimate_runner_memory(&unstored, 0);
+    // Restored whatever the policy says.
+    assert_eq!(estimate_morphology_synapses(&stored), synapses);
+    skip(false);
+    assert_eq!(
+        with.steady - without.steady,
+        synapses * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
+    );
+    assert_eq!(
+        with.import_peak - without.import_peak,
+        synapses * (ESTIMATE_MORPH_BYTES_PER_SYNAPSE + ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE)
+    );
+    assert!(
+        with.export_peak >= without.export_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+    );
+    assert!(
+        estimate_runner_memory(&stored, 0).import_peak
+            >= with.import_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+                - synapses * ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE
+    );
+
+    // A dense load is not charged.
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let dense = meta(&serde_json::to_string(&dense.snapshot()).expect("snapshot json"));
+    assert!(dense.stores_morphology && !dense.loads_sparse());
+    assert_eq!(estimate_morphology_synapses(&dense), 0);
 }
 
 /// A sparse snapshot imported into the runner `Runner::for_snapshot_import`

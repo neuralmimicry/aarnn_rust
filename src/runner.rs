@@ -1122,11 +1122,23 @@ pub struct SnapshotMetadata {
     pub w_out: SnapshotMatrixMetadata,
     /// Bytes the JSON decoder holds for the presence matrices given as CSR.
     pub presence_csr_decoded_bytes: u64,
+    /// Whether the snapshot stores a morphology (`runtime_state.morph`),
+    /// which the import restores.
+    pub stores_morphology: bool,
+}
+
+/// Whether a snapshot stores its morphology (`runtime_state.morph`); the
+/// rest of the runtime state is skipped.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct SnapshotRuntimeStateMetadata {
+    morph: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct SnapshotMetadataRaw {
+    runtime_state: Option<SnapshotRuntimeStateMetadata>,
     net: Option<serde_json::Value>,
     connectome_labels: Option<serde_json::Value>,
     t: usize,
@@ -1341,6 +1353,23 @@ const ESTIMATE_PRETTY_BYTES_PER_CELL_SPARSE: u64 = 1152;
 const ESTIMATE_COPY_BYTES_PER_CELL_SPARSE: u64 = 512;
 /// Pretty JSON of one CSR offset line (`indptr`).
 const ESTIMATE_PRETTY_BYTES_PER_CSR_OFFSET: u64 = 16;
+/// Per synapse of the morphology a network that loads sparse holds (built
+/// at import, or restored): the morphology (record, arbors) and the
+/// runner's routing caches (receive lists, index maps, path caches). BANC
+/// and the male CNS held 325-326 bytes a synapse more with it than without,
+/// after a few steps (`examples/mem_audit.rs`, 19 Dec 2026).
+const ESTIMATE_MORPH_BYTES_PER_SYNAPSE: u64 = 336;
+/// Per morphology synapse, what the import holds on top while it builds the
+/// morphology (19-46 bytes measured on BANC and the male CNS).
+const ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE: u64 = 40;
+/// Per morphology synapse, the copy of the morphology a snapshot holds (the
+/// export's `snapshot()`, or a decoded snapshot that stores one): 276
+/// bytes on BANC and the male CNS.
+const ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE: u64 = 288;
+/// Pretty JSON of the morphology, per morphology synapse, in a full
+/// snapshot (`runtime_state.morph`): 1714 bytes on BANC (22.3 GiB) and
+/// 1680 on the male CNS (41.8 GiB).
+const ESTIMATE_PRETTY_BYTES_PER_MORPH_SYNAPSE: u64 = 1728;
 
 /// Shapes `(rows, cols)` of the dense weight matrices a runner holds for
 /// this snapshot, and its hidden-layer sizes.
@@ -1410,6 +1439,38 @@ fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>
 /// allocator (`examples/mem_audit.rs`): steady +11.0 %, import peak
 /// +10.8 %, export peak +1.4 %. A snapshot that loads dense has the same
 /// estimate as before sparse storage.
+/// Synapses of the morphology a network that loads sparse holds once it is
+/// imported, zero if it holds none: the import restores the morphology its
+/// snapshot stores, or builds one (`rebuild_morphology`, whatever
+/// `use_morphology` says) unless the realtime policy skips the build
+/// (`NM_REALTIME_DISABLE_MORPHO`). Counted as the import's upper bound
+/// (`morpho_synapse_upper_bound`): every dense entry and stored sparse
+/// synapse. A dense load is not charged here: its per-cell term covers the
+/// small designed networks it was fitted on.
+pub(crate) fn estimate_morphology_synapses(meta: &SnapshotMetadata) -> u64 {
+    if !meta.loads_sparse() {
+        return 0;
+    }
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    {
+        let (shapes, sizes) = snapshot_weight_shapes(meta);
+        let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
+        let synapses: u64 = shapes
+            .iter()
+            .zip(&loads)
+            .map(|(&(r, c), load)| match load {
+                Some(load) => load.entries,
+                None => r.saturating_mul(c),
+            })
+            .sum();
+        let upper_bound = usize::try_from(synapses).unwrap_or(usize::MAX);
+        if meta.stores_morphology || !realtime_policy_skips_morphology(upper_bound) {
+            return synapses;
+        }
+    }
+    0
+}
+
 pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> RunnerMemoryEstimate {
     let (shapes, sizes) = snapshot_weight_shapes(meta);
     // The matrices of `shapes` that load sparse; the others are dense.
@@ -1466,11 +1527,13 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
         false => ESTIMATE_BYTES_PER_CELL,
     };
     let sparse_entries: u64 = sparse_shapes().map(|(_, load)| load.entries).sum();
+    let morph_synapses = estimate_morphology_synapses(meta);
     let steady = weights
         .saturating_add(presence)
         .saturating_add(ledger)
         .saturating_add(cells_hidden.saturating_mul(per_cell))
         .saturating_add(sparse_entries.saturating_mul(ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING))
+        .saturating_add(morph_synapses.saturating_mul(ESTIMATE_MORPH_BYTES_PER_SYNAPSE))
         .saturating_add(ESTIMATE_BASE_BYTES);
 
     // The decoded snapshot: each matrix in a vector grown by doubling (a
@@ -1533,9 +1596,17 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
     // size, `ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING`), so it counts
     // only while the whole snapshot is decoded, before the import.
     let decoded_dense = decoded_weights.saturating_add(decoded_presence);
+    // On top of the morphology it ends up holding: the build's working
+    // space, or the decoded copy of the stored one, whose vectors grew by
+    // doubling (counted as a second copy, unmeasured).
+    let morph_transient = morph_synapses.saturating_mul(match meta.stores_morphology {
+        true => ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE,
+        false => ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE,
+    });
     let import_peak = decoded_dense
         .saturating_add(initial)
         .saturating_add(steady.saturating_sub(dense_weights))
+        .saturating_add(morph_transient)
         .max(
             decoded_dense
                 .saturating_add(decoded_csr)
@@ -1573,16 +1644,22 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
                 .saturating_add(r.saturating_mul(2 * ESTIMATE_PRETTY_BYTES_PER_CSR_OFFSET))
         })
         .sum();
+    // The morphology's copy and its pretty JSON (`runtime_state.morph`):
+    // at connectome scale, the bulk of the export.
+    let morph_copy = morph_synapses.saturating_mul(ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE);
+    let morph_text = morph_synapses.saturating_mul(ESTIMATE_PRETTY_BYTES_PER_MORPH_SYNAPSE);
     let pretty_text = payload_bytes.max(
         cells
             .saturating_mul(20)
             .saturating_add(sparse_text)
-            .saturating_add(cell_text),
+            .saturating_add(cell_text)
+            .saturating_add(morph_text),
     );
     let export_peak = steady
         .saturating_add(dense_weights)
         .saturating_add(sparse_copy)
         .saturating_add(cell_copy)
+        .saturating_add(morph_copy)
         .saturating_add(cells.saturating_sub(gap_cells).saturating_mul(4))
         .saturating_add(pretty_text.next_power_of_two());
     RunnerMemoryEstimate {
@@ -1805,6 +1882,10 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         w_hh_rec: raw.w_hh_rec,
         w_out: raw.w_out,
         presence_csr_decoded_bytes,
+        stores_morphology: raw
+            .runtime_state
+            .as_ref()
+            .is_some_and(|state| state.morph.is_some()),
     })
 }
 
