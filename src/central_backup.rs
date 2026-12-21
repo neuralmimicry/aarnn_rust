@@ -81,9 +81,9 @@ pub struct BackupEntry {
 }
 
 /// Peak memory of a worker loading a snapshot file of `bytes` with
-/// `metadata`.
+/// `metadata` ([`crate::runner::RunnerMemoryEstimate::worker_load_peak`]).
 pub fn snapshot_load_memory_bytes(metadata: &crate::runner::SnapshotMetadata, bytes: u64) -> u64 {
-    crate::runner::estimate_runner_memory(metadata, bytes).load_peak_with_text(bytes)
+    crate::runner::estimate_runner_memory(metadata, bytes).worker_load_peak(bytes)
 }
 
 /// All backups of one network.

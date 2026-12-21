@@ -40,7 +40,22 @@
 //!     counts with what it will give back ([`node_memory`]), and every
 //!     queued load with what its runner keeps;
 //!   - only when no other candidate could hold it at all does it share the
-//!     protected node (one node, or every other node too small).
+//!     protected node, and only when the protected node itself can hold it
+//!     (now or after its queue): never a protected node whose memory cannot
+//!     hold the load beside the networks it runs;
+//!   - else an idle candidate (it runs no network and has no load queued)
+//!     whose whole headroom covers the load ([`Room::Alone`]): its load
+//!     budget starts the load with nothing beside it, so no running network
+//!     is at risk;
+//!   - else no node takes it: it is left unplaced, with one alert, until a
+//!     node has room ([`Preference::NoRoom`]). On 20 Dec 2026 a fly
+//!     (22 GB estimated peak) was sent beside the shared brain on a node
+//!     with no room left, and the OOM killer took the whole worker, the
+//!     shared brain's live layer with it.
+//!
+//!   The same room rule holds without a protected node among the
+//!   candidates: a large network goes only to candidates that can hold it
+//!   ([`Preference::Fitting`]), else nowhere.
 //!
 //!   A network's `max_concurrent_networks` holds among the nodes off the
 //!   protected ones, but N5 comes first: when every other node with room
@@ -51,8 +66,13 @@
 //!   network, whatever its share of the layers, so room is always judged for
 //!   the whole load. A node that reports no memory limit (older workers)
 //!   counts as having room now, and so does a node that runs the network or
-//!   holds its placement (its own footprint is already in that node's
-//!   memory, or queued for it).
+//!   has a load of it queued (its own footprint is already in that node's
+//!   memory, or queued for it). A node that only holds its placement, with
+//!   nothing queued (an orchestrator that restarted and resumed a recorded
+//!   placement), is judged by its memory like any other. A node that
+//!   refused the network's load for lack of memory
+//!   ([`crate::distributed::proto::LoadRefusal`]) and still lacks room for
+//!   it is no candidate for it ([`refusal_holds`]).
 //! - **Nothing moves for it.** The preference applies only to a choice
 //!   placement makes anyway: a new network (registration, startup), a
 //!   network whose owner was lost, or a replan. A node that runs the network
@@ -364,6 +384,12 @@ pub enum Room {
     /// covers the load. Its load budget queues it, and then starts it
     /// alone.
     Queued,
+    /// Its usable memory does not cover the load, but it runs no network
+    /// and has no load queued, and its whole headroom covers the load
+    /// ([`fits_alone`]): its load budget starts the load with nothing beside
+    /// it (a load larger than a node's usable share runs alone), so no
+    /// running network is at risk.
+    Alone,
     /// Not even once its queued loads are done.
     Never,
 }
@@ -384,17 +410,38 @@ pub enum Preference {
         queued: bool,
     },
     /// No other candidate could take it even once its queued loads are
-    /// done (or there is none): it shares a protected node. `candidates`:
-    /// those with the most room, so a protected node with room comes before
-    /// an other node without it (that node's load budget would start the
-    /// load alone into memory pressure); all of them when none has room.
-    /// `others`: the candidates that host no protected primary, all too
-    /// small for it.
+    /// done (or there is none): it shares a protected node that can hold
+    /// it. `candidates`: the protected nodes with room now, else those with
+    /// room once their queued loads are done; a protected node with room
+    /// comes before an idle node that could only run it alone, beyond its
+    /// usable share. `others`: the candidates that host no protected
+    /// primary, all too small for it.
     Shared {
         candidates: Vec<(String, f32)>,
         protected: Vec<String>,
         others: Vec<String>,
     },
+    /// No candidate has room for it (a protected one included), but idle
+    /// ones can run it alone ([`Room::Alone`]): `candidates`. `avoided`: the
+    /// protected nodes left out, if any.
+    Alone {
+        candidates: Vec<(String, f32)>,
+        avoided: Vec<String>,
+    },
+    /// No candidate hosts a protected primary, and some have no room for it:
+    /// the nodes to place it on are those with room now or once their queued
+    /// loads are done (`candidates`, in their order), `too_small` the
+    /// others. When none has room but idle ones could run it alone, the
+    /// verdict is [`Preference::Alone`].
+    Fitting {
+        candidates: Vec<(String, f32)>,
+        too_small: Vec<String>,
+    },
+    /// No candidate can hold it, now, after its queue or alone, a protected
+    /// node included (`nodes`): it is not placed. A load that does not fit
+    /// is never sent beside running networks; it waits until a node has
+    /// room.
+    NoRoom { nodes: Vec<String> },
 }
 
 impl Preference {
@@ -413,6 +460,9 @@ impl Preference {
             Preference::Unchanged => None,
             Preference::Avoided { avoided, .. } => Some(format!("off [{}]", sorted(avoided))),
             Preference::Shared { protected, .. } => Some(format!("share [{}]", sorted(protected))),
+            Preference::Alone { avoided, .. } => Some(format!("alone [{}]", sorted(avoided))),
+            Preference::Fitting { .. } => Some("fit".to_owned()),
+            Preference::NoRoom { .. } => Some("unplaced".to_owned()),
         }
     }
 }
@@ -431,13 +481,47 @@ pub fn prefer_off_protected(
         .filter(|(node_id, _)| avoid.contains(node_id))
         .map(|(node_id, _)| node_id.clone())
         .collect::<Vec<_>>();
-    if protected.is_empty() {
-        return Preference::Unchanged;
-    }
     let rooms = candidates
         .iter()
         .map(|candidate| (candidate.clone(), room(&candidate.0)))
         .collect::<Vec<_>>();
+    if protected.is_empty() {
+        // No protected node: only the candidates that can hold it, those
+        // with room before those that could only run it alone.
+        let of = |wanted: &[Room]| {
+            rooms
+                .iter()
+                .filter(|(_, room)| wanted.contains(room))
+                .map(|(candidate, _)| candidate.clone())
+                .collect::<Vec<_>>()
+        };
+        let roomy = of(&[Room::Now, Room::Queued]);
+        let alone = of(&[Room::Alone]);
+        return if roomy.len() == candidates.len() {
+            Preference::Unchanged
+        } else if !roomy.is_empty() {
+            Preference::Fitting {
+                too_small: rooms
+                    .iter()
+                    .filter(|(candidate, _)| !roomy.contains(candidate))
+                    .map(|((node_id, _), _)| node_id.clone())
+                    .collect(),
+                candidates: roomy,
+            }
+        } else if !alone.is_empty() {
+            Preference::Alone {
+                candidates: alone,
+                avoided: Vec::new(),
+            }
+        } else {
+            Preference::NoRoom {
+                nodes: candidates
+                    .iter()
+                    .map(|(node_id, _)| node_id.clone())
+                    .collect(),
+            }
+        };
+    }
     let with = |wanted: Room, protected: bool| {
         rooms
             .iter()
@@ -461,17 +545,33 @@ pub fn prefer_off_protected(
             queued: true,
         };
     }
-    let shared = [Room::Now, Room::Queued]
+    // A protected node only when it can hold the load: never one whose
+    // memory cannot, beside the networks it runs (20 Dec 2026).
+    if let Some(shared) = [Room::Now, Room::Queued]
         .into_iter()
         .map(|wanted| with(wanted, true))
         .find(|nodes| !nodes.is_empty())
-        .unwrap_or_else(|| candidates.to_vec());
-    Preference::Shared {
-        candidates: shared,
-        protected,
-        others: candidates
+    {
+        return Preference::Shared {
+            candidates: shared,
+            protected,
+            others: candidates
+                .iter()
+                .filter(|(node_id, _)| !avoid.contains(node_id))
+                .map(|(node_id, _)| node_id.clone())
+                .collect(),
+        };
+    }
+    let alone = with(Room::Alone, false);
+    if !alone.is_empty() {
+        return Preference::Alone {
+            candidates: alone,
+            avoided: protected,
+        };
+    }
+    Preference::NoRoom {
+        nodes: candidates
             .iter()
-            .filter(|(node_id, _)| !avoid.contains(node_id))
             .map(|(node_id, _)| node_id.clone())
             .collect(),
     }
@@ -492,9 +592,18 @@ pub fn prefer_off_protected_under_limit(
     room: impl Fn(&str) -> Room,
 ) -> Preference {
     let verdict = prefer_off_protected(under_limit, avoid, &room);
-    if matches!(verdict, Preference::Shared { .. }) && under_limit.len() < candidates.len() {
+    if matches!(
+        verdict,
+        Preference::Shared { .. } | Preference::Alone { .. } | Preference::NoRoom { .. }
+    ) && under_limit.len() < candidates.len()
+    {
         let over_limit = prefer_off_protected(candidates, avoid, &room);
-        if matches!(over_limit, Preference::Avoided { .. }) {
+        // Off the protected nodes, over the limit, before sharing them; and
+        // anywhere that can hold it, over the limit, before nowhere.
+        if matches!(over_limit, Preference::Avoided { .. })
+            || (matches!(verdict, Preference::NoRoom { .. })
+                && !matches!(over_limit, Preference::NoRoom { .. }))
+        {
             return over_limit;
         }
     }
@@ -506,10 +615,11 @@ pub fn prefer_off_protected_under_limit(
 /// is `need`. Now: beside the queued loads' peaks, as its load budget
 /// would admit it (an import under way is in `usable` in part as well, so
 /// it counts twice until it ends, as in that budget: it errs toward
-/// waiting). Queued: after them, beside the runners they leave. The load
-/// budget starts the oldest waiting load alone even when it does not fit,
-/// so a node judged by its peaks alone could take a load into memory
-/// pressure behind a queue.
+/// waiting). Queued: after them, beside the runners they leave. A node's
+/// load budget refuses a load that does not fit beside the networks it runs
+/// (`crate::node_loads`), so a node judged by its peaks alone would refuse
+/// a load queued there behind others. [`Room::Alone`] is the caller's to
+/// judge ([`fits_alone`]).
 pub fn room_for(memory: Option<NodeMemory>, queued: QueuedLoads, need: u64) -> Room {
     let Some(memory) = memory else {
         return Room::Now;
@@ -526,6 +636,27 @@ pub fn room_for(memory: Option<NodeMemory>, queued: QueuedLoads, need: u64) -> R
     } else {
         Room::Never
     }
+}
+
+/// Whether a node that runs no network and has no load queued can run a
+/// load whose peak is `need` alone ([`Room::Alone`]): it reports a memory
+/// limit, and its whole headroom covers the load.
+pub fn fits_alone(resources: &Resources, need: u64) -> bool {
+    resources.memory_limit_bytes > 0 && resources.memory_headroom_bytes >= need
+}
+
+/// The refusal a node's last heartbeat (`resources`) reports for a load of
+/// `network_id`, while the node still lacks room for it: its usable memory
+/// ([`usable_memory`]) does not cover the refused peak. A node whose memory
+/// has grown since (a network left it) may be sent the load again.
+pub fn refusal_holds<'a>(
+    resources: &'a Resources,
+    network_id: &str,
+) -> Option<&'a crate::distributed::proto::LoadRefusal> {
+    resources.load_refusals.iter().find(|refusal| {
+        refusal.network_id == network_id
+            && usable_memory(resources).is_none_or(|usable| usable < refusal.peak_bytes)
+    })
 }
 
 /// Logs the policy once per process, at the orchestrator's first
@@ -818,18 +949,23 @@ mod tests {
                 }
             );
         }
-        // No node has room: every candidate, by score.
+        // No node has room: none takes it (20 Dec 2026: it went beside the
+        // brain by score, and the OOM killer took the whole worker).
         assert_eq!(
             prefer_off_protected(&all, &avoid, |_| Room::Never),
-            Preference::Shared {
-                candidates: all.clone(),
-                protected: vec!["node-a".to_owned()],
-                others: vec!["node-b".to_owned()],
+            Preference::NoRoom {
+                nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
             }
         );
-        // No protected node among the candidates, or none to avoid.
+        // No protected node among the candidates: only nodes with room.
         assert_eq!(
             prefer_off_protected(&candidates(&["node-b"]), &avoid, |_| Room::Never),
+            Preference::NoRoom {
+                nodes: vec!["node-b".to_owned()],
+            }
+        );
+        assert_eq!(
+            prefer_off_protected(&candidates(&["node-b"]), &avoid, |_| Room::Queued),
             Preference::Unchanged
         );
         assert_eq!(
@@ -993,6 +1129,154 @@ mod tests {
             "the decision changed"
         );
         assert_eq!(Preference::Unchanged.signature(), None);
+    }
+
+    /// 20 Dec 2026: a fly with a 22 GB estimated peak went to the node of
+    /// the shared brain, which had no room left; the OOM killer took the
+    /// whole worker. A protected node is shared only when it can hold the
+    /// load; an idle node may run it alone; else it is not placed.
+    #[test]
+    fn a_large_network_never_falls_back_onto_a_protected_node_without_room() {
+        let avoid = nodes(&["node-a"]);
+        let all = candidates(&["node-a", "node-b", "node-c"]);
+        let rooms = |a: Room, b: Room, c: Room| {
+            move |node: &str| match node {
+                "node-a" => a,
+                "node-b" => b,
+                _ => c,
+            }
+        };
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, rooms(Room::Never, Room::Never, Room::Never)),
+            Preference::NoRoom {
+                nodes: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+            },
+            "beside the brain with no room: never"
+        );
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, rooms(Room::Never, Room::Never, Room::Alone)),
+            Preference::Alone {
+                candidates: vec![all[2].clone()],
+                avoided: vec!["node-a".to_owned()],
+            },
+            "an idle node runs it alone"
+        );
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, rooms(Room::Now, Room::Never, Room::Alone)),
+            Preference::Shared {
+                candidates: vec![all[0].clone()],
+                protected: vec!["node-a".to_owned()],
+                others: vec!["node-b".to_owned(), "node-c".to_owned()],
+            },
+            "a protected node that can hold it comes before running it alone"
+        );
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, rooms(Room::Never, Room::Now, Room::Alone)),
+            Preference::Avoided {
+                candidates: vec![all[1].clone()],
+                avoided: vec!["node-a".to_owned()],
+                queued: false,
+            },
+            "a fitting load still goes where it fits"
+        );
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, rooms(Room::Never, Room::Never, Room::Never))
+                .signature()
+                .as_deref(),
+            Some("unplaced")
+        );
+        // Over a concurrency limit rather than nowhere.
+        let under = vec![all[0].clone(), all[1].clone()];
+        assert_eq!(
+            prefer_off_protected_under_limit(
+                &all,
+                &under,
+                &avoid,
+                rooms(Room::Never, Room::Never, Room::Alone)
+            ),
+            Preference::Alone {
+                candidates: vec![all[2].clone()],
+                avoided: vec!["node-a".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_protected_node_only_the_nodes_that_can_hold_it_are_candidates() {
+        let avoid = nodes(&["node-a"]);
+        let all = candidates(&["node-b", "node-c", "node-d"]);
+        let room = |node: &str| match node {
+            "node-b" => Room::Never,
+            "node-c" => Room::Queued,
+            _ => Room::Alone,
+        };
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, room),
+            Preference::Fitting {
+                candidates: vec![all[1].clone()],
+                too_small: vec!["node-b".to_owned(), "node-d".to_owned()],
+            }
+        );
+        let no_room = |node: &str| {
+            if node == "node-d" {
+                Room::Alone
+            } else {
+                Room::Never
+            }
+        };
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, no_room),
+            Preference::Alone {
+                candidates: vec![all[2].clone()],
+                avoided: Vec::new(),
+            }
+        );
+        assert_eq!(
+            prefer_off_protected(&all, &BTreeSet::new(), |_| Room::Now),
+            Preference::Unchanged
+        );
+    }
+
+    #[test]
+    fn an_idle_node_runs_a_load_alone_when_its_headroom_covers_it() {
+        let gib = 1u64 << 30;
+        let idle = Resources {
+            memory_limit_bytes: 24 * gib,
+            memory_headroom_bytes: 23 * gib,
+            ..Default::default()
+        };
+        // Beyond its usable share (80 % above the warn band) ...
+        assert!(usable_memory(&idle).expect("a limit") < 22 * gib);
+        // ... but within its headroom: alone, it fits.
+        assert!(fits_alone(&idle, 22 * gib));
+        assert!(!fits_alone(&idle, 24 * gib));
+        assert!(!fits_alone(&Resources::default(), gib), "no limit known");
+    }
+
+    #[test]
+    fn a_refusal_holds_while_the_node_lacks_room_for_it() {
+        let gib = 1u64 << 30;
+        let refusal = |network_id: &str, peak_bytes| crate::distributed::proto::LoadRefusal {
+            network_id: network_id.to_owned(),
+            load_fingerprint: 7,
+            peak_bytes,
+            ..Default::default()
+        };
+        let mut resources = Resources {
+            memory_limit_bytes: 16 * gib,
+            memory_headroom_bytes: 4 * gib,
+            load_refusals: vec![refusal("fly", 22 * gib)],
+            ..Default::default()
+        };
+        assert_eq!(
+            refusal_holds(&resources, "fly").map(|r| r.load_fingerprint),
+            Some(7)
+        );
+        assert!(refusal_holds(&resources, "nao").is_none());
+        // A network left the node: it has room for the load now.
+        resources.memory_headroom_bytes = 16 * gib;
+        resources.load_refusals = vec![refusal("fly", 2 * gib)];
+        assert!(refusal_holds(&resources, "fly").is_none());
     }
 
     #[test]

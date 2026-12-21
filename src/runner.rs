@@ -1272,6 +1272,62 @@ impl RunnerMemoryEstimate {
             .saturating_sub(self.steady)
             .saturating_add(self.steady.max(payload_bytes))
     }
+
+    /// The peak a worker's `LoadNetwork` of this checkpoint is charged: the
+    /// modelled peak ([`Self::load_peak_with_text`]), at least
+    /// [`worker_load_peak_floor`] of the payload. Workers and placement
+    /// admit a load by this (the declared `load_memory_bytes`).
+    pub fn worker_load_peak(&self, payload_bytes: u64) -> u64 {
+        self.load_peak_with_text(payload_bytes)
+            .max(worker_load_peak_floor(payload_bytes))
+    }
+}
+
+/// [`worker_load_peak_floor`]'s multiple of the payload, unless
+/// `NM_LOAD_PEAK_PAYLOAD_MULTIPLE` sets another (0: no floor).
+pub const WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE: u64 = 8;
+
+/// The least peak a worker's load of a checkpoint of `payload_bytes` is
+/// charged: [`WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE`] times the payload.
+///
+/// [`estimate_runner_memory`] models the dense matrices, the presence
+/// counters and ledger, and 4 KiB a hidden cell. For a network that loads
+/// dense it charges nothing for the morphology. Under `morpho` and
+/// `growth3d` the import restores the morphology the checkpoint stores
+/// (`runtime_state.morph`: its decoded copy and the runner's segments,
+/// boutons and synaptic gaps) or builds one (`rebuild_morphology`), a few
+/// hundred bytes a synapse either way. The per-cell term was fitted on
+/// small designed networks and on the shared brain's 11 Dec 2026 audit,
+/// before its morphology grew. The metadata pass also skips the 3D topology
+/// (`topo`), the procedural reconstruction, the skull membrane, the rest of
+/// the runtime state, sparse gap junctions and the connectome labels. A
+/// checkpoint whose bulk is those sections is charged little more than its
+/// text.
+///
+/// On 20 Dec 2026 the shared brain's 2,870 MB checkpoint (dense, with a
+/// stored morphology) was charged 7,914 MB, 2.76 times its payload. The load
+/// went past a 20 GB cgroup limit. Loads of the same kind peaked at
+/// 24-30 GB on a 128 GB host, 8.4-10.5 times the payload. Its running copy
+/// held about 19 GB, more than twice what this model gives for the whole
+/// load.
+///
+/// The node admits a load only into 80 % of its headroom above the memory
+/// pacer's Warn band (`node_loads`). With this floor, a load charged at
+/// 8 times its payload is admitted only where 10 times its payload is free
+/// above that band. Until the model charges the morphology of dense loads
+/// too (the per-synapse terms of sparse loads, applied to the present
+/// synapses of dense matrices), a load is charged at least this floor. A
+/// checkpoint whose bulk is dense matrices is modelled above it (a fly
+/// connectome: about 24 times its payload) and is not affected.
+pub fn worker_load_peak_floor(payload_bytes: u64) -> u64 {
+    static MULTIPLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let multiple = *MULTIPLE.get_or_init(|| {
+        std::env::var("NM_LOAD_PEAK_PAYLOAD_MULTIPLE")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE)
+    });
+    payload_bytes.saturating_mul(multiple)
 }
 
 /// Per hidden-layer cell: membrane and synaptic state, traces, thresholds,
@@ -1727,6 +1783,38 @@ mod snapshot_payload_tests {
         let small = estimate_runner_memory(&meta, 2 << 20);
         assert!(small.steady < 256 * (1u64 << 20), "estimate {small:?}");
         assert!(small.import_peak < 512 * (1u64 << 20), "estimate {small:?}");
+    }
+
+    /// 20 Dec 2026: the shared brain's 2,870 MB checkpoint, whose bulk the
+    /// model does not see (its topology and runtime state), was charged
+    /// 7,914 MB and went past a 20 GB limit. A worker's load is charged at
+    /// least eight times its payload; a matrix-dense checkpoint the model
+    /// already charges more keeps its modelled peak.
+    #[test]
+    fn a_worker_load_is_charged_at_least_a_multiple_of_its_payload() {
+        let mb = 1u64 << 20;
+        let floor = |payload| payload * WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE;
+        // Few cells, a large payload: the model gives about its text.
+        let mut meta = SnapshotMetadata::default();
+        meta.input_rows = 1_500;
+        let payload = 2_870 * mb;
+        let brain = estimate_runner_memory(&meta, payload);
+        assert!(
+            brain.load_peak_with_text(payload) < 3 * payload,
+            "{brain:?}"
+        );
+        assert_eq!(brain.worker_load_peak(payload), floor(payload));
+        assert!(brain.worker_load_peak(payload) > 20_000 * mb);
+        // A dense connectome layer: the model is above the floor.
+        meta.input_rows = 20_048;
+        let fly_payload = 330 * mb;
+        let fly = estimate_runner_memory(&meta, fly_payload);
+        assert!(fly.load_peak_with_text(fly_payload) > floor(fly_payload));
+        assert_eq!(
+            fly.worker_load_peak(fly_payload),
+            fly.load_peak_with_text(fly_payload)
+        );
+        assert_eq!(worker_load_peak_floor(0), 0);
     }
 
     /// Presence counted from the snapshot: sparse rows cost their entries,

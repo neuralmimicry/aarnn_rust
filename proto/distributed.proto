@@ -489,6 +489,31 @@ message Resources {
   uint64 spike_out_refused_total = 62;
   uint64 spike_out_failed_total = 63;
   uint64 spike_out_queued = 64;
+  // Loads this node's load budget refused because their estimated peak did
+  // not fit in what the node can still allocate beside the networks it runs
+  // (node_loads): reported for NM_LOAD_REFUSAL_REPORT_SECS after the
+  // refusal, until a later load of the network is applied. The orchestrator
+  // drops the refused load, places the network elsewhere and keeps it off
+  // this node while the node lacks room for it. Absent from older workers.
+  repeated LoadRefusal load_refusals = 65;
+}
+
+// A load a worker refused, rather than risk the networks it runs.
+message LoadRefusal {
+  string network_id = 1;
+  // The refused command's load_fingerprint (0: an inline load).
+  uint64 load_fingerprint = 2;
+  // The load's estimated peak, and what the node could still allocate for
+  // loads when it refused it (its usable share above the memory pacer's
+  // Warn band, less the loads running).
+  uint64 peak_bytes = 3;
+  uint64 available_bytes = 4;
+  // Networks the node ran when it refused (the refused one included, for a
+  // reload beside its running copy).
+  uint32 networks_running = 5;
+  // When it refused, in milliseconds since the Unix epoch: the orchestrator
+  // acts once per refusal.
+  uint64 refused_at_ms = 6;
 }
 message HeartbeatRequest {
   string node_id = 1;

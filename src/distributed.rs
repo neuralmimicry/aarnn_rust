@@ -3721,12 +3721,14 @@ impl HeldNetworkPayload {
 
     /// Estimated high-water mark of a worker applying this payload: the
     /// text, its decoded copy and the runner built from it
-    /// ([`crate::runner::estimate_runner_memory`]); zero when it is not a
-    /// checkpoint (the worker then estimates from the payload size).
+    /// ([`crate::runner::estimate_runner_memory`]), at least
+    /// [`crate::runner::worker_load_peak_floor`] of the payload; zero when
+    /// it is not a checkpoint (the worker then estimates from the payload
+    /// size).
     pub fn load_memory_bytes(&self) -> u64 {
         self.metadata.as_deref().map_or(0, |metadata| {
             crate::runner::estimate_runner_memory(metadata, self.payload.len() as u64)
-                .load_peak_with_text(self.payload.len() as u64)
+                .worker_load_peak(self.payload.len() as u64)
         })
     }
 
@@ -7535,6 +7537,34 @@ fn large_import_holds_primary(
         && seen
             .assigned
             .is_some_and(|at| now.saturating_duration_since(at) < cap)
+}
+
+/// The worker's load budget on a `LoadNetwork` command
+/// (`DistributedNode::admit_load`).
+enum LoadAdmission {
+    /// Already applied, or small: no permit needed.
+    Unbudgeted,
+    Admitted(crate::node_loads::LoadPermit),
+    /// A reload whose import does not fit beside what the node runs,
+    /// admitted for its payload alone: applied only if the payload is the
+    /// running copy's, else refused as the refusal says.
+    WithoutImport(crate::node_loads::LoadPermit, proto::LoadRefusal),
+    Refused(proto::LoadRefusal),
+}
+
+/// `NM_LOAD_REFUSAL_REPORT_SECS` (default 900): how long a worker reports a
+/// load it refused. The orchestrator keeps the network off the node while it
+/// is reported and the node still lacks room for it.
+fn load_refusal_report_window() -> Duration {
+    static WINDOW: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        Duration::from_secs(
+            std::env::var("NM_LOAD_REFUSAL_REPORT_SECS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(900),
+        )
+    })
 }
 
 /// The memory a `LoadNetwork` command's import will take on its worker, as
@@ -12937,6 +12967,14 @@ pub struct NodeState {
     /// have taken ([`crate::node_sharing::node_memory`]), and the copies
     /// whose runners it leaves out ([`crate::node_sharing::IdleSample`]).
     node_idle_load_memory: HashMap<String, crate::node_sharing::IdleSample>,
+    /// Worker: loads its load budget refused, by network, with when
+    /// (`crate::node_loads::LoadRefused`): reported in its heartbeats
+    /// (`Resources::load_refusals`) for [`load_refusal_report_window`], until
+    /// a later load of the network is applied.
+    load_refusals: HashMap<String, (proto::LoadRefusal, std::time::Instant)>,
+    /// Orchestrator: the worker refusals acted on (node, network, when
+    /// refused): each refusal drops its load and is logged once.
+    load_refusals_seen: HashSet<(String, String, u64)>,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -14645,6 +14683,8 @@ impl DistributedNode {
                 node_sharing_verdicts: HashMap::new(),
                 node_sharing_held_imports: HashSet::new(),
                 node_idle_load_memory: HashMap::new(),
+                load_refusals: HashMap::new(),
+                load_refusals_seen: HashSet::new(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -18055,6 +18095,8 @@ impl DistributedNode {
             (0, 0, 0.0, 0, 0, 0)
         };
 
+        // Loads this worker refused (node_loads), before the read lock below.
+        let load_refusals = self.reported_load_refusals().await;
         // This short snapshot is taken only after all potentially blocking
         // per-network reads have completed.
         let state = self.state.read().await;
@@ -18209,6 +18251,7 @@ impl DistributedNode {
             spike_out_refused_total: self.spike_out.refused_total(),
             spike_out_failed_total: self.spike_out.failed_total(),
             spike_out_queued: self.spike_output_queued_now(),
+            load_refusals,
         }
     }
 
@@ -22013,6 +22056,40 @@ impl DistributedNode {
                 .flatten()
                 .cloned()
                 .collect();
+            // A node that refused this network's load for lack of memory
+            // (`node_loads`), and still lacks room for it, is no candidate
+            // for it, unless it runs the network (nothing moves). With no
+            // other candidate the network is not placed: it waits until a
+            // node has room, rather than be sent where it would risk the
+            // networks that run there.
+            let refused_nodes = target_node_capacities
+                .iter()
+                .filter(|(node_id, _)| {
+                    !existing_affinity_nodes.contains(node_id)
+                        && node_statuses_snapshot
+                            .get(node_id)
+                            .and_then(|node| node.resources.as_ref())
+                            .is_some_and(|resources| {
+                                crate::node_sharing::refusal_holds(resources, net_id).is_some()
+                            })
+                })
+                .map(|(node_id, _)| node_id.clone())
+                .collect::<Vec<_>>();
+            if !refused_nodes.is_empty() {
+                target_node_capacities.retain(|(node_id, _)| !refused_nodes.contains(node_id));
+                if target_node_capacities.is_empty() {
+                    let signature = format!("refused [{}]", refused_nodes.join(","));
+                    if sharing_verdicts.get(net_id.as_str()) != Some(&signature) {
+                        nm_err!(
+                            "[alert] [placement] Network {} is not placed: {:?} refused its load for lack of memory and no other node is a candidate for it; it waits, unplaced, until a node has room",
+                            net_id,
+                            refused_nodes
+                        );
+                        sharing_verdicts.insert(net_id.clone(), signature);
+                    }
+                    continue;
+                }
+            }
             // N5: a large network is placed off the nodes that host a
             // protected network's primary while another candidate can take
             // it, now or once its queued loads are done. A node that runs
@@ -22036,14 +22113,20 @@ impl DistributedNode {
                 // Every node of the network, shard or warm copy, imports the
                 // whole payload: room is judged for the whole load.
                 let room = |node_id: &str| {
-                    // A node that runs the network, or holds its placement,
-                    // has room for it: its own footprint is already in the
-                    // node's reported memory, or queued for it. Counted
-                    // against itself, a fly's own import flipped its node
-                    // between room and no room as the import landed (the
-                    // second two-node run, 16 Dec).
+                    // A node that runs the network, or has a load of it
+                    // queued, has room for it: its own footprint is already
+                    // in the node's reported memory, or queued for it.
+                    // Counted against itself, a fly's own import flipped its
+                    // node between room and no room as the import landed
+                    // (the second two-node run, 16 Dec). A node that only
+                    // holds its placement, with nothing queued (a resumed
+                    // placement after an orchestrator restart, 20 Dec 2026),
+                    // is judged by its memory.
+                    let queued_here = promised_memory
+                        .get(node_id)
+                        .is_some_and(|loads| loads.contains_key(net_id.as_str()));
                     if existing_affinity_nodes.contains(node_id)
-                        || net_status.distribution.contains_key(node_id)
+                        || (queued_here && net_status.distribution.contains_key(node_id))
                     {
                         return crate::node_sharing::Room::Now;
                     }
@@ -22082,18 +22165,31 @@ impl DistributedNode {
                                 }
                             },
                         );
-                    crate::node_sharing::room_for(
-                        status
-                            .and_then(|node| node.resources.as_ref())
-                            .and_then(|resources| {
-                                crate::node_sharing::node_memory(
-                                    resources,
-                                    idle_load_memory.get(node_id).copied(),
-                                )
-                            }),
+                    let resources = status.and_then(|node| node.resources.as_ref());
+                    let room = crate::node_sharing::room_for(
+                        resources.and_then(|resources| {
+                            crate::node_sharing::node_memory(
+                                resources,
+                                idle_load_memory.get(node_id).copied(),
+                            )
+                        }),
                         queued,
                         need,
-                    )
+                    );
+                    // A node that runs no network and has no load queued
+                    // runs it alone, endangering nothing, if its whole
+                    // headroom covers it.
+                    let idle = status.is_some_and(|node| node.active_networks.is_empty())
+                        && queued == crate::node_sharing::QueuedLoads::default()
+                        && resources.is_some_and(|resources| resources.loads_running == 0);
+                    match (room, resources) {
+                        (crate::node_sharing::Room::Never, Some(resources))
+                            if idle && crate::node_sharing::fits_alone(resources, need) =>
+                        {
+                            crate::node_sharing::Room::Alone
+                        }
+                        _ => room,
+                    }
                 };
                 let hosting = |nodes: &[String]| {
                     protected_homes
@@ -22205,6 +22301,64 @@ impl DistributedNode {
                             );
                         }
                         target_node_capacities = candidates;
+                    }
+                    crate::node_sharing::Preference::Alone {
+                        candidates,
+                        avoided,
+                    } => {
+                        if log_due {
+                            nm_err!(
+                                "[warn] [placement] Network {} ({}): no node has room for it beside what it runs{}; {:?} run(s) no network and can run it alone",
+                                net_id,
+                                sizes(),
+                                if avoided.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        ", {avoided:?} (the node(s) of {}'s primary) included",
+                                        hosting(&avoided)
+                                    )
+                                },
+                                candidates
+                                    .iter()
+                                    .map(|(node_id, _)| node_id.as_str())
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                        target_node_capacities = candidates;
+                    }
+                    crate::node_sharing::Preference::Fitting {
+                        candidates,
+                        too_small,
+                    } => {
+                        if log_due {
+                            nm_log!(
+                                "[placement] Network {} ({}) is placed only where it fits: {:?} cannot hold it beside the networks they run",
+                                net_id,
+                                sizes(),
+                                too_small
+                            );
+                        }
+                        target_node_capacities = candidates;
+                    }
+                    crate::node_sharing::Preference::NoRoom { nodes } => {
+                        if log_due {
+                            nm_err!(
+                                "[alert] [placement] Network {} ({}) is not placed: no node can hold it beside the networks it runs ({:?}; a load that does not fit is never sent beside running networks). It waits, unplaced, until a node has room",
+                                net_id,
+                                sizes(),
+                                nodes
+                            );
+                        }
+                        // Nodes that neither run it nor have its load
+                        // queued no longer hold its placement.
+                        net_status.distribution.retain(|node_id, _| {
+                            existing_affinity_nodes.contains(node_id)
+                                || promised_memory
+                                    .get(node_id)
+                                    .is_some_and(|loads| loads.contains_key(net_id.as_str()))
+                        });
+                        continue;
                     }
                 }
             }
@@ -22644,11 +22798,24 @@ impl DistributedNode {
                         net_id,
                         expected_load_fingerprint,
                     );
+                    // The node refused this load for lack of memory and still
+                    // lacks room for it: it is not sent again (a node that
+                    // runs the network keeps its running copy as it is).
+                    let refused_here = node_statuses_snapshot
+                        .get(&node_id)
+                        .and_then(|node| node.resources.as_ref())
+                        .and_then(|resources| crate::node_sharing::refusal_holds(resources, net_id))
+                        .is_some_and(|refusal| {
+                            refusal.load_fingerprint == 0
+                                || refusal.load_fingerprint == expected_load_fingerprint
+                        });
                     if let Some((_, command)) = backed_load {
-                        if let Some(command) = command.filter(|_| !pending_load_exists) {
+                        if let Some(command) =
+                            command.filter(|_| !pending_load_exists && !refused_here)
+                        {
                             all_pending.push((node_id.clone(), command));
                         }
-                    } else if !assignment_ready && !pending_load_exists {
+                    } else if !assignment_ready && !pending_load_exists && !refused_here {
                         let cmd = NetworkCommand {
                             r#type: proto::network_command::CommandType::LoadNetwork as i32,
                             network_id: net_id.clone(),
@@ -22932,19 +23099,39 @@ impl DistributedNode {
         client: impl FnOnce() -> Option<DistributedNeuromorphicClient<tonic::transport::Channel>>,
         command: NetworkCommand,
     ) -> Option<NetworkCommandResult> {
-        let mut permit =
-            if command.r#type == proto::network_command::CommandType::LoadNetwork as i32 {
-                self.admit_load(&command).await
-            } else {
-                None
-            };
+        let is_load = command.r#type == proto::network_command::CommandType::LoadNetwork as i32;
+        let (mut permit, import_refusal) = if is_load {
+            match self.admit_load(&command).await {
+                LoadAdmission::Unbudgeted => (None, None),
+                LoadAdmission::Admitted(permit) => (Some(permit), None),
+                LoadAdmission::WithoutImport(permit, refusal) => (Some(permit), Some(refusal)),
+                LoadAdmission::Refused(refusal) => {
+                    self.note_load_refusal(refusal).await;
+                    return None;
+                }
+            }
+        } else {
+            (None, None)
+        };
         // The connection as of now, after the wait for the budget: the one
         // the command arrived on may have failed over meanwhile.
         let network_id = command.network_id.clone();
         let load_fingerprint = command.load_fingerprint;
-        let command = self.resolve_load_by_reference(client(), command).await?;
+        let mut command = self.resolve_load_by_reference(client(), command).await?;
+        // A reload whose import does not fit beside what the node runs goes
+        // ahead only if its payload is the one the running copy was built
+        // from (a change of layers), which needs no import.
+        if let Some(refusal) = import_refusal {
+            let (checked, running_copy) = self.payload_is_running_copy(command).await;
+            if !running_copy {
+                drop(checked);
+                self.note_load_refusal(refusal).await;
+                return None;
+            }
+            command = checked;
+        }
         let result = self.handle_command_with_result(command).await;
-        if let Some(permit) = permit.as_mut()
+        if is_load
             && load_fingerprint != 0
             && self
                 .state
@@ -22954,38 +23141,190 @@ impl DistributedNode {
                 .get(&network_id)
                 == Some(&load_fingerprint)
         {
-            permit.loaded();
+            if let Some(permit) = permit.as_mut() {
+                permit.loaded();
+            }
+            // Applied: any earlier refusal of the network is over.
+            self.state.write().await.load_refusals.remove(&network_id);
         }
         result
     }
 
-    /// The budget permit of a load, `None` for one that is already applied
-    /// or small. A load retried after a failed fetch keeps the place in line
-    /// it first had (`LoadBudget::acquire_for`).
-    async fn admit_load(&self, command: &NetworkCommand) -> Option<crate::node_loads::LoadPermit> {
-        if command.load_fingerprint != 0
-            && self
-                .state
-                .read()
+    /// Records a load the node's budget refused, for its heartbeats
+    /// (`Resources::load_refusals`), and logs it once per load.
+    async fn note_load_refusal(&self, refusal: proto::LoadRefusal) {
+        let mut state = self.state.write().await;
+        let repeated = state
+            .load_refusals
+            .get(&refusal.network_id)
+            .is_some_and(|(previous, _)| previous.load_fingerprint == refusal.load_fingerprint);
+        if !repeated {
+            nm_err!(
+                "[alert] Refused to load network {} ({} MB estimated peak): this node can still allocate {} MB for loads beside the {} network(s) it runs, and starting it would risk them (OOM). Reported to the orchestrator, which places it elsewhere or leaves it unplaced until a node has room",
+                refusal.network_id,
+                refusal.peak_bytes >> 20,
+                refusal.available_bytes >> 20,
+                refusal.networks_running
+            );
+        } else {
+            nm_log!(
+                "[info] Refused the load of network {} again ({} MB estimated peak, {} MB available for loads)",
+                refusal.network_id,
+                refusal.peak_bytes >> 20,
+                refusal.available_bytes >> 20
+            );
+        }
+        state.load_refusals.insert(
+            refusal.network_id.clone(),
+            (refusal, std::time::Instant::now()),
+        );
+    }
+
+    /// The refusals this node reports in its heartbeat: those of the last
+    /// [`load_refusal_report_window`] (older ones are dropped).
+    async fn reported_load_refusals(&self) -> Vec<proto::LoadRefusal> {
+        let window = load_refusal_report_window();
+        let (mut refusals, stale) = {
+            let state = self.state.read().await;
+            let fresh = state
+                .load_refusals
+                .values()
+                .filter(|(_, at)| at.elapsed() < window)
+                .map(|(refusal, _)| refusal.clone())
+                .collect::<Vec<_>>();
+            let stale = fresh.len() < state.load_refusals.len();
+            (fresh, stale)
+        };
+        if stale {
+            self.state
+                .write()
                 .await
-                .network_load_fingerprints
-                .get(&command.network_id)
-                == Some(&command.load_fingerprint)
+                .load_refusals
+                .retain(|_, (_, at)| at.elapsed() < window);
+        }
+        refusals.sort_by(|lhs, rhs| lhs.network_id.cmp(&rhs.network_id));
+        refusals
+    }
+
+    /// Whether a fetched `LoadNetwork` payload is the exact payload the
+    /// running copy of its network was built from: applying it changes the
+    /// copy's layers and imports nothing. The command is handed back (its
+    /// payload is hashed in place, never copied: the node has no room for a
+    /// second one).
+    async fn payload_is_running_copy(&self, mut command: NetworkCommand) -> (NetworkCommand, bool) {
+        let network = self
+            .state
+            .read()
+            .await
+            .networks
+            .get(&command.network_id)
+            .cloned();
+        let Some(network) = network else {
+            return (command, false);
+        };
+        let Some(recorded_raw) = network
+            .read()
+            .await
+            .last_config_fingerprint
+            .as_ref()
+            .map(|recorded| recorded.raw)
+        else {
+            return (command, false);
+        };
+        if command.config_json.is_empty() {
+            return (command, true);
+        }
+        // Hashing a checkpoint takes about a second per gigabyte: off the
+        // async workers.
+        let payload = std::mem::take(&mut command.config_json);
+        match tokio::task::spawn_blocking(move || {
+            let same = raw_payload_hash(&payload) == recorded_raw;
+            (payload, same)
+        })
+        .await
         {
-            return None;
+            Ok((payload, same)) => {
+                command.config_json = payload;
+                (command, same)
+            }
+            Err(_) => (command, false),
+        }
+    }
+
+    /// The budget's answer for a load: no permit for one that is already
+    /// applied or small; a permit; or a refusal, when its estimated peak
+    /// does not fit in what the node can still allocate beside the networks
+    /// it runs (`LoadBudget::acquire_beside`). A reload of a network the
+    /// node runs whose import does not fit may still change the running
+    /// copy's layers: it is admitted for its payload alone, and goes ahead
+    /// only if that payload is the running copy's
+    /// ([`LoadAdmission::WithoutImport`]). A load retried after a failed
+    /// fetch keeps the place in line it first had.
+    async fn admit_load(&self, command: &NetworkCommand) -> LoadAdmission {
+        let (applied, reload) = {
+            let state = self.state.read().await;
+            (
+                command.load_fingerprint != 0
+                    && state.network_load_fingerprints.get(&command.network_id)
+                        == Some(&command.load_fingerprint),
+                state.networks.contains_key(&command.network_id),
+            )
+        };
+        if applied {
+            return LoadAdmission::Unbudgeted;
         }
         let bytes = load_command_bytes(command);
         if bytes <= crate::node_loads::SMALL_LOAD_BYTES {
-            return None;
+            return LoadAdmission::Unbudgeted;
         }
-        let permit = crate::node_loads::LoadBudget::node()
-            .acquire_for(
-                (command.load_fingerprint != 0)
-                    .then_some((command.network_id.as_str(), command.load_fingerprint)),
-                bytes,
-            )
-            .await;
-        let (in_use, running, waiting) = crate::node_loads::LoadBudget::node().usage();
+        let load = (command.load_fingerprint != 0)
+            .then_some((command.network_id.as_str(), command.load_fingerprint));
+        // The networks this node runs, asked whenever the load is judged:
+        // one that started while the load waited counts.
+        let state = Arc::clone(&self.state);
+        let networks_running = move || {
+            let state = Arc::clone(&state);
+            async move { state.read().await.networks.len() }
+        };
+        let budget = crate::node_loads::LoadBudget::node();
+        let refusal = |refused: crate::node_loads::LoadRefused| proto::LoadRefusal {
+            network_id: command.network_id.clone(),
+            load_fingerprint: command.load_fingerprint,
+            peak_bytes: refused.bytes,
+            available_bytes: refused.available,
+            networks_running: u32::try_from(refused.networks_running).unwrap_or(u32::MAX),
+            refused_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
+        };
+        let permit = match budget
+            .acquire_beside(load, bytes, networks_running.clone())
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) if reload => {
+                let payload_bytes = command.payload_bytes.max(command.config_json.len() as u64);
+                match budget
+                    .acquire_beside(load, payload_bytes, networks_running)
+                    .await
+                {
+                    Ok(permit) => {
+                        nm_log!(
+                            "[info] Network {}: its {} MB import peak does not fit beside the {} network(s) this node runs ({} MB available for loads); its {} MB payload is fetched, and applied only if it is the running copy's (a change of layers, no import)",
+                            command.network_id,
+                            bytes >> 20,
+                            refused.networks_running,
+                            refused.available >> 20,
+                            payload_bytes >> 20
+                        );
+                        return LoadAdmission::WithoutImport(permit, refusal(refused));
+                    }
+                    Err(_) => return LoadAdmission::Refused(refusal(refused)),
+                }
+            }
+            Err(refused) => return LoadAdmission::Refused(refusal(refused)),
+        };
+        let (in_use, running, waiting) = budget.usage();
         nm_log!(
             "[info] Loading network {} ({} MB payload, {} MB estimated peak) after waiting {:.1} s for the node's load budget ({} load(s) running, {} MB in use, {} waiting)",
             command.network_id,
@@ -22996,7 +23335,7 @@ impl DistributedNode {
             in_use >> 20,
             waiting
         );
-        Some(permit)
+        LoadAdmission::Admitted(permit)
     }
 
     pub async fn resolve_load_by_reference(
@@ -25219,6 +25558,78 @@ impl DistributedNeuromorphic for DistributedNode {
                         ..Default::default()
                     },
                 );
+            }
+            // Loads the worker refused for lack of memory (node_loads): each
+            // refusal drops its queued load and is logged once, and a node
+            // that does not run the network gives up its placement of it, so
+            // placement puts it elsewhere, or leaves it unplaced, rather than
+            // send it there again while the node lacks room for it
+            // (`crate::node_sharing::refusal_holds`).
+            if let Some(resources) = req.resources.as_ref() {
+                let load = proto::network_command::CommandType::LoadNetwork as i32;
+                for refusal in &resources.load_refusals {
+                    if refusal.network_id.is_empty() || refusal.network_id.len() > 256 {
+                        continue;
+                    }
+                    let key = (
+                        req.node_id.clone(),
+                        refusal.network_id.clone(),
+                        refusal.refused_at_ms,
+                    );
+                    if !state.load_refusals_seen.insert(key) {
+                        continue;
+                    }
+                    let mut dropped = 0;
+                    if let Some(queue) = state.pending_commands.get_mut(&req.node_id) {
+                        let before = queue.len();
+                        queue.retain(|pending| {
+                            !(pending.command().network_id == refusal.network_id
+                                && pending.command().r#type == load
+                                && (refusal.load_fingerprint == 0
+                                    || pending.command().load_fingerprint
+                                        == refusal.load_fingerprint
+                                    || pending.load_fingerprint()
+                                        == Some(refusal.load_fingerprint)))
+                        });
+                        dropped = before - queue.len();
+                    }
+                    let runs_it = reported_network_ids.contains(&refusal.network_id);
+                    let unassigned = !runs_it
+                        && state
+                            .network_registry
+                            .get_mut(&refusal.network_id)
+                            .is_some_and(|status| {
+                                status.distribution.remove(&req.node_id).is_some()
+                            });
+                    nm_err!(
+                        "[alert] [placement] Node {} refused to load network {}: its {} MB estimated peak does not fit in the {} MB it can still allocate for loads beside the {} network(s) it runs. {} queued load(s) dropped; {}",
+                        req.node_id,
+                        refusal.network_id,
+                        refusal.peak_bytes >> 20,
+                        refusal.available_bytes >> 20,
+                        refusal.networks_running,
+                        dropped,
+                        if runs_it {
+                            "its running copy stays as it is, and the load is not sent again while the node lacks room for it"
+                        } else if unassigned {
+                            "it is placed again off this node, or left unplaced until a node has room"
+                        } else {
+                            "it is kept off this node while the node lacks room for it"
+                        }
+                    );
+                    needs_rebalance = true;
+                }
+                // Refusals the worker no longer reports are forgotten.
+                let reported = resources
+                    .load_refusals
+                    .iter()
+                    .map(|refusal| (refusal.network_id.as_str(), refusal.refused_at_ms))
+                    .collect::<HashSet<_>>();
+                state
+                    .load_refusals_seen
+                    .retain(|(node_id, network_id, at)| {
+                        node_id != &req.node_id || reported.contains(&(network_id.as_str(), *at))
+                    });
             }
             // N5: whether the node still runs loads (see
             // `note_applied_loads` below).
@@ -30523,6 +30934,192 @@ mod tests {
         node.rebalance_networks().await;
         assert_eq!(placed_on(&node, "fly-2").await, ["node-a"]);
         assert!(node.state.read().await.node_sharing_verdicts["fly-2"].starts_with("share"));
+    }
+
+    /// The incident of 20 Dec 2026: the orchestrator came back after an
+    /// outage and placed a fly (22 GB estimated peak) on the shared brain's
+    /// node, which had no room left; no other node could hold it either.
+    /// The worker's OOM took the brain's live layer. Now no node with no
+    /// room is sent the load: the fly is not placed, with one alert, and is
+    /// placed once a node has room for it.
+    #[tokio::test]
+    async fn a_large_network_no_node_can_hold_is_not_placed_beside_the_brain() {
+        let brain = single_target_snapshot(6);
+        let (fly, need, _) = room_test_fly();
+        let node = sharing_orchestrator(
+            vec![
+                // The brain's node: its headroom is the warn band, no room.
+                sharing_worker("node-a", 8.0, Some((16 << 30, 2 << 30))),
+                // Runs another network, with room for half the fly.
+                sharing_worker(
+                    "node-b",
+                    1.0,
+                    Some((16 << 30, headroom_for_usable(need / 2))),
+                ),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "brain").await, ["node-a"]);
+        node_runs(&node, "node-a", "brain").await;
+        node.state
+            .write()
+            .await
+            .nodes
+            .get_mut("node-b")
+            .expect("node-b")
+            .active_networks
+            .push("nao".to_owned());
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        assert!(
+            placed_on(&node, "fly").await.is_empty(),
+            "no node can hold it: not placed"
+        );
+        assert_eq!(
+            node.state.read().await.node_sharing_verdicts["fly"],
+            "unplaced"
+        );
+        assert!(
+            !queued_moves(&node)
+                .await
+                .iter()
+                .any(|(network, _, kind)| network == "fly" && *kind == "load"),
+            "no load is sent"
+        );
+        // node-b's other network leaves room for it: the fly goes there.
+        set_worker_memory(&node, "node-b", headroom_for_usable(2 * need), 0).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly").await, ["node-b"]);
+    }
+
+    /// An idle node (no network, no load queued) whose usable share is too
+    /// small for a large network, but whose whole headroom covers it, may
+    /// still take it: its load budget runs it alone, beside nothing.
+    #[tokio::test]
+    async fn an_idle_node_may_take_a_large_network_alone() {
+        let brain = single_target_snapshot(6);
+        let (fly, need, _) = room_test_fly();
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, Some((16 << 30, 2 << 30))),
+                // Usable share half the fly; headroom the warn band plus it.
+                sharing_worker("node-b", 1.0, Some((16 << 30, (2 << 30) + need))),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        node.rebalance_networks().await;
+        node_runs(&node, "node-a", "brain").await;
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly").await, ["node-b"]);
+        let verdict = node.state.read().await.node_sharing_verdicts["fly"].clone();
+        assert!(verdict.starts_with("alone"), "{verdict}");
+    }
+
+    /// A worker that refuses a load for lack of memory reports it in its
+    /// heartbeat: the queued load is dropped, the node gives up its
+    /// placement and is no candidate for the network while it lacks room
+    /// for it, so the load is not sent there again and again.
+    #[tokio::test]
+    async fn a_refused_load_is_not_sent_to_the_node_again_while_it_lacks_room() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let nao = single_target_snapshot(6);
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker(
+                    "node-a",
+                    1.0,
+                    Some((16 << 30, headroom_for_usable(8 << 30))),
+                ),
+                sharing_worker(
+                    "node-b",
+                    8.0,
+                    Some((16 << 30, headroom_for_usable(8 << 30))),
+                ),
+            ],
+            &nao,
+        )
+        .await;
+        // Not a large network: only the refusal keeps it off a node.
+        node.state.write().await.node_sharing = crate::node_sharing::NodeSharing {
+            protected: BTreeSet::new(),
+            large_bytes: 0,
+            large_neurons: 0,
+            notes: Vec::new(),
+        };
+        register_held(&node, "nao", &nao).await;
+        node.rebalance_networks().await;
+        let first = placed_on(&node, "nao").await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        let refuser = first[0].clone();
+        let other = if refuser == "node-a" {
+            "node-b"
+        } else {
+            "node-a"
+        };
+        let fingerprint =
+            node.state.read().await.network_expected_load_fingerprints["nao"][&refuser];
+        let refusal = proto::LoadRefusal {
+            network_id: "nao".to_owned(),
+            load_fingerprint: fingerprint,
+            peak_bytes: 12 << 30,
+            available_bytes: 8 << 30,
+            networks_running: 1,
+            refused_at_ms: 1,
+        };
+        let heartbeat = |headroom| HeartbeatRequest {
+            node_id: refuser.clone(),
+            resources: Some(Resources {
+                capacity_score: 8.0,
+                memory_limit_bytes: 16 << 30,
+                memory_headroom_bytes: headroom,
+                load_refusals: vec![refusal.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        node.heartbeat(Request::new(heartbeat(headroom_for_usable(8 << 30))))
+            .await
+            .expect("heartbeat");
+        assert!(
+            !queued_moves(&node)
+                .await
+                .iter()
+                .any(|(network, node_id, kind)| network == "nao"
+                    && *node_id == refuser
+                    && *kind == "load"),
+            "the refused load is dropped"
+        );
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "nao").await, [other]);
+        // The same report again changes nothing: the load is not sent back.
+        node.heartbeat(Request::new(heartbeat(headroom_for_usable(8 << 30))))
+            .await
+            .expect("heartbeat");
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "nao").await, [other]);
+        assert!(
+            !queued_moves(&node)
+                .await
+                .iter()
+                .any(|(network, node_id, _)| network == "nao" && *node_id == refuser)
+        );
+        // Once its memory covers the refused peak, the refusal no longer
+        // keeps it off.
+        node.heartbeat(Request::new(heartbeat(headroom_for_usable(13 << 30))))
+            .await
+            .expect("heartbeat");
+        let resources = node.state.read().await.nodes[&refuser]
+            .resources
+            .clone()
+            .expect("resources");
+        assert!(crate::node_sharing::refusal_holds(&resources, "nao").is_none());
     }
 
     /// Review of #155, round 2, item 1: an import under way has taken part
