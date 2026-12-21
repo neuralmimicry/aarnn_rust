@@ -2371,6 +2371,112 @@ struct MorphoStats {
     contact_tip_energy_count: usize,
 }
 
+/// How often, at most, the planned post-fallback migrations of one kind are
+/// logged: once a minute, with how many were planned since the last line.
+const MIGRATION_LOG_EVERY_MS: u64 = 60_000;
+
+/// The log of one kind of planned post-fallback migration (sensory or
+/// output), summarised. Logged once per migration, the output kind alone
+/// wrote about 78,000 lines in 43 minutes on one worker (20 Dec 2026), which
+/// rotated the systemd journal within hours and took the logs of an OOM
+/// with it. Process-wide: a node's networks share the journal too.
+struct MigrationLog {
+    kind: &'static str,
+    /// What moves: `post` for a sensory migration, `pre` for an output one.
+    end: &'static str,
+    planned: std::sync::atomic::AtomicU64,
+    /// Milliseconds since [`migration_log_epoch`] of the last line, plus
+    /// one (0: none yet).
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+fn migration_log_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+impl MigrationLog {
+    const fn new(kind: &'static str, end: &'static str) -> Self {
+        Self {
+            kind,
+            end,
+            planned: std::sync::atomic::AtomicU64::new(0),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Counts one planned migration (synapse `si`, its `end` moved from cell
+    /// `from` to `to`); returns the summary line when one is due.
+    fn note_at(
+        &self,
+        now_ms: u64,
+        si: usize,
+        from: usize,
+        to: usize,
+        d2: (f32, f32),
+    ) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        self.planned.fetch_add(1, Ordering::Relaxed);
+        let stamp = now_ms.saturating_add(1);
+        let last = self.last_ms.load(Ordering::Relaxed);
+        let due = last == 0 || stamp.saturating_sub(last) >= MIGRATION_LOG_EVERY_MS;
+        if !due
+            || self
+                .last_ms
+                .compare_exchange(last, stamp, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        let planned = self.planned.swap(0, Ordering::Relaxed).max(1);
+        Some(format!(
+            "[info] post-fallback planned {} migration(s): {} since the last line (at most one line a minute); latest si={} {} {}->{} (d2 {:.6}->{:.6})",
+            self.kind, planned, si, self.end, from, to, d2.0, d2.1
+        ))
+    }
+
+    fn note(&self, si: usize, from: usize, to: usize, d2: (f32, f32)) {
+        let now_ms = migration_log_epoch().elapsed().as_millis() as u64;
+        if let Some(line) = self.note_at(now_ms, si, from, to, d2) {
+            nm_log!("{}", line);
+        }
+    }
+}
+
+static SENSORY_MIGRATION_LOG: MigrationLog = MigrationLog::new("sensory", "post");
+static OUTPUT_MIGRATION_LOG: MigrationLog = MigrationLog::new("output", "pre");
+
+#[cfg(test)]
+mod migration_log_tests {
+    use super::{MIGRATION_LOG_EVERY_MS, MigrationLog};
+
+    /// 20 Dec 2026: one line per planned output migration filled a node's
+    /// journal. A burst of them gives one line, then one a minute with the
+    /// count since the last.
+    #[test]
+    fn planned_migrations_log_at_most_one_line_a_minute() {
+        let log = MigrationLog::new("output", "pre");
+        let first = log
+            .note_at(0, 7, 1, 2, (4.0, 1.0))
+            .expect("the first is logged");
+        assert!(first.contains("output migration(s): 1 since"), "{first}");
+        assert!(first.contains("si=7 pre 1->2"), "{first}");
+        let burst = (1..=1000u64)
+            .filter_map(|ms| log.note_at(ms * 30, 8, 2, 3, (4.0, 1.0)))
+            .count();
+        assert_eq!(burst, 0, "a burst within the minute logs nothing");
+        let summary = log
+            .note_at(MIGRATION_LOG_EVERY_MS + 1, 9, 3, 4, (4.0, 1.0))
+            .expect("a minute later: one summary");
+        assert!(summary.contains(": 1001 since the last line"), "{summary}");
+        assert!(summary.contains("si=9 pre 3->4"), "{summary}");
+        assert!(
+            log.note_at(MIGRATION_LOG_EVERY_MS + 2, 9, 3, 4, (4.0, 1.0))
+                .is_none()
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MorphoEnergyTuning {
     ema: f32,
@@ -9256,14 +9362,7 @@ impl Morphology {
                             } else {
                                 self.somas[in_l][best_j].pos
                             };
-                            nm_log!(
-                                "[info] post-fallback planned sensory migration: si={} post {}->{} (d2 {:.6}->{:.6})",
-                                si,
-                                cur_post,
-                                best_j,
-                                cur_d2,
-                                best_d2
-                            );
+                            SENSORY_MIGRATION_LOG.note(si, cur_post, best_j, (cur_d2, best_d2));
                             res.migrations.push(MigrationInfo {
                                 syn_idx: si,
                                 new_pre_l: -1,
@@ -9369,14 +9468,7 @@ impl Morphology {
                             } else {
                                 self.somas[pre_l][best_i].pos
                             };
-                            nm_log!(
-                                "[info] post-fallback planned output migration: si={} pre {}->{} (d2 {:.6}->{:.6})",
-                                si,
-                                pre_id,
-                                best_i,
-                                cur_d2,
-                                best_d2
-                            );
+                            OUTPUT_MIGRATION_LOG.note(si, pre_id, best_i, (cur_d2, best_d2));
                             res.migrations.push(MigrationInfo {
                                 syn_idx: si,
                                 new_pre_l: pre_l as isize,
