@@ -213,6 +213,15 @@ pub struct SparseGapLayer {
     pub junctions: Vec<(u32, u32, f64)>,
 }
 
+/// A snapshot's presence matrices ([`Runner::snapshot_presence`]).
+struct SnapshotPresence {
+    p_in: Matrix2U32,
+    p_fwd: Vec<Matrix2U32>,
+    p_bwd: Vec<Matrix2U32>,
+    p_rec: Vec<Matrix2U32>,
+    p_out: Matrix2U32,
+}
+
 fn mat_from_nd(a: &Array2<f64>) -> Matrix2 {
     Matrix2 {
         rows: a.nrows(),
@@ -10539,9 +10548,36 @@ impl Runner {
         }
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        // Presence counters as a per-step scan would have left them.
+    /// The snapshot's presence matrices: the counters as a per-step scan
+    /// would have left them, CSR for a sparse matrix.
+    fn snapshot_presence(&self) -> SnapshotPresence {
         let (p_in, p_fwd, p_bwd, p_rec, p_out) = self.effective_presence_counters();
+        SnapshotPresence {
+            p_in: self
+                .sparse_presence_snapshot_of(WeightMatrix::In)
+                .unwrap_or_else(|| mat_from_nd_u32_owned(p_in)),
+            p_fwd: p_fwd.into_iter().map(mat_from_nd_u32_owned).collect(),
+            p_bwd: p_bwd.into_iter().map(mat_from_nd_u32_owned).collect(),
+            p_rec: p_rec
+                .into_iter()
+                .enumerate()
+                .map(|(l, p)| {
+                    self.sparse_presence_snapshot(l)
+                        .unwrap_or_else(|| mat_from_nd_u32_owned(p))
+                })
+                .collect(),
+            p_out: self
+                .sparse_presence_snapshot_of(WeightMatrix::Out)
+                .unwrap_or_else(|| mat_from_nd_u32_owned(p_out)),
+        }
+    }
+
+    /// An owned copy of the state. To write it out, prefer
+    /// [`Runner::write_network_json`] / [`Runner::export_network_to_path`],
+    /// which serialise the runner's own state without this copy; take one
+    /// only to release a lock on the runner before serialising.
+    pub fn snapshot(&self) -> Snapshot {
+        let presence = self.snapshot_presence();
         let (w_gap, w_gap_sparse) = self.gap_layers_for_snapshot(GAP_DENSE_MAX_CELLS);
         let mut snap = Snapshot {
             net: self.net.clone(),
@@ -10581,26 +10617,11 @@ impl Runner {
             w_gap,
             w_gap_out: self.gap_out_matrices_for_snapshot(),
             w_gap_sparse,
-            p_in: Some(
-                self.sparse_presence_snapshot_of(WeightMatrix::In)
-                    .unwrap_or_else(|| mat_from_nd_u32_owned(p_in)),
-            ),
-            p_fwd: Some(p_fwd.into_iter().map(mat_from_nd_u32_owned).collect()),
-            p_bwd: Some(p_bwd.into_iter().map(mat_from_nd_u32_owned).collect()),
-            p_rec: Some(
-                p_rec
-                    .into_iter()
-                    .enumerate()
-                    .map(|(l, p)| {
-                        self.sparse_presence_snapshot(l)
-                            .unwrap_or_else(|| mat_from_nd_u32_owned(p))
-                    })
-                    .collect(),
-            ),
-            p_out: Some(
-                self.sparse_presence_snapshot_of(WeightMatrix::Out)
-                    .unwrap_or_else(|| mat_from_nd_u32_owned(p_out)),
-            ),
+            p_in: Some(presence.p_in),
+            p_fwd: Some(presence.p_fwd),
+            p_bwd: Some(presence.p_bwd),
+            p_rec: Some(presence.p_rec),
+            p_out: Some(presence.p_out),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
             connectome_labels: self.connectome_labels.clone(),
@@ -10610,11 +10631,13 @@ impl Runner {
         snap
     }
 
+    /// The snapshot as pretty JSON text, serialised from the runner's own
+    /// state (no copy of it). For a file or a stream, use
+    /// [`Runner::export_network_to_path`] or [`Runner::write_network_json`],
+    /// which never hold the text either.
     pub fn export_network_json(&self) -> anyhow::Result<String> {
-        let snap = self.snapshot();
-        let s = serde_json::to_string_pretty(&snap);
-        // The snapshot copy is gone; hand its pages back to the kernel.
-        drop(snap);
+        let s = serde_json::to_string_pretty(&self.snapshot_view());
+        // The serialiser's scratch is gone; hand its pages back to the kernel.
         crate::monitor::release_free_heap(false);
         Ok(s?)
     }
@@ -46376,5 +46399,11 @@ mod superdense_ambient_tests;
 
 mod sparse;
 pub use sparse::RecShardRows;
+mod snapshot_write;
+pub use snapshot_write::{
+    SnapshotJsonStyle, write_json_value, write_snapshot_file, write_snapshot_json,
+};
+#[cfg(test)]
+mod snapshot_write_tests;
 #[cfg(test)]
 mod sparse_tests;
