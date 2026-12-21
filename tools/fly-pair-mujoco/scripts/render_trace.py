@@ -63,6 +63,13 @@ wing_fly = {g: 0 if body_name(g).startswith("f_") else 1 for g in wing_geoms}  #
 # wings in a group of their own, drawn separately (sharp at rest, integrated in flight)
 for g in wing_geoms:
     m.geom_group[g] = 5
+# The sucrose film is a thin clear liquid; MuJoCo draws any translucent geom as a grey
+# disc whatever its alpha, so the render leaves it out. Only the render: the flies still
+# taste it on contact and their eyes still see it as a faint film.
+for name in ("sugar_drop",):
+    g = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, name)
+    if g >= 0:
+        m.geom_group[g] = 3
 wing_opt = mujoco.MjvOption()
 wing_opt.geomgroup[:] = [0, 0, 0, 0, 0, 1]
 wing_opt.sitegroup[:] = [0] * 6
