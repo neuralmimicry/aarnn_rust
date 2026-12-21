@@ -5146,7 +5146,9 @@ impl App {
                                 }
                             }
                             SimControl::ApplyConfig(cfg) => {
-                                sim_write_spin!(sim_runner).apply_config(cfg);
+                                // A refused configuration is logged by
+                                // `apply_config`; the runner keeps its own.
+                                let _ = sim_write_spin!(sim_runner).apply_config(cfg);
                             }
                             SimControl::SetModel(m) => {
                                 sim_write_spin!(sim_runner).set_model(m);
@@ -5172,8 +5174,14 @@ impl App {
                                 sim_write_spin!(sim_runner).feedback_enabled = f;
                             }
                             SimControl::RecreateRunner(lif, stdp, net, model, learning) => {
-                                *sim_write_spin!(sim_runner) =
-                                    Runner::new(lif, stdp, net, model, learning);
+                                // A network this model cannot run is refused
+                                // (logged); the running network stays.
+                                match Runner::try_new(lif, stdp, net, model, learning) {
+                                    Ok(runner) => *sim_write_spin!(sim_runner) = runner,
+                                    Err(e) => {
+                                        nm_err!("[error] network not recreated: {e:#}");
+                                    }
+                                }
                             }
                             SimControl::ImportNetwork(json) => {
                                 let _ = sim_write_spin!(sim_runner).import_network_json(&json);
@@ -10079,15 +10087,18 @@ impl App {
             let stdp = net_guard.runner.stdp.clone();
             let model = net_guard.runner.neuron_model;
             let learning = net_guard.runner.learning;
+            // A network this model cannot run is refused before anything
+            // changes.
+            let rebuilt = Runner::try_new(lif, stdp, net.clone(), model, learning)
+                .map_err(|e| format!("Configuration refused: {e:#}"))?;
             let source = net_guard.runner.detach_layer_field_source();
-            net_guard.runner = Runner::new(lif, stdp, net.clone(), model, learning);
+            net_guard.runner = rebuilt;
             if let Some(source) = source {
                 net_guard.runner.attach_layer_field_source(source);
             }
         } else if !net_guard.runner.apply_config(net.clone()) {
             return Err(
-                "Configuration refused: this network's sparse weights cannot run it (see the log)"
-                    .to_string(),
+                "Configuration refused: this network cannot run it (see the log)".to_string(),
             );
         }
         net_guard.initial_config = net;
@@ -11899,10 +11910,13 @@ impl App {
                     aligned.output_source_layer = net.initial_config.output_source_layer;
                 }
                 aligned.spike_io = net.initial_config.spike_io.clone();
-                net.runner.apply_config(aligned);
-                net.initial_config.num_sensory_neurons = s_total;
-                net.initial_config.num_output_neurons = o_total;
-                applied_to_managed_runner = true;
+                // A refused alignment is logged by `apply_config`; the
+                // network then keeps its configuration and its dimensions.
+                if net.runner.apply_config(aligned) {
+                    net.initial_config.num_sensory_neurons = s_total;
+                    net.initial_config.num_output_neurons = o_total;
+                    applied_to_managed_runner = true;
+                }
 
                 if matches!(&self.view_source, ViewSource::LocalManaged(id) if id == &target_id) {
                     self.local_net = net.runner.net.clone();
@@ -19347,8 +19361,11 @@ impl eframe::App for App {
                                                 if ui.button("Apply Node's Best GA Params").clicked() {
                                                     if let Ok(cfg) = serde_json::from_str(&res.ga_best_config_json) {
                                                         if let Ok(mut runner) = self.runner.try_write() {
-                                                            runner.apply_config(cfg);
-                                                            self.status = format!("Applied best GA params from node {}", id);
+                                                            self.status = if runner.apply_config(cfg) {
+                                                                format!("Applied best GA params from node {}", id)
+                                                            } else {
+                                                                format!("Best GA params from node {} refused (see the log)", id)
+                                                            };
                                                         } else {
                                                             self.status = "Runner busy".to_string();
                                                         }
@@ -19382,7 +19399,9 @@ impl eframe::App for App {
                                                 if !res.ga_best_config_json.is_empty() {
                                                     if let Ok(cfg) = serde_json::from_str(&res.ga_best_config_json) {
                                                         if let Ok(mut runner) = self.runner.try_write() {
-                                                            runner.apply_config(cfg);
+                                                            if !runner.apply_config(cfg) {
+                                                                self.status = format!("Best GA params from node {} refused (see the log)", id);
+                                                            }
                                                         } else {
                                                             self.status = "Runner busy".to_string();
                                                         }

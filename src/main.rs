@@ -1931,7 +1931,10 @@ fn align_startup_snapshot(
     aligned_config.sensory_target_layer = target_config.sensory_target_layer;
     aligned_config.output_source_layer = target_config.output_source_layer;
     aligned_config.spike_io = target_config.spike_io.clone();
-    runner.apply_config(aligned_config);
+    anyhow::ensure!(
+        runner.apply_config(aligned_config),
+        "startup snapshot I/O routing refused (see the log)"
+    );
 
     if runner.net.num_sensory_neurons != requested_sensory {
         runner.resize_sensory_seeded(requested_sensory, seed ^ 0x5345_4E53_4F52_5901);
@@ -5760,7 +5763,7 @@ fn run_continuous(
     seed: u64,
     aer_cfg: Option<AerIoConfig>,
 ) -> anyhow::Result<()> {
-    let mut runner = Runner::new(lif, stdp, net_cfg, neuron_model, learning);
+    let mut runner = Runner::try_new(lif, stdp, net_cfg, neuron_model, learning)?;
     if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
         eprintln!("{note}");
     }
@@ -6508,6 +6511,15 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 // longer than the import itself. The decode, build and import
                 // run on the node's bounded, lower-priority import pool, off
                 // the async runtime, with a progress line every few seconds.
+                // The preload builds `cfg` when there is no snapshot or its
+                // import fails: a configuration this model cannot run is
+                // refused here, as an error, not as a panic in the build.
+                if let Some(msg) = crate::runner::synaptic_refusal(&cfg, model) {
+                    anyhow::bail!(
+                        "node {} startup network refused: [synaptic] {msg}",
+                        args.brain_id
+                    );
+                }
                 let preload_started = std::time::Instant::now();
                 let progress = std::sync::Arc::new(crate::node_preload::PreloadProgress::new());
                 let preloaded = {
@@ -6591,15 +6603,17 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     aligned.sensory_target_layer = cfg.sensory_target_layer;
                     aligned.output_source_layer = cfg.output_source_layer;
                     aligned.spike_io = cfg.spike_io.clone();
-                    runner.apply_config(aligned);
-                    nm_log!(
-                        "[info] IO alignment from config applied for {}: S={} O={} in_layer={:?} out_layer={:?}",
-                        args.brain_id,
-                        runner.net.num_sensory_neurons,
-                        runner.net.num_output_neurons,
-                        runner.net.sensory_target_layer,
-                        runner.net.output_source_layer
-                    );
+                    // A refused alignment is logged by `apply_config`.
+                    if runner.apply_config(aligned) {
+                        nm_log!(
+                            "[info] IO alignment from config applied for {}: S={} O={} in_layer={:?} out_layer={:?}",
+                            args.brain_id,
+                            runner.net.num_sensory_neurons,
+                            runner.net.num_output_neurons,
+                            runner.net.sensory_target_layer,
+                            runner.net.output_source_layer
+                        );
+                    }
                 }
                 #[cfg(feature = "stable_executor_live")]
                 let mut stable_runtime = if let Some(path) = args.stable_runtime_manifest.as_ref() {

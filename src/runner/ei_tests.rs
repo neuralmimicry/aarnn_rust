@@ -363,7 +363,10 @@ fn every_entry_point_refuses_reversals_without_driving_force() {
     snap.net = bad.clone();
     assert!(r.import_snapshot(snap).is_err());
     assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
-    r.apply_config(bad);
+    assert!(
+        !r.apply_config(bad),
+        "apply_config accepted the configuration"
+    );
     assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, None);
 }
 
@@ -403,7 +406,7 @@ fn a_lif_runner_restores_a_network_only_aarnn_refuses() {
     restored
         .import_config_json(&serde_json::to_string(&bad).unwrap())
         .expect("and its configuration");
-    r.apply_config(bad.clone());
+    assert!(r.apply_config(bad.clone()), "and applies it");
     assert_eq!(r.net.aarnn_bio.inhibitory_reversal_mv, Some(-60.0));
     assert!(!r.set_model(NeuronModel::Aarnn), "AARNN uses the reversal");
     assert!(matches!(r.neuron_model, NeuronModel::Lif));
@@ -521,4 +524,182 @@ fn other_neuron_models_report_unsupported_synaptic_integration() {
     p.inh_reversal_mv = Some(-75.0);
     let msg = synaptic_integration_unsupported(&net, NeuronModel::Izh(p)).expect("reported");
     assert!(msg.contains("reversal"), "{msg}");
+}
+
+/// A separately integrating network of two hidden layers of `cells` cells
+/// at `depth` (`graded`: with graded cells), as snapshot JSON. A third of
+/// the recurrent and readout synapses are made inhibitory, so both signs
+/// meet on most cells.
+fn separate_network(depth: usize, cells: usize, graded: bool) -> String {
+    let mut net = NetworkConfig::default();
+    net.num_sensory_neurons = 6;
+    net.num_output_neurons = 4;
+    net.num_hidden_layers = 2;
+    net.max_layers = 2;
+    net.num_hidden_per_layer_initial = cells;
+    net.p_hidden = 0.3;
+    net.use_morphology = false;
+    net.morpho_growth_enabled = false;
+    net.growth_enabled = false;
+    net.aarnn_plasticity_enabled = false;
+    net.aarnn_layer_depth = depth;
+    net.aarnn_synaptic_integration = SynapticIntegration::Separate;
+    net.aarnn_bio.graded_enabled = graded;
+    // keep the signs set below (no Dale pass, no row scaling)
+    net.aarnn_dale_strictness = 0.0;
+    net.aarnn_synaptic_scaling_strength = 0.0;
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        net,
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    r.set_dt(1.0);
+    r.rng = fastrand::Rng::with_seed(0x5eed);
+    for m in r.w_hh_rec.iter_mut().chain(std::iter::once(&mut r.w_out)) {
+        for (k, w) in m.iter_mut().enumerate() {
+            if k % 3 == 0 {
+                *w = -w.abs();
+            }
+        }
+    }
+    serde_json::to_string(&r.snapshot()).expect("snapshot")
+}
+
+/// A runner restored from `json` with its weights stored as `storage`.
+fn storage_twin(json: &str, storage: crate::config::WeightStorage) -> Runner {
+    let mut v: serde_json::Value = serde_json::from_str(json).expect("snapshot json");
+    v["net"]["weight_storage"] = serde_json::to_value(storage).expect("storage");
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    r.import_network_json(&v.to_string()).expect("import twin");
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    r.set_morpho_async(false);
+    r
+}
+
+/// Sparse weight storage keeps the two signs apart as dense storage does:
+/// a sparse twin of a separately integrating network steps bit for bit
+/// like the dense one (spikes, membranes, both receptor states), at depths
+/// 0 and 1, on the serial branches and on the parallel ones (forced), and
+/// with graded cells, whose split drive matches too.
+#[test]
+fn sparse_storage_integrates_separately_like_dense() {
+    use crate::config::WeightStorage;
+    /// Forces the parallel branches on this thread while alive.
+    struct Forced(Option<SimParallelStatus>);
+    impl Forced {
+        fn parallel() -> Self {
+            let status = SimParallelStatus {
+                enabled: true,
+                worker_budget: 2,
+                max_workers: 2,
+                ramp_ratio: 1.0,
+                health_ratio: 1.0,
+                light_neuron_threshold: 1,
+                heavy_neuron_threshold: 1,
+                matrix_ops_threshold: usize::MAX,
+            };
+            Self(FORCED_SIM_PARALLEL.with(|f| f.replace(Some(status))))
+        }
+    }
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED_SIM_PARALLEL.with(|f| f.set(self.0));
+        }
+    }
+    let bits = |xs: &[Array1<f64>]| -> Vec<Vec<u64>> {
+        xs.iter()
+            .map(|v| v.iter().map(|x| x.to_bits()).collect())
+            .collect()
+    };
+    let split_bits = |d: Option<(Array1<f64>, Array1<f64>)>| {
+        d.map(|(e, i)| {
+            let e: Vec<u64> = e.iter().map(|x| x.to_bits()).collect();
+            let i: Vec<u64> = i.iter().map(|x| x.to_bits()).collect();
+            (e, i)
+        })
+    };
+    for (depth, parallel, graded) in [
+        (0, false, false),
+        (1, false, false),
+        (0, true, false),
+        (1, true, false),
+        (1, false, true),
+    ] {
+        let json = separate_network(depth, 24, graded);
+        let mut d = storage_twin(&json, WeightStorage::Dense);
+        let mut s = storage_twin(&json, WeightStorage::Sparse);
+        assert!(!d.any_sparse_weights());
+        assert!(
+            s.any_sparse_weights() && s.sparse_out.is_some(),
+            "the sparse twin stores its recurrence and readout sparse"
+        );
+        let case = format!("depth {depth}, parallel {parallel}, graded {graded}");
+        let forced = parallel.then(Forced::parallel);
+        PARALLEL_ACCUMULATION_ENTRIES.with(std::cell::Cell::take);
+        let mut gaba = 0.0f64;
+        for step in 0..40 {
+            let x: Vec<i8> = (0..6)
+                .map(|i| i8::from((step * 7 + i * 3) % 5 < 2))
+                .collect();
+            if graded {
+                for l in 0..2 {
+                    assert_eq!(
+                        split_bits(d.graded_drive_hidden_ei(l, true)),
+                        split_bits(s.graded_drive_hidden_ei(l, true)),
+                        "{case}: graded drive of layer {l} at step {step}"
+                    );
+                }
+                assert_eq!(
+                    split_bits(d.graded_drive_output_ei(1, true)),
+                    split_bits(s.graded_drive_output_ei(1, true)),
+                    "{case}: graded readout drive at step {step}"
+                );
+            }
+            d.step(Some(&x));
+            s.step(Some(&x));
+            assert_eq!(d.last_spk_h, s.last_spk_h, "{case}: spikes at step {step}");
+            assert_eq!(d.last_spk_o, s.last_spk_o, "{case}: readout at {step}");
+            assert_eq!(bits(&d.v_h), bits(&s.v_h), "{case}: membranes at {step}");
+            assert_eq!(
+                bits(&d.syn_ampa_h),
+                bits(&s.syn_ampa_h),
+                "{case}: AMPA at step {step}"
+            );
+            assert_eq!(
+                bits(&d.syn_gaba_h),
+                bits(&s.syn_gaba_h),
+                "{case}: GABA at step {step}"
+            );
+            assert_eq!(
+                d.syn_gaba_o.mapv(f64::to_bits),
+                s.syn_gaba_o.mapv(f64::to_bits),
+                "{case}: readout GABA at step {step}"
+            );
+            gaba = s
+                .syn_gaba_h
+                .iter()
+                .flat_map(|v| v.iter().copied())
+                .fold(gaba, f64::max);
+        }
+        if parallel && cfg!(feature = "parallel") {
+            let entries = PARALLEL_ACCUMULATION_ENTRIES.with(std::cell::Cell::take);
+            assert!(
+                entries.layer0 > 0 && entries.hidden > 0 && entries.readout > 0,
+                "{case}: the parallel branches did not run: {entries:?}"
+            );
+        }
+        drop(forced);
+        assert!(
+            gaba > 0.0,
+            "{case}: no inhibitory receptor state was driven"
+        );
+    }
 }
