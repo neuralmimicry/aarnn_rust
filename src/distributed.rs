@@ -43527,6 +43527,14 @@ mod central_backup_tests {
         let gib = 1u64 << 30;
         {
             let mut state = orchestrator.state.write().await;
+            // Every layer is owned by qc00 (pins past the network's layers
+            // are ignored): the other nodes can hold warm copies only.
+            let pins = (0..16)
+                .map(|layer| format!("\"{layer}\":\"qc00\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            state.layer_pins =
+                LayerPins::parse(&format!(r#"{{"net":{{{pins}}}}}"#)).expect("valid pins");
             state.release_startup_placement_hold(Duration::from_secs(60));
             // qc02: 20 GB, nothing left for loads; qc04: 80 GB, plenty.
             set_memory(&mut state, "qc02", 20 * gib, 0, Vec::new());
@@ -43535,11 +43543,13 @@ mod central_backup_tests {
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         let distribution = &state.network_registry["net"].distribution;
-        assert!(distribution["qc00"].layers.contains(&0), "{distribution:?}");
+        let layers = distribution["qc00"].layers.clone();
+        assert!(layers.contains(&0), "{distribution:?}");
         assert!(!distribution.contains_key("qc02"), "{distribution:?}");
-        assert!(
-            distribution["qc04"].backup_layers.contains(&0),
-            "{distribution:?}"
+        assert!(distribution["qc04"].layers.is_empty(), "{distribution:?}");
+        assert_eq!(
+            distribution["qc04"].backup_layers, layers,
+            "every layer keeps its warm copy on the node with room: {distribution:?}"
         );
         assert!(!queued_nodes(&state, "net").contains(&"qc02".to_owned()));
         assert!(state.warm_copy_verdicts["net"].contains("qc02"));
