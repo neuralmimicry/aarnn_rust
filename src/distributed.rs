@@ -2164,18 +2164,26 @@ fn update_workspace_manifest_saved_at(path: &str, saved_at_ms: u64) -> anyhow::R
     atomic_write_workspace_snapshot(path, &payload)
 }
 
-fn persist_workspace_snapshot(
+/// Write a network's workspace snapshot from a captured state, serialised
+/// straight into the file (pretty, the bytes `Runner::export_network_json`
+/// gives), then record the save in its manifest. An atomic write needs room
+/// for the new copy beside the old one: the disk check counts the file it
+/// replaces (the new one's size is known only once written; a network
+/// changes size slowly).
+fn persist_workspace_snapshot_from(
     binding: &NetworkWorkspaceBinding,
-    snapshot_json: &str,
+    snapshot: &CapturedSnapshotBody,
 ) -> anyhow::Result<()> {
-    // An atomic write needs room for the new copy beside the old one; a full
-    // disk would otherwise fail mid-write or starve the host.
-    crate::monitor::check_disk_for_write(
-        std::path::Path::new(&binding.latest_snapshot_path),
-        snapshot_json.len() as u64,
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
-    atomic_write_workspace_snapshot(&binding.latest_snapshot_path, snapshot_json.as_bytes())?;
+    let path = std::path::Path::new(&binding.latest_snapshot_path);
+    let previous = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    crate::monitor::check_disk_for_write(path, previous).map_err(|e| anyhow::anyhow!(e))?;
+    snapshot.write_file(path, false)?;
+    touch_workspace_manifest(binding);
+    Ok(())
+}
+
+/// Record the save time in the workspace's manifest (a failure is logged).
+fn touch_workspace_manifest(binding: &NetworkWorkspaceBinding) {
     if let Some(manifest_path) = binding.manifest_path.as_deref() {
         if let Err(err) = update_workspace_manifest_saved_at(manifest_path, now_ms()) {
             nm_err!(
@@ -2185,7 +2193,6 @@ fn persist_workspace_snapshot(
             );
         }
     }
-    Ok(())
 }
 
 async fn run_workspace_autosave_writer(
@@ -2208,7 +2215,7 @@ async fn run_workspace_autosave_writer(
         let committed_step = job.committed_step;
         let workspace_id = job.binding.workspace_id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            persist_workspace_snapshot(&job.binding, &job.snapshot_json)
+            persist_workspace_snapshot_from(&job.binding, &job.snapshot)
         })
         .await;
         match result {
@@ -5855,6 +5862,40 @@ fn capture_local_shard_snapshot(net: &ManagedNetwork) -> Result<CapturedShardSna
     })
 }
 
+impl CapturedSnapshotBody {
+    /// The step the captured state is at: the runner's, or what a durable
+    /// owner's bytes record (which can trail the runner).
+    fn step(&self) -> Result<u64, String> {
+        match self {
+            Self::Runner(snapshot) => Ok(snapshot.t as u64),
+            #[cfg(feature = "replicated_durability")]
+            Self::Durable(snapshot) => {
+                crate::runner::decode_snapshot_metadata_from_slice(snapshot.as_bytes())
+                    .map(|metadata| metadata.t as u64)
+                    .map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    /// Write the state to `path` atomically: a captured runner state is
+    /// serialised straight into the file (the bytes `into_json` gives),
+    /// durable bytes are written as they are.
+    fn write_file(&self, path: &std::path::Path, compact: bool) -> anyhow::Result<u64> {
+        match self {
+            Self::Runner(snapshot) => crate::runner::write_snapshot_file(
+                path,
+                snapshot,
+                crate::runner::SnapshotJsonStyle::compact_if(compact),
+            ),
+            #[cfg(feature = "replicated_durability")]
+            Self::Durable(snapshot) => crate::shared_fs::atomic_write_streamed(path, |out| {
+                std::io::Write::write_all(out, snapshot.as_bytes())?;
+                Ok(())
+            }),
+        }
+    }
+}
+
 impl CapturedShardSnapshot {
     /// `(snapshot_json, channel_state_json, step, sim_time_ms_bits)`, exactly
     /// as `Runner::export_network_json` would have produced them, or without
@@ -5910,14 +5951,11 @@ fn write_snapshot_json(
     snapshot: &crate::runner::Snapshot,
     compact: bool,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut out = std::io::BufWriter::with_capacity(1 << 16, out);
-    if compact {
-        serde_json::to_writer(&mut out, snapshot)?;
-    } else {
-        serde_json::to_writer_pretty(&mut out, snapshot)?;
-    }
-    out.flush()
+    crate::runner::write_snapshot_json(
+        out,
+        snapshot,
+        crate::runner::SnapshotJsonStyle::compact_if(compact),
+    )
 }
 
 impl StreamedSnapshotExport {
@@ -14306,12 +14344,13 @@ pub struct DistributedNode {
         Arc<std::sync::RwLock<Option<StableWorkerRegistrationHandler>>>,
 }
 
-/// A snapshot captured after an authoritative step commit.  The JSON is
+/// A snapshot captured after an authoritative step commit.  The state is
 /// owned before it enters the queue, so filesystem publication never reads a
-/// live Runner or holds a network lock.
+/// live Runner or holds a network lock; it is serialised straight into the
+/// file, never held as text.
 struct WorkspaceAutosaveJob {
     binding: NetworkWorkspaceBinding,
-    snapshot_json: String,
+    snapshot: CapturedSnapshotBody,
     committed_step: u64,
 }
 
@@ -25306,10 +25345,15 @@ impl DistributedNode {
             let autosave_job = if let Some(binding) = net.workspace_binding.as_ref() {
                 let autosave_steps = binding.autosave_steps.max(1) as usize;
                 if autosave_steps == 1 || net.runner.t % autosave_steps == 0 {
-                    match local_shard_snapshot(&net) {
-                        Ok((snapshot_json, _, committed_step, _)) => Some(WorkspaceAutosaveJob {
+                    // Only the copy is taken under the lock; the writer
+                    // serialises it into the file.
+                    match capture_local_shard_snapshot(&net).and_then(|captured| {
+                        let committed_step = captured.snapshot.step()?;
+                        Ok((captured.snapshot, committed_step))
+                    }) {
+                        Ok((snapshot, committed_step)) => Some(WorkspaceAutosaveJob {
                             binding: binding.clone(),
-                            snapshot_json,
+                            snapshot,
                             committed_step,
                         }),
                         Err(err) => {

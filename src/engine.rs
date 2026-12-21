@@ -216,6 +216,16 @@ impl EngineSnapshot {
     pub fn to_json(&self) -> anyhow::Result<String> {
         Ok(serde_json::to_string_pretty(&self.0)?)
     }
+
+    /// [`EngineSnapshot::to_json`]'s bytes (or compact ones), written into
+    /// `out` as they are serialised, never held as one string.
+    pub fn write_json<W: std::io::Write>(
+        &self,
+        out: W,
+        style: crate::runner::SnapshotJsonStyle,
+    ) -> anyhow::Result<()> {
+        Ok(crate::runner::write_snapshot_json(out, &self.0, style)?)
+    }
 }
 
 pub struct RunnerEngine {
@@ -830,8 +840,21 @@ impl RunnerEngine {
         self.last_step_error.as_deref()
     }
 
+    /// The snapshot as pretty JSON text, serialised from the runner's
+    /// state without copying it ([`Runner::export_network_json`]).
     pub fn export_snapshot_json(&self) -> anyhow::Result<String> {
-        self.capture_snapshot().to_json()
+        self.runner.export_network_json()
+    }
+
+    /// [`RunnerEngine::export_snapshot_json`]'s bytes (or compact ones),
+    /// written into `out` as they are serialised: no copy of the state and
+    /// no text in memory ([`Runner::write_network_json`]).
+    pub fn write_snapshot_json<W: std::io::Write>(
+        &self,
+        out: W,
+        style: crate::runner::SnapshotJsonStyle,
+    ) -> anyhow::Result<()> {
+        self.runner.write_network_json(out, style)
     }
 
     /// The engine's state as an owned snapshot. Capturing copies the state;

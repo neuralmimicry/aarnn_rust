@@ -208,15 +208,41 @@ fn generate_workspace_id(name: Option<&str>) -> String {
 /// temporary file's descriptor: a rename keeps the inode, size and mtime, so
 /// no later stat by path (which could see another writer's file) is needed.
 fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<FileIdentity> {
+    atomic_write_streamed(path, |out| {
+        std::io::Write::write_all(out, bytes)?;
+        Ok(())
+    })
+}
+
+/// [`atomic_write`] of what `write` writes into the (buffered) temporary
+/// file: a snapshot serialised as it is written, never held in memory. A
+/// failed write removes the temporary file.
+fn atomic_write_streamed<F>(path: &Path, write: F) -> anyhow::Result<FileIdentity>
+where
+    F: FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()>,
+{
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create parent dir '{}'", parent.display()))?;
     }
     let tmp_path = path.with_extension(format!("tmp-{}", fastrand::u32(..)));
-    let mut file = std::fs::File::create(&tmp_path)
-        .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
-    std::io::Write::write_all(&mut file, bytes)
-        .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
+    let written = (|| {
+        let file = std::fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        write(&mut out)
+            .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
+        out.into_inner()
+            .map_err(|error| error.into_error())
+            .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))
+    })();
+    let file = match written {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
     file.sync_all()
         .with_context(|| format!("failed to flush temp file '{}'", tmp_path.display()))?;
     let identity = FileIdentity::of(
@@ -2729,7 +2755,6 @@ impl RuntimeManager {
                         }
                     };
                     handle_for_reset.note_engine_changed();
-                    let snapshot_json = engine.export_snapshot_json()?;
                     *handle_for_reset.status_cache.blocking_write() = engine.status();
                     *handle_for_reset.activity_cache.blocking_write() = engine.activity();
                     {
@@ -2743,7 +2768,12 @@ impl RuntimeManager {
                         .resume_suppressed
                         .store(false, Ordering::SeqCst);
                     handle_for_reset.running.store(run_after, Ordering::SeqCst);
-                    let persisted = persist_handle_files(&handle_for_reset, &snapshot_json, false);
+                    // Written from the engine, held here, as it is serialised.
+                    let persisted = persist_handle_files(
+                        &handle_for_reset,
+                        SnapshotSource::Engine(&engine),
+                        false,
+                    );
                     drop(engine);
                     persisted.map(|()| replaced)
                 })
@@ -3178,12 +3208,11 @@ impl RuntimeManager {
                 manifest.updated_at_ms = now_ms();
                 manifest.engine = engine.spec().clone();
             }
-            let snapshot_json = engine.export_snapshot_json()?;
             {
                 let mut manifest = handle_for_step.manifest.blocking_write();
                 manifest.last_saved_at_ms = Some(now_ms());
             }
-            persist_handle_files(&handle_for_step, &snapshot_json, false)
+            persist_handle_files(&handle_for_step, SnapshotSource::Engine(&engine), false)
         })
         .await
         .context("workspace step task failed")??;
@@ -3205,14 +3234,13 @@ impl RuntimeManager {
                 .engine
                 .lock()
                 .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-            let snapshot_json = engine.export_snapshot_json()?;
             {
                 let mut manifest = handle_for_save.manifest.blocking_write();
                 manifest.updated_at_ms = now_ms();
                 manifest.last_saved_at_ms = Some(now_ms());
                 manifest.engine = engine.spec().clone();
             }
-            persist_handle_files(&handle_for_save, &snapshot_json, false)
+            persist_handle_files(&handle_for_save, SnapshotSource::Engine(&engine), false)
         })
         .await
         .context("workspace save task failed")??;
@@ -4158,7 +4186,6 @@ fn install_workspace_import(
     handle.note_engine_changed();
 
     let result = (|| -> anyhow::Result<()> {
-        let snapshot_json = engine.export_snapshot_json()?;
         {
             let status = engine.status();
             let activity = engine.activity();
@@ -4177,7 +4204,7 @@ fn install_workspace_import(
             .store(req.auto_start.unwrap_or(false), Ordering::SeqCst);
         persist_handle_files(
             handle,
-            &snapshot_json,
+            SnapshotSource::Engine(&engine),
             req.replace_baseline.unwrap_or(false),
         )
     })();
@@ -4410,15 +4437,53 @@ fn write_manifest_locked(handle: &WorkspaceHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a workspace snapshot file is written from.
+#[derive(Clone, Copy)]
+enum SnapshotSource<'a> {
+    /// Text already in memory.
+    Text(&'a str),
+    /// The live engine, whose lock the caller holds: serialised from its
+    /// state as the file is written (no copy, no text in memory).
+    Engine(&'a RunnerEngine),
+    /// A captured state (an autosave), serialised as the file is written.
+    Captured(&'a crate::engine::EngineSnapshot),
+}
+
+impl<'a> From<&'a str> for SnapshotSource<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl<'a> From<&'a String> for SnapshotSource<'a> {
+    fn from(text: &'a String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl SnapshotSource<'_> {
+    /// The snapshot file's bytes (pretty JSON, as every source wrote it).
+    fn write_to(self, out: &mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()> {
+        let style = crate::runner::SnapshotJsonStyle::Pretty;
+        match self {
+            Self::Text(text) => std::io::Write::write_all(out, text.as_bytes())?,
+            Self::Engine(engine) => engine.write_snapshot_json(&mut *out, style)?,
+            Self::Captured(snapshot) => snapshot.write_json(&mut *out, style)?,
+        }
+        Ok(())
+    }
+}
+
 /// Write the snapshot of `generation` unless a newer one is on disk; the
 /// caller holds `persist.writer`. Returns whether it wrote.
-fn write_snapshot_locked(
+fn write_snapshot_locked<'a>(
     handle: &WorkspaceHandle,
     generation: u64,
-    snapshot_json: &str,
+    snapshot: impl Into<SnapshotSource<'a>>,
     write_baseline: bool,
     create_dir: bool,
 ) -> anyhow::Result<bool> {
+    let snapshot = snapshot.into();
     if handle.persist.closed.load(Ordering::SeqCst)
         || generation <= handle.persist.written.load(Ordering::SeqCst)
     {
@@ -4437,12 +4502,12 @@ fn write_snapshot_locked(
             .with_context(|| format!("failed to create '{}'", handle.dir.display()))?;
     }
     if write_baseline {
-        atomic_write(
-            handle.baseline_snapshot_path().as_path(),
-            snapshot_json.as_bytes(),
-        )?;
+        atomic_write_streamed(handle.baseline_snapshot_path().as_path(), |out| {
+            snapshot.write_to(out)
+        })?;
     }
-    let identity = atomic_write(&handle.latest_snapshot_path(), snapshot_json.as_bytes())?;
+    let identity =
+        atomic_write_streamed(&handle.latest_snapshot_path(), |out| snapshot.write_to(out))?;
     *lock_ignoring_poison(&handle.persist.own_snapshot) = Some(identity);
     handle.persist.written.store(generation, Ordering::SeqCst);
     #[cfg(test)]
@@ -4459,18 +4524,18 @@ fn persist_manifest(handle: &WorkspaceHandle) -> anyhow::Result<()> {
 }
 
 /// Write the snapshot and the manifest now (creation, lifecycle changes,
-/// explicit saves). The caller exported `snapshot_json` from the current
-/// state with stepping paused, so it is newer than any queued autosave,
-/// which is dropped.
-fn persist_handle_files(
+/// explicit saves). The caller exported the snapshot text from the current
+/// state, or holds the engine (`SnapshotSource::Engine`), with stepping
+/// paused, so it is newer than any queued autosave, which is dropped.
+fn persist_handle_files<'a>(
     handle: &WorkspaceHandle,
-    snapshot_json: &str,
+    snapshot: impl Into<SnapshotSource<'a>>,
     write_baseline: bool,
 ) -> anyhow::Result<()> {
     let generation = handle.persist.next_generation();
     lock_ignoring_poison(&handle.persist.pending).take();
     let _writer = lock_ignoring_poison(&handle.persist.writer);
-    write_snapshot_locked(handle, generation, snapshot_json, write_baseline, true)?;
+    write_snapshot_locked(handle, generation, snapshot, write_baseline, true)?;
     write_manifest_locked(handle)
 }
 
@@ -4530,10 +4595,11 @@ fn drain_autosaves(handle: &WorkspaceHandle) {
         std::thread::sleep(Duration::from_millis(
             handle.persist.autosave_delay_ms.load(Ordering::SeqCst),
         ));
-        let written = snapshot.to_json().and_then(|json| {
-            drop(snapshot);
+        // Serialised straight into the file: no text beside the capture.
+        let written = (|| -> anyhow::Result<()> {
             let _writer = lock_ignoring_poison(&handle.persist.writer);
-            if write_snapshot_locked(handle, generation, &json, false, false)? {
+            let source = SnapshotSource::Captured(&snapshot);
+            if write_snapshot_locked(handle, generation, source, false, false)? {
                 // The snapshot of this time is on disk now.
                 {
                     let mut manifest = handle.manifest.blocking_write();
@@ -4543,7 +4609,8 @@ fn drain_autosaves(handle: &WorkspaceHandle) {
                 write_manifest_locked(handle)?;
             }
             Ok(())
-        });
+        })();
+        drop(snapshot);
         if let Err(error) = written {
             nm_err!(
                 "[warn] runtime workspace '{}' autosave failed: {}",
