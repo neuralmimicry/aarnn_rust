@@ -223,16 +223,19 @@ impl BioConfig {
     }
 }
 
-/// Synapses of one transmitter between two cell classes that act through a
-/// known receptor: every synapse is kept, with this effect in place of its
-/// transmitter's sign. One transmitter can excite through one receptor and
+/// Synapses between two cell classes that act through a known receptor:
+/// every synapse is kept, with this effect in place of its transmitter's
+/// sign. One transmitter can excite through one receptor and
 /// inhibit through another, and the connectome shows only the transmitter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceptorRule {
     pub name: String,
-    /// Transmitter of the presynaptic cells the rule holds for.
-    pub transmitter: String,
+    /// Transmitter of the presynaptic cells the rule holds for. Absent: the
+    /// classes decide alone, for cells whose transmitter the release leaves
+    /// unknown or predicts wrongly.
+    #[serde(default)]
+    pub transmitter: Option<String>,
     pub pre_prefixes: Vec<String>,
     pub post_prefixes: Vec<String>,
     /// Effect of one synapse in units of the network's weight per synapse,
@@ -285,7 +288,10 @@ impl<'a> Receptors<'a> {
         Self {
             rules: &cfg.receptors,
             pre: side(&|r, n| {
-                n.nt.as_deref() == Some(r.transmitter.as_str()) && named(n, &r.pre_prefixes)
+                r.transmitter
+                    .as_deref()
+                    .is_none_or(|t| n.nt.as_deref() == Some(t))
+                    && named(n, &r.pre_prefixes)
             }),
             post: side(&|r, n| named(n, &r.post_prefixes)),
         }
@@ -714,11 +720,12 @@ impl BioConfig {
         }
         for r in &c.receptors {
             r.check()?;
-            if !c.signs.contains_key(&r.transmitter) {
+            if let Some(t) = r.transmitter.as_deref()
+                && !c.signs.contains_key(t)
+            {
                 bail!(
-                    "receptor rule {}: transmitter {:?} is not in [signs]",
-                    r.name,
-                    r.transmitter
+                    "receptor rule {}: transmitter {t:?} is not in [signs]",
+                    r.name
                 );
             }
         }
