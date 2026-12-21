@@ -2164,18 +2164,26 @@ fn update_workspace_manifest_saved_at(path: &str, saved_at_ms: u64) -> anyhow::R
     atomic_write_workspace_snapshot(path, &payload)
 }
 
-fn persist_workspace_snapshot(
+/// Write a network's workspace snapshot from a captured state, serialised
+/// straight into the file (pretty, the bytes `Runner::export_network_json`
+/// gives), then record the save in its manifest. An atomic write needs room
+/// for the new copy beside the old one: the disk check counts the file it
+/// replaces (the new one's size is known only once written; a network
+/// changes size slowly).
+fn persist_workspace_snapshot_from(
     binding: &NetworkWorkspaceBinding,
-    snapshot_json: &str,
+    snapshot: &CapturedSnapshotBody,
 ) -> anyhow::Result<()> {
-    // An atomic write needs room for the new copy beside the old one; a full
-    // disk would otherwise fail mid-write or starve the host.
-    crate::monitor::check_disk_for_write(
-        std::path::Path::new(&binding.latest_snapshot_path),
-        snapshot_json.len() as u64,
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
-    atomic_write_workspace_snapshot(&binding.latest_snapshot_path, snapshot_json.as_bytes())?;
+    let path = std::path::Path::new(&binding.latest_snapshot_path);
+    let previous = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    crate::monitor::check_disk_for_write(path, previous).map_err(|e| anyhow::anyhow!(e))?;
+    snapshot.write_file(path, false)?;
+    touch_workspace_manifest(binding);
+    Ok(())
+}
+
+/// Record the save time in the workspace's manifest (a failure is logged).
+fn touch_workspace_manifest(binding: &NetworkWorkspaceBinding) {
     if let Some(manifest_path) = binding.manifest_path.as_deref() {
         if let Err(err) = update_workspace_manifest_saved_at(manifest_path, now_ms()) {
             nm_err!(
@@ -2185,7 +2193,6 @@ fn persist_workspace_snapshot(
             );
         }
     }
-    Ok(())
 }
 
 async fn run_workspace_autosave_writer(
@@ -2208,7 +2215,7 @@ async fn run_workspace_autosave_writer(
         let committed_step = job.committed_step;
         let workspace_id = job.binding.workspace_id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            persist_workspace_snapshot(&job.binding, &job.snapshot_json)
+            persist_workspace_snapshot_from(&job.binding, &job.snapshot)
         })
         .await;
         match result {
@@ -5853,6 +5860,40 @@ fn capture_local_shard_snapshot(net: &ManagedNetwork) -> Result<CapturedShardSna
     })
 }
 
+impl CapturedSnapshotBody {
+    /// The step the captured state is at: the runner's, or what a durable
+    /// owner's bytes record (which can trail the runner).
+    fn step(&self) -> Result<u64, String> {
+        match self {
+            Self::Runner(snapshot) => Ok(snapshot.t as u64),
+            #[cfg(feature = "replicated_durability")]
+            Self::Durable(snapshot) => {
+                crate::runner::decode_snapshot_metadata_from_slice(snapshot.as_bytes())
+                    .map(|metadata| metadata.t as u64)
+                    .map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    /// Write the state to `path` atomically: a captured runner state is
+    /// serialised straight into the file (the bytes `into_json` gives),
+    /// durable bytes are written as they are.
+    fn write_file(&self, path: &std::path::Path, compact: bool) -> anyhow::Result<u64> {
+        match self {
+            Self::Runner(snapshot) => crate::runner::write_snapshot_file(
+                path,
+                snapshot,
+                crate::runner::SnapshotJsonStyle::compact_if(compact),
+            ),
+            #[cfg(feature = "replicated_durability")]
+            Self::Durable(snapshot) => crate::shared_fs::atomic_write_streamed(path, |out| {
+                std::io::Write::write_all(out, snapshot.as_bytes())?;
+                Ok(())
+            }),
+        }
+    }
+}
+
 impl CapturedShardSnapshot {
     /// `(snapshot_json, channel_state_json, step, sim_time_ms_bits)`, exactly
     /// as `Runner::export_network_json` would have produced them, or without
@@ -5908,14 +5949,11 @@ fn write_snapshot_json(
     snapshot: &crate::runner::Snapshot,
     compact: bool,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut out = std::io::BufWriter::with_capacity(1 << 16, out);
-    if compact {
-        serde_json::to_writer(&mut out, snapshot)?;
-    } else {
-        serde_json::to_writer_pretty(&mut out, snapshot)?;
-    }
-    out.flush()
+    crate::runner::write_snapshot_json(
+        out,
+        snapshot,
+        crate::runner::SnapshotJsonStyle::compact_if(compact),
+    )
 }
 
 impl StreamedSnapshotExport {
@@ -10819,20 +10857,22 @@ struct RunnerParameters {
 
 impl RunnerParameters {
     /// A fresh runner for `snapshot`'s configuration with these parameters,
-    /// ready for its import (`Runner::for_snapshot_import`).
-    fn new_runner_for(self, snapshot: &crate::runner::Snapshot) -> Runner {
+    /// ready for its import (`Runner::try_for_snapshot_import`); the reason
+    /// when this model cannot run it ([`Runner::try_new`]).
+    fn new_runner_for(self, snapshot: &crate::runner::Snapshot) -> Result<Runner, String> {
         #[allow(unused_mut)]
-        let mut runner = Runner::for_snapshot_import(
+        let mut runner = Runner::try_for_snapshot_import(
             self.lif,
             self.stdp,
             snapshot.net.clone(),
             self.model,
             self.learning,
             snapshot.loads_sparse(),
-        );
+        )
+        .map_err(|error| error.to_string())?;
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         runner.set_morpho_async(self.morpho_async);
-        runner
+        Ok(runner)
     }
 }
 
@@ -10858,7 +10898,9 @@ fn build_warm_copy_runner(
         .map_err(|error| format!("owner {source} snapshot does not decode: {error}"))?;
     drop(snapshot_json);
     let owner_step = snapshot.t as u64;
-    let mut runner = parameters.new_runner_for(&snapshot);
+    let mut runner = parameters
+        .new_runner_for(&snapshot)
+        .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
     runner
         .import_snapshot(snapshot)
         .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
@@ -14183,12 +14225,13 @@ pub struct DistributedNode {
         Arc<std::sync::RwLock<Option<StableWorkerRegistrationHandler>>>,
 }
 
-/// A snapshot captured after an authoritative step commit.  The JSON is
+/// A snapshot captured after an authoritative step commit.  The state is
 /// owned before it enters the queue, so filesystem publication never reads a
-/// live Runner or holds a network lock.
+/// live Runner or holds a network lock; it is serialised straight into the
+/// file, never held as text.
 struct WorkspaceAutosaveJob {
     binding: NetworkWorkspaceBinding,
-    snapshot_json: String,
+    snapshot: CapturedSnapshotBody,
     committed_step: u64,
 }
 
@@ -23256,11 +23299,14 @@ impl DistributedNode {
                         let has_snapshot_topo = false;
                         let built = crate::node_loads::run_background(move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
-                            let mut runner = runner_parameters.new_runner_for(&snapshot);
-                            runner
-                                .import_snapshot(*snapshot)
-                                .map(|()| runner)
-                                .map_err(|error| error.to_string())
+                            runner_parameters
+                                .new_runner_for(&snapshot)
+                                .and_then(|mut runner| {
+                                    runner
+                                        .import_snapshot(*snapshot)
+                                        .map(|()| runner)
+                                        .map_err(|error| error.to_string())
+                                })
                         })
                         .await
                         .unwrap_or_else(|error| Err(format!("the import task failed: {error}")));
@@ -23406,8 +23452,9 @@ impl DistributedNode {
                     }
                     if !cmd.neuron_model.is_empty() {
                         if let Some(m) = NeuronModel::from_str(&cmd.neuron_model) {
-                            if net.runner.neuron_model != m {
-                                net.runner.set_model(m);
+                            // A model that cannot run this network is
+                            // refused (logged); the running one stays.
+                            if net.runner.neuron_model != m && net.runner.set_model(m) {
                                 #[cfg(feature = "superdense_executor")]
                                 net.superdense.reset();
                             }
@@ -23550,14 +23597,20 @@ impl DistributedNode {
                         let active_layers = active_layers.clone();
                         crate::node_loads::run_background(move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
-                            let mut runner = Runner::for_snapshot_import(
+                            // A network this model cannot run is refused
+                            // with its reason: here, or for an import shell
+                            // by its import.
+                            let mut runner = match Runner::try_for_snapshot_import(
                                 lif,
                                 stdp,
                                 net_cfg.clone(),
                                 model,
                                 learning,
                                 loads_sparse,
-                            );
+                            ) {
+                                Ok(runner) => runner,
+                                Err(error) => return Err(error.to_string()),
+                            };
                             if loads_sparse {
                                 nm_log!(
                                     "[info] LoadNetwork for {}: its weights load sparse; importing into an import shell ({} bytes of weights)",
@@ -23589,13 +23642,21 @@ impl DistributedNode {
                                     runner.rebuild_default_topology();
                                 }
                             }
-                            (runner, import_error)
+                            Ok((runner, import_error))
                         })
                         .await
                     };
                     #[cfg_attr(not(feature = "replicated_durability"), allow(unused_mut))]
                     let (mut runner, import_error) = match built {
-                        Ok(built) => built,
+                        Ok(Ok(built)) => built,
+                        Ok(Err(error)) => {
+                            nm_err!(
+                                "[error] LoadNetwork for {} not applied: {}",
+                                cmd.network_id,
+                                error
+                            );
+                            return;
+                        }
                         Err(error) => {
                             nm_err!(
                                 "[error] LoadNetwork for {} not applied: building its runner failed: {}",
@@ -24601,10 +24662,15 @@ impl DistributedNode {
             let autosave_job = if let Some(binding) = net.workspace_binding.as_ref() {
                 let autosave_steps = binding.autosave_steps.max(1) as usize;
                 if autosave_steps == 1 || net.runner.t % autosave_steps == 0 {
-                    match local_shard_snapshot(&net) {
-                        Ok((snapshot_json, _, committed_step, _)) => Some(WorkspaceAutosaveJob {
+                    // Only the copy is taken under the lock; the writer
+                    // serialises it into the file.
+                    match capture_local_shard_snapshot(&net).and_then(|captured| {
+                        let committed_step = captured.snapshot.step()?;
+                        Ok((captured.snapshot, committed_step))
+                    }) {
+                        Ok((snapshot, committed_step)) => Some(WorkspaceAutosaveJob {
                             binding: binding.clone(),
-                            snapshot_json,
+                            snapshot,
                             committed_step,
                         }),
                         Err(err) => {
@@ -46011,5 +46077,47 @@ fn release_stale_device_now(net_arc: &Arc<RwLock<ManagedNetwork>>) {
         .is_ok_and(|net| net.runner.device_stale());
     if stale && let Ok(mut net) = net_arc.try_write() {
         net.runner.release_stale_device();
+    }
+}
+
+/// Background imports refuse, with the reason, a snapshot whose synaptic
+/// reversal potentials the node's model cannot run, instead of panicking
+/// while building the runner for it.
+#[cfg(test)]
+mod synaptic_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_warm_copy_of_a_network_the_model_cannot_run_is_refused() {
+        // An RS network with an inhibitory reversal above its -70 mV rest:
+        // a LIF runner holds it (it does not use the reversal), AARNN
+        // refuses it.
+        let mut net = NetworkConfig::default();
+        net.aarnn_bio.izh_preset = "RS".into();
+        net.aarnn_bio.inhibitory_reversal_mv = Some(-60.0);
+        let owner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let json = owner.export_network_json().expect("snapshot");
+        let aarnn = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        let error = build_warm_copy_runner(runner_parameters(&aarnn), "owner", json.clone())
+            .err()
+            .expect("refused");
+        assert!(
+            error.contains("synaptic reversal potentials refused"),
+            "{error}"
+        );
+        let lif = runner_parameters(&owner);
+        assert!(build_warm_copy_runner(lif, "owner", json).is_ok());
     }
 }

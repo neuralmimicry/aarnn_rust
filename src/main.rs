@@ -1948,14 +1948,14 @@ fn align_startup_snapshot(
     let snapshot_seed = decoded.rng_seed;
     let seed = snapshot_seed.unwrap_or_else(|| stable_snapshot_seed(&snapshot_json));
     let loads_sparse = decoded.loads_sparse();
-    let mut runner = crate::runner::Runner::for_snapshot_import(
+    let mut runner = crate::runner::Runner::try_for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         decoded.net,
         neuron_model,
         learning,
         loads_sparse,
-    );
+    )?;
     if snapshot_seed.is_none() {
         // Import may reset runtime arrays before restoring the optional seed.
         // Seed first so even a legacy snapshot without `rng_seed` stays stable.
@@ -1970,7 +1970,10 @@ fn align_startup_snapshot(
     aligned_config.sensory_target_layer = target_config.sensory_target_layer;
     aligned_config.output_source_layer = target_config.output_source_layer;
     aligned_config.spike_io = target_config.spike_io.clone();
-    runner.apply_config(aligned_config);
+    anyhow::ensure!(
+        runner.apply_config(aligned_config),
+        "startup snapshot I/O routing refused (see the log)"
+    );
 
     if runner.net.num_sensory_neurons != requested_sensory {
         runner.resize_sensory_seeded(requested_sensory, seed ^ 0x5345_4E53_4F52_5901);
@@ -3771,22 +3774,22 @@ fn handle_axon_delay_model_command(
         LearningRule::Aarnn => sim::Learning::Aarnn,
     };
     let loads_sparse = snapshot.loads_sparse();
-    let mut runner = Runner::for_snapshot_import(
+    let mut runner = Runner::try_for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         snapshot.net.clone(),
         neuron_model,
         learning,
         loads_sparse,
-    );
+    )?;
     runner.import_snapshot(snapshot)?;
     let change = runner.set_axon_delay_model(model);
-    let json = runner.export_network_json()?;
-    drop(runner);
+    // Serialised straight into the file (temporary file, fsync, rename).
     let output = std::path::Path::new(&command.output);
-    let tmp = output.with_extension("axon-delay-model.tmp");
-    std::fs::write(&tmp, json.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, output).with_context(|| format!("rename to {}", output.display()))?;
+    runner
+        .export_network_to_path(output, crate::runner::SnapshotJsonStyle::Pretty)
+        .with_context(|| format!("write {}", output.display()))?;
+    drop(runner);
     print_json_pretty(&serde_json::json!({
         "input": command.input,
         "output": command.output,
@@ -5521,7 +5524,7 @@ fn main() -> anyhow::Result<()> {
 
     // Step 4: Batch Simulation Execution
     // Perform the time-stepping simulation of the SNN.
-    let sim_out = sim::run_snn(
+    let sim_out = match sim::run_snn(
         args.simulation_time_ms,
         &lif,
         &stdp,
@@ -5530,7 +5533,14 @@ fn main() -> anyhow::Result<()> {
         &sensory_spikes,
         neuron_model,
         learning,
-    );
+    ) {
+        Ok(sim_out) => sim_out,
+        Err(msg) => {
+            return Err(anyhow::anyhow!(
+                "this network cannot run in batch mode: {msg}"
+            ));
+        }
+    };
 
     // Step 5: Post-Simulation Analysis and Reporting
     let total_h_spikes: usize = sim_out
@@ -5793,7 +5803,7 @@ fn run_continuous(
     seed: u64,
     aer_cfg: Option<AerIoConfig>,
 ) -> anyhow::Result<()> {
-    let mut runner = Runner::new(lif, stdp, net_cfg, neuron_model, learning);
+    let mut runner = Runner::try_new(lif, stdp, net_cfg, neuron_model, learning)?;
     if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
         eprintln!("{note}");
     }
@@ -6544,6 +6554,15 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 // longer than the import itself. The decode, build and import
                 // run on the node's bounded, lower-priority import pool, off
                 // the async runtime, with a progress line every few seconds.
+                // The preload builds `cfg` when there is no snapshot or its
+                // import fails: a configuration this model cannot run is
+                // refused here, as an error, not as a panic in the build.
+                if let Some(msg) = crate::runner::synaptic_refusal(&cfg, model) {
+                    anyhow::bail!(
+                        "node {} startup network refused: [synaptic] {msg}",
+                        args.brain_id
+                    );
+                }
                 let preload_started = std::time::Instant::now();
                 let progress = std::sync::Arc::new(crate::node_preload::PreloadProgress::new());
                 let preloaded = {
@@ -6633,15 +6652,17 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     aligned.sensory_target_layer = cfg.sensory_target_layer;
                     aligned.output_source_layer = cfg.output_source_layer;
                     aligned.spike_io = cfg.spike_io.clone();
-                    runner.apply_config(aligned);
-                    nm_log!(
-                        "[info] IO alignment from config applied for {}: S={} O={} in_layer={:?} out_layer={:?}",
-                        args.brain_id,
-                        runner.net.num_sensory_neurons,
-                        runner.net.num_output_neurons,
-                        runner.net.sensory_target_layer,
-                        runner.net.output_source_layer
-                    );
+                    // A refused alignment is logged by `apply_config`.
+                    if runner.apply_config(aligned) {
+                        nm_log!(
+                            "[info] IO alignment from config applied for {}: S={} O={} in_layer={:?} out_layer={:?}",
+                            args.brain_id,
+                            runner.net.num_sensory_neurons,
+                            runner.net.num_output_neurons,
+                            runner.net.sensory_target_layer,
+                            runner.net.output_source_layer
+                        );
+                    }
                 }
                 #[cfg(feature = "stable_executor_live")]
                 let mut stable_runtime = if let Some(path) = args.stable_runtime_manifest.as_ref() {
@@ -9101,7 +9122,6 @@ async fn write_node_snapshots_on_exit(
     };
     let mut written = 0;
     for (id, network) in networks {
-        let json = network.read().await.runner.export_network_json();
         let safe: String = id
             .chars()
             .map(|c| {
@@ -9113,13 +9133,22 @@ async fn write_node_snapshots_on_exit(
             })
             .collect();
         let path = dir.join(format!("{safe}.json"));
-        let tmp = dir.join(format!(".{safe}.json.tmp"));
-        match json.map_err(|error| error.to_string()).and_then(|json| {
-            std::fs::write(&tmp, json.as_bytes())
-                .and_then(|_| std::fs::rename(&tmp, &path))
-                .map_err(|error| error.to_string())
-        }) {
-            Ok(()) => {
+        // Serialised from the runner straight into the file (temporary
+        // file, fsync, rename), off the async workers: neither a copy of
+        // the state nor its text is held.
+        let target = path.clone();
+        let exported = tokio::task::spawn_blocking(move || {
+            network
+                .blocking_read()
+                .runner
+                .export_network_to_path(&target, crate::runner::SnapshotJsonStyle::Pretty)
+                .map_err(|error| format!("{error:#}"))
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|exported| exported);
+        match exported {
+            Ok(_) => {
                 written += 1;
                 nm_log!(
                     "[shutdown] final_snapshot network={id} path={}",

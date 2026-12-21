@@ -27,8 +27,8 @@
 use ndarray::{Array1, Array2, s};
 
 use crate::aarnn::dynamics::{
-    AarnnDecays, ActiveDendriteSpec, DendriteStructureSignal, NmdaGate, SynapticDriveParams,
-    apply_active_dendritic_compartment, apply_gap_junction_mean_field,
+    AarnnDecays, ActiveDendriteSpec, DendriteStructureSignal, EiSum, NmdaGate, SynapticDriveParams,
+    add_inh, apply_active_dendritic_compartment, apply_gap_junction_mean_field,
     apply_synaptic_filter as apply_aarnn_synaptic_filter, precalculate_decays,
     sanitize_current_array as sanitize_current_array_ref,
     sanitize_current_value as sanitize_current_value_ref,
@@ -87,7 +87,7 @@ use crate::hierarchical_sharding::{
 use crate::morphology::{EvolutionResult, Morphology};
 use crate::network::{BuiltNetwork, build_network};
 use crate::neuron_kernels::{
-    GradedParams, graded_release, graded_transition, izh_transition, lif_transition,
+    GradedParams, graded_release, graded_transition_syn, izh_transition_syn, lif_transition,
 };
 use crate::sim::{Learning, NeuronModel};
 #[cfg(feature = "growth3d")]
@@ -226,6 +226,15 @@ pub struct SparseGapLayer {
     pub cells: usize,
     /// `(i, j, g)` with `i < j < cells`: each junction once, conductance `g`.
     pub junctions: Vec<(u32, u32, f64)>,
+}
+
+/// A snapshot's presence matrices ([`Runner::snapshot_presence`]).
+struct SnapshotPresence {
+    p_in: Matrix2U32,
+    p_fwd: Vec<Matrix2U32>,
+    p_bwd: Vec<Matrix2U32>,
+    p_rec: Vec<Matrix2U32>,
+    p_out: Matrix2U32,
 }
 
 fn mat_from_nd(a: &Array2<f64>) -> Matrix2 {
@@ -4587,10 +4596,16 @@ impl Runner {
     fn use_cl(&mut self, manager: Option<Arc<OpenCLManager>>) {
         // The buffers first: they hold the old context too.
         self.clear_cl_buffers();
-        let old_core = std::mem::replace(
-            &mut self.cl,
-            crate::cl_compute::core_pipeline(manager.clone()),
-        );
+        let mut core = crate::cl_compute::core_pipeline(manager.clone());
+        if core.is_some() && self.synaptic_split() {
+            nm_log!(
+                "[error] [compute.backend] OpenCL core pipeline refused: \
+                 aarnn_synaptic_integration = separate has no device kernel; \
+                 the CPU reference runs the separate channels"
+            );
+            core = None;
+        }
+        let old_core = std::mem::replace(&mut self.cl, core);
         let old_any = std::mem::replace(&mut self.cl_any, manager);
         drop(old_core);
         // Tearing a context down takes a while; not on the step thread.
@@ -4677,6 +4692,9 @@ impl Runner {
             Some("sparse_weights")
         } else if !self.device_shapes_ok() {
             Some("matrix_shapes")
+        } else if self.synaptic_split() {
+            // No device kernel integrates separate E/I channels.
+            Some("separate_synaptic_integration")
         } else {
             None
         }
@@ -5011,7 +5029,7 @@ impl Runner {
     }
 
     fn default_aarnn_izh_params(&self) -> IzhikevichParams {
-        IzhikevichParams::from_preset(&self.net.aarnn_bio.izh_preset, self.lif.dt)
+        crate::aarnn::dynamics::izh_params_for(&self.net.aarnn_bio, self.lif.dt)
     }
 
     fn effective_izh_params(&self) -> Option<IzhikevichParams> {
@@ -5039,9 +5057,7 @@ impl Runner {
         fallback: IzhikevichParams,
     ) -> IzhikevichParams {
         match (self.neuron_model, bio) {
-            (NeuronModel::Aarnn, Some(b)) => {
-                IzhikevichParams::from_preset(&b.izh_preset, self.lif.dt)
-            }
+            (NeuronModel::Aarnn, Some(b)) => crate::aarnn::dynamics::izh_params_for(b, self.lif.dt),
             _ => fallback,
         }
     }
@@ -5240,6 +5256,190 @@ impl Runner {
         #[cfg(not(feature = "parallel"))]
         let _ = parallel;
         apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_gate, params)
+    }
+
+    /// Whether chemical synaptic input runs as separate excitatory and
+    /// inhibitory channels this step (`aarnn_synaptic_integration =
+    /// separate`, AARNN model only; other models have no receptor kinetics).
+    #[inline]
+    fn synaptic_split(&self) -> bool {
+        matches!(self.neuron_model, NeuronModel::Aarnn)
+            && self.net.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate
+    }
+
+    /// Inhibitory step-input vector of a population of `n` cells: `n` zeros
+    /// under separate integration, empty (every `EiSum` store skips it)
+    /// under the net integration.
+    #[inline]
+    fn inh_input(split: bool, n: usize) -> Array1<f64> {
+        Array1::<f64>::zeros(if split { n } else { 0 })
+    }
+
+    /// Whether the net integration runs conductance-based inhibition for
+    /// some cell type (`AarnnBioParams::inhibitory_reversal_mv`).
+    fn net_inhibitory_reversal_configured(&self) -> bool {
+        matches!(self.neuron_model, NeuronModel::Aarnn)
+            && !self.synaptic_split()
+            && (self.net.aarnn_bio.inhibitory_reversal_mv.is_some()
+                || (cfg!(feature = "growth3d")
+                    && self
+                        .net
+                        .neuron_types
+                        .iter()
+                        .any(|t| t.bio_params.inhibitory_reversal_mv.is_some())))
+    }
+
+    /// The net integration's conductance-based inhibition: a spiking cell
+    /// whose type sets `inhibitory_reversal_mv` and whose net chemical
+    /// synaptic input `curr (+ extra)` is inhibitory this step gets it as
+    /// its inhibitory channel in `syn`, integrated as a GABA-A conductance
+    /// towards that reversal (see `SynapticChannels`); `curr` and `extra`
+    /// are cleared there. Called after the synaptic stage and the
+    /// neuromodulated transmission and before any other input is added, so
+    /// electrical coupling, dendritic and tonic currents and the
+    /// adaptive-threshold offset stay currents, as under separate
+    /// integration. `population` is a hidden layer, or None for the
+    /// output. Graded cells keep their own (conductance) input model. No-op
+    /// under separate integration and when no cell type sets a reversal;
+    /// `syn` stays empty when no cell's input is inhibitory.
+    fn net_inhibitory_channels(
+        &self,
+        population: Option<usize>,
+        curr: &mut Array1<f64>,
+        mut extra: Option<&mut Array1<f64>>,
+        syn: &mut Vec<crate::aarnn::dynamics::SynapticChannels>,
+    ) {
+        if !syn.is_empty() || !self.net_inhibitory_reversal_configured() {
+            return;
+        }
+        let mut channels = Vec::new();
+        for j in 0..curr.len() {
+            let bio = match population {
+                Some(l) => self.hidden_bio_params(l, j),
+                None => self.output_bio_params(j),
+            };
+            if bio.graded_enabled || bio.inhibitory_reversal_mv.is_none() {
+                continue;
+            }
+            let extra_j = extra.as_ref().and_then(|b| b.get(j)).copied();
+            let s = curr[j] + extra_j.unwrap_or(0.0);
+            if s < 0.0 {
+                if channels.is_empty() {
+                    channels =
+                        vec![crate::aarnn::dynamics::SynapticChannels::default(); curr.len()];
+                }
+                channels[j].inh = -s;
+                curr[j] = 0.0;
+                if let Some(b) = extra.as_deref_mut().and_then(|b| b.get_mut(j)) {
+                    *b = 0.0;
+                }
+            }
+        }
+        if !channels.is_empty() {
+            *syn = channels;
+        }
+    }
+
+    /// The synaptic stage of one population under separate integration:
+    /// the receptor channels of every cell from its excitatory (`exc`) and
+    /// inhibitory (`inh`, negative sums) step input, through the
+    /// AMPA/NMDA/GABA kernels at every runtime depth, so depth 0 and depth
+    /// >= 1 share one synapse (see `SynapticIntegration::Separate`);
+    /// `depth_ge1` only enables the acetylcholine excitability gain, a depth
+    /// >= 1 feature as in the net form. `exc` is zeroed: the chemical drive
+    /// now lives in the channels and `exc` carries only the current-based
+    /// input added after this stage (electrical coupling, dendritic, tonic).
+    #[allow(clippy::too_many_arguments)]
+    fn synaptic_channel_stage(
+        depth_ge1: bool,
+        dt: f64,
+        default_bio: &crate::config::AarnnBioParams,
+        exc: &mut Array1<f64>,
+        inh: &Array1<f64>,
+        ampa: &mut Array1<f64>,
+        nmda: &mut Array1<f64>,
+        gaba: &mut Array1<f64>,
+        vmem: Option<&Array1<f64>>,
+        nmda_gate: NmdaGate,
+        bio_vec: Option<&Vec<crate::config::AarnnBioParams>>,
+        default_decays: &PrecalculatedDecays,
+    ) -> Vec<crate::aarnn::dynamics::SynapticChannels> {
+        let params = |i: usize| {
+            let (bio, d) = if let Some(b) = bio_vec.and_then(|bv| bv.get(i)) {
+                (b, Self::get_decays_static(dt, b))
+            } else {
+                (default_bio, *default_decays)
+            };
+            let mut p = SynapticDriveParams::from_bio(bio, d);
+            if !depth_ge1 {
+                // Neuromodulation is a depth >= 1 feature.
+                p.neuromod_excitability_gain = 1.0;
+            }
+            p
+        };
+        let channels = crate::aarnn::dynamics::apply_synaptic_filter_channels(
+            exc, inh, ampa, nmda, gaba, vmem, nmda_gate, params,
+        );
+        exc.fill(0.0);
+        channels
+    }
+
+    /// Post-filter efficacy factors (volume transmission) on the channels
+    /// of separate integration; no-op when `syn` is empty.
+    #[inline]
+    fn scale_synaptic_channels(
+        syn: &mut [crate::aarnn::dynamics::SynapticChannels],
+        factors: &Array1<f64>,
+    ) {
+        for (c, f) in syn.iter_mut().zip(factors.iter()) {
+            c.scale(*f);
+        }
+    }
+
+    /// [`Self::sanitize_current_array`] for the channels of separate
+    /// integration.
+    #[inline]
+    fn sanitize_synaptic_channels(syn: &mut [crate::aarnn::dynamics::SynapticChannels]) {
+        for c in syn.iter_mut() {
+            c.sanitize();
+        }
+    }
+
+    /// The input current a population shows (UI, snapshots, shard exchange
+    /// of the output current): `curr` plus, under separate integration, the
+    /// channels' legacy scalar view at the pre-transition potential `v`.
+    fn displayed_input_current(
+        curr: &Array1<f64>,
+        syn: &[crate::aarnn::dynamics::SynapticChannels],
+        v: &Array1<f64>,
+    ) -> Array1<f64> {
+        let mut out = curr.clone();
+        for (j, c) in syn.iter().enumerate() {
+            if let (Some(o), Some(vj)) = (out.get_mut(j), v.get(j)) {
+                *o += c.rest_equivalent_net(*vj);
+            }
+        }
+        out
+    }
+
+    /// Separate synaptic integration has no OpenCL kernel: refuse the device
+    /// core pipeline (accumulation, filter, transition) instead of letting
+    /// it run the net form. Loud, once per refusal; the CPU reference then
+    /// runs the separate channels.
+    #[cfg(feature = "opencl")]
+    fn refuse_device_core_for_separate_integration(&mut self) {
+        if self.cl.is_some() && self.synaptic_split() {
+            nm_log!(
+                "[error] [compute.backend] OpenCL core pipeline refused: \
+                 aarnn_synaptic_integration = separate has no device kernel \
+                 (the device would integrate the net E-I sum); the CPU \
+                 reference runs the separate channels"
+            );
+            let any = self.cl_any.clone();
+            self.clear_cl_buffers();
+            self.cl = None;
+            self.cl_any = any;
+        }
     }
 
     /// Depth-0 counterpart of [`Self::apply_synaptic_filter`]: same charge
@@ -5508,10 +5708,15 @@ impl Runner {
     /// device filtered (the device filter takes only the static
     /// acetylcholine gain). Exactly 1 at baseline.
     /// Returns the summed |drive| delivered (telemetry: synapse drive).
+    ///
+    /// Under separate synaptic integration the same efficacy scales every
+    /// receptor channel of `syn` (empty otherwise), and the telemetry counts
+    /// the excitatory and inhibitory drive both, at the cell's potential.
     fn neuromod_transmission(
         &self,
         layer: Option<usize>,
         curr: &mut Array1<f64>,
+        syn: &mut [crate::aarnn::dynamics::SynapticChannels],
         depth: usize,
         include_ach: bool,
     ) -> f64 {
@@ -5519,8 +5724,23 @@ impl Runner {
         let enabled = self.net.aarnn_neuromod_transmission_enabled
             && depth >= 1
             && matches!(self.neuron_model, NeuronModel::Aarnn);
+        let v_of = |j: usize| -> f64 {
+            match layer {
+                Some(l) => self.v_h.get(l).and_then(|v| v.get(j)).copied(),
+                None => self.v_o.get(j).copied(),
+            }
+            .unwrap_or(crate::aarnn::dynamics::NMDA_DEFAULT_REST_MV)
+        };
+        let channel_drive = |j: usize, c: &crate::aarnn::dynamics::SynapticChannels| -> f64 {
+            c.exc + c.g_nmda * (c.e_nmda - v_of(j)).max(0.0) + c.inh
+        };
         if !enabled {
-            return curr.iter().map(|v| v.abs()).sum();
+            return curr.iter().map(|v| v.abs()).sum::<f64>()
+                + syn
+                    .iter()
+                    .enumerate()
+                    .map(|(j, c)| channel_drive(j, c))
+                    .sum::<f64>();
         }
         let levels = self.neuromod_levels();
         let base = self.neuromod_baselines();
@@ -5558,6 +5778,10 @@ impl Runner {
             }
             *v *= g;
             sum += v.abs();
+            if let Some(c) = syn.get_mut(j) {
+                c.scale(g);
+                sum += channel_drive(j, c);
+            }
         }
         sum
     }
@@ -5873,6 +6097,11 @@ impl Runner {
         if self.graded_configured() {
             return false;
         }
+        // The device transition has neither the conductance-based
+        // inhibition of `inhibitory_reversal_mv` nor separate channels.
+        if self.net.aarnn_bio.inhibitory_reversal_mv.is_some() || self.synaptic_split() {
+            return false;
+        }
         #[cfg(feature = "growth3d")]
         {
             let reference = &self.net.aarnn_bio;
@@ -5935,7 +6164,20 @@ impl Runner {
         (0.0, 1.0)
     }
 
-    fn apply_active_dendritic_compartments_layer(&mut self, layer: usize, curr: &mut Array1<f64>) {
+    ///
+    /// Under separate synaptic integration (`syn` not empty) the compartment
+    /// is driven by the same scalar the net form sees, the current-based
+    /// input plus the channels' rest-equivalent net drive at the cell's
+    /// potential, and its gain then multiplies the excitatory channels (and
+    /// a positive current-based input) by the plateau gain and the
+    /// inhibitory channel (and a negative current-based input) by the
+    /// quarter gain, as the net form does by the sign of the net.
+    fn apply_active_dendritic_compartments_layer(
+        &mut self,
+        layer: usize,
+        curr: &mut Array1<f64>,
+        syn: &mut [crate::aarnn::dynamics::SynapticChannels],
+    ) {
         if !matches!(self.neuron_model, NeuronModel::Aarnn) || curr.is_empty() {
             return;
         }
@@ -5982,16 +6224,36 @@ impl Runner {
             let bio = self.hidden_bio_params(layer, j);
             let spec = ActiveDendriteSpec::from_bio(bio);
             let (dend_stim, branch_factor) = self.hidden_dendritic_structure_signal(layer, j);
+            let structure = DendriteStructureSignal {
+                local_stimulus: dend_stim,
+                branching_gain: branch_factor,
+            };
+            if let Some(c) = syn.get_mut(j) {
+                let v = self.v_h[layer].get(j).copied().unwrap_or(0.0);
+                let drive = curr[j] + c.rest_equivalent_net(v);
+                if let Some(gain) = crate::aarnn::dynamics::update_active_dendritic_compartment(
+                    drive,
+                    &mut self.dend_ca_h[layer][j],
+                    &mut self.dend_plateau_h[layer][j],
+                    dt,
+                    spec,
+                    structure,
+                ) {
+                    let quarter = 1.0 + 0.25 * (gain - 1.0);
+                    curr[j] *= if curr[j] >= 0.0 { gain } else { quarter };
+                    c.exc *= gain;
+                    c.g_nmda *= gain;
+                    c.inh *= quarter;
+                }
+                continue;
+            }
             apply_active_dendritic_compartment(
                 &mut curr[j],
                 &mut self.dend_ca_h[layer][j],
                 &mut self.dend_plateau_h[layer][j],
                 dt,
                 spec,
-                DendriteStructureSignal {
-                    local_stimulus: dend_stim,
-                    branching_gain: branch_factor,
-                },
+                structure,
             );
         }
     }
@@ -6031,8 +6293,9 @@ impl Runner {
         out_layer: usize,
         use_stp: bool,
         _stp_release_h: &[Vec<f64>],
-    ) -> (f64, Vec<ReleasedEvent>) {
-        let mut acc = 0.0;
+        split: bool,
+    ) -> (EiSum, Vec<ReleasedEvent>) {
+        let mut acc = EiSum::new(split);
         let mut events = Vec::new();
         for &(hidden, syn_idx) in self
             .recv_out
@@ -6908,18 +7171,24 @@ impl Runner {
 
     /// Add `w (post x pre) * events` to `out`; true if anything was added.
     fn add_graded_drive(w: &Array2<f64>, events: &[(usize, f64)], out: &mut Array1<f64>) -> bool {
-        Self::add_graded_drive_rows(w, None, events, out)
+        Self::add_graded_drive_rows_ei(w, None, events, out, None)
     }
 
     /// [`Self::add_graded_drive`] for a matrix that, on a partition-stored
     /// shard (`row0 = Some(first row)`), holds only rows
-    /// `row0..row0 + w.nrows()` of the population.
-    fn add_graded_drive_rows(
+    /// `row0..row0 + w.nrows()` of the population. Given `inh` (separate
+    /// synaptic integration, as long as `out`), the contributions of negative
+    /// (inhibitory) weights go there instead of to `out`.
+    fn add_graded_drive_rows_ei(
         w: &Array2<f64>,
         row0: Option<usize>,
         events: &[(usize, f64)],
         out: &mut Array1<f64>,
+        mut inh: Option<&mut Array1<f64>>,
     ) -> bool {
+        if inh.as_ref().is_some_and(|v| v.len() != out.len()) {
+            inh = None;
+        }
         let row0 = match row0 {
             None if w.nrows() != out.len() => return false,
             None => 0,
@@ -6938,30 +7207,67 @@ impl Runner {
         // order. These are the additions of a column-by-column pass in the
         // same order per row (bit-identical), without striding through the
         // whole matrix once per releasing cell (one page per element: about
-        // 3 s per step at 16k cells and 1.8k graded cells).
-        let row_add = |o: &mut f64, wr: ndarray::ArrayView1<f64>| -> bool {
+        // 3 s per step at 16k cells and 1.8k graded cells). Given `inh`, a
+        // negative weight's contribution goes to the row's inhibitory sum.
+        let row_add = |o: &mut f64, n: Option<&mut f64>, wr: ndarray::ArrayView1<f64>| -> bool {
             let mut any = false;
-            for &(i, e) in &events {
-                let wv = wr[i];
-                if wv != 0.0 {
-                    *o += wv * e;
-                    any = true;
+            match n {
+                Some(n) => {
+                    for &(i, e) in &events {
+                        let wv = wr[i];
+                        if wv != 0.0 {
+                            if wv < 0.0 {
+                                *n += wv * e;
+                            } else {
+                                *o += wv * e;
+                            }
+                            any = true;
+                        }
+                    }
+                }
+                None => {
+                    for &(i, e) in &events {
+                        let wv = wr[i];
+                        if wv != 0.0 {
+                            *o += wv * e;
+                            any = true;
+                        }
+                    }
                 }
             }
             any
         };
-        let mut dst = out.slice_mut(ndarray::s![row0..row0 + w.nrows()]);
+        let rows = row0..row0 + w.nrows();
+        let mut dst = out.slice_mut(ndarray::s![rows.clone()]);
+        if let Some(inh) = inh {
+            let mut idst = inh.slice_mut(ndarray::s![rows]);
+            #[cfg(feature = "parallel")]
+            if w.nrows() * events.len() >= GRADED_DRIVE_PAR_MIN_OPS {
+                return ndarray::Zip::from(&mut dst)
+                    .and(&mut idst)
+                    .and(w.rows())
+                    .par_map_collect(|o, n, wr| row_add(o, Some(n), wr))
+                    .iter()
+                    .any(|&a| a);
+            }
+            return ndarray::Zip::from(&mut dst)
+                .and(&mut idst)
+                .and(w.rows())
+                .map_collect(|o, n, wr| row_add(o, Some(n), wr))
+                .iter()
+                .any(|&a| a);
+        }
         #[cfg(feature = "parallel")]
         if w.nrows() * events.len() >= GRADED_DRIVE_PAR_MIN_OPS {
             return ndarray::Zip::from(&mut dst)
                 .and(w.rows())
-                .par_map_collect(|o, wr| row_add(o, wr))
+                .par_map_collect(|o, wr| row_add(o, None, wr))
                 .iter()
                 .any(|&a| a);
         }
         ndarray::Zip::from(&mut dst)
             .and(w.rows())
-            .map_collect(|o, wr| row_add(o, wr))
+            .map_collect(|o, wr| row_add(o, None, wr))
             .iter()
             .any(|&a| a)
     }
@@ -6997,12 +7303,22 @@ impl Runner {
     /// >= 1), so a graded cell at release `r` delivers the mean charge of a
     /// spiking cell at `r * release_max_hz`. Graded transmission is tonic: no
     /// STP, release probability or axonal delay applies to it.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn graded_drive_hidden(&self, l: usize) -> Option<Array1<f64>> {
+        self.graded_drive_hidden_ei(l, false).map(|(raw, _)| raw)
+    }
+
+    /// [`Self::graded_drive_hidden`] as `(excitatory, inhibitory)` raw drive
+    /// under separate integration (`split`; the inhibitory part a negative
+    /// sum), or `(net, empty)` otherwise.
+    fn graded_drive_hidden_ei(&self, l: usize, split: bool) -> Option<(Array1<f64>, Array1<f64>)> {
         let sensory = !self.graded_sensory_hz.is_empty() && l == self.get_io_layers().0;
         if !self.graded_configured() && !sensory {
             return None;
         }
-        let mut raw = Array1::<f64>::zeros(self.v_h.get(l)?.len());
+        let n = self.v_h.get(l)?.len();
+        let mut raw = Array1::<f64>::zeros(n);
+        let mut inh = Self::inh_input(split, n);
         let mut any = false;
         if sensory {
             let dt_s = self.lif.dt / 1000.0;
@@ -7011,10 +7327,15 @@ impl Runner {
                 .iter()
                 .map(|&(i, hz)| (i, hz * dt_s))
                 .collect();
-            any |= self.add_graded_drive_in(self.shard_rows_stored_from(l), &events, &mut raw);
+            any |= self.add_graded_drive_in_ei(
+                self.shard_rows_stored_from(l),
+                &events,
+                &mut raw,
+                split.then_some(&mut inh),
+            );
         }
         if !self.graded_configured() {
-            return any.then_some(raw);
+            return any.then_some((raw, inh));
         }
         if let Some(m) = self.rec_sparse(l) {
             any |= sparse::add_graded_drive_sparse_par(
@@ -7022,64 +7343,82 @@ impl Runner {
                 self.shard_rows_stored_from(l),
                 &self.graded_events_h(l),
                 &mut raw,
-                None,
+                split.then_some(&mut inh),
                 self.par_cells(m.nrows()),
             );
         } else if let Some(w) = self.w_hh_rec.get(l) {
-            any |= Self::add_graded_drive_rows(
+            any |= Self::add_graded_drive_rows_ei(
                 w,
                 self.shard_rows_stored_from(l),
                 &self.graded_events_h(l),
                 &mut raw,
+                split.then_some(&mut inh),
             );
         }
         if l >= 1
             && let Some(w) = self.w_hh_fwd.get(l - 1)
         {
-            any |= Self::add_graded_drive_rows(
+            any |= Self::add_graded_drive_rows_ei(
                 w,
                 self.shard_rows_stored_from(l),
                 &self.graded_events_h(l - 1),
                 &mut raw,
+                split.then_some(&mut inh),
             );
         }
         if l + 1 < self.v_h.len()
             && let Some(w) = self.w_hh_bwd.get(l)
         {
-            any |= Self::add_graded_drive_rows(
+            any |= Self::add_graded_drive_rows_ei(
                 w,
                 self.shard_rows_stored_from(l),
                 &self.graded_events_h(l + 1),
                 &mut raw,
+                split.then_some(&mut inh),
             );
         }
-        any.then_some(raw)
+        any.then_some((raw, inh))
     }
 
     /// Graded neuromuscular/output drive from hidden layer `out_l`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn graded_drive_output(&self, out_l: usize) -> Option<Array1<f64>> {
+        self.graded_drive_output_ei(out_l, false)
+            .map(|(raw, _)| raw)
+    }
+
+    /// [`Self::graded_drive_output`] split like
+    /// [`Self::graded_drive_hidden_ei`].
+    fn graded_drive_output_ei(
+        &self,
+        out_l: usize,
+        split: bool,
+    ) -> Option<(Array1<f64>, Array1<f64>)> {
         if !self.graded_configured() {
             return None;
         }
-        let mut raw = Array1::<f64>::zeros(self.v_o.len());
+        let n = self.v_o.len();
+        let mut raw = Array1::<f64>::zeros(n);
+        let mut inh = Self::inh_input(split, n);
         if let Some(m) = &self.sparse_out {
             return sparse::add_graded_drive_sparse_par(
                 m,
                 self.shard_output_rows_stored_from(),
                 &self.graded_events_h(out_l),
                 &mut raw,
-                None,
+                split.then_some(&mut inh),
                 self.par_cells(m.nrows()),
             )
-            .then_some(raw);
+            .then_some((raw, inh));
         }
-        Self::add_graded_drive_rows(
+        Self::add_graded_drive_rows_ei(
             &self.w_out,
             self.shard_output_rows_stored_from(),
             &self.graded_events_h(out_l),
             &mut raw,
+            split.then_some(&mut inh),
         )
-        .then_some(raw)
+        .then_some((raw, inh))
     }
 
     /// Graded cells of hidden `layer` with their pre-transition voltage.
@@ -7112,11 +7451,18 @@ impl Runner {
         layer: usize,
         pre: &[(usize, f64, GradedParams)],
         currents: &Array1<f64>,
+        syn: &[crate::aarnn::dynamics::SynapticChannels],
         mut spikes: Array1<i8>,
     ) -> Array1<i8> {
         let dt = self.lif.dt;
         for &(j, v_old, p) in pre {
-            let v = graded_transition(v_old, currents.get(j).copied().unwrap_or(0.0), dt, p);
+            let v = graded_transition_syn(
+                v_old,
+                currents.get(j).copied().unwrap_or(0.0),
+                syn.get(j).copied(),
+                dt,
+                p,
+            );
             self.v_h[layer][j] = v;
             if let Some(u) = self
                 .u_h
@@ -7152,6 +7498,7 @@ impl Runner {
         &mut self,
         pre: &[(usize, f64, GradedParams)],
         currents: &Array1<f64>,
+        syn: &[crate::aarnn::dynamics::SynapticChannels],
         mut spikes: Array1<i8>,
     ) -> Array1<i8> {
         if self.graded_phase_o.len() != self.v_o.len() {
@@ -7159,7 +7506,13 @@ impl Runner {
         }
         let dt = self.lif.dt;
         for &(k, v_old, p) in pre {
-            let v = graded_transition(v_old, currents.get(k).copied().unwrap_or(0.0), dt, p);
+            let v = graded_transition_syn(
+                v_old,
+                currents.get(k).copied().unwrap_or(0.0),
+                syn.get(k).copied(),
+                dt,
+                p,
+            );
             self.v_o[k] = v;
             if let Some(u) = self.u_o.as_mut().and_then(|u| u.get_mut(k)) {
                 *u = 0.0;
@@ -10124,6 +10477,10 @@ impl Runner {
     ///   output neurons are formed dynamically, while the explicitly configured
     ///   hidden topology is preserved as the starting point for growth.
     /// - Morphology is (re)built automatically when available and needed.
+    ///
+    /// Panics on a network whose synaptic reversal potentials this model
+    /// cannot run ([`synaptic_refusal`]); a configuration or snapshot from
+    /// outside the program is built with [`Self::try_new`].
     pub fn new(
         lif: LIFParams,
         stdp: STDPParams,
@@ -10131,11 +10488,40 @@ impl Runner {
         neuron_model: NeuronModel,
         learning: Learning,
     ) -> Self {
-        Self::new_runner(lif, stdp, net, neuron_model, learning, true)
+        Self::try_new(lif, stdp, net, neuron_model, learning)
+            .unwrap_or_else(|error| panic!("[error] {error}"))
     }
 
-    /// [`Runner::new`]; without `initial_morphology` no morphology is built
-    /// (as when the realtime IPC policy skips it).
+    /// [`Self::new`], refusing with an error, not a panic, a network whose
+    /// synaptic reversal potentials this model cannot run
+    /// ([`synaptic_refusal`]).
+    pub fn try_new(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+    ) -> anyhow::Result<Self> {
+        if let Some(msg) = refuse_synaptic_reversals(&net, neuron_model) {
+            anyhow::bail!("[synaptic] {msg}");
+        }
+        if matches!(neuron_model, NeuronModel::Aarnn) {
+            warn_per_type_biology_ignored(&net);
+        }
+        warn_synaptic_integration_unsupported(&net, neuron_model);
+        Ok(Self::new_runner(
+            lif,
+            stdp,
+            net,
+            neuron_model,
+            learning,
+            true,
+        ))
+    }
+
+    /// [`Runner::new`] without its synaptic checks; without
+    /// `initial_morphology` no morphology is built (as when the realtime IPC
+    /// policy skips it).
     fn new_runner(
         lif: LIFParams,
         stdp: STDPParams,
@@ -10779,6 +11165,9 @@ impl Runner {
     #[allow(dead_code)]
     pub fn import_config_json(&mut self, s: &str) -> anyhow::Result<()> {
         let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(s)?;
+        if let Some(msg) = refuse_synaptic_reversals(&cfg, self.neuron_model) {
+            anyhow::bail!(msg);
+        }
         cfg.deployment.migrate_legacy_import();
         // The reset below rebuilds the morphology: a new network, so an
         // unnamed axonal delay model is the path model.
@@ -10943,9 +11332,36 @@ impl Runner {
         }
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        // Presence counters as a per-step scan would have left them.
+    /// The snapshot's presence matrices: the counters as a per-step scan
+    /// would have left them, CSR for a sparse matrix.
+    fn snapshot_presence(&self) -> SnapshotPresence {
         let (p_in, p_fwd, p_bwd, p_rec, p_out) = self.effective_presence_counters();
+        SnapshotPresence {
+            p_in: self
+                .sparse_presence_snapshot_of(WeightMatrix::In)
+                .unwrap_or_else(|| mat_from_nd_u32_owned(p_in)),
+            p_fwd: p_fwd.into_iter().map(mat_from_nd_u32_owned).collect(),
+            p_bwd: p_bwd.into_iter().map(mat_from_nd_u32_owned).collect(),
+            p_rec: p_rec
+                .into_iter()
+                .enumerate()
+                .map(|(l, p)| {
+                    self.sparse_presence_snapshot(l)
+                        .unwrap_or_else(|| mat_from_nd_u32_owned(p))
+                })
+                .collect(),
+            p_out: self
+                .sparse_presence_snapshot_of(WeightMatrix::Out)
+                .unwrap_or_else(|| mat_from_nd_u32_owned(p_out)),
+        }
+    }
+
+    /// An owned copy of the state. To write it out, prefer
+    /// [`Runner::write_network_json`] / [`Runner::export_network_to_path`],
+    /// which serialise the runner's own state without this copy; take one
+    /// only to release a lock on the runner before serialising.
+    pub fn snapshot(&self) -> Snapshot {
+        let presence = self.snapshot_presence();
         let (w_gap, w_gap_sparse) = self.gap_layers_for_snapshot(GAP_DENSE_MAX_CELLS);
         let mut snap = Snapshot {
             net: self.net.clone(),
@@ -10985,26 +11401,11 @@ impl Runner {
             w_gap,
             w_gap_out: self.gap_out_matrices_for_snapshot(),
             w_gap_sparse,
-            p_in: Some(
-                self.sparse_presence_snapshot_of(WeightMatrix::In)
-                    .unwrap_or_else(|| mat_from_nd_u32_owned(p_in)),
-            ),
-            p_fwd: Some(p_fwd.into_iter().map(mat_from_nd_u32_owned).collect()),
-            p_bwd: Some(p_bwd.into_iter().map(mat_from_nd_u32_owned).collect()),
-            p_rec: Some(
-                p_rec
-                    .into_iter()
-                    .enumerate()
-                    .map(|(l, p)| {
-                        self.sparse_presence_snapshot(l)
-                            .unwrap_or_else(|| mat_from_nd_u32_owned(p))
-                    })
-                    .collect(),
-            ),
-            p_out: Some(
-                self.sparse_presence_snapshot_of(WeightMatrix::Out)
-                    .unwrap_or_else(|| mat_from_nd_u32_owned(p_out)),
-            ),
+            p_in: Some(presence.p_in),
+            p_fwd: Some(presence.p_fwd),
+            p_bwd: Some(presence.p_bwd),
+            p_rec: Some(presence.p_rec),
+            p_out: Some(presence.p_out),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
             connectome_labels: self.connectome_labels.clone(),
@@ -11014,11 +11415,13 @@ impl Runner {
         snap
     }
 
+    /// The snapshot as pretty JSON text, serialised from the runner's own
+    /// state (no copy of it). For a file or a stream, use
+    /// [`Runner::export_network_to_path`] or [`Runner::write_network_json`],
+    /// which never hold the text either.
     pub fn export_network_json(&self) -> anyhow::Result<String> {
-        let snap = self.snapshot();
-        let s = serde_json::to_string_pretty(&snap);
-        // The snapshot copy is gone; hand its pages back to the kernel.
-        drop(snap);
+        let s = serde_json::to_string_pretty(&self.snapshot_view());
+        // The serialiser's scratch is gone; hand its pages back to the kernel.
         crate::monitor::release_free_heap(false);
         Ok(s?)
     }
@@ -11772,6 +12175,11 @@ impl Runner {
         snap: Snapshot,
         control: &ImportControl,
     ) -> anyhow::Result<()> {
+        // A network this model cannot run is refused before anything of the
+        // runner changes.
+        if let Some(msg) = refuse_synaptic_reversals(&snap.net, self.neuron_model) {
+            anyhow::bail!(msg);
+        }
         #[cfg(feature = "parallel")]
         let imported = if rayon::current_thread_index().is_none() {
             // The import seeds and draws from the thread-local `fastrand`
@@ -11792,6 +12200,10 @@ impl Runner {
         let imported = self.import_snapshot_inner(snap, control);
         crate::monitor::release_free_heap(false);
         if imported.is_ok() {
+            if matches!(self.neuron_model, NeuronModel::Aarnn) {
+                warn_per_type_biology_ignored(&self.net);
+            }
+            warn_synaptic_integration_unsupported(&self.net, self.neuron_model);
             control.finish();
         }
         imported
@@ -12365,9 +12777,15 @@ impl Runner {
     /// the internal state remains consistent with the new parameters.
     ///
     /// Returns `false`, with the reason logged and the runner unchanged, for
-    /// a configuration this runner's sparse layers cannot run.
+    /// a configuration this runner cannot run: synaptic reversal potentials
+    /// its neuron model refuses ([`synaptic_refusal`]) or weights its sparse
+    /// layers cannot hold.
     pub fn apply_config(&mut self, mut new_net: NetworkConfig) -> bool {
         observe_time!("Runner::apply_config");
+        if refuse_synaptic_reversals(&new_net, self.neuron_model).is_some() {
+            return false;
+        }
+        warn_synaptic_integration_unsupported(&new_net, self.neuron_model);
         let new_design = new_net.clumping_design;
         if new_design != self.net.clumping_design
             && new_design != crate::config::ClumpingDesign::None
@@ -12750,9 +13168,19 @@ impl Runner {
         self.clear_traces();
     }
     /// Switch neuron model and perform a full reset (membranes, histories, morph).
-    pub fn set_model(&mut self, m: NeuronModel) {
+    ///
+    /// Returns `false`, with the reason logged and the runner unchanged, for
+    /// a model that cannot run this network's synaptic reversal potentials
+    /// ([`synaptic_refusal`]): a network another model accepted (it does not
+    /// use them) is refused by the AARNN model, which does.
+    pub fn set_model(&mut self, m: NeuronModel) -> bool {
+        if refuse_synaptic_reversals(&self.net, m).is_some() {
+            return false;
+        }
+        warn_synaptic_integration_unsupported(&self.net, m);
         self.neuron_model = m;
         self.reset();
+        true
     }
 
     /// Update simulation time step Δt and recompute dependent integration constants and delays.
@@ -15638,6 +16066,7 @@ impl Runner {
         &mut self,
         layer: usize,
         currents: &[f64],
+        syn: &[crate::aarnn::dynamics::SynapticChannels],
         params: IzhikevichParams,
         use_adaptive_threshold: bool,
         use_refractory: bool,
@@ -15668,10 +16097,11 @@ impl Runner {
         let mut fired = vec![0i8; layer_len];
         for index in 0..layer_len {
             let nb = self.hidden_neuron_bio(layer, index).unwrap_or(bio);
-            let transition = izh_transition(
+            let transition = izh_transition_syn(
                 old_v[index],
                 old_u[index],
                 currents[index],
+                syn.get(index).copied(),
                 self.neuron_izh_params(Some(nb), params),
                 self.thr_offset_h[layer][index],
                 use_adaptive_threshold,
@@ -15701,6 +16131,7 @@ impl Runner {
     fn update_izh_output_cpu(
         &mut self,
         currents: &[f64],
+        syn: &[crate::aarnn::dynamics::SynapticChannels],
         params: IzhikevichParams,
         use_adaptive_threshold: bool,
         use_refractory: bool,
@@ -15726,10 +16157,11 @@ impl Runner {
         let mut fired = vec![0i8; neuron_count];
         for index in 0..neuron_count {
             let nb = self.output_neuron_bio(index).unwrap_or(bio);
-            let transition = izh_transition(
+            let transition = izh_transition_syn(
                 old_v[index],
                 old_u[index],
                 currents[index],
+                syn.get(index).copied(),
                 self.neuron_izh_params(Some(nb), params),
                 self.thr_offset_o[index],
                 use_adaptive_threshold,
@@ -17243,6 +17675,8 @@ impl Runner {
     ) -> StepOut {
         #[cfg(feature = "opencl")]
         self.follow_global_cl();
+        #[cfg(feature = "opencl")]
+        self.refuse_device_core_for_separate_integration();
         if self.neuron_shard.is_some() {
             self.begin_neuron_shard_step(s_t_external);
         }
@@ -17347,6 +17781,10 @@ impl Runner {
         let bio = self.net.aarnn_bio.clone();
         let use_aarnn_bio = is_aarnn && depth > 0;
         let use_synaptic_filter = use_aarnn_bio && depth >= 1;
+        // Separate excitatory / inhibitory channels (opt-in; see
+        // `SynapticIntegration`): every accumulation site keeps negative-
+        // weight terms in an inhibitory sum (`EiSum`), empty when off.
+        let ei_split = self.synaptic_split();
         let use_stp = use_aarnn_bio && depth >= 1 && bio.stp_enabled;
         let use_adaptive_threshold = use_aarnn_bio && depth >= 2 && bio.adaptive_threshold_enabled;
         let use_homeostasis = use_aarnn_bio && depth >= 2 && bio.homeostasis_gain > 0.0;
@@ -18011,6 +18449,8 @@ impl Runner {
         // Layer 0 input current
         // Hidden layer 0 input current uses actual size num_hidden_0_neurons
         let mut i_h0 = Array1::<f64>::zeros(num_hidden_0_neurons);
+        // Inhibitory step input (separate integration; empty otherwise).
+        let mut inh_h0 = Self::inh_input(ei_split, num_hidden_0_neurons);
 
         if is_aarnn {
             let dt_f32 = self.lif.dt as f32;
@@ -18826,11 +19266,11 @@ impl Runner {
                     // Parallel over postsynaptic neurons j. Accumulate directly into i_h0[j].
                     #[cfg(all(feature = "morpho", feature = "growth3d"))]
                     {
-                        let events_tls: Vec<(usize, f64, Vec<ReleasedEvent>)> = rows_h0.clone()
+                        let events_tls: Vec<(usize, EiSum, Vec<ReleasedEvent>)> = rows_h0.clone()
                             .into_par_iter()
                             .map(|j| {
                                 let jw = j - row0_h;
-                                let mut acc = 0.0f64;
+                                let mut acc = EiSum::new(ei_split);
                                 let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
                                 let mut events: Vec<ReleasedEvent> = Vec::new();
                                 let in_l = in_l; // already captured at top of step
@@ -18955,7 +19395,7 @@ impl Runner {
 
                         // Merge results
                         for (j, acc, ev) in events_tls.into_iter() {
-                            i_h0[j] += acc;
+                            acc.add_into(&mut i_h0, &mut inh_h0, j);
                             self.released_events.extend(ev);
                         }
                     }
@@ -18968,12 +19408,12 @@ impl Runner {
                             .get(0)
                             .map(|spikes| spiking_indices(spikes, num_hidden_0_neurons))
                             .unwrap_or_default();
-                        let results_simple: Vec<(usize, f64)> = rows_h0
+                        let results_simple: Vec<(usize, EiSum)> = rows_h0
                             .clone()
                             .into_par_iter()
                             .map(|j| {
                                 let jw = j - row0_h;
-                                let mut acc = 0.0f64;
+                                let mut acc = EiSum::new(ei_split);
                                 let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
                                 // The serial branch below is the reference: the
                                 // same cases in the same order.
@@ -19058,13 +19498,13 @@ impl Runner {
                             })
                             .collect();
                         for (j, acc) in results_simple.into_iter() {
-                            i_h0[j] += acc;
+                            acc.add_into(&mut i_h0, &mut inh_h0, j);
                         }
                     }
                 } else {
                     for j in rows_h0.clone() {
                         let jw = j - row0_h;
-                        let mut acc = 0.0;
+                        let mut acc = EiSum::new(ei_split);
                         let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
                         #[allow(unused_variables)]
                         let vel = self.net.aarnn_velocity.max(0.0);
@@ -19268,15 +19708,18 @@ impl Runner {
                                 }
                             }
                         }
-                        i_h0[j] += acc;
+                        acc.add_into(&mut i_h0, &mut inh_h0, j);
                     }
                 }
             }
             // Graded presynaptic cells (tonic release) join the spike drive
             // before the depth-gated synaptic stage.
             let mut graded_h0_post: Option<Array1<f64>> = None;
-            if let Some(raw) = self.graded_drive_hidden(0) {
-                if gpu_filtered_h0 {
+            if let Some((raw, raw_inh)) = self.graded_drive_hidden_ei(0, ei_split) {
+                if ei_split {
+                    i_h0 += &raw;
+                    inh_h0 += &raw_inh;
+                } else if gpu_filtered_h0 {
                     graded_h0_post = Some(Self::apply_depth0_synaptic_charge(
                         self.lif.dt,
                         &self.net.aarnn_bio,
@@ -19295,10 +19738,34 @@ impl Runner {
             }
             #[cfg(any(feature = "ui", feature = "growth3d"))]
             {
-                self.last_i_h0 = Some(i_h0.clone());
+                self.last_i_h0 = Some(if ei_split {
+                    &i_h0 + &inh_h0
+                } else {
+                    i_h0.clone()
+                });
             }
-            // --- sub-timers to identify i_h0 post-accumulation bottlenecks ---
-            if use_synaptic_filter && num_hidden_0_neurons > 0 && !gpu_filtered_h0 {
+            // Separate integration: the receptor channels (empty otherwise).
+            let mut syn_h0 = Vec::new();
+            if ei_split && num_hidden_0_neurons > 0 {
+                observe_time!("Runner::step/i_h0/syn_filter");
+                syn_h0 = Self::synaptic_channel_stage(
+                    use_synaptic_filter,
+                    self.lif.dt,
+                    &self.net.aarnn_bio,
+                    &mut i_h0,
+                    &inh_h0,
+                    &mut self.syn_ampa_h[0],
+                    &mut self.syn_nmda_h[0],
+                    &mut self.syn_gaba_h[0],
+                    Some(&self.v_h[0]),
+                    nmda_gate,
+                    #[cfg(feature = "growth3d")]
+                    Some(&self.bio_h[0]),
+                    #[cfg(not(feature = "growth3d"))]
+                    None,
+                    &default_decays,
+                );
+            } else if use_synaptic_filter && num_hidden_0_neurons > 0 && !gpu_filtered_h0 {
                 observe_time!("Runner::step/i_h0/syn_filter");
                 i_h0 = Self::apply_synaptic_filter(
                     self.lif.dt,
@@ -19335,11 +19802,17 @@ impl Runner {
             }
             if is_aarnn && num_hidden_0_neurons > 0 {
                 // Neuromodulated chemical transmission (before electrical coupling).
-                let sum =
-                    self.neuromod_transmission(Some(0), &mut i_h0, depth, use_synaptic_filter);
+                let sum = self.neuromod_transmission(
+                    Some(0),
+                    &mut i_h0,
+                    &mut syn_h0,
+                    depth,
+                    use_synaptic_filter,
+                );
                 self.neuromod_drive_sum += sum;
                 self.neuromod_drive_cells += num_hidden_0_neurons;
             }
+            self.net_inhibitory_channels(Some(0), &mut i_h0, None, &mut syn_h0);
             self.apply_connectome_gap_currents(0, &mut i_h0);
             if is_aarnn && num_hidden_0_neurons > 1 {
                 observe_time!("Runner::step/i_h0/gap_junction");
@@ -19352,13 +19825,15 @@ impl Runner {
                 for j in 0..n {
                     i_h0[j] *= factors_h0[j];
                 }
+                Self::scale_synaptic_channels(&mut syn_h0, factors_h0);
             }
             if is_aarnn {
                 observe_time!("Runner::step/i_h0/active_dend");
-                self.apply_active_dendritic_compartments_layer(0, &mut i_h0);
+                self.apply_active_dendritic_compartments_layer(0, &mut i_h0, &mut syn_h0);
             }
             self.add_tonic_currents_h(0, &mut i_h0);
             Self::sanitize_current_array(&mut i_h0);
+            Self::sanitize_synaptic_channels(&mut syn_h0);
 
             // Update hidden layer 0 (parallel-friendly via temporary buffers)
             let graded_pre_h0 = self.graded_pre_state_h(0);
@@ -19594,10 +20069,11 @@ impl Runner {
                                     .into_par_iter()
                                     .map(|j| {
                                         let nb = self.hidden_neuron_bio(0, j).unwrap_or(&bio);
-                                        let transition = izh_transition(
+                                        let transition = izh_transition_syn(
                                             old_v[j],
                                             old_u[j],
                                             i_h0[j],
+                                            syn_h0.get(j).copied(),
                                             self.neuron_izh_params(Some(nb), p),
                                             self.thr_offset_h[0][j],
                                             use_adaptive_threshold,
@@ -19644,6 +20120,7 @@ impl Runner {
                                 self.update_izh_layer_cpu(
                                     0,
                                     i_h0.as_slice().expect("contiguous hidden layer current"),
+                                    &syn_h0,
                                     p,
                                     use_adaptive_threshold,
                                     use_izh_refractory,
@@ -19658,7 +20135,7 @@ impl Runner {
             let spk_h0 = if graded_pre_h0.is_empty() {
                 spk_h0
             } else {
-                self.finish_graded_hidden(0, &graded_pre_h0, &i_h0, spk_h0)
+                self.finish_graded_hidden(0, &graded_pre_h0, &i_h0, &syn_h0, spk_h0)
             };
             let spk_h0 = self.merge_neuron_shard_hidden(0, spk_h0);
             self.record_hidden_spike_phase(
@@ -19700,6 +20177,8 @@ impl Runner {
 
                 #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                 let mut gpu_filtered = false;
+                // Inhibitory step input (separate integration; empty otherwise).
+                let mut inh_l = Self::inh_input(ei_split, num_current_hidden_neurons);
                 let (i_f, i_b) = {
                     #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                     #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
@@ -20801,79 +21280,47 @@ impl Runner {
                                     },
                                 )
                             };
-                            let results: Vec<(usize, f64, f64, f64, Vec<ReleasedEvent>)> = self
-                                .neuron_shard_rows(num_current_hidden_neurons)
-                                .into_par_iter()
-                                .map(|j| {
-                                    let jw = j - row0_h;
-                                    let mut acc_f = 0.0;
-                                    let mut acc_b = 0.0;
-                                    let mut acc_r = 0.0;
-                                    let mut events = Vec::new();
-                                    // Forward
-                                    if routed {
-                                        for &(i, syn_idx) in self
-                                            .recv_fwd
-                                            .get(l - 1)
-                                            .and_then(|v| v.get(j))
-                                            .map(|v| v.as_slice())
-                                            .unwrap_or(&[])
-                                        {
-                                            let (steps, atten) = self.syn_delay_and_atten(syn_idx);
-                                            let s = self.hist_h_at(l - 1, steps, i);
-                                            if s != 0 {
-                                                let stp_scale = if use_stp {
-                                                    self.stp_release_h_at(l - 1, steps, i)
-                                                } else {
-                                                    1.0
-                                                };
-                                                if self.should_release(syn_idx) {
-                                                    let w_val = self
-                                                        .w_hh_fwd
-                                                        .get(l - 1)
-                                                        .and_then(|m| m.get((jw, i)))
-                                                        .copied()
-                                                        .unwrap_or(0.0);
-                                                    acc_f += w_val * atten * stp_scale;
-                                                    events.push(ReleasedEvent {
-                                                        kind: ReleasedKind::Fwd { layer: l - 1 },
-                                                        pre_layer: l as isize - 1,
-                                                        post_layer: l as isize,
-                                                        pre_id: i,
-                                                        post_id: j,
-                                                        syn_idx: Some(syn_idx),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                        if l == in_l {
-                                            // AARNN Sensory input connects to the designated input layer
+                            let results: Vec<(usize, EiSum, EiSum, EiSum, Vec<ReleasedEvent>)> =
+                                self.neuron_shard_rows(num_current_hidden_neurons)
+                                    .into_par_iter()
+                                    .map(|j| {
+                                        let jw = j - row0_h;
+                                        let mut acc_f = EiSum::new(ei_split);
+                                        let mut acc_b = EiSum::new(ei_split);
+                                        let mut acc_r = EiSum::new(ei_split);
+                                        let mut events = Vec::new();
+                                        // Forward
+                                        if routed {
                                             for &(i, syn_idx) in self
-                                                .recv_in
-                                                .get(j)
+                                                .recv_fwd
+                                                .get(l - 1)
+                                                .and_then(|v| v.get(j))
                                                 .map(|v| v.as_slice())
                                                 .unwrap_or(&[])
                                             {
                                                 let (steps, atten) =
                                                     self.syn_delay_and_atten(syn_idx);
-                                                let s = self.hist_s_at(steps, i);
+                                                let s = self.hist_h_at(l - 1, steps, i);
                                                 if s != 0 {
                                                     let stp_scale = if use_stp {
-                                                        self.stp_release_s_at(steps, i)
+                                                        self.stp_release_h_at(l - 1, steps, i)
                                                     } else {
                                                         1.0
                                                     };
                                                     if self.should_release(syn_idx) {
                                                         let w_val = self
-                                                            .w_in
-                                                            .get((jw, i))
+                                                            .w_hh_fwd
+                                                            .get(l - 1)
+                                                            .and_then(|m| m.get((jw, i)))
                                                             .copied()
                                                             .unwrap_or(0.0);
                                                         acc_f += w_val * atten * stp_scale;
                                                         events.push(ReleasedEvent {
-                                                            kind: ReleasedKind::In,
-                                                            pre_layer: -1,
-                                                            post_layer: 1,
+                                                            kind: ReleasedKind::Fwd {
+                                                                layer: l - 1,
+                                                            },
+                                                            pre_layer: l as isize - 1,
+                                                            post_layer: l as isize,
                                                             pre_id: i,
                                                             post_id: j,
                                                             syn_idx: Some(syn_idx),
@@ -20881,230 +21328,279 @@ impl Runner {
                                                     }
                                                 }
                                             }
-                                        }
-                                    } else {
-                                        for &i in &fwd_pre {
-                                            let stp_scale = if use_stp {
-                                                stp_release_h
-                                                    .get(l - 1)
-                                                    .and_then(|v| v.get(i))
-                                                    .copied()
-                                                    .unwrap_or(0.0)
-                                            } else {
-                                                1.0
-                                            };
-                                            acc_f += self.w_hh_fwd[l - 1][(jw, i)] * stp_scale;
-                                        }
-                                        if use_aarnn && l == in_l {
-                                            // Legacy distance-based AARNN sensory input to designated input layer
-                                            for i in self.sensory_pre(jw, num_sensory_neurons) {
-                                                let vel = self.net.aarnn_velocity.max(0.0);
-                                                #[cfg(feature = "growth3d")]
-                                                let dist = {
-                                                    let snode = &self.topo.sensory_nodes[i];
-                                                    if let Some(nodes_in) =
-                                                        self.topo.layers.get(in_l)
-                                                    {
-                                                        if j < nodes_in.len() {
-                                                            let dx = snode.x - nodes_in[j].x;
-                                                            let dy = snode.y - nodes_in[j].y;
-                                                            let dz = snode.z - nodes_in[j].z;
-                                                            (dx * dx + dy * dy + dz * dz).sqrt()
+                                            if l == in_l {
+                                                // AARNN Sensory input connects to the designated input layer
+                                                for &(i, syn_idx) in self
+                                                    .recv_in
+                                                    .get(j)
+                                                    .map(|v| v.as_slice())
+                                                    .unwrap_or(&[])
+                                                {
+                                                    let (steps, atten) =
+                                                        self.syn_delay_and_atten(syn_idx);
+                                                    let s = self.hist_s_at(steps, i);
+                                                    if s != 0 {
+                                                        let stp_scale = if use_stp {
+                                                            self.stp_release_s_at(steps, i)
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        if self.should_release(syn_idx) {
+                                                            let w_val = self
+                                                                .w_in
+                                                                .get((jw, i))
+                                                                .copied()
+                                                                .unwrap_or(0.0);
+                                                            acc_f += w_val * atten * stp_scale;
+                                                            events.push(ReleasedEvent {
+                                                                kind: ReleasedKind::In,
+                                                                pre_layer: -1,
+                                                                post_layer: 1,
+                                                                pre_id: i,
+                                                                post_id: j,
+                                                                syn_idx: Some(syn_idx),
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            for &i in &fwd_pre {
+                                                let stp_scale = if use_stp {
+                                                    stp_release_h
+                                                        .get(l - 1)
+                                                        .and_then(|v| v.get(i))
+                                                        .copied()
+                                                        .unwrap_or(0.0)
+                                                } else {
+                                                    1.0
+                                                };
+                                                acc_f += self.w_hh_fwd[l - 1][(jw, i)] * stp_scale;
+                                            }
+                                            if use_aarnn && l == in_l {
+                                                // Legacy distance-based AARNN sensory input to designated input layer
+                                                for i in self.sensory_pre(jw, num_sensory_neurons) {
+                                                    let vel = self.net.aarnn_velocity.max(0.0);
+                                                    #[cfg(feature = "growth3d")]
+                                                    let dist = {
+                                                        let snode = &self.topo.sensory_nodes[i];
+                                                        if let Some(nodes_in) =
+                                                            self.topo.layers.get(in_l)
+                                                        {
+                                                            if j < nodes_in.len() {
+                                                                let dx = snode.x - nodes_in[j].x;
+                                                                let dy = snode.y - nodes_in[j].y;
+                                                                let dz = snode.z - nodes_in[j].z;
+                                                                (dx * dx + dy * dy + dz * dz).sqrt()
+                                                            } else {
+                                                                1.0
+                                                            }
                                                         } else {
                                                             1.0
                                                         }
-                                                    } else {
-                                                        1.0
-                                                    }
-                                                };
-                                                #[cfg(not(feature = "growth3d"))]
-                                                let dist = 1.0f32;
-                                                let dt_ms = self.lif.dt as f32;
-                                                // Rounded, as in the serial branch
-                                                // built with the morphology features.
-                                                let steps_delay =
-                                                    if self.net.use_aarnn_delays && vel > 0.0 {
-                                                        (dist / (vel * dt_ms)).round() as usize
-                                                    } else {
-                                                        0
                                                     };
-                                                let s = {
-                                                    #[cfg(feature = "growth3d")]
-                                                    {
-                                                        let idx = steps_delay.min(
-                                                            self.spk_hist_s.len().saturating_sub(1),
-                                                        );
-                                                        let frame = &self.spk_hist_s[idx];
-                                                        if frame.len() == 0 {
-                                                            0
+                                                    #[cfg(not(feature = "growth3d"))]
+                                                    let dist = 1.0f32;
+                                                    let dt_ms = self.lif.dt as f32;
+                                                    // Rounded, as in the serial branch
+                                                    // built with the morphology features.
+                                                    let steps_delay =
+                                                        if self.net.use_aarnn_delays && vel > 0.0 {
+                                                            (dist / (vel * dt_ms)).round() as usize
                                                         } else {
-                                                            let ii = i.min(frame.len() - 1);
-                                                            frame[ii]
+                                                            0
+                                                        };
+                                                    let s = {
+                                                        #[cfg(feature = "growth3d")]
+                                                        {
+                                                            let idx = steps_delay.min(
+                                                                self.spk_hist_s
+                                                                    .len()
+                                                                    .saturating_sub(1),
+                                                            );
+                                                            let frame = &self.spk_hist_s[idx];
+                                                            if frame.len() == 0 {
+                                                                0
+                                                            } else {
+                                                                let ii = i.min(frame.len() - 1);
+                                                                frame[ii]
+                                                            }
+                                                        }
+                                                        #[cfg(not(feature = "growth3d"))]
+                                                        {
+                                                            if steps_delay >= 1 {
+                                                                0
+                                                            } else {
+                                                                s_t[i]
+                                                            }
+                                                        }
+                                                    };
+                                                    if s != 0 {
+                                                        let stp_scale = if use_stp {
+                                                            self.stp_release_s_at(steps_delay, i)
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        acc_f += self.in_weight(jw, i) * stp_scale;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // Backward
+                                        if l < num_hidden_layers - 1 {
+                                            if routed {
+                                                for &(next_j, syn_idx) in self
+                                                    .recv_bwd
+                                                    .get(l)
+                                                    .and_then(|v| v.get(j))
+                                                    .map(|v| v.as_slice())
+                                                    .unwrap_or(&[])
+                                                {
+                                                    let (steps, atten) =
+                                                        self.syn_delay_and_atten(syn_idx);
+                                                    let s = self.hist_h_at(l + 1, steps, next_j);
+                                                    if s != 0 {
+                                                        let stp_scale = if use_stp {
+                                                            self.stp_release_h_at(
+                                                                l + 1,
+                                                                steps,
+                                                                next_j,
+                                                            )
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        if self.should_release(syn_idx) {
+                                                            acc_b += self.w_hh_bwd[l][(jw, next_j)]
+                                                                * atten
+                                                                * stp_scale;
+                                                            events.push(ReleasedEvent {
+                                                                kind: ReleasedKind::Bwd {
+                                                                    layer: l,
+                                                                },
+                                                                pre_layer: l as isize + 1,
+                                                                post_layer: l as isize,
+                                                                pre_id: next_j,
+                                                                post_id: j,
+                                                                syn_idx: Some(syn_idx),
+                                                            });
                                                         }
                                                     }
-                                                    #[cfg(not(feature = "growth3d"))]
-                                                    {
-                                                        if steps_delay >= 1 { 0 } else { s_t[i] }
-                                                    }
-                                                };
-                                                if s != 0 {
-                                                    let stp_scale = if use_stp {
-                                                        self.stp_release_s_at(steps_delay, i)
-                                                    } else {
-                                                        1.0
-                                                    };
-                                                    acc_f += self.in_weight(jw, i) * stp_scale;
                                                 }
-                                            }
-                                        }
-                                    }
-                                    // Backward
-                                    if l < num_hidden_layers - 1 {
-                                        if routed {
-                                            for &(next_j, syn_idx) in self
-                                                .recv_bwd
-                                                .get(l)
-                                                .and_then(|v| v.get(j))
-                                                .map(|v| v.as_slice())
-                                                .unwrap_or(&[])
-                                            {
-                                                let (steps, atten) =
-                                                    self.syn_delay_and_atten(syn_idx);
-                                                let s = self.hist_h_at(l + 1, steps, next_j);
-                                                if s != 0 {
+                                            } else {
+                                                for &next_j in &bwd_pre {
                                                     let stp_scale = if use_stp {
-                                                        self.stp_release_h_at(l + 1, steps, next_j)
-                                                    } else {
-                                                        1.0
-                                                    };
-                                                    if self.should_release(syn_idx) {
-                                                        acc_b += self.w_hh_bwd[l][(jw, next_j)]
-                                                            * atten
-                                                            * stp_scale;
-                                                        events.push(ReleasedEvent {
-                                                            kind: ReleasedKind::Bwd { layer: l },
-                                                            pre_layer: l as isize + 1,
-                                                            post_layer: l as isize,
-                                                            pre_id: next_j,
-                                                            post_id: j,
-                                                            syn_idx: Some(syn_idx),
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            for &next_j in &bwd_pre {
-                                                let stp_scale = if use_stp {
-                                                    stp_release_h
-                                                        .get(l + 1)
-                                                        .and_then(|v| v.get(next_j))
-                                                        .copied()
-                                                        .unwrap_or(0.0)
-                                                } else {
-                                                    1.0
-                                                };
-                                                acc_b += self.w_hh_bwd[l][(jw, next_j)] * stp_scale;
-                                            }
-                                        }
-                                    }
-                                    // Recurrent
-                                    if use_aarnn {
-                                        if self.net.use_morphology {
-                                            for &(pre_id, syn_idx) in self
-                                                .recv_rec
-                                                .get(l)
-                                                .and_then(|v| v.get(j))
-                                                .map(|v| v.as_slice())
-                                                .unwrap_or(&[])
-                                            {
-                                                let (steps, atten) =
-                                                    self.syn_delay_and_atten(syn_idx);
-                                                let s = self.hist_h_at(l, steps, pre_id);
-                                                if s != 0 {
-                                                    let stp_scale = if use_stp {
-                                                        self.stp_release_h_at(l, steps, pre_id)
-                                                    } else {
-                                                        1.0
-                                                    };
-                                                    if self.should_release(syn_idx) {
-                                                        let w_val = self
-                                                            .w_hh_rec
-                                                            .get(l)
-                                                            .and_then(|m| m.get((jw, pre_id)))
+                                                        stp_release_h
+                                                            .get(l + 1)
+                                                            .and_then(|v| v.get(next_j))
                                                             .copied()
-                                                            .unwrap_or(0.0);
-                                                        acc_r += w_val * atten * stp_scale;
-                                                        events.push(ReleasedEvent {
-                                                            kind: ReleasedKind::HiddenRec {
-                                                                layer: l,
-                                                            },
-                                                            pre_layer: l as isize,
-                                                            post_layer: l as isize,
-                                                            pre_id,
-                                                            post_id: j,
-                                                            syn_idx: Some(syn_idx),
-                                                        });
-                                                    }
+                                                            .unwrap_or(0.0)
+                                                    } else {
+                                                        1.0
+                                                    };
+                                                    acc_b +=
+                                                        self.w_hh_bwd[l][(jw, next_j)] * stp_scale;
                                                 }
-                                            }
-                                        } else {
-                                            // A sparse layer walks its row; the dense loop then reads nothing.
-                                            let dense_pre = match self.sparse_rec_drive(
-                                                l,
-                                                jw,
-                                                acc_r,
-                                                use_stp,
-                                                &stp_release_h,
-                                            ) {
-                                                Some(a) => {
-                                                    acc_r = a;
-                                                    &[][..]
-                                                }
-                                                None => &rec_pre[..],
-                                            };
-                                            for &pre_id in dense_pre {
-                                                let stp_scale = if use_stp {
-                                                    stp_release_h
-                                                        .get(l)
-                                                        .and_then(|v| v.get(pre_id))
-                                                        .copied()
-                                                        .unwrap_or(0.0)
-                                                } else {
-                                                    1.0
-                                                };
-                                                let w_val = self
-                                                    .w_hh_rec
-                                                    .get(l)
-                                                    .and_then(|m| m.get((jw, pre_id)))
-                                                    .copied()
-                                                    .unwrap_or(0.0);
-                                                acc_r += w_val * stp_scale;
                                             }
                                         }
-                                    }
-                                    (j, acc_f, acc_b, acc_r, events)
-                                })
-                                .collect();
+                                        // Recurrent
+                                        if use_aarnn {
+                                            if self.net.use_morphology {
+                                                for &(pre_id, syn_idx) in self
+                                                    .recv_rec
+                                                    .get(l)
+                                                    .and_then(|v| v.get(j))
+                                                    .map(|v| v.as_slice())
+                                                    .unwrap_or(&[])
+                                                {
+                                                    let (steps, atten) =
+                                                        self.syn_delay_and_atten(syn_idx);
+                                                    let s = self.hist_h_at(l, steps, pre_id);
+                                                    if s != 0 {
+                                                        let stp_scale = if use_stp {
+                                                            self.stp_release_h_at(l, steps, pre_id)
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        if self.should_release(syn_idx) {
+                                                            let w_val = self
+                                                                .w_hh_rec
+                                                                .get(l)
+                                                                .and_then(|m| m.get((jw, pre_id)))
+                                                                .copied()
+                                                                .unwrap_or(0.0);
+                                                            acc_r += w_val * atten * stp_scale;
+                                                            events.push(ReleasedEvent {
+                                                                kind: ReleasedKind::HiddenRec {
+                                                                    layer: l,
+                                                                },
+                                                                pre_layer: l as isize,
+                                                                post_layer: l as isize,
+                                                                pre_id,
+                                                                post_id: j,
+                                                                syn_idx: Some(syn_idx),
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                // A sparse layer walks its row; the dense loop then reads nothing.
+                                                let dense_pre = match self.sparse_rec_drive(
+                                                    l,
+                                                    jw,
+                                                    acc_r,
+                                                    use_stp,
+                                                    &stp_release_h,
+                                                ) {
+                                                    Some(a) => {
+                                                        acc_r = a;
+                                                        &[][..]
+                                                    }
+                                                    None => &rec_pre[..],
+                                                };
+                                                for &pre_id in dense_pre {
+                                                    let stp_scale = if use_stp {
+                                                        stp_release_h
+                                                            .get(l)
+                                                            .and_then(|v| v.get(pre_id))
+                                                            .copied()
+                                                            .unwrap_or(0.0)
+                                                    } else {
+                                                        1.0
+                                                    };
+                                                    let w_val = self
+                                                        .w_hh_rec
+                                                        .get(l)
+                                                        .and_then(|m| m.get((jw, pre_id)))
+                                                        .copied()
+                                                        .unwrap_or(0.0);
+                                                    acc_r += w_val * stp_scale;
+                                                }
+                                            }
+                                        }
+                                        (j, acc_f, acc_b, acc_r, events)
+                                    })
+                                    .collect();
 
                             let mut i_f = Array1::<f64>::zeros(num_current_hidden_neurons);
                             let mut i_b = Array1::<f64>::zeros(num_current_hidden_neurons);
                             let mut i_r = Array1::<f64>::zeros(num_current_hidden_neurons);
                             for (j, af, ab, ar, ev) in results {
-                                i_f[j] = af;
-                                i_b[j] = ab;
-                                i_r[j] = ar;
+                                i_f[j] = af.exc;
+                                i_b[j] = ab.exc;
+                                i_r[j] = ar.exc;
+                                add_inh(&mut inh_l, j, af.inh + ar.inh + ab.inh);
                                 self.released_events.extend(ev);
                             }
                             (i_f + i_r, i_b)
                         }
                         #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
                         {
-                            let results: Vec<(usize, f64, f64, f64)> = self
+                            let results: Vec<(usize, EiSum, EiSum, EiSum)> = self
                                 .neuron_shard_rows(num_current_hidden_neurons)
                                 .into_par_iter()
                                 .map(|j| {
                                     let jw = j - row0_h;
-                                    let mut acc_f = 0.0;
+                                    let mut acc_f = EiSum::new(ei_split);
                                     for i in 0..num_previous_hidden_neurons {
                                         if self.last_spk_h[l - 1][i] != 0 {
                                             let stp_scale = if use_stp {
@@ -21179,7 +21675,7 @@ impl Runner {
                                             }
                                         }
                                     }
-                                    let mut acc_b = 0.0;
+                                    let mut acc_b = EiSum::new(ei_split);
                                     if l < num_hidden_layers - 1 {
                                         let num_next_hidden_neurons = self.layer_size(l + 1);
                                         for next_j in 0..num_next_hidden_neurons {
@@ -21197,7 +21693,7 @@ impl Runner {
                                             }
                                         }
                                     }
-                                    let mut acc_r = 0.0;
+                                    let mut acc_r = EiSum::new(ei_split);
                                     if use_aarnn {
                                         // A sparse layer walks its row; the dense loop then reads nothing.
                                         let dense_pre = match self.sparse_rec_drive(
@@ -21248,9 +21744,10 @@ impl Runner {
                             let mut i_b = Array1::<f64>::zeros(num_current_hidden_neurons);
                             let mut i_r = Array1::<f64>::zeros(num_current_hidden_neurons);
                             for (j, af, ab, ar) in results {
-                                i_f[j] = af;
-                                i_b[j] = ab;
-                                i_r[j] = ar;
+                                i_f[j] = af.exc;
+                                i_b[j] = ab.exc;
+                                i_r[j] = ar.exc;
+                                add_inh(&mut inh_l, j, af.inh + ar.inh + ab.inh);
                             }
                             (i_f + i_r, i_b)
                         }
@@ -21260,7 +21757,7 @@ impl Runner {
                         let mut i_r = Array1::<f64>::zeros(num_current_hidden_neurons);
                         for j in self.neuron_shard_rows(num_current_hidden_neurons) {
                             let jw = j - row0_h;
-                            let mut acc_f = 0.0;
+                            let mut acc_f = EiSum::new(ei_split);
                             if use_aarnn {
                                 #[cfg(all(feature = "morpho", feature = "growth3d"))]
                                 if self.net.use_morphology {
@@ -21494,9 +21991,9 @@ impl Runner {
                                     }
                                 }
                             }
-                            i_f[j] = acc_f;
+                            i_f[j] = acc_f.exc;
 
-                            let mut acc_b = 0.0;
+                            let mut acc_b = EiSum::new(ei_split);
                             if l < num_hidden_layers - 1 {
                                 if use_aarnn {
                                     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -21584,9 +22081,9 @@ impl Runner {
                                     }
                                 }
                             }
-                            i_b[j] = acc_b;
+                            i_b[j] = acc_b.exc;
 
-                            let mut acc_r = 0.0;
+                            let mut acc_r = EiSum::new(ei_split);
                             if use_aarnn {
                                 #[cfg(all(feature = "morpho", feature = "growth3d"))]
                                 if self.net.use_morphology {
@@ -21682,15 +22179,19 @@ impl Runner {
                                     }
                                 }
                             }
-                            i_r[j] = acc_r;
+                            i_r[j] = acc_r.exc;
+                            add_inh(&mut inh_l, j, acc_f.inh + acc_r.inh + acc_b.inh);
                         }
                         (i_f + i_r, i_b)
                     }
                 };
                 let (mut i_f, mut i_b) = (i_f, i_b);
                 let mut graded_l_post: Option<Array1<f64>> = None;
-                if let Some(raw) = self.graded_drive_hidden(l) {
-                    if gpu_filtered {
+                if let Some((raw, raw_inh)) = self.graded_drive_hidden_ei(l, ei_split) {
+                    if ei_split {
+                        i_f += &raw;
+                        inh_l += &raw_inh;
+                    } else if gpu_filtered {
                         graded_l_post = Some(Self::apply_depth0_synaptic_charge(
                             self.lif.dt,
                             &self.net.aarnn_bio,
@@ -21707,7 +22208,29 @@ impl Runner {
                         i_f += &raw;
                     }
                 }
-                if use_synaptic_filter && num_current_hidden_neurons > 0 && !gpu_filtered {
+                // Separate integration: the receptor channels (empty otherwise).
+                let mut syn_l = Vec::new();
+                if ei_split && num_current_hidden_neurons > 0 {
+                    i_f += &i_b;
+                    i_b.fill(0.0);
+                    syn_l = Self::synaptic_channel_stage(
+                        use_synaptic_filter,
+                        self.lif.dt,
+                        &self.net.aarnn_bio,
+                        &mut i_f,
+                        &inh_l,
+                        &mut self.syn_ampa_h[l],
+                        &mut self.syn_nmda_h[l],
+                        &mut self.syn_gaba_h[l],
+                        Some(&self.v_h[l]),
+                        nmda_gate,
+                        #[cfg(feature = "growth3d")]
+                        Some(&self.bio_h[l]),
+                        #[cfg(not(feature = "growth3d"))]
+                        None,
+                        &default_decays,
+                    );
+                } else if use_synaptic_filter && num_current_hidden_neurons > 0 && !gpu_filtered {
                     let mut combined = i_f.clone();
                     for j in 0..num_current_hidden_neurons {
                         combined[j] += i_b[j];
@@ -21753,11 +22276,17 @@ impl Runner {
                     i_f += &g;
                 }
                 if is_aarnn && num_current_hidden_neurons > 0 {
-                    let sum =
-                        self.neuromod_transmission(Some(l), &mut i_f, depth, use_synaptic_filter);
+                    let sum = self.neuromod_transmission(
+                        Some(l),
+                        &mut i_f,
+                        &mut syn_l,
+                        depth,
+                        use_synaptic_filter,
+                    );
                     self.neuromod_drive_sum += sum;
                     self.neuromod_drive_cells += num_current_hidden_neurons;
                 }
+                self.net_inhibitory_channels(Some(l), &mut i_f, Some(&mut i_b), &mut syn_l);
                 self.apply_connectome_gap_currents(l, &mut i_f);
                 if is_aarnn && num_current_hidden_neurons > 1 {
                     let g_gap = self.net.aarnn_gap_junction_strength.max(0.0) as f64;
@@ -21768,13 +22297,15 @@ impl Runner {
                     for j in 0..n {
                         i_f[j] *= factors_l[j];
                     }
+                    Self::scale_synaptic_channels(&mut syn_l, factors_l);
                 }
                 if is_aarnn {
-                    self.apply_active_dendritic_compartments_layer(l, &mut i_f);
+                    self.apply_active_dendritic_compartments_layer(l, &mut i_f, &mut syn_l);
                 }
                 self.add_tonic_currents_h(l, &mut i_f);
                 Self::sanitize_current_array(&mut i_f);
                 Self::sanitize_current_array(&mut i_b);
+                Self::sanitize_synaptic_channels(&mut syn_l);
 
                 #[cfg(any(feature = "ui", feature = "growth3d"))]
                 {
@@ -21782,7 +22313,11 @@ impl Runner {
                         self.last_i_f
                             .resize(num_hidden_layers.max(1), Array1::<f64>::zeros(0));
                     }
-                    self.last_i_f[l] = i_f.clone();
+                    self.last_i_f[l] = if !syn_l.is_empty() {
+                        Self::displayed_input_current(&i_f, &syn_l, &self.v_h[l])
+                    } else {
+                        i_f.clone()
+                    };
                 }
 
                 let graded_pre_l = self.graded_pre_state_h(l);
@@ -22043,10 +22578,11 @@ impl Runner {
                                                     izh_refractory_steps
                                                 }
                                             };
-                                            let transition = izh_transition(
+                                            let transition = izh_transition_syn(
                                                 old_v[j],
                                                 old_u[j],
                                                 i_f[j] + i_b[j],
+                                                syn_l.get(j).copied(),
                                                 p,
                                                 self.thr_offset_h[l][j],
                                                 use_adaptive_threshold,
@@ -22118,10 +22654,11 @@ impl Runner {
                                         } else {
                                             None
                                         };
-                                        let transition = izh_transition(
+                                        let transition = izh_transition_syn(
                                             self.v_h[l][j],
                                             uh[l][j],
                                             i_f[j] + i_b[j],
+                                            syn_l.get(j).copied(),
                                             p,
                                             self.thr_offset_h[l][j],
                                             use_adaptive_threshold,
@@ -22156,7 +22693,7 @@ impl Runner {
                 let spk = if graded_pre_l.is_empty() {
                     spk
                 } else {
-                    self.finish_graded_hidden(l, &graded_pre_l, &i_f, spk)
+                    self.finish_graded_hidden(l, &graded_pre_l, &i_f, &syn_l, spk)
                 };
                 let spk = self.merge_neuron_shard_hidden(l, spk);
                 self.record_hidden_spike_phase(
@@ -22223,6 +22760,8 @@ impl Runner {
         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
         let mut gpu_filtered_o = false;
         let mut i_o = Array1::<f64>::zeros(num_output_neurons);
+        // Inhibitory step input (separate integration; empty otherwise).
+        let mut inh_o = Self::inh_input(ei_split, num_output_neurons);
         let out_conn_layer = out_l;
         // The output-stage owner computes the readout; with biological I/O
         // that owner may differ from the owner of `out_conn_layer`, whose
@@ -22710,12 +23249,12 @@ impl Runner {
                     };
                     #[cfg(all(feature = "morpho", feature = "growth3d"))]
                     {
-                        let results: Vec<(usize, f64, Vec<ReleasedEvent>)> = rows_o
+                        let results: Vec<(usize, EiSum, Vec<ReleasedEvent>)> = rows_o
                             .clone()
                             .into_par_iter()
                             .map(|k| {
                                 let kw = k - row0_o;
-                                let mut acc = 0.0f64;
+                                let mut acc = EiSum::new(ei_split);
                                 let mut events = Vec::new();
                                 let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
                                 if use_aarnn && self.net.use_morphology {
@@ -22725,6 +23264,7 @@ impl Runner {
                                             out_conn_layer,
                                             use_stp,
                                             &stp_release_h,
+                                            ei_split,
                                         );
                                     acc = route_acc;
                                     events = route_events;
@@ -22817,18 +23357,19 @@ impl Runner {
                             .collect();
 
                         for (k, acc, ev) in results {
-                            i_o[k] = acc;
+                            i_o[k] = acc.exc;
+                            add_inh(&mut inh_o, k, acc.inh);
                             self.released_events.extend(ev);
                         }
                     }
                     #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
                     {
-                        let results: Vec<(usize, f64)> = rows_o
+                        let results: Vec<(usize, EiSum)> = rows_o
                             .clone()
                             .into_par_iter()
                             .map(|k| {
                                 let kw = k - row0_o;
-                                let mut acc = 0.0;
+                                let mut acc = EiSum::new(ei_split);
                                 let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
                                 if use_aarnn {
                                     let vel = self.net.aarnn_velocity.max(0.0);
@@ -22917,13 +23458,14 @@ impl Runner {
                             })
                             .collect();
                         for (k, acc) in results {
-                            i_o[k] = acc;
+                            i_o[k] = acc.exc;
+                            add_inh(&mut inh_o, k, acc.inh);
                         }
                     }
                 } else {
                     for k in rows_o.clone() {
                         let kw = k - row0_o;
-                        let mut acc = 0.0;
+                        let mut acc = EiSum::new(ei_split);
                         let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
                         if use_aarnn {
                             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -22934,6 +23476,7 @@ impl Runner {
                                         out_conn_layer,
                                         use_stp,
                                         &stp_release_h,
+                                        ei_split,
                                     );
                                 acc = route_acc;
                                 self.released_events.extend(route_events);
@@ -23080,15 +23623,19 @@ impl Runner {
                                 }
                             }
                         }
-                        i_o[k] = acc;
+                        i_o[k] = acc.exc;
+                        add_inh(&mut inh_o, k, acc.inh);
                     }
                 }
             }
         }
 
         let mut graded_o_post: Option<Array1<f64>> = None;
-        if let Some(raw) = self.graded_drive_output(out_conn_layer) {
-            if gpu_filtered_o {
+        if let Some((raw, raw_inh)) = self.graded_drive_output_ei(out_conn_layer, ei_split) {
+            if ei_split {
+                i_o += &raw;
+                inh_o += &raw_inh;
+            } else if gpu_filtered_o {
                 graded_o_post = Some(Self::apply_depth0_synaptic_charge(
                     self.lif.dt,
                     &self.net.aarnn_bio,
@@ -23105,7 +23652,27 @@ impl Runner {
                 i_o += &raw;
             }
         }
-        if use_synaptic_filter && num_output_neurons > 0 && !gpu_filtered_o {
+        // Separate integration: the receptor channels (empty otherwise).
+        let mut syn_o = Vec::new();
+        if ei_split && num_output_neurons > 0 {
+            syn_o = Self::synaptic_channel_stage(
+                use_synaptic_filter,
+                self.lif.dt,
+                &self.net.aarnn_bio,
+                &mut i_o,
+                &inh_o,
+                &mut self.syn_ampa_o,
+                &mut self.syn_nmda_o,
+                &mut self.syn_gaba_o,
+                Some(&self.v_o),
+                nmda_gate,
+                #[cfg(feature = "growth3d")]
+                Some(&self.bio_o),
+                #[cfg(not(feature = "growth3d"))]
+                None,
+                &default_decays,
+            );
+        } else if use_synaptic_filter && num_output_neurons > 0 && !gpu_filtered_o {
             i_o = Self::apply_synaptic_filter(
                 self.lif.dt,
                 &self.net.aarnn_bio,
@@ -23140,10 +23707,12 @@ impl Runner {
             i_o += &g;
         }
         if is_aarnn && num_output_neurons > 0 {
-            let sum = self.neuromod_transmission(None, &mut i_o, depth, use_synaptic_filter);
+            let sum =
+                self.neuromod_transmission(None, &mut i_o, &mut syn_o, depth, use_synaptic_filter);
             self.neuromod_drive_sum += sum;
             self.neuromod_drive_cells += num_output_neurons;
         }
+        self.net_inhibitory_channels(None, &mut i_o, None, &mut syn_o);
         // Morphology-driven compact profiles (e.g. C. elegans / insect robots) can
         // produce very small post-filter output currents despite active hidden
         // spiking, especially when output fan-in is sparse. Apply a bounded gain
@@ -23169,12 +23738,21 @@ impl Runner {
                     AarnnBiomimicryProfile::ZebraFish => Some((7.0f64, 384.0f64)),
                 };
                 if let Some((target_peak, max_gain)) = gain_spec {
-                    let peak = i_o.iter().fold(0.0f64, |mx, &v| mx.max(v.abs())).max(0.0);
+                    let peak = if syn_o.is_empty() {
+                        i_o.iter().fold(0.0f64, |mx, &v| mx.max(v.abs())).max(0.0)
+                    } else {
+                        Self::displayed_input_current(&i_o, &syn_o, &self.v_o)
+                            .iter()
+                            .fold(0.0f64, |mx, &v| mx.max(v.abs()))
+                    };
                     if peak > 1.0e-9 && peak < target_peak {
                         let gain = (target_peak / peak).clamp(1.0, max_gain);
                         if gain > 1.0 {
                             for val in i_o.iter_mut() {
                                 *val *= gain;
+                            }
+                            for c in syn_o.iter_mut() {
+                                c.scale(gain);
                             }
                         }
                     }
@@ -23192,9 +23770,14 @@ impl Runner {
         }
         self.add_tonic_currents_o(&mut i_o);
         Self::sanitize_current_array(&mut i_o);
+        Self::sanitize_synaptic_channels(&mut syn_o);
         #[cfg(any(feature = "ui", feature = "growth3d"))]
         {
-            self.last_i_o = Some(i_o.clone());
+            self.last_i_o = Some(if !syn_o.is_empty() {
+                Self::displayed_input_current(&i_o, &syn_o, &self.v_o)
+            } else {
+                i_o.clone()
+            });
         }
 
         let graded_pre_o = self.graded_pre_state_o();
@@ -23429,10 +24012,11 @@ impl Runner {
                                 .into_par_iter()
                                 .map(|k| {
                                     let nb = self.output_neuron_bio(k).unwrap_or(&bio);
-                                    let transition = izh_transition(
+                                    let transition = izh_transition_syn(
                                         old_v[k],
                                         old_u[k],
                                         i_o[k],
+                                        syn_o.get(k).copied(),
                                         self.neuron_izh_params(Some(nb), p),
                                         self.thr_offset_o[k],
                                         use_adaptive_threshold,
@@ -23476,6 +24060,7 @@ impl Runner {
                         } else {
                             r = self.update_izh_output_cpu(
                                 i_o.as_slice().unwrap(),
+                                &syn_o,
                                 p,
                                 use_adaptive_threshold,
                                 use_izh_refractory,
@@ -23491,7 +24076,7 @@ impl Runner {
         let spk_o = if graded_pre_o.is_empty() {
             spk_o
         } else {
-            self.finish_graded_output(&graded_pre_o, &i_o, spk_o)
+            self.finish_graded_output(&graded_pre_o, &i_o, &syn_o, spk_o)
         };
         let spk_o = self.merge_neuron_shard_output(spk_o);
         self.record_output_spike_phase(
@@ -32749,6 +33334,239 @@ pub struct ShardRowLayout {
     pub output: std::ops::Range<usize>,
 }
 
+/// The per-type biology `net` declares that this build ignores, if any:
+/// without the `growth3d` feature a runner holds no per-cell biology
+/// (`bio_h`, `bio_s`, `bio_o`, the topology's type names), so every cell runs
+/// the network default `aarnn_bio`, including its Izhikevich preset, synaptic
+/// time constants, tonic current, graded membrane and synaptic reversals.
+/// Production builds use `--all-features`; this guards development builds
+/// and probes.
+pub fn per_type_biology_ignored(net: &crate::config::NetworkConfig) -> Option<String> {
+    if cfg!(feature = "growth3d") {
+        return None;
+    }
+    let differing: Vec<&str> = net
+        .neuron_types
+        .iter()
+        .filter(|t| t.bio_params != net.aarnn_bio)
+        .map(|t| t.name.as_str())
+        .collect();
+    (!differing.is_empty()).then(|| {
+        format!(
+            "this build has no `growth3d` feature, so the per-type biology of {} neuron type(s) \
+             ({}) is IGNORED and every cell runs the network default aarnn_bio; rebuild with \
+             --features growth3d (production uses --all-features)",
+            differing.len(),
+            differing
+                .iter()
+                .take(8)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+/// Whether `msg` is new to this process; each distinct message is logged
+/// once, however often a runner is built or imported for the same network
+/// (warm-copy refreshes rebuild one every few seconds).
+fn first_report(msg: &str) -> bool {
+    static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reported.iter().any(|seen| seen == msg) {
+        return false;
+    }
+    reported.push(msg.to_owned());
+    true
+}
+
+/// Log [`per_type_biology_ignored`] loudly (stderr and the runtime log),
+/// once per process for each network it describes.
+fn warn_per_type_biology_ignored(net: &crate::config::NetworkConfig) {
+    if let Some(msg) = per_type_biology_ignored(net) {
+        if first_report(&msg) {
+            eprintln!("[error] [biology] {msg}");
+            nm_log!("[error] [biology] {msg}");
+        }
+    }
+}
+
+/// Why the synaptic reversal potentials of `net` cannot run, if they
+/// cannot. A synaptic weight is the current its synapse carries at the cell
+/// type's synaptic reference potential (its intrinsic rest; see
+/// `neuron_kernels::izh_synaptic_reference_mv`, and `graded_v_rest_mv` for
+/// a graded cell), so every conductance-based channel needs a driving force
+/// of at least [`crate::aarnn::dynamics::MIN_DRIVING_FORCE_MV`] there, on
+/// its own side: excitatory reversals above the reference, inhibitory ones
+/// below. A configured reversal is never moved to make it fit; the network
+/// is refused instead. Checked: every spiking cell type's inhibitory
+/// reversal when it is set (the net integration's conductance-based
+/// inhibition) and, under `aarnn_synaptic_integration = separate`, both
+/// reversals of every cell type, graded ones included. The per-type
+/// biology counts only in a `growth3d` build (see
+/// [`per_type_biology_ignored`]).
+pub fn synaptic_reversal_refusal(net: &crate::config::NetworkConfig) -> Option<String> {
+    use crate::aarnn::dynamics::{
+        DEFAULT_EXCITATORY_REVERSAL_MV, DEFAULT_INHIBITORY_REVERSAL_MV, MIN_DRIVING_FORCE_MV,
+    };
+    let separate = net.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate;
+    let mut types: Vec<(&str, &crate::config::AarnnBioParams)> =
+        vec![("aarnn_bio (network default)", &net.aarnn_bio)];
+    if cfg!(feature = "growth3d") {
+        types.extend(
+            net.neuron_types
+                .iter()
+                .map(|t| (t.name.as_str(), &t.bio_params)),
+        );
+    }
+    let mut problems = Vec::new();
+    // `side` is +1 for an excitatory reversal (above the reference), -1 for
+    // an inhibitory one (below it).
+    let mut check = |name: &str, what: &str, e: f64, reference: f64, of: &str, side: f64| {
+        if !(e.is_finite() && side * (e - reference) >= MIN_DRIVING_FORCE_MV) {
+            problems.push(format!(
+                "type `{name}`: {what} reversal {e} mV against its synaptic reference {} \
+                 {reference:.2} mV ({of})",
+                if side > 0.0 { "above" } else { "below" }
+            ));
+        }
+    };
+    for (name, bio) in types {
+        if bio.graded_enabled {
+            // The net form's graded input is its own conductance model
+            // (`GradedParams`); separate channels use the graded reversals.
+            if separate {
+                let finite = |v: f64, d: f64| if v.is_finite() { v } else { d };
+                let v_rest = finite(bio.graded_v_rest_mv, -70.0);
+                let of = "graded_v_rest_mv";
+                check(
+                    name,
+                    "graded_e_exc_mv",
+                    bio.graded_e_exc_mv,
+                    v_rest,
+                    of,
+                    1.0,
+                );
+                check(
+                    name,
+                    "graded_e_inh_mv",
+                    bio.graded_e_inh_mv,
+                    v_rest,
+                    of,
+                    -1.0,
+                );
+            }
+            continue;
+        }
+        let p = crate::aarnn::dynamics::izh_params_for(bio, 1.0);
+        let reference = crate::neuron_kernels::izh_synaptic_reference_mv(p);
+        let of = format!("intrinsic rest of preset {}", bio.izh_preset);
+        let e_inh = if separate {
+            Some(
+                bio.inhibitory_reversal_mv
+                    .unwrap_or(DEFAULT_INHIBITORY_REVERSAL_MV),
+            )
+        } else {
+            bio.inhibitory_reversal_mv
+        };
+        if let Some(e) = e_inh {
+            check(name, "inhibitory", e, reference, &of, -1.0);
+        }
+        if separate {
+            let e = bio
+                .excitatory_reversal_mv
+                .unwrap_or(DEFAULT_EXCITATORY_REVERSAL_MV);
+            check(name, "excitatory", e, reference, &of, 1.0);
+        }
+    }
+    (!problems.is_empty()).then(|| {
+        format!(
+            "synaptic reversal potentials refused: {}. A weight is the current its synapse \
+             carries at the cell type's intrinsic rest, which needs at least \
+             {MIN_DRIVING_FORCE_MV} mV of driving force there on the channel's own side; \
+             reversals are never moved",
+            problems.join("; ")
+        )
+    })
+}
+
+/// Synaptic integration `net` asks for that the neuron model `model`
+/// cannot run, if any: separate excitatory / inhibitory channels and
+/// conductance-based inhibition (`inhibitory_reversal_mv`) exist for the
+/// AARNN model only (the LIF and plain Izhikevich models have no receptor
+/// kinetics or per-type biology), so such a network runs the net,
+/// current-based input there.
+pub fn synaptic_integration_unsupported(
+    net: &crate::config::NetworkConfig,
+    model: NeuronModel,
+) -> Option<String> {
+    let mut asked = Vec::new();
+    if matches!(model, NeuronModel::Aarnn) {
+        return None;
+    }
+    if net.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate {
+        asked.push("aarnn_synaptic_integration = separate");
+    }
+    let reversal = match model {
+        NeuronModel::Izh(p) => p.inh_reversal_mv.is_some() || p.exc_reversal_mv.is_some(),
+        _ => false,
+    } || net.aarnn_bio.inhibitory_reversal_mv.is_some()
+        || net
+            .neuron_types
+            .iter()
+            .any(|t| t.bio_params.inhibitory_reversal_mv.is_some());
+    if reversal {
+        asked.push("synaptic reversal potentials");
+    }
+    (!asked.is_empty()).then(|| {
+        format!(
+            "{} need the AARNN neuron model; the {model:?} model has no receptor kinetics, \
+             so this network runs the net, current-based synaptic input",
+            asked.join(" and ")
+        )
+    })
+}
+
+/// Log [`synaptic_integration_unsupported`] loudly (stderr and the runtime
+/// log), once per process for each network it describes.
+fn warn_synaptic_integration_unsupported(net: &crate::config::NetworkConfig, model: NeuronModel) {
+    if let Some(msg) = synaptic_integration_unsupported(net, model) {
+        if first_report(&msg) {
+            eprintln!("[error] [synaptic] {msg}");
+            nm_log!("[error] [synaptic] {msg}");
+        }
+    }
+}
+
+/// Why a `model` runner cannot run `net`, if it cannot: the one rule every
+/// way in (a new runner, a configuration, a snapshot, a model switch)
+/// applies. The synaptic reversal potentials are refused
+/// ([`synaptic_reversal_refusal`]) where they are used, by the AARNN
+/// model; another model does not use them, so it accepts the network and
+/// reports them ([`synaptic_integration_unsupported`]). A network accepted
+/// by one model can therefore be refused when its runner switches to AARNN.
+pub fn synaptic_refusal(net: &crate::config::NetworkConfig, model: NeuronModel) -> Option<String> {
+    if matches!(model, NeuronModel::Aarnn) {
+        synaptic_reversal_refusal(net)
+    } else {
+        None
+    }
+}
+
+/// [`synaptic_refusal`] logged loudly (stderr and the runtime log), as an
+/// error for the caller to refuse the network with.
+fn refuse_synaptic_reversals(
+    net: &crate::config::NetworkConfig,
+    model: NeuronModel,
+) -> Option<String> {
+    let msg = synaptic_refusal(net, model)?;
+    eprintln!("[error] [synaptic] {msg}");
+    nm_log!("[error] [synaptic] {msg}");
+    Some(msg)
+}
+
 /// Membership of a runner in a neuron-shard group.
 pub struct NeuronShard {
     pub index: usize,
@@ -33626,7 +34444,8 @@ mod tests {
         runner.w_out[(1, 0)] = 1.0;
         runner.recv_out = vec![Vec::new(); 2];
 
-        let (drive, released) = runner.accumulate_committed_output_drive(1, 0, false, &[]);
+        let (drive, released) = runner.accumulate_committed_output_drive(1, 0, false, &[], false);
+        let drive = drive.exc;
 
         assert_eq!(drive, 0.0);
         assert!(released.is_empty());
@@ -36996,7 +37815,7 @@ mod tests {
         let params = runner.effective_izh_params().unwrap();
         let bio = runner.net.aarnn_bio.clone();
 
-        let spikes = runner.update_izh_layer_cpu(0, &[1_000.0], params, false, false, 0, &bio);
+        let spikes = runner.update_izh_layer_cpu(0, &[1_000.0], &[], params, false, false, 0, &bio);
 
         assert_eq!(spikes.len(), 1);
         assert!(spikes[0] == 0 || spikes[0] == 1);
@@ -37027,7 +37846,7 @@ mod tests {
         let params = runner.effective_izh_params().unwrap();
         let bio = runner.net.aarnn_bio.clone();
 
-        let spikes = runner.update_izh_output_cpu(&[1_000.0], params, false, false, 0, &bio);
+        let spikes = runner.update_izh_output_cpu(&[1_000.0], &[], params, false, false, 0, &bio);
 
         assert_eq!(spikes.len(), 1);
         assert!(spikes[0] == 0 || spikes[0] == 1);
@@ -40923,7 +41742,7 @@ mod tests {
         );
 
         let mut curr = Array1::from_vec(vec![1.0]);
-        r.apply_active_dendritic_compartments_layer(0, &mut curr);
+        r.apply_active_dendritic_compartments_layer(0, &mut curr, &mut []);
         assert!(curr[0] > 1.0);
     }
 
@@ -43775,31 +44594,31 @@ mod neuromod_transmission_tests {
         let mut r = runner(1);
         let base = Array1::from_vec(vec![1.0, -2.0, 0.5]);
         let mut c = base.clone();
-        r.neuromod_transmission(Some(0), &mut c, 1, false);
+        r.neuromod_transmission(Some(0), &mut c, &mut [], 1, false);
         assert_eq!(c, base, "baseline levels leave transmission unchanged");
         // Dopamine one unit above baseline: default D1-like receptors (+0.4) give x1.4.
         r.neuromod_dopamine = 2.0;
         let mut c = base.clone();
-        r.neuromod_transmission(Some(0), &mut c, 1, false);
+        r.neuromod_transmission(Some(0), &mut c, &mut [], 1, false);
         assert!(
             (c[0] - 1.4).abs() < 1e-12 && (c[1] + 2.8).abs() < 1e-12,
             "{c:?}"
         );
         // Depth 0 is the minimal kernel: no neuromodulation.
         let mut c = base.clone();
-        r.neuromod_transmission(Some(0), &mut c, 0, false);
+        r.neuromod_transmission(Some(0), &mut c, &mut [], 0, false);
         assert_eq!(c, base);
         // Serotonin two units above baseline: 5-HT1-like (-0.25) halves output-layer drive.
         r.neuromod_dopamine = 1.0;
         r.neuromod_serotonin = 3.0;
         let mut c = base.clone();
-        r.neuromod_transmission(None, &mut c, 1, false);
+        r.neuromod_transmission(None, &mut c, &mut [], 1, false);
         assert!((c[0] - 0.5).abs() < 1e-12, "{c:?}");
         // Dynamic ACh scales the CPU synaptic filter path (as the OpenCL filter does).
         r.neuromod_serotonin = 1.0;
         r.neuromod_ach = 2.0;
         let mut c = base.clone();
-        r.neuromod_transmission(Some(0), &mut c, 1, true);
+        r.neuromod_transmission(Some(0), &mut c, &mut [], 1, true);
         let expect = if r.net.aarnn_bio.neuromodulation_enabled {
             2.0
         } else {
@@ -43810,7 +44629,7 @@ mod neuromod_transmission_tests {
         r.net.aarnn_neuromod_transmission_enabled = false;
         r.neuromod_dopamine = 2.0;
         let mut c = base.clone();
-        r.neuromod_transmission(Some(0), &mut c, 2, true);
+        r.neuromod_transmission(Some(0), &mut c, &mut [], 2, true);
         assert_eq!(c, base);
     }
 
@@ -43824,7 +44643,7 @@ mod neuromod_transmission_tests {
         r.bio_h[0][0].dopamine_receptor_gain = -0.4; // D2-like
         r.neuromod_dopamine = 2.0;
         let mut c = Array1::from_elem(r.bio_h[0].len().min(2).max(1), 1.0);
-        r.neuromod_transmission(Some(0), &mut c, 2, false);
+        r.neuromod_transmission(Some(0), &mut c, &mut [], 2, false);
         assert!((c[0] - 0.6).abs() < 1e-12, "D2-like cell depressed: {c:?}");
         if c.len() > 1 {
             assert!(
@@ -43833,7 +44652,7 @@ mod neuromod_transmission_tests {
             );
         }
         let mut c1 = Array1::from_elem(1, 1.0);
-        r.neuromod_transmission(Some(0), &mut c1, 1, false);
+        r.neuromod_transmission(Some(0), &mut c1, &mut [], 1, false);
         assert!(
             (c1[0] - 1.4).abs() < 1e-12,
             "depth 1 uses the network default receptors"
@@ -46108,6 +46927,12 @@ mod axon_delay_model_tests {
     }
 }
 
+#[cfg(all(test, feature = "growth3d", feature = "morpho"))]
+mod ei_identity_tests;
+
+#[cfg(test)]
+mod ei_tests;
+
 #[cfg(all(test, feature = "morpho", feature = "growth3d"))]
 mod myelin_model_tests {
     use super::*;
@@ -47467,5 +48292,11 @@ mod plasticity_bound_regression {
 
 mod sparse;
 pub use sparse::RecShardRows;
+mod snapshot_write;
+pub use snapshot_write::{
+    SnapshotJsonStyle, write_json_value, write_snapshot_file, write_snapshot_json,
+};
+#[cfg(test)]
+mod snapshot_write_tests;
 #[cfg(test)]
 mod sparse_tests;
