@@ -15,8 +15,10 @@
 //! 4. The written file's SHA-256 and metadata probe
 //!    (`decode_snapshot_metadata_from_path`).
 //! 5. The runner dropped, the written file re-imported into a new shell,
-//!    and its export (streamed into a hash, nothing kept) compared with the
-//!    file: the round trip gives the same bytes.
+//!    and its export (streamed into a hash and compared with the file as it
+//!    comes, nothing kept) compared with the file: the round trip should
+//!    give the same bytes; if not, the first difference and its context
+//!    are reported.
 //!
 //! Each phase reports the heap peak (a counting allocator) and the peak
 //! RSS (`VmHWM`, reset before the export and before the re-import through
@@ -150,6 +152,102 @@ impl Write for HashSink {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.update(bytes);
         self.1 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bytes of context kept around the first difference.
+const CONTEXT: usize = 240;
+
+/// SHA-256 and length of what is written into it, compared as it comes
+/// with a file: the offset of the first difference and the text around
+/// it (no copy of either is kept).
+struct CompareSink {
+    hash: Sha256,
+    len: u64,
+    file: std::io::BufReader<std::fs::File>,
+    scratch: Vec<u8>,
+    /// The last bytes that matched (context before a difference).
+    before: Vec<u8>,
+    diff_at: Option<u64>,
+    expected_after: Vec<u8>,
+    actual_after: Vec<u8>,
+}
+
+/// Fill `buf` from `r` as far as it goes; the count read.
+fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+impl CompareSink {
+    fn new(path: &std::path::Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            hash: Sha256::new(),
+            len: 0,
+            file: std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(path)?),
+            scratch: Vec::new(),
+            before: Vec::new(),
+            diff_at: None,
+            expected_after: Vec::new(),
+            actual_after: Vec::new(),
+        })
+    }
+
+    /// After the last write: a file longer than what was written differs
+    /// where the writing stopped; the context after a difference is filled
+    /// from the file.
+    fn finish(&mut self) -> std::io::Result<()> {
+        if self.diff_at.is_none() {
+            let mut more = vec![0u8; CONTEXT];
+            let got = read_up_to(&mut self.file, &mut more)?;
+            if got > 0 {
+                self.diff_at = Some(self.len);
+                self.expected_after.extend_from_slice(&more[..got]);
+            }
+        } else if self.expected_after.len() < CONTEXT {
+            let mut more = vec![0u8; CONTEXT - self.expected_after.len()];
+            let got = read_up_to(&mut self.file, &mut more)?;
+            self.expected_after.extend_from_slice(&more[..got]);
+        }
+        Ok(())
+    }
+}
+
+impl Write for CompareSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.hash.update(bytes);
+        if self.diff_at.is_none() {
+            self.scratch.resize(bytes.len(), 0);
+            let got = read_up_to(&mut self.file, &mut self.scratch)?;
+            let first = (0..got)
+                .find(|&i| self.scratch[i] != bytes[i])
+                .or((got < bytes.len()).then_some(got));
+            let matched = first.unwrap_or(bytes.len());
+            self.before.extend_from_slice(&bytes[..matched]);
+            let keep_from = self.before.len().saturating_sub(CONTEXT);
+            self.before.drain(..keep_from);
+            if let Some(i) = first {
+                self.diff_at = Some(self.len + i as u64);
+                self.actual_after
+                    .extend_from_slice(&bytes[i..bytes.len().min(i + CONTEXT)]);
+                self.expected_after
+                    .extend_from_slice(&self.scratch[i..got.min(i + CONTEXT)]);
+            }
+        } else if self.actual_after.len() < CONTEXT {
+            let take = (CONTEXT - self.actual_after.len()).min(bytes.len());
+            self.actual_after.extend_from_slice(&bytes[..take]);
+        }
+        self.len += bytes.len() as u64;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -302,20 +400,36 @@ fn main() -> anyhow::Result<()> {
     let reimport_peak = peak() - before_reimport;
     let reimport_hwm = rss().1;
     let t5 = Instant::now();
-    let mut sink = HashSink(Sha256::new(), 0);
+    let mut sink = CompareSink::new(&output)?;
     back.write_network_json(&mut sink, style)?;
+    sink.finish()?;
     let reexport_s = t5.elapsed().as_secs_f64();
-    let back_sha256 = hex(&sink.0.clone().finalize());
-    let same = back_sha256 == sha256 && sink.1 == bytes;
+    let back_sha256 = hex(&sink.hash.clone().finalize());
+    let same = back_sha256 == sha256 && sink.len == bytes && sink.diff_at.is_none();
     println!(
         "re-export {} bytes sha256 {back_sha256} ({reexport_s:.1} s): {}",
-        sink.1,
+        sink.len,
         if same {
             "same bytes as the written file"
         } else {
             "DIFFERS from the written file"
         }
     );
+    let first_difference = sink.diff_at.map(|at| {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        println!(
+            "first difference at byte {at}:\n  before    ...{}\n  written   {}...\n  re-export {}...",
+            text(&sink.before),
+            text(&sink.expected_after),
+            text(&sink.actual_after)
+        );
+        serde_json::json!({
+            "offset": at,
+            "before": text(&sink.before),
+            "written": text(&sink.expected_after),
+            "re_export": text(&sink.actual_after),
+        })
+    });
     drop(back);
     if !keep {
         std::fs::remove_file(&output)?;
@@ -364,6 +478,7 @@ fn main() -> anyhow::Result<()> {
             "reexport_s": reexport_s,
             "reexport_sha256": back_sha256,
             "round_trip_identical": same,
+            "first_difference": first_difference,
         });
         std::fs::write(out, serde_json::to_string_pretty(&summary)?)?;
     }

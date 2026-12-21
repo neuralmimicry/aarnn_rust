@@ -451,3 +451,98 @@ fn a_streamed_file_probes_and_fingerprints_like_its_text() {
     );
     std::fs::remove_dir_all(&dir).expect("remove the scratch dir");
 }
+
+/// A written snapshot re-imports to the network it was written from. From
+/// a source without runtime state (a complete connectome as imported), the
+/// first re-import keeps every field outside `runtime_state` byte for byte;
+/// inside it, the first import's defaults are normalised (`last_i_f` sized
+/// to the layers, the growth targets set), so the second export is the
+/// fixed point: it re-imports to the same bytes.
+#[test]
+fn a_written_snapshot_re_imports_to_the_same_network() {
+    let mut net = NetworkConfig::default();
+    net.num_sensory_neurons = 6;
+    net.num_output_neurons = 4;
+    net.num_hidden_layers = 1;
+    net.max_layers = 1;
+    net.num_hidden_per_layer_initial = 24;
+    net.p_hidden = 0.3;
+    net.use_morphology = false;
+    net.morpho_growth_enabled = false;
+    net.growth_enabled = true;
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        net,
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    r.set_dt(1.0);
+    r.rng = fastrand::Rng::with_seed(0x5eed);
+    // As a connectome import writes it: no runtime state, no presence.
+    let mut source = serde_json::to_value(r.snapshot()).expect("snapshot");
+    source
+        .as_object_mut()
+        .expect("snapshot object")
+        .remove("runtime_state");
+    for k in ["p_in", "p_fwd", "p_bwd", "p_rec", "p_out"] {
+        source[k] = serde_json::Value::Null;
+    }
+    let source = source.to_string();
+    let dir = scratch_dir("round-trip");
+    let path = dir.join("network.snapshot.json");
+    for storage in [WeightStorage::Dense, WeightStorage::Sparse] {
+        let first = restored(&source, storage);
+        first
+            .export_network_to_path(&path, SnapshotJsonStyle::Pretty)
+            .expect("write the first export");
+        let written = std::fs::read(&path).expect("read the first export");
+        let mut again = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        again
+            .import_network_file(&path)
+            .expect("re-import the first export");
+        let second = streamed(&again, SnapshotJsonStyle::Pretty);
+        let a: serde_json::Value = serde_json::from_slice(&written).expect("first export");
+        let b: serde_json::Value = serde_json::from_slice(&second).expect("second export");
+        for (key, value) in a.as_object().expect("first export object") {
+            if key != "runtime_state" {
+                assert_eq!(
+                    b.get(key),
+                    Some(value),
+                    "{storage:?}: `{key}` re-imports unchanged"
+                );
+            }
+        }
+        assert_eq!(
+            a.as_object().map(|o| o.len()),
+            b.as_object().map(|o| o.len()),
+            "{storage:?}: the same top-level fields"
+        );
+
+        again
+            .export_network_to_path(&path, SnapshotJsonStyle::Pretty)
+            .expect("write the second export");
+        let mut third = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        third
+            .import_network_file(&path)
+            .expect("re-import the second export");
+        assert_same_bytes(
+            &format!("{storage:?}: second export re-imported"),
+            &second,
+            &streamed(&third, SnapshotJsonStyle::Pretty),
+        );
+    }
+    std::fs::remove_dir_all(&dir).expect("remove the scratch dir");
+}
