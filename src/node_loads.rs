@@ -7,7 +7,13 @@
 //! - [`LoadBudget`]: loads are admitted by fit against a memory budget, not
 //!   first come first served. A load that fits beside the running ones
 //!   starts at once; a small load never waits; a load larger than the whole
-//!   budget runs alone.
+//!   budget runs alone on a node that runs no network, and is refused
+//!   ([`LoadRefused`]) on a node that runs networks: started there, it would
+//!   take them into the OOM killer with it. On 20 Dec 2026 a worker started
+//!   a fly's load (22 GB estimated peak) beside the shared brain, with no
+//!   room left under its cgroup limit, because no other load was running;
+//!   the kernel killed the whole worker, the shared brain's live layer with
+//!   it.
 //! - [`run_command_lanes`]: the commands of each network still run in
 //!   order, one lane per network, but one network's load no longer holds
 //!   up another's commands (the node used to run every command of every
@@ -40,13 +46,42 @@ const STARVATION_AFTER: Duration = Duration::from_secs(120);
 /// Peak memory a load needs: what the orchestrator declared
 /// (`NetworkCommand::load_memory_bytes`, from the checkpoint's metadata),
 /// else a conservative multiple of the payload size (the payload, its
-/// decode and the runner built from it).
+/// decode and the runner built from it); never less than
+/// [`crate::runner::worker_load_peak_floor`] of the payload, which an
+/// older orchestrator's declared peak may be below.
 pub fn estimate_load_bytes(payload_bytes: u64, declared_peak_bytes: u64) -> u64 {
+    let floor = crate::runner::worker_load_peak_floor(payload_bytes);
     if declared_peak_bytes > 0 {
-        declared_peak_bytes
+        declared_peak_bytes.max(floor)
     } else {
-        payload_bytes.saturating_mul(6).saturating_add(64 << 20)
+        payload_bytes
+            .saturating_mul(6)
+            .max(floor)
+            .saturating_add(64 << 20)
     }
+}
+
+/// A load the budget refused: its estimated peak is more than the node can
+/// still allocate for loads beside the networks it runs, with no other load
+/// running. Waiting would not help while those networks run, and starting
+/// it would risk them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadRefused {
+    /// The load's estimated peak.
+    pub bytes: u64,
+    /// What loads could still take when it was refused.
+    pub available: u64,
+    /// Networks the node ran.
+    pub networks_running: usize,
+}
+
+/// What [`BudgetState::admits`] decides for a waiting load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    Start,
+    Wait,
+    /// Refused: what loads could still take.
+    Refuse(u64),
 }
 
 /// A load may take this share of the headroom left above the memory
@@ -121,26 +156,47 @@ impl BudgetState {
     /// far. The running loads' full estimated peaks are counted against it
     /// as well, since they may not have allocated them yet: a load still
     /// fetching has allocated nothing. What they have allocated is counted
-    /// twice until they end, which errs toward waiting.
-    fn admits(&self, place: Place, bytes: u64, usable_now: Option<u64>, now: Instant) -> bool {
-        if self.running == 0 {
-            // Nothing else is loading: the oldest waiting load starts, even
-            // an oversize one, and only it, so younger loads cannot keep
-            // overtaking it.
-            return self.waiting.keys().next() == Some(&place);
-        }
+    /// twice until they end, which errs toward waiting. `networks_running`:
+    /// the networks the node runs now.
+    fn admits(
+        &self,
+        place: Place,
+        bytes: u64,
+        usable_now: Option<u64>,
+        now: Instant,
+        networks_running: usize,
+    ) -> Admission {
         let capacity =
             usable_now.map_or(self.idle_capacity, |usable| self.idle_capacity.min(usable));
+        if self.running == 0 {
+            // Nothing else is loading: the oldest waiting load is judged,
+            // and only it, so younger loads cannot keep overtaking it.
+            if self.waiting.keys().next() != Some(&place) {
+                return Admission::Wait;
+            }
+            // An oversize load starts only on a node that runs no network
+            // (or whose memory is not known): beside running networks it
+            // would take them into the OOM killer with it.
+            let known = usable_now.is_some() || self.idle_capacity > 0;
+            if networks_running > 0 && known && bytes > capacity {
+                return Admission::Refuse(capacity);
+            }
+            return Admission::Start;
+        }
         if self.in_use.saturating_add(bytes) > capacity {
-            return false;
+            return Admission::Wait;
         }
         // A starved load that cannot fit beside the running ones holds back
         // later loads until it has started.
-        !self.waiting.iter().any(|(other, other_bytes)| {
+        if self.waiting.iter().any(|(other, other_bytes)| {
             *other < place
                 && now.saturating_duration_since(other.0) >= STARVATION_AFTER
                 && self.in_use.saturating_add(*other_bytes) > capacity
-        })
+        }) {
+            Admission::Wait
+        } else {
+            Admission::Start
+        }
     }
 }
 
@@ -227,21 +283,44 @@ impl LoadBudget {
     /// Waits until a load of `bytes` fits. `load`: the network and the load
     /// fingerprint; the same load asked again (a retry after a failed
     /// fetch) keeps the place in line it first had, so the starvation rule
-    /// still protects it.
+    /// still protects it. For a node that runs no network: an oversize load
+    /// is never refused, it runs alone.
     pub async fn acquire_for(
         self: &Arc<Self>,
         load: Option<(&str, u64)>,
         bytes: u64,
     ) -> LoadPermit {
+        match self.acquire_beside(load, bytes, || async { 0 }).await {
+            Ok(permit) => permit,
+            Err(_) => unreachable!("a node that runs no network refuses no load"),
+        }
+    }
+
+    /// [`Self::acquire_for`] on a node that runs networks:
+    /// `networks_running` tells how many it runs now, asked whenever the
+    /// load is judged. A load that does not fit in what the node can still
+    /// allocate, with no other load running, is refused while the node runs
+    /// a network: it would risk them (the network it reloads included,
+    /// whose running copy stays alive through the build).
+    pub async fn acquire_beside<F, Fut>(
+        self: &Arc<Self>,
+        load: Option<(&str, u64)>,
+        bytes: u64,
+        mut networks_running: F,
+    ) -> Result<LoadPermit, LoadRefused>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = usize>,
+    {
         let started = Instant::now();
         if bytes <= SMALL_LOAD_BYTES {
-            return LoadPermit {
+            return Ok(LoadPermit {
                 budget: None,
                 bytes: 0,
                 waited: Duration::ZERO,
                 seniority: None,
                 loaded: false,
-            };
+            });
         }
         let place = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,6 +366,7 @@ impl LoadBudget {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let networks = networks_running().await;
             {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.running == 0 {
@@ -294,21 +374,36 @@ impl LoadBudget {
                     state.idle_capacity = (self.idle_capacity)();
                 }
                 let usable_now = (self.usable_now)();
-                if state.admits(place, bytes, usable_now, Instant::now()) {
-                    state.waiting.remove(&place);
-                    state.in_use = state.in_use.saturating_add(bytes);
-                    state.running += 1;
-                    waiting.2 = true;
-                    drop(state);
-                    // The others look again: one may now fit beside this.
-                    self.changed.notify_waiters();
-                    return LoadPermit {
-                        budget: Some(Arc::clone(self)),
-                        bytes,
-                        waited: started.elapsed(),
-                        seniority: load.map(|(network_id, _)| network_id.to_owned()),
-                        loaded: false,
-                    };
+                match state.admits(place, bytes, usable_now, Instant::now(), networks) {
+                    Admission::Start => {
+                        state.waiting.remove(&place);
+                        state.in_use = state.in_use.saturating_add(bytes);
+                        state.running += 1;
+                        waiting.2 = true;
+                        drop(state);
+                        // The others look again: one may now fit beside this.
+                        self.changed.notify_waiters();
+                        return Ok(LoadPermit {
+                            budget: Some(Arc::clone(self)),
+                            bytes,
+                            waited: started.elapsed(),
+                            seniority: load.map(|(network_id, _)| network_id.to_owned()),
+                            loaded: false,
+                        });
+                    }
+                    Admission::Refuse(available) => {
+                        state.waiting.remove(&place);
+                        waiting.2 = true;
+                        drop(state);
+                        // The loads behind it look again.
+                        self.changed.notify_waiters();
+                        return Err(LoadRefused {
+                            bytes,
+                            available,
+                            networks_running: networks,
+                        });
+                    }
+                    Admission::Wait => {}
                 }
             }
             // Re-check now and then: the starvation rule depends on time.
@@ -846,12 +941,12 @@ mod tests {
             ..BudgetState::default()
         };
         assert!(
-            !state.admits((now, 2), 300 * MB, None, now),
+            state.admits((now, 2), 300 * MB, None, now, 0) == Admission::Wait,
             "behind a starved load"
         );
         state.waiting = BTreeMap::from([((now, 1), 800 * MB), ((now, 2), 300 * MB)]);
         assert!(
-            state.admits((now, 2), 300 * MB, None, now),
+            state.admits((now, 2), 300 * MB, None, now, 0) == Admission::Start,
             "not starved yet: fits, starts"
         );
     }
@@ -865,10 +960,13 @@ mod tests {
             ..BudgetState::default()
         };
         assert!(
-            !state.admits((now, 2), 300 * MB, None, now),
+            state.admits((now, 2), 300 * MB, None, now, 0) == Admission::Wait,
             "a younger load may not overtake the oversize one"
         );
-        assert!(state.admits((now, 1), 5000 * MB, None, now));
+        assert_eq!(
+            state.admits((now, 1), 5000 * MB, None, now, 0),
+            Admission::Start
+        );
     }
 
     /// Review of PR-6: the oldest waiting load must start when the node goes
@@ -935,10 +1033,13 @@ mod tests {
         // The idle sample (10 GB) still has room, but runners that finished
         // loads left resident have taken the headroom: it waits until the
         // running load's 3 GB and its own 2.5 GB fit in what is left.
-        assert!(!state.admits((now, 1), 2500 * MB, Some(5000 * MB), now));
-        assert!(state.admits((now, 1), 2500 * MB, Some(5500 * MB), now));
+        assert!(state.admits((now, 1), 2500 * MB, Some(5000 * MB), now, 0) == Admission::Wait);
+        assert_eq!(
+            state.admits((now, 1), 2500 * MB, Some(5500 * MB), now, 0),
+            Admission::Start
+        );
         assert!(
-            !state.admits((now, 1), 7500 * MB, Some(1 << 50), now),
+            state.admits((now, 1), 7500 * MB, Some(1 << 50), now, 0) == Admission::Wait,
             "never beyond the idle sample"
         );
     }
@@ -1044,7 +1145,141 @@ mod tests {
     #[test]
     fn the_estimate_prefers_the_declared_peak() {
         assert_eq!(estimate_load_bytes(100 * MB, 3000 * MB), 3000 * MB);
-        assert_eq!(estimate_load_bytes(100 * MB, 0), 664 * MB);
+        assert_eq!(estimate_load_bytes(100 * MB, 0), 864 * MB);
+        // An older orchestrator's declared peak, below the floor (the
+        // shared brain's 2,870 MB checkpoint declared 7,914 MB).
+        assert_eq!(
+            estimate_load_bytes(2870 * MB, 7914 * MB),
+            2870 * MB * crate::runner::WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE
+        );
+    }
+
+    /// 20 Dec 2026: with no other load running, a fly's load (22 GB
+    /// estimated peak) started beside the shared brain on a node with no
+    /// room left, and the OOM killer took the whole worker. Beside running
+    /// networks an oversize load is refused; a load that fits still starts,
+    /// and a node that runs no network still runs an oversize load alone.
+    #[tokio::test]
+    async fn an_oversize_load_beside_running_networks_is_refused() {
+        let usable = 14_000 * MB;
+        let budget = LoadBudget::with_memory(move || usable, move || Some(usable));
+        let fly = 22_119 * MB;
+        let refused = tokio::time::timeout(
+            Duration::from_secs(1),
+            budget.acquire_beside(Some(("fly", 7)), fly, || async { 1 }),
+        )
+        .await
+        .expect("judged at once, never left waiting");
+        assert_eq!(
+            refused.err(),
+            Some(LoadRefused {
+                bytes: fly,
+                available: usable,
+                networks_running: 1,
+            })
+        );
+        assert_eq!(budget.usage(), (0, 0, 0), "it leaves no place in line");
+        // A load that fits beside the brain starts.
+        let fits = budget
+            .acquire_beside(Some(("nao", 3)), 2_000 * MB, || async { 1 })
+            .await
+            .expect("it fits");
+        assert_eq!(budget.usage(), (2_000 * MB, 1, 0));
+        drop(fits);
+        // On a node that runs nothing the oversize load runs alone.
+        let alone = tokio::time::timeout(
+            Duration::from_millis(100),
+            budget.acquire_beside(Some(("fly", 7)), fly, || async { 0 }),
+        )
+        .await
+        .expect("starts at once")
+        .expect("an idle node takes it");
+        assert_eq!(budget.usage(), (fly, 1, 0));
+        drop(alone);
+        // A small load is never refused.
+        assert!(
+            budget
+                .acquire_beside(None, SMALL_LOAD_BYTES, || async { 3 })
+                .await
+                .is_ok()
+        );
+    }
+
+    /// An oversize load waiting behind others is judged when they end, by
+    /// the networks the node runs then: one that started meanwhile counts.
+    #[tokio::test]
+    async fn a_waiting_oversize_load_is_refused_once_a_network_runs_beside_it() {
+        let usable = 10_000 * MB;
+        let budget = LoadBudget::with_memory(move || usable, move || Some(usable));
+        let running = Arc::new(AtomicUsize::new(0));
+        let first = budget
+            .acquire_beside(Some(("nao", 1)), 6_000 * MB, || async { 0 })
+            .await
+            .expect("fits");
+        let oversize = tokio::spawn({
+            let (budget, running) = (budget.clone(), Arc::clone(&running));
+            async move {
+                budget
+                    .acquire_beside(Some(("fly", 7)), 22_000 * MB, move || {
+                        let running = Arc::clone(&running);
+                        async move { running.load(Ordering::SeqCst) }
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!oversize.is_finished(), "waits while a load runs");
+        // The first load is applied: its network runs now.
+        running.store(1, Ordering::SeqCst);
+        drop(first);
+        let verdict = tokio::time::timeout(Duration::from_secs(1), oversize)
+            .await
+            .expect("judged once the node is idle")
+            .unwrap();
+        assert!(
+            matches!(
+                verdict,
+                Err(LoadRefused {
+                    networks_running: 1,
+                    ..
+                })
+            ),
+            "refused beside the network that started meanwhile"
+        );
+        assert_eq!(budget.usage(), (0, 0, 0));
+    }
+
+    #[test]
+    fn an_oversize_load_is_refused_only_beside_running_networks_with_known_memory() {
+        let now = Instant::now();
+        let state = BudgetState {
+            idle_capacity: 1000 * MB,
+            waiting: BTreeMap::from([((now, 1), 5000 * MB)]),
+            ..BudgetState::default()
+        };
+        assert_eq!(
+            state.admits((now, 1), 5000 * MB, Some(800 * MB), now, 2),
+            Admission::Refuse(800 * MB)
+        );
+        assert_eq!(
+            state.admits((now, 1), 5000 * MB, Some(800 * MB), now, 0),
+            Admission::Start,
+            "alone on an idle node"
+        );
+        assert_eq!(
+            state.admits((now, 1), 700 * MB, Some(800 * MB), now, 2),
+            Admission::Start,
+            "it fits"
+        );
+        let unknown = BudgetState {
+            idle_capacity: 0,
+            ..state
+        };
+        assert_eq!(
+            unknown.admits((now, 1), 5000 * MB, None, now, 2),
+            Admission::Start,
+            "no headroom known: as before"
+        );
     }
 
     #[tokio::test]
