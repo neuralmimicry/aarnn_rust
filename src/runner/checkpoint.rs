@@ -9,6 +9,7 @@
 //! [`Runner::import_network_reader`]): neither side holds its text, which for
 //! a complete fly connectome with its morphology is tens of GiB.
 
+use super::snapshot_write::SNAPSHOT_WRITE_BUFFER;
 use super::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
