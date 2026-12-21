@@ -11,7 +11,7 @@ shift 5 2>/dev/null || shift $#
 mkdir -p "$out/neuromod_trace"
 cd "$W" || exit 1
 RAYON_NUM_THREADS=${THREADS:-8} NM_NEUROMOD_TRACE_DIR="$out/neuromod_trace" NM_AUTO_AARNN_DEPTH=0 NM_DISABLE_OPENCL=1 \
-systemd-run --user --scope -q -p MemoryMax=${MEM:-24G} nice -n 10 timeout ${TMO:-36000} \
+systemd-run --user --scope -q --slice-inherit -p MemoryMax=${MEM:-24G} nice -n 10 timeout ${TMO:-36000} \
   "${CARGO_TARGET_DIR:-$W/target}/release/examples/fly_pair_brains" \
   --female "$fnet" --male "$mnet" --world "$world" \
   --model sim/mujoco/drosophila_melanogaster/fly_pair_arena.xml \

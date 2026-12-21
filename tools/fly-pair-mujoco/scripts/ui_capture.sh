@@ -30,7 +30,7 @@ env -u WAYLAND_DISPLAY DISPLAY=${DISPLAY_NUM:-:93} __GLX_VENDOR_LIBRARY_NAME=mes
   NM_UI_REPLAY_WARMUP_FRAMES=${WARMUP:-60} ${MAXF:+NM_UI_REPLAY_MAX_FRAMES=$MAXF} \
   NM_UI_REPLAY_PROBES="${PROBES:-}" \
   NM_DISABLE_OPENCL=1 RAYON_NUM_THREADS=${THREADS:-8} NM_AUTO_AARNN_DEPTH=0 \
-  systemd-run --user --scope -q -p MemoryMax=${MEM:-20G} nice -n 10 timeout "$TO" \
+  systemd-run --user --scope -q --slice-inherit -p MemoryMax=${MEM:-20G} nice -n 10 timeout "$TO" \
   "$UI" --ui --network "$NET" > "$OUT/ui.log" 2>&1
 rc=$?
 {
