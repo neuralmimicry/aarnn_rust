@@ -18,7 +18,10 @@
 //!   weights, presence counters and membrane state, and the largest number
 //!   of Dale violations seen after any step (`--check-dale`).
 //!
-//! Two runs with the same arguments must print the same digest.
+//! Two runs with the same arguments must print the same digest, and so must
+//! a run with `--node-load`, which imports the snapshot into the runner a
+//! node's `LoadNetwork` builds (an import shell for a snapshot whose
+//! weights load sparse) rather than into a default-configured one.
 //!
 //! Usage:
 //!   cargo run --release --features growth3d,morpho --example runner_step_bench -- \
@@ -54,6 +57,12 @@ struct Args {
     /// run, how many changed sign, vanished, appeared or were pulled down to
     /// the plasticity bound (`--sign-check`).
     sign_check: bool,
+    /// Build the runner the snapshot is imported into as a node's
+    /// `LoadNetwork` does (`Runner::for_snapshot_import` of the snapshot's
+    /// configuration with the AARNN defaults; an import shell for a
+    /// snapshot that loads sparse) instead of from the default
+    /// configuration (`--node-load`). Both must give the same digest.
+    node_load: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -72,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
         overrides: Vec::new(),
         report_every: 0,
         write_snapshot: None,
+        node_load: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -106,6 +116,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--check-dale" => args.check_dale = true,
             "--sign-check" => args.sign_check = true,
+            "--node-load" => args.node_load = true,
             "--report-every" => {
                 args.report_every = value("--report-every")?
                     .parse()
@@ -123,7 +134,7 @@ fn parse_args() -> Result<Args, String> {
                      [--hidden-per-layer N]) [--steps N] [--warmup N] [--rate-hz R] \
                      [--seed S] [--layer-range a..b] [--state-out out.json] \
                      [--check-dale] [--sign-check] [--set key=json] [--report-every N] \
-                     [--write-snapshot out.json]"
+                     [--write-snapshot out.json] [--node-load]"
                     .to_string());
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -167,7 +178,42 @@ fn apply_overrides(
 }
 
 fn build(args: &Args) -> Result<Runner, String> {
-    let mut runner = if let Some(path) = &args.snapshot {
+    let mut runner = if let Some(path) = args.snapshot.as_ref().filter(|_| args.node_load) {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read snapshot: {e}"))?;
+        let snap = aarnn_rust::runner::decode_snapshot_with_profile_backfill(&raw)
+            .map_err(|e| format!("decode snapshot: {e}"))?;
+        drop(raw);
+        // As `LoadNetwork` for an AARNN network.
+        let loads_sparse = snap.loads_sparse();
+        let mut cfg = snap.net.clone();
+        cfg.growth_enabled = true;
+        cfg.use_morphology = true;
+        cfg.use_aarnn_delays = true;
+        cfg.morpho_growth_enabled = true;
+        if cfg.aarnn_velocity <= 0.0 {
+            cfg.aarnn_velocity = 10.0;
+        }
+        let mut runner = Runner::for_snapshot_import(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+            loads_sparse,
+        );
+        eprintln!(
+            "[bench] node load: loads_sparse={loads_sparse} pre-import resident_weight_bytes={} \
+             layers={:?}",
+            runner.resident_weight_bytes(),
+            (0..runner.net.num_hidden_layers)
+                .map(|l| runner.layer_size(l))
+                .collect::<Vec<_>>(),
+        );
+        runner
+            .import_snapshot(snap)
+            .map_err(|e| format!("import failed: {e}"))?;
+        runner
+    } else if let Some(path) = &args.snapshot {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("read snapshot: {e}"))?;
         let mut runner = Runner::new(
             LIFParams::default(),

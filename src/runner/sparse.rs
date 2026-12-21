@@ -273,6 +273,25 @@ pub(super) fn column_counts(m: &SparseRows) -> Vec<usize> {
     counts
 }
 
+/// Whether a snapshot matrix of `rows x cols` (given as CSR when `csr`)
+/// loads sparse under `storage`: never when dense, always when sparse, and
+/// under auto when it is CSR or its dense form exceeds `dense_max_bytes`.
+/// The import ([`load_matrix`]) and the memory estimate decide alike.
+pub(super) fn stores_sparse(
+    storage: WeightStorage,
+    dense_max_bytes: u64,
+    (rows, cols): (usize, usize),
+    csr: bool,
+) -> bool {
+    match storage {
+        WeightStorage::Dense => false,
+        WeightStorage::Sparse => true,
+        WeightStorage::Auto => {
+            csr || SparseRows::dense_bytes(rows, cols) > u128::from(dense_max_bytes)
+        }
+    }
+}
+
 /// Load one snapshot matrix under `storage` (see [`load_recurrent_matrices`]):
 /// its dense array, or a placeholder of its row count and its sparse rows.
 pub(super) fn load_matrix(
@@ -282,13 +301,7 @@ pub(super) fn load_matrix(
     dense_max_bytes: u64,
 ) -> anyhow::Result<(Array2<f64>, Option<SparseRows>)> {
     let (rows, cols) = (m.rows, m.cols);
-    let too_big = SparseRows::dense_bytes(rows, cols) > u128::from(dense_max_bytes);
-    let to_sparse = match storage {
-        WeightStorage::Dense => false,
-        WeightStorage::Sparse => true,
-        WeightStorage::Auto => m.csr.is_some() || too_big,
-    };
-    if !to_sparse {
+    if !stores_sparse(storage, dense_max_bytes, (rows, cols), m.csr.is_some()) {
         return Ok((dense_from_snapshot_matrix(m)?, None));
     }
     let rows_sparse = match m.csr {
@@ -317,6 +330,234 @@ pub(super) fn load_recurrent_matrices(
         sparse.push(sp);
     }
     Ok((dense, sparse))
+}
+
+// ------------------------------------------------- loading a snapshot
+
+impl Snapshot {
+    /// Whether any of its weight matrices (`w_in`, `w_hh_rec`, `w_out`)
+    /// loads sparse under its network's storage ([`stores_sparse`]). Such a
+    /// snapshot is imported into an import shell
+    /// ([`Runner::for_snapshot_import`]).
+    pub fn loads_sparse(&self) -> bool {
+        let net = &self.net;
+        let sparse = |m: &Matrix2| {
+            stores_sparse(
+                net.weight_storage,
+                net.weight_storage_dense_max_bytes,
+                (m.rows, m.cols),
+                m.csr.is_some(),
+            )
+        };
+        sparse(&self.w_in) || sparse(&self.w_out) || self.w_hh_rec.iter().any(sparse)
+    }
+}
+
+impl Runner {
+    /// The runner a snapshot is imported into, built from `net` (the
+    /// configuration the loader derives from the snapshot). For a snapshot
+    /// that loads dense it is [`Runner::new`] of `net`, as before. For one
+    /// that loads sparse (`loads_sparse`: [`Snapshot::loads_sparse`] or
+    /// [`SnapshotMetadata::loads_sparse`]) it is an [`Runner::import_shell`]
+    /// (`net` unused): [`Runner::new`] of a connectome's configuration
+    /// would build its matrices dense (BANC's 160,000 cells: 205 GB) and
+    /// its morphology, only for the import to replace them. The shell loads
+    /// the runner that [`Runner::new`] of the snapshot's own configuration
+    /// loads (`sparse_tests::shell_import_matches_new`).
+    ///
+    /// Panics where [`Runner::new`] does; a snapshot from outside the
+    /// program is given [`Self::try_for_snapshot_import`].
+    pub fn for_snapshot_import(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+        loads_sparse: bool,
+    ) -> Self {
+        Self::try_for_snapshot_import(lif, stdp, net, neuron_model, learning, loads_sparse)
+            .unwrap_or_else(|error| panic!("[error] {error}"))
+    }
+
+    /// [`Self::for_snapshot_import`], refusing with an error, not a panic, a
+    /// network whose synaptic reversal potentials this model cannot run
+    /// ([`Runner::try_new`]). An import shell is not refused here: the
+    /// import into it refuses the snapshot's network
+    /// ([`Runner::import_snapshot`]).
+    pub fn try_for_snapshot_import(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+        loads_sparse: bool,
+    ) -> anyhow::Result<Self> {
+        if loads_sparse {
+            Ok(Self::import_shell(lif, stdp, neuron_model, learning))
+        } else {
+            Self::try_new(lif, stdp, net, neuron_model, learning)
+        }
+    }
+}
+
+/// A snapshot weight matrix as the metadata decoder reads it: its shape
+/// and how many synapses its CSR form holds. Values are skipped, not
+/// stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SnapshotMatrixMetadata {
+    pub rows: usize,
+    pub cols: usize,
+    /// Entries of its CSR form (the last `csr.indptr` offset); `None` when
+    /// it is given as dense `data`.
+    #[serde(rename = "csr", deserialize_with = "csr_entries")]
+    pub csr_entries: Option<u64>,
+    /// Whether its dense `data` holds any value (an empty one is a
+    /// shape-only matrix: no synapses).
+    #[serde(rename = "data", deserialize_with = "any_element")]
+    pub has_data: bool,
+}
+
+impl SnapshotMatrixMetadata {
+    /// Whether it loads sparse under `net`'s storage ([`stores_sparse`]).
+    pub fn loads_sparse(&self, net: &NetworkConfig) -> bool {
+        stores_sparse(
+            net.weight_storage,
+            net.weight_storage_dense_max_bytes,
+            (self.rows, self.cols),
+            self.csr_entries.is_some(),
+        )
+    }
+
+    /// Synapses it holds stored sparse: its CSR entries, none when
+    /// shape-only, and at most every cell for dense `data` (whose non-zero
+    /// values the decoder does not count: they would have to be parsed).
+    pub fn sparse_entries(&self) -> u64 {
+        match self.csr_entries {
+            Some(entries) => entries,
+            None if !self.has_data => 0,
+            None => (self.rows as u64).saturating_mul(self.cols as u64),
+        }
+    }
+}
+
+impl SnapshotMetadata {
+    /// [`Snapshot::loads_sparse`] from the metadata alone.
+    pub fn loads_sparse(&self) -> bool {
+        std::iter::once(&self.w_in)
+            .chain(&self.w_hh_rec)
+            .chain(std::iter::once(&self.w_out))
+            .any(|m| m.loads_sparse(&self.net))
+    }
+}
+
+/// The offsets of a CSR object (`indptr`); its indices and values are
+/// skipped.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct CsrOffsets {
+    pub(super) indptr: Vec<u64>,
+}
+
+impl CsrOffsets {
+    /// Entries per row, `rows` rows (missing offsets: empty rows).
+    pub(super) fn row_entries(&self, rows: usize) -> impl Iterator<Item = u64> + '_ {
+        (0..rows).map(|r| match (self.indptr.get(r), self.indptr.get(r + 1)) {
+            (Some(&a), Some(&b)) => b.saturating_sub(a),
+            _ => 0,
+        })
+    }
+
+    pub(super) fn entries(&self) -> u64 {
+        self.indptr.last().copied().unwrap_or(0)
+    }
+}
+
+fn csr_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::<CsrOffsets>::deserialize(d)?.map(|csr| csr.entries()))
+}
+
+/// Whether a sequence (`null`: none) has an element; the rest is skipped.
+fn any_element<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    struct AnyElement;
+    impl<'de> serde::de::Visitor<'de> for AnyElement {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence or null")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+            use serde::de::IgnoredAny;
+            let any = seq.next_element::<IgnoredAny>()?.is_some();
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(any)
+        }
+    }
+    d.deserialize_any(AnyElement)
+}
+
+/// A snapshot matrix that loads sparse, for the memory estimate.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SparseLoad {
+    /// Synapses it stores ([`SnapshotMatrixMetadata::sparse_entries`]).
+    pub(super) entries: u64,
+    /// Given as CSR (else as dense `data`, decoded dense).
+    pub(super) csr: bool,
+}
+
+/// For the weight matrices [`super::estimate_runner_memory`] models (input;
+/// forward and backward between each pair of the `layers` hidden layers;
+/// recurrent; output), each one that loads sparse, `None` for one that
+/// loads dense. Forward and backward matrices are always dense.
+pub(super) fn snapshot_sparse_loads(
+    meta: &SnapshotMetadata,
+    layers: usize,
+) -> Vec<Option<SparseLoad>> {
+    let layers = layers.max(1);
+    let sparse = |m: &SnapshotMatrixMetadata| {
+        m.loads_sparse(&meta.net).then(|| SparseLoad {
+            entries: m.sparse_entries(),
+            csr: m.csr_entries.is_some(),
+        })
+    };
+    let mut out = vec![None; 3 * layers];
+    out[0] = sparse(&meta.w_in);
+    for l in 0..layers {
+        out[2 * layers - 1 + l] = meta.w_hh_rec.get(l).and_then(sparse);
+    }
+    out[3 * layers - 1] = sparse(&meta.w_out);
+    out
+}
+
+/// Heap bytes of a sparse matrix of `rows` rows holding `entries` synapses
+/// once imported ([`SparseRows::from_csr`]: a header per row, every row
+/// at its exact size).
+pub(super) fn sparse_rows_bytes(rows: u64, entries: u64) -> u64 {
+    let entry = (std::mem::size_of::<u32>() + std::mem::size_of::<f64>()) as u64;
+    rows.saturating_mul(std::mem::size_of::<SparseRow>() as u64)
+        .saturating_add(entries.saturating_mul(entry))
+}
+
+/// Heap bytes of the presence ledger's track of such a matrix
+/// (`PresenceTrack::from_sparse`: the present columns of each row and a
+/// clock per row).
+pub(super) fn sparse_track_bytes(rows: u64, entries: u64) -> u64 {
+    let row = (std::mem::size_of::<Vec<u32>>() + std::mem::size_of::<u64>()) as u64;
+    rows.saturating_mul(row)
+        .saturating_add(entries.saturating_mul(std::mem::size_of::<u32>() as u64))
+}
+
+/// Bytes the JSON decoder holds for a CSR matrix of `rows` rows and
+/// `entries` entries of `value_bytes` each: its offsets, indices and values,
+/// each in a vector grown by doubling.
+pub(super) fn decoded_csr_bytes(rows: u64, entries: u64, value_bytes: u64) -> u64 {
+    let entries = entries.next_power_of_two();
+    rows.saturating_add(1)
+        .next_power_of_two()
+        .saturating_mul(8)
+        .saturating_add(entries.saturating_mul(4 + value_bytes))
 }
 
 /// The features `net` turns on that sparse layers (`any_sparse`) cannot run

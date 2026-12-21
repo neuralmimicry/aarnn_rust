@@ -3,6 +3,8 @@
 Status: phases 1-3 implemented for `w_hh_rec` and phase 4 for `w_in`/`w_out`, 18 Dec 2026, then
 the parallel per-cell step passes (see "Progress and plan changes"); phase 5 planned.
 Branch `feat/sparse-recurrent-weights` (off `origin/main` 5680885e).
+The production load (size model and import shell) is on `feat/sparse-production-load`, on top
+of it, 19 Dec 2026 (see "Production load" and its results).
 Owner of the runner storage and its interface: plasticity agent. Owner of the importers:
 complete-import agent (`fix/connectome-import-complete`).
 
@@ -397,14 +399,19 @@ Findings outside sparse storage, for their owners:
 - **Import morphology rebuild (blocker without the knob).** With the `morpho` feature (part
   of `engine_runtime`), import runs `Morphology::from_weights_rows` even when
   `use_morphology` is false.
-  - Its `enforce_unique_geometry` pass (default on) scans every other synapse for each segment
-    whose box spans more than `SegmentBoxGrid::MAX_CELLS` (64) grid cells. Almost every
-    cross-brain synapse does, so the pass costs about n² pair checks.
+  - Its `enforce_unique_geometry` pass (default on) checks each synapse segment against the
+    segments the `SegmentBoxGrid` broad phase returns.
+  - Hypothesis on 18 Dec: long cross-brain segments (more than `SegmentBoxGrid::MAX_CELLS`
+    cells) make every query scan all synapses. The 19 Dec measurements disprove it: no
+    segment is long, and the cost is the density of the layout. See "Morphology geometry
+    hot spot" under the production load results.
   - A BANC run without the knob was still in that pass after 16 min at 628 % CPU.
   - `NM_REALTIME_DISABLE_MORPHO=1`, an existing knob, skips the rebuild; the proof runs
     above use it.
-  - A fix belongs in `morphology.rs`: skip the rebuild for `use_morphology: false`, or index
-    long segments properly.
+  - A fix belongs in `morphology.rs` and the importer's layout (see the hot spot results).
+  - Superseded on 19 Dec: #186 skips the pass for connectome provenance, so the rebuild
+    finishes, and complete connectomes run with morphology. The knob is no longer
+    recommended for them (see the production load).
 - **Point-only reconstruction.** Small fly imports stay under the 50,000-connection budget,
   so `reconstruct_point_only_import` runs. It is serial and scales with connections squared:
   the 660-cell parity pair, with 43,690 connections, spent more than 20 min in it in
@@ -593,6 +600,317 @@ node.
     `apply_config` and config import.
   - `EnginePayloadKind::Auto` returns a checkpoint's import error. Before, it read the
     checkpoint as a default `NetworkConfig` and returned `Ok`.
+
+### Production load (`feat/sparse-production-load`, 19 Dec)
+
+Parts (a) and (b) of the plan above, together. Dense snapshots take the code paths they took
+before.
+
+- (a) Size model:
+  - `sparse::stores_sparse` decides storage for the import (`load_matrix`) and the estimate
+    alike.
+  - The metadata decoder reads `w_hh_rec` and, for `w_in`, `w_hh_rec` and `w_out`, the
+    shape, whether the matrix is CSR, and its entries (the last `indptr` offset; indices
+    and values are skipped). A dense `data` matrix that loads sparse (only under explicit
+    `sparse` storage or a lowered threshold) is charged every cell: its non-zero values
+    would have to be parsed to be counted, on every metadata decode.
+  - CSR presence matrices are counted row by row from their offsets, as
+    `PresenceCounts::from_csr` stores them. Before, their bytes read as empty rows.
+  - `SnapshotMetadata::loads_sparse` and `Snapshot::loads_sparse` say whether a snapshot
+    loads sparse.
+  - `estimate_runner_memory` charges a sparse matrix its rows (48 B a row, 12 B a synapse),
+    its ledger track (32 B a row, 4 B a synapse), and what a running network adds per
+    synapse (9 B). Its decoded CSR (three doubling vectors) counts while the whole snapshot
+    is decoded: the import releases it as the rows are built. It charges an import shell
+    instead of the dense initial runner, and, at export, the CSR copy and pretty text. A
+    network that loads sparse has its own per-cell constants (state, copy, text). Every new
+    term is zero, or the old one, for a snapshot that loads dense, so dense estimates are
+    the same numbers.
+  - The constants are fitted on BANC v888 (188,508 cells, 13.6 M synapses) and the male
+    CNS v1 (211,577 cells, 26.1 M synapses), with `examples/mem_audit.rs`. `steady` there is
+    the running network (after steps), which holds a fifth more than just after the import.
+  - Morphology. A network that loads sparse holds a morphology of its synapses once it is
+    imported, so the estimate charges one whenever the import will hold one, and admission
+    never under-counts it:
+    - The import builds one (`rebuild_morphology`, whatever `use_morphology` says) unless
+      the realtime policy skips the build (`NM_REALTIME_DISABLE_MORPHO`, or
+      `NM_REALTIME_IPC` above `NM_REALTIME_MORPHO_MAX_SYNAPSES`). It restores one the
+      snapshot stores, whatever the policy says. `SnapshotMetadata::stores_morphology`
+      reads that from `runtime_state.morph` without decoding it.
+    - `estimate_morphology_synapses` counts the synapses as the build's upper bound does
+      (`morpho_synapse_upper_bound`): every dense entry and stored sparse synapse.
+    - Charged per synapse: 336 B held (the morphology and the runner's routing caches; 325
+      measured); 40 B more at the import peak while it is built (19-46 measured), or 288 B
+      while a stored one is decoded (not measured: counted as a second copy); in an
+      export, 288 B for its copy (276 measured) and 1728 B of pretty JSON (1680-1714
+      measured).
+    - A dense load is not charged: its per-cell term was fitted on designed networks, and
+      the metadata does not count a dense matrix's non-zero entries.
+- (b) Load paths: `Runner::for_snapshot_import(.., loads_sparse)` is `Runner::new` for a
+  dense snapshot, and for a sparse one #173's `Runner::import_shell`. The shell is the
+  default network (one-cell layers, no morphology, 672 bytes of weights). Its import sets the snapshot network's I/O
+  defaults, so it loads what `Runner::new` of the snapshot's own configuration loads. It is
+  used by:
+  - `LoadNetwork`, which logs the shell's weight bytes;
+  - the node preload. Main's #175 imports every startup snapshot into a shell
+    (`node_preload`). This branch adds two things there:
+    - When a snapshot that loads sparse fails to import, `import_into_new_runner` keeps the
+      shell. Building its configuration instead would give dense matrices of its size.
+    - A preload left as a shell records no configuration fingerprint, so the
+      orchestrator's `LoadNetwork` of the network is applied.
+    - Test: `node_preload::tests::failed_sparse_import_keeps_the_shell`.
+  - the warm-copy and reload rebuilds (`RunnerParameters::new_runner_for`);
+  - the startup resize (`align_startup_snapshot`) and `network axon-delay-model`;
+  - `examples/mem_audit.rs`, and `examples/runner_step_bench.rs --node-load`.
+- An import builds a network file's morphology once. Before, `import_snapshot_inner`
+  rebuilt it and the reset after it rebuilt the same morphology again. Main's #186 made the
+  same change (the reset builds it). This branch had its own fix, and the merge keeps
+  main's.
+- Complete connectomes run with morphology. The import builds it from the sparse rows
+  (`Morphology::from_weights_rows`), and #186 skips the uniqueness pass for a snapshot of
+  connectome provenance (`[import-geometry] uniqueness skipped (connectome provenance)`),
+  so the build finishes. Routed morphology (`use_morphology`) stays dense-only:
+  `check_sparse_net` refuses it for sparse layers. Measured below.
+- The synapse sites are not anatomical. `from_weights_rows` puts both sites of every
+  synapse at the midpoint of its two somata, plus a hash jitter, so a connectome's
+  morphology path lengths are soma-to-midpoint lengths, not neurite lengths. The fix is
+  `fix/connectome-physical-coordinates` (sites at the connectome's own coordinates), and it
+  waits for the user.
+- Not changed, follow-ups:
+  - A `Reset` control rebuilds `Runner::new(initial_config)`. For a connectome that is a
+    random network of its size, dense, which the node cannot hold. It should reload the
+    snapshot or refuse.
+  - The UI's startup and `RecreateRunner` paths still import into `Runner::new` of their
+    own configuration.
+  - `PresenceTrack::from_sparse` collects each row without its exact capacity. On BANC the
+    ledger holds 86 MiB after the import where 64 MiB would do; the first steps rebuild its
+    rows at their size (63.6 MiB). The estimate's per-synapse terms cover it.
+  - A full-snapshot export of a complete connectome with its morphology does not fit a
+    node. The morphology's pretty JSON is 22.3 GiB for BANC and 41.8 GiB for the male CNS,
+    and `export_network_json` (and the node's snapshot capture) builds the whole text in
+    memory next to a copy of the morphology. Both morphology runs were OOM-killed in the
+    export at 8G and 16G. The estimate's export peak now counts it, and the node's startup
+    warning names it. Streaming the snapshot to its file, or a binary morphology, is the
+    fix.
+  - A dense load's estimate has no morphology term (see the size model).
+  - A preload whose snapshot fails to decode (rather than to import) still builds its
+    configuration, dense.
+- Proof: see the results below.
+
+### Production load results (19 Dec, this laptop)
+
+The node load path, on the complete connectomes:
+
+- Setup:
+  - release `runner_step_bench` (`growth3d,morpho`), 5 steps;
+  - before the merge with #185 and main, on the 18 Dec files, with morphology off
+    (`NM_REALTIME_DISABLE_MORPHO=1`, then needed: see the hot spot below);
+  - each run under `heavy-slot` and `systemd-run --user --scope -p MemoryMax=.. -p
+    MemorySwapMax=0`.
+- `--node-load` builds the runner as `LoadNetwork` does: `for_snapshot_import` of the
+  snapshot's configuration. The default path imports into `Runner::new` of the default
+  configuration, as the bench always did.
+
+| Network | Cap | Pre-import resident weights | Peak RSS, node load / default | Digest, node load and default |
+|---|---|---|---|---|
+| BANC v888 | 4G | 672 B (import shell) | 768 / 781 MB | `6ac90f501e9c791f`, both |
+| male CNS v1 | 8G | 672 B (import shell) | 1299 / 1297 MB | `e549124090fc5ac3`, both |
+
+- After the load, BANC holds 13,620,865 recurrent, 19,493 input and 727 output synapses,
+  with 194 MB of resident weights. The male CNS holds 26,028,386, 21,891 and 764, with
+  347 MB.
+- `distributed::load_network_imports_a_sparse_snapshot_like_a_direct_import` passed with
+  `NM_SPARSE_PARITY_DIR` and `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1`, on 19 Dec at
+  12:00 UTC, at commit `26bbcd05` (before the squash; its code is `8ed2ae68`'s but for a
+  test-only change). It ran a `LoadNetwork` of the BANC parity CSR snapshot through the
+  distributed path, and logged `[sparse] LoadNetwork of parity: 40 steps identical to a
+  direct import`.
+  - The whole snapshot state equals that of a direct import into a default runner, the
+    bench's load, after the load and after 40 steps. The test compares the whole state, so
+    it recorded no digest.
+  - The feedback map and the growth I/O targets are compared separately: they are the
+    configuration's own.
+  - The parity pair was deleted afterwards, in a cleanup of the complete-import agent's
+    `target`. Making it again needs its source on qc01 and the lost subset configuration, so
+    it was not remade. On the merged tree the test runs its synthetic CSR snapshot (growth
+    and plasticity on) only.
+
+Tests on the merged tree (main `5b2a5e41`, #185 squashed, merged as `933c064f`, tree
+`36438a40`), 21 Dec; only these notes changed after it:
+
+- `cargo fmt --check`, `cargo check --locked --all-features --lib --bins --tests` and clippy
+  (workspace, all features, lib, bins and examples) pass. Clippy warns on no line this
+  branch changes.
+- Lib tests filtered to the sparse, default-storage, snapshot, import, neuron-shard, matrix,
+  `apply_config`, estimate, `synapse_weight`, shell, preload and `load_network` tests:
+  - all features: 204 passed, 0 failed, 2 ignored;
+  - `growth3d,morpho`: 190 passed, 1 failed, 2 ignored. The failure is
+    `a_long_import_never_slows_the_networks_already_stepping`, the timing comparison (all
+    three of #190's attempts missed at a load average of 22-28); it passes in the
+    all-features run;
+  - default features: 137 passed, 2 failed, 1 ignored. Both failures reproduce on main
+    `5b2a5e41` (2 runs of 2), so they are not from this branch, and CI runs all features:
+    `node_preload::tests::network_file_preload_matches_full_build_preload` (#175: the
+    shell's `spk_hist_h` holds 6 layers against 3, and `spk_hist_s` is empty) and
+    `runner::sparse_tests::parallel_per_cell_passes_match_serial` (#185: without
+    `growth3d` the small network does not spike in 200 steps).
+  - `failed_sparse_import_keeps_the_shell`,
+    `load_network_imports_a_sparse_snapshot_like_a_direct_import` (synthetic CSR snapshot),
+    `estimate_charges_the_morphology_a_sparse_import_holds`, the estimate tests and the
+    dense-default pin pass in every build they compile in.
+- The integration tests were not rerun after the merge: on `135ee954` they were not
+  reached (the job stopped in the lib tests); before the merge 33 of 33 binaries passed on
+  #185 (`d4ed5cd5`).
+
+Tests before the merge with #185 and main: the source of commit `8ed2ae68`, tested as tree
+`56ddfe43` before the WIP commits were squashed.
+
+- `cargo fmt --check`, clippy (workspace, all features, lib, bins and examples) and
+  `cargo check --locked --all-features --lib --bins` all pass.
+  - Clippy warns on only two changed lines: the `lif.clone()` and `stdp.clone()` of
+    `Copy` parameters in the node preload. Both moved unchanged from main's line.
+- `cargo test --all-features --lib --bin web_ui`: 1292 passed, 0 failed, 5 ignored; web_ui
+  71 passed. The superdense dense-default pin is among them.
+- `--features growth3d,morpho`, filtered to the sparse, import, snapshot, estimate and
+  storage tests: 166 passed and 1 failed.
+  - The failure is `a_long_import_never_slows_the_networks_already_stepping`, a timing
+    comparison. At a load average of 21-31 from other agents, all three attempts missed
+    the sensitivity bound: the bound is 4 times the longest stall the load causes.
+  - Run alone it passes on attempt 2.
+  - The non-superdense dense-default pin passes.
+- Integration tests (all features): 32 of 33 binaries pass. `placement_cli` fails 4 of 4,
+  parallel and serial: the binary links UCX (feature `mpi`), and UCX writes
+  `inotify_add_watch(/run/user/1000/ucx) failed: No space left on device` to stdout when
+  the user's inotify watches are used up. The JSON the test parses then has trailing
+  characters. This is environmental and independent of this branch.
+
+Estimate calibration, without morphology:
+
+- Setup:
+  - release `examples/mem_audit.rs` (`growth3d,morpho`), 5 steps;
+  - each run under `heavy-slot` and `systemd-run --user --scope -p MemoryMax=.. -p
+    MemorySwapMax=0`: 4G for BANC and 8G for the male CNS;
+  - `NM_REALTIME_DISABLE_MORPHO=1`. The size model's sparse terms were fitted on these
+    runs; the morphology term is fitted on the runs with morphology below.
+- The binaries carried the measurement-only geometry profile below. It only runs under
+  `NM_MORPHO_GEOM_PROFILE=1` and was never committed.
+- Both imports load into an import shell. Its resident weights are 672 bytes before the
+  import.
+
+| Network | Live after import | Live after steps | Import peak | Export peak | Peak RSS |
+|---|---|---|---|---|---|
+| BANC v888 | 437.6 MiB | 523.7 MiB | 523.7 MiB | 2958.7 MiB | 2.16 GB |
+| male CNS v1 | 667.7 MiB | 827.1 MiB | 824.6 MiB | 3542.0 MiB | 3.64 GB |
+
+| Network | Estimate steady vs after steps | Import peak | Export peak |
+|---|---|---|---|
+| BANC v888 | 544.6 MiB, +4.0 % | 544.6 MiB, +4.0 % | 3002.7 MiB, +1.5 % |
+| male CNS v1 | 859.5 MiB, +3.9 % | 859.5 MiB, +4.2 % | 3613.6 MiB, +2.0 % |
+
+- All three are within the +-11 % tolerance.
+- `steady` is 24-29 % above the live bytes just after the import. That is by design: it
+  charges the running network.
+- What the first steps add (`heap_bytes_breakdown` before and after the steps):
+  - `conn_presence_rec` grows from 5.8 to 109.7 MiB (BANC) and from 6.5 to 205.0 MiB (male
+    CNS). That is 8 B per stored synapse, materialised by the first step.
+  - The presence ledger shrinks from 86.1 to 63.6 MiB and from 156.8 to 112.3 MiB, as the
+    steps rebuild its rows at their size.
+  - These two changes are what the 9 B per synapse running term charges.
+- Rerun on the merged tree and the current files (`wt/aarnn-fly-complete/target/flyc/nets`,
+  read-only), 20 steps: the same estimates, +4.0 % (BANC) and +3.9 % (male CNS) of the live
+  bytes after steps, +4.0 % and +4.2 % of the import peak.
+
+With morphology (19 Dec evening, merged tree, the estimate with its morphology term):
+
+- Setup:
+  - release `examples/mem_audit.rs` (`growth3d,morpho`) at `097cd487`, 20 steps,
+    `--no-export --morph-json`;
+  - the current files, read-only;
+  - morphology on (no `NM_REALTIME_DISABLE_MORPHO`); both loads logged
+    `[import-geometry] uniqueness skipped (connectome provenance)`;
+  - each run alone under `heavy-slot` and `systemd-run --user --scope -p MemoryMax=.. -p
+    MemorySwapMax=0`: 8G for BANC and 16G for the male CNS, with morphology off as the
+    baseline at 4G and 8G, back to back;
+  - a load average of 8-13 on 16 cores from other agents, so the step times are noisy.
+
+| Network | Morphology | Peak RSS | Decode + import | Live after steps | Step mean / p50 |
+|---|---|---|---|---|---|
+| BANC v888 | off | 0.68 GB | 7.3 + 1.2 s | 523.8 MiB | 280.8 / 264.9 ms |
+| BANC v888 | on | 5.25 GB | 7.4 + 58.9 s | 4748.7 MiB | 303.6 / 274.5 ms |
+| male CNS v1 | off | 1.08 GB | 10.5 + 1.7 s | 827.5 MiB | 358.3 / 334.2 ms |
+| male CNS v1 | on | 9.51 GB | 11.4 + 58.3 s | 8918.7 MiB | 362.9 / 331.7 ms |
+
+- Steps cost about the same with morphology: +8 % and +1 % mean, +4 % and -1 % p50, within
+  this laptop's noise. The reference without morphology from other runs (not repeated
+  here) is 180-260 ms a step. Earlier 5-step runs at a heavier load gave 340-1155 ms means,
+  with and without morphology alike.
+- The morphology costs memory: 325 B a synapse held (BANC 4225 MiB for 13.64 M synapses,
+  the male CNS 8091 MiB for 26.05 M), and the import grows from about 2 s to about 60 s.
+  Of that, the morphology's synapse records are 768 and 1536 MiB (48 B each), the receive
+  lists 298 and 576 MiB, the index maps 208 and 398 MiB, and the path caches 130 and
+  249 MiB (`heap_bytes_breakdown`).
+
+| Network | Estimate steady vs after steps | Import peak (heap) | Import peak vs peak RSS | Export peak |
+|---|---|---|---|---|
+| BANC v888 | 4915.9 MiB, +3.5 % | 5436.3 MiB, +10.8 % | +6.0 % | 41,841 MiB, not run |
+| male CNS v1 | 9207.6 MiB, +3.2 % | 10,201.4 MiB, +3.0 % | +9.9 % | 82,605 MiB, not run |
+
+- Both are within the +-11 % tolerance, and neither under-counts.
+- The export was not run: the 5-step runs with an export were OOM-killed in it at 8G and
+  16G. The morphology's pretty JSON alone is 22.3 GiB for BANC (1714 B a synapse) and
+  41.8 GiB for the male CNS (1680 B), and compact 9.4 and 17.5 GiB (741 and 722 B). A
+  full snapshot holds it next to a 276 B a synapse copy of the morphology. See the
+  follow-ups above.
+
+Morphology geometry hot spot (coordinator item 4): confirms #186.
+
+#186 found the cause independently and fixed the load (`docs/execplans/morphology-slimming.md`,
+"The uniqueness pass"). A complete fly's contacts sit at soma midpoints, which pack into 159
+grid cells of 1/64, with 1.0 M in one. Its `UniquenessIndex` replaced `SegmentBoxGrid`, and a
+snapshot of connectome provenance skips the pass. The profile here reached the same cause from
+the designed networks and the BANC parity pair, and is kept as confirmation.
+
+- Method:
+  - Timers and counters were added to `enforce_unique_geometry` in a local patch
+    (`NM_MORPHO_GEOM_PROFILE`, never committed).
+  - Each network was run once through release `runner_step_bench --snapshot X --steps 1`,
+    under `MemoryMax`, with `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1`.
+  - BANC itself was not profiled here; #186 instrumented its pass.
+- The networks:
+  - the three designed files;
+  - the 660-cell BANC parity pair, which is the only mid-size network with complete-import
+    geometry. Its dense and CSR twins give identical counts.
+
+| Network | Synapses | Total | Build | Segment pass | Relax 0 / 1 | Long segments | All-synapse fallback | Candidates mean / max | Conflicts |
+|---|---|---|---|---|---|---|---|---|---|
+| C. elegans file | 3,842 | 0.013 s | 0.005 s | 0.002 s | 0.003 / 0.003 s | 0 | 0 | 22.5 / 256 | 2,256 |
+| zebrafish file | 48,328 | 0.236 s | 0.064 s | 0.032 s | 0.059 / 0.053 s | 0 | 0 | 4.2 / 69 | 1,331 |
+| FAFB file (20k cells) | 915,051 | 5.63 s | 1.42 s | 0.72 s | 1.34 / 1.29 s | 0 | 0 | 7.0 / 409 | 183,363 |
+| BANC parity pair | 43,690 | 0.218 s | 0.070 s | 0.052 s | 0.039 / 0.039 s | 0 | 0 | 146.5 / 1,742 | 30,325 |
+
+- What agrees with #186:
+  - The cause is density, not long segments. The all-synapse fallback (`candidates(..)`
+    returning `None`) never fired, and no segment was long. `from_weights_rows` places both
+    sites of a synapse at the midpoint of its two somata, plus a hash jitter, so every
+    segment is a few `eps` long.
+  - The candidate list is what grows: its length is the local density of soma-pair
+    midpoints. The designed files spread their cells and get 4-22 candidates. The parity
+    pair has complete-import geometry and gets 146.5: 21 times FAFB's, with 1/21 of its
+    synapses.
+  - BANC's layout, read from the snapshot (a Python count, not a morphology run): the
+    13,641,085 soma-pair midpoints fall in 162 cells of 1/64, with up to 1,015,527 in one
+    (#186, from the morphology: 159 and 1,015,253). The 188,508 somata are distinct points
+    in only 132 cells.
+  - The constraint cannot be met at that density. 13.6 M midpoints in 6.2e-4 of the unit
+    volume are about 3.6e-4 apart, against `eps` = 0.0015, so each synapse has a few hundred
+    neighbours within `eps`. #186 counted 2,136 conflicts a contact.
+- With the old grid this predicted about 40 CPU-hours for BANC's pass (5.5e12 pair checks
+  at the parity pair's 26 ns). #186's index cuts the box tests, but not the 2.9e10
+  conflicts (about 4 h on this laptop), hence the provenance skip.
+- The synapse sites are not anatomical. The skip leaves them at the soma midpoints. The fix
+  is `fix/connectome-physical-coordinates`, which places them at the connectome's own
+  coordinates. It waits for the user. #186's follow-up ("contacts on real neurites") is the
+  same fix.
 
 ## Stacking
 

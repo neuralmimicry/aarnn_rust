@@ -1910,12 +1910,14 @@ fn align_startup_snapshot(
     // consuming or reseeding the process-wide random stream.
     let snapshot_seed = decoded.rng_seed;
     let seed = snapshot_seed.unwrap_or_else(|| stable_snapshot_seed(&snapshot_json));
-    let mut runner = crate::runner::Runner::try_new(
+    let loads_sparse = decoded.loads_sparse();
+    let mut runner = crate::runner::Runner::try_for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         decoded.net,
         neuron_model,
         learning,
+        loads_sparse,
     )?;
     if snapshot_seed.is_none() {
         // Import may reset runtime arrays before restoring the optional seed.
@@ -3734,21 +3736,23 @@ fn handle_axon_delay_model_command(
         LearningRule::Oja => sim::Learning::Oja,
         LearningRule::Aarnn => sim::Learning::Aarnn,
     };
-    let mut runner = Runner::try_new(
+    let loads_sparse = snapshot.loads_sparse();
+    let mut runner = Runner::try_for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         snapshot.net.clone(),
         neuron_model,
         learning,
+        loads_sparse,
     )?;
     runner.import_snapshot(snapshot)?;
     let change = runner.set_axon_delay_model(model);
-    let json = runner.export_network_json()?;
-    drop(runner);
+    // Serialised straight into the file (temporary file, fsync, rename).
     let output = std::path::Path::new(&command.output);
-    let tmp = output.with_extension("axon-delay-model.tmp");
-    std::fs::write(&tmp, json.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, output).with_context(|| format!("rename to {}", output.display()))?;
+    runner
+        .export_network_to_path(output, crate::runner::SnapshotJsonStyle::Pretty)
+        .with_context(|| format!("write {}", output.display()))?;
+    drop(runner);
     print_json_pretty(&serde_json::json!({
         "input": command.input,
         "output": command.output,
@@ -6581,13 +6585,19 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         largest.join(", ")
                     );
                 }
-                let preload_config_fingerprint = preload_raw_fingerprint.map(|raw| {
-                    crate::distributed::ConfigFingerprint::preloaded(
-                        raw,
-                        &cfg,
-                        preload_snapshot_hash,
-                    )
-                });
+                // A sparse preload that did not import keeps the import
+                // shell (`crate::node_preload::import_into_new_runner`), not
+                // this network: no fingerprint, so the orchestrator's
+                // `LoadNetwork` of it is applied.
+                let preload_config_fingerprint = preload_raw_fingerprint
+                    .filter(|_| !runner.is_import_shell())
+                    .map(|raw| {
+                        crate::distributed::ConfigFingerprint::preloaded(
+                            raw,
+                            &cfg,
+                            preload_snapshot_hash,
+                        )
+                    });
 
                 // Ensure robot/runtime I/O contract comes from the active config,
                 // even when startup snapshots carry stale S/O dimensions.
@@ -9014,7 +9024,6 @@ async fn write_node_snapshots_on_exit(
     };
     let mut written = 0;
     for (id, network) in networks {
-        let json = network.read().await.runner.export_network_json();
         let safe: String = id
             .chars()
             .map(|c| {
@@ -9026,13 +9035,22 @@ async fn write_node_snapshots_on_exit(
             })
             .collect();
         let path = dir.join(format!("{safe}.json"));
-        let tmp = dir.join(format!(".{safe}.json.tmp"));
-        match json.map_err(|error| error.to_string()).and_then(|json| {
-            std::fs::write(&tmp, json.as_bytes())
-                .and_then(|_| std::fs::rename(&tmp, &path))
-                .map_err(|error| error.to_string())
-        }) {
-            Ok(()) => {
+        // Serialised from the runner straight into the file (temporary
+        // file, fsync, rename), off the async workers: neither a copy of
+        // the state nor its text is held.
+        let target = path.clone();
+        let exported = tokio::task::spawn_blocking(move || {
+            network
+                .blocking_read()
+                .runner
+                .export_network_to_path(&target, crate::runner::SnapshotJsonStyle::Pretty)
+                .map_err(|error| format!("{error:#}"))
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|exported| exported);
+        match exported {
+            Ok(_) => {
                 written += 1;
                 nm_log!(
                     "[shutdown] final_snapshot network={id} path={}",

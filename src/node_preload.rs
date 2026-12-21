@@ -22,7 +22,9 @@
 //! or when the snapshot cannot be decoded, the node builds its network from
 //! the configuration as before. When an import into a shell fails, the node
 //! falls back to that build too: the old path kept the runner it had built
-//! for the configuration.
+//! for the configuration. A snapshot that loads sparse (a complete
+//! connectome) keeps the shell instead: a build of its configuration is
+//! dense matrices of its size.
 //!
 //! **Realtime IPC.** A snapshot that stores its morphology has it restored,
 //! under any policy. For one that stores none, the import builds the
@@ -174,7 +176,9 @@ pub struct ImportedRunner {
 
 /// Imports `snapshot` into a new shell ([`RunnerRecipe::shell`]). On an
 /// import error the runner returned is the network built from `cfg`, the
-/// runner the old path (build, then import) kept.
+/// runner the old path (build, then import) kept; for a snapshot that loads
+/// sparse it is the shell, as that build would be dense matrices of the
+/// network's size.
 pub fn import_into_new_runner(
     recipe: &RunnerRecipe,
     cfg: &NetworkConfig,
@@ -187,6 +191,10 @@ pub fn import_into_new_runner(
     let mut runner = recipe.shell();
     let built = started.elapsed();
     progress.set(PreloadPhase::Importing);
+    // A build of the configuration of a snapshot that loads sparse (a
+    // complete connectome) is dense matrices of its size, which the node
+    // cannot hold: a failed import of one keeps the shell instead.
+    let loads_sparse = snapshot.loads_sparse();
     let imported = runner.import_snapshot(snapshot);
     nm_log!(
         "[startup] node {} startup snapshot import: shell built in {:.3}s, import {} in {:.1}s",
@@ -195,7 +203,13 @@ pub fn import_into_new_runner(
         if imported.is_ok() { "done" } else { "failed" },
         (started.elapsed() - built).as_secs_f64()
     );
-    if imported.is_err() {
+    if imported.is_err() && loads_sparse {
+        nm_err!(
+            "[warn] node {} keeps the import shell: the snapshot loads sparse, and a network \
+             built from its configuration would be dense",
+            label
+        );
+    } else if imported.is_err() {
         drop(runner);
         progress.set(PreloadPhase::BuildingFromConfig);
         runner = recipe.build(cfg.clone());
@@ -513,6 +527,41 @@ mod tests {
                 loaded.runner.net.num_sensory_neurons,
                 net.num_sensory_neurons
             );
+        }
+    }
+
+    /// A snapshot that loads sparse and fails to import keeps the shell (a
+    /// network built from its configuration would be dense); a dense one
+    /// falls back to that build, as before.
+    #[test]
+    fn failed_sparse_import_keeps_the_shell() {
+        let mut net = network(8);
+        net.use_morphology = false;
+        let text = snapshot_json(&net);
+        for storage in ["sparse", "dense"] {
+            let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            v["net"]["weight_storage"] = storage.into();
+            // Sparse layers refuse routed morphology; a dense import is
+            // refused by a snapshot format newer than this binary's.
+            if storage == "sparse" {
+                v["net"]["use_morphology"] = true.into();
+            } else {
+                v["format_version"] = 99.into();
+            }
+            let snapshot =
+                crate::runner::decode_snapshot_with_profile_backfill(&v.to_string()).unwrap();
+            assert_eq!(snapshot.loads_sparse(), storage == "sparse");
+            let loaded =
+                import_into_new_runner(&recipe(), &net, snapshot, "test", &PreloadProgress::new());
+            assert!(loaded.result.is_err(), "{storage}: the import fails");
+            assert_eq!(
+                loaded.runner.is_import_shell(),
+                storage == "sparse",
+                "{storage}"
+            );
+            if storage == "dense" {
+                assert_eq!(loaded.runner.net.num_hidden_layers, net.num_hidden_layers);
+            }
         }
     }
 
