@@ -210,7 +210,13 @@ position_types = ["Mi1", "Tm1", "Tm2", "Tm3", "Tm4", "Tm9", "Tm20", "Mi4", "Mi9"
 # give each eye's whole sheet: the typed columns keep their place on it.
 sheet_types = ["L5"]
 
-# Non-spiking (graded) neuron classes, first match wins. Photoreceptors are
+# Non-spiking (graded) neuron classes, first match wins. The lamina, medulla,
+# lobula and lobula-plate classes take the input-resistance gain of the
+# spiking neurons (input_resistance = true): their membranes obey the same
+# physics, and without it a column cell's summed synaptic current was a few
+# percent of its tonic current, so a 0.6-contrast grating moved T4/T5 release
+# by under 2 Hz on 9 Hz (BANC). The photoreceptors are driven by their own
+# transduction and keep 1. Photoreceptors are
 # graded (R1-R8; Hardie & Juusola 2015). LMCs are graded (Laughlin 1981;
 # Juusola et al. 1995) and release tonically in light. The medulla and
 # lobula-plate column cells (Mi, Tm, T4, T5) are graded (Behnia et al. 2014;
@@ -233,6 +239,7 @@ super_classes = ["optic_lobe_intrinsic"]
 tonic_current = 6.0
 tau_ms = 10.0
 release_max_hz = 50.0
+input_resistance = true
 why = "graded lamina monopolar cells with tonic release (Laughlin 1981; Juusola et al. 1995)"
 
 [[vision.graded]]
@@ -244,6 +251,7 @@ tonic_current = 3.0
 tau_ms = 20.0
 release_max_hz = 50.0
 assumed = true
+input_resistance = true
 why = "lamina centrifugal, amacrine-target and wide-field cells: assumed graded like the LMCs (T1 non-spiking, Takemura et al. 2011)"
 
 [[vision.graded]]
@@ -254,6 +262,7 @@ tonic_current = 3.0
 tau_ms = 20.0
 release_max_hz = 50.0
 assumed = true
+input_resistance = true
 why = "lobula columns without intracellular recordings: assumed graded like their medulla neighbours"
 
 # T4's flanking inputs Mi9 (preferred side) and Mi4 (null side) are slow and
@@ -270,6 +279,7 @@ super_classes = ["optic_lobe_intrinsic"]
 tonic_current = 3.0
 tau_ms = 50.0
 release_max_hz = 50.0
+input_resistance = true
 why = "Mi4 and Mi9 are slow, sustained (low-pass) T4 inputs (Arenz et al. 2017)"
 
 [[vision.graded]]
@@ -279,6 +289,7 @@ super_classes = ["optic_lobe_intrinsic"]
 tonic_current = 3.0
 tau_ms = 20.0
 release_max_hz = 50.0
+input_resistance = true
 why = "graded medulla and lobula-plate column cells (Behnia et al. 2014; Yang et al. 2016)"
 
 [[pathways]]
