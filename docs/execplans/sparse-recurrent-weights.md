@@ -735,6 +735,33 @@ The node load path, on the complete connectomes:
     it was not remade. On the merged tree the test runs its synthetic CSR snapshot (growth
     and plasticity on) only.
 
+Tests on the merged tree (main `5b2a5e41`, #185 squashed, merged as `933c064f`, tree
+`36438a40`), 21 Dec; only these notes changed after it:
+
+- `cargo fmt --check`, `cargo check --locked --all-features --lib --bins --tests` and clippy
+  (workspace, all features, lib, bins and examples) pass. Clippy warns on no line this
+  branch changes.
+- Lib tests filtered to the sparse, default-storage, snapshot, import, neuron-shard, matrix,
+  `apply_config`, estimate, `synapse_weight`, shell, preload and `load_network` tests:
+  - all features: 204 passed, 0 failed, 2 ignored;
+  - `growth3d,morpho`: 190 passed, 1 failed, 2 ignored. The failure is
+    `a_long_import_never_slows_the_networks_already_stepping`, the timing comparison (all
+    three of #190's attempts missed at a load average of 22-28); it passes in the
+    all-features run;
+  - default features: 137 passed, 2 failed, 1 ignored. Both failures reproduce on main
+    `5b2a5e41` (2 runs of 2), so they are not from this branch, and CI runs all features:
+    `node_preload::tests::network_file_preload_matches_full_build_preload` (#175: the
+    shell's `spk_hist_h` holds 6 layers against 3, and `spk_hist_s` is empty) and
+    `runner::sparse_tests::parallel_per_cell_passes_match_serial` (#185: without
+    `growth3d` the small network does not spike in 200 steps).
+  - `failed_sparse_import_keeps_the_shell`,
+    `load_network_imports_a_sparse_snapshot_like_a_direct_import` (synthetic CSR snapshot),
+    `estimate_charges_the_morphology_a_sparse_import_holds`, the estimate tests and the
+    dense-default pin pass in every build they compile in.
+- The integration tests were not rerun after the merge: on `135ee954` they were not
+  reached (the job stopped in the lib tests); before the merge 33 of 33 binaries passed on
+  #185 (`d4ed5cd5`).
+
 Tests before the merge with #185 and main: the source of commit `8ed2ae68`, tested as tree
 `56ddfe43` before the WIP commits were squashed.
 
