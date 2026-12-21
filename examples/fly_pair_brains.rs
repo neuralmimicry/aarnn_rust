@@ -565,7 +565,17 @@ impl Brain {
         self.graded_events += graded_hz.iter().map(|&(_, hz)| hz * 0.002).sum::<f64>();
         let graded_active = !graded_hz.is_empty();
         if !self.graded.is_empty() {
+            let sent = graded_hz.len();
             self.runner.set_graded_sensory_rates(graded_hz);
+            // Every photoreceptor sent must reach the brain: a dropped channel
+            // would leave the fly blind without any other sign of it.
+            let accepted = self.runner.graded_sensory_rates().len();
+            assert_eq!(
+                accepted,
+                sent,
+                "the runner dropped {} of {sent} graded photoreceptor channels",
+                sent - accepted
+            );
         }
         // embodiment client encoder: deterministic phase accumulator
         let mut input = vec![0i8; self.n_s];

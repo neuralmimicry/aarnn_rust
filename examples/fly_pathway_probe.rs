@@ -523,7 +523,15 @@ fn main() -> Result<(), String> {
             }
             let graded_active = !graded.is_empty();
             if !eye.is_empty() {
+                let sent = graded.len();
                 runner.set_graded_sensory_rates(graded);
+                let accepted = runner.graded_sensory_rates().len();
+                assert_eq!(
+                    accepted,
+                    sent,
+                    "the runner dropped {} of {sent} graded photoreceptor channels",
+                    sent - accepted
+                );
             }
             if !pass_through {
                 let silent = !graded_active && input.iter().all(|x| *x == 0);

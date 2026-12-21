@@ -6974,7 +6974,9 @@ impl Runner {
     /// index outside the sensory population, or a rate that is not finite
     /// and positive, are dropped.
     pub fn set_graded_sensory_rates(&mut self, rates: Vec<(usize, f64)>) {
-        let n = self.w_in.ncols();
+        // Sensory channels in either storage: a sparse `w_in` leaves an
+        // `(H, 0)` placeholder, whose column count would drop every entry.
+        let n = self.in_dim().1;
         self.graded_sensory_hz = rates
             .into_iter()
             .filter(|&(i, hz)| i < n && hz.is_finite() && hz > 0.0)
@@ -42083,6 +42085,39 @@ mod tests {
         assert!(r.graded_drive_hidden(in_l).is_some());
         r.set_graded_sensory_rates(Vec::new());
         assert!(r.graded_drive_hidden(in_l).is_none());
+    }
+
+    /// With `w_in` stored sparse (a complete connectome import) the graded
+    /// sensory afferents are accepted and drive the ingress layer exactly as
+    /// with dense storage: the channel bound is the sparse matrix's column
+    /// count, not the `(H, 0)` placeholder's.
+    #[test]
+    fn graded_sensory_rates_drive_through_sparse_w_in() {
+        let make = || {
+            let mut r = graded_test_runner();
+            r.net.aarnn_bio.graded_enabled = false;
+            r.sync_bio_from_topo();
+            r.settle_izh_resting_state();
+            r.w_in.fill(0.0);
+            r.w_in[(0, 1)] = 4.0;
+            r.w_in[(2, 1)] = -0.7;
+            r
+        };
+        let rates = vec![(1, 35.0), (0, 0.0), (9, 10.0), (1, f64::NAN)];
+        let mut dense = make();
+        dense.set_graded_sensory_rates(rates.clone());
+        let mut sparse = make();
+        sparse.io_to_sparse();
+        assert!(sparse.sparse_in.is_some());
+        assert_eq!(sparse.w_in.ncols(), 0, "placeholder");
+        sparse.set_graded_sensory_rates(rates);
+        assert_eq!(sparse.graded_sensory_rates(), dense.graded_sensory_rates());
+        assert_eq!(sparse.graded_sensory_rates(), &[(1, 35.0)]);
+        let in_l = dense.get_io_layers().0;
+        assert_eq!(
+            sparse.graded_drive_hidden(in_l).unwrap(),
+            dense.graded_drive_hidden(in_l).unwrap()
+        );
     }
 
     /// Graded plasticity (opt-in): a driven graded cell never spikes, so the
