@@ -6,10 +6,10 @@
 //! (`net`) integration must stay bit-identical to the runtime before the
 //! separate excitatory / inhibitory channels existed.
 //!
-//! This file uses only API that exists on `origin/main` at 3e63242b, with
-//! the test-only `morphology::with_private_evolve_state` of the commit
-//! before it, so the same scenarios ran there to record the pinned hashes
-//! (see [`main_hashes`]).
+//! This file uses only API that exists on `origin/main` at 5b2a5e41 (where
+//! the test-only `morphology::with_private_evolve_state` is a no-op: the
+//! morphology evolve state is the network's own), so the same scenarios ran
+//! there to record the pinned hashes (see [`main_hashes`]).
 //!
 //! The hashes depend on whether the build has `superdense_executor` (part
 //! of `--all-features`, which CI and the container images build), so each
@@ -17,10 +17,10 @@
 //! (see [`MAIN_HASHES`]). The feature changes what a direct `Runner::step`
 //! does with the global ambient and resonance drives
 //! (`run_legacy_biological_kernel`, the `ambient` and `resonance_gain`
-//! blocks): on main the configured `aarnn_ambient_energy_level` reaches the
-//! membrane only as the executor's `AmbientDrive` field event, which a
-//! direct step never admits, and both drives are deterministic instead of
-//! stochastic kicks, so the random stream differs as well.
+//! blocks): with it the configured `aarnn_ambient_energy_level` reaches the
+//! membrane as an `AmbientDrive` field event, which a direct step admits
+//! itself (`admit_configured_ambient`), and both drives are deterministic
+//! instead of stochastic kicks, so the random stream differs as well.
 //!
 //! The growth-heavy scenarios restore a JSON snapshot, so the hashes also
 //! assume that JSON floats parse exactly, which every build does since
@@ -393,7 +393,7 @@ fn json_floats_round_trip() -> bool {
     })
 }
 
-/// Hashes of [`scenarios`] on `origin/main` 3e63242b (before separate
+/// Hashes of [`scenarios`] on `origin/main` 5b2a5e41 (before separate
 /// synaptic integration), recorded by running this file there
 /// (`NM_EI_IDENTITY_RECORD=1`, two processes each, identical), without
 /// `superdense_executor` (`--features growth3d,morpho`) and with it
@@ -408,21 +408,21 @@ const MAIN_HASHES: [(bool, [(&str, u64); 8]); 2] = [
             ("growth_heavy_depth2", 0x992b_b2ce_1205_8e34),
             ("frozen_depth0", 0xc5f2_2ccb_48e3_dafc),
             ("frozen_depth1", 0x025c_393d_ef47_636b),
-            ("wide_parallel_depth0", 0xa92a_92b8_e377_ef83),
-            ("wide_parallel_depth1", 0x1514_4089_6077_c4ba),
+            ("wide_parallel_depth0", 0x73b7_8af4_07cb_9e48),
+            ("wide_parallel_depth1", 0xa591_ae1c_1e0b_6203),
         ],
     ),
     (
         true,
         [
-            ("growth_heavy", 0x8f88_ad47_b8ae_71a3),
-            ("growth_heavy_depth0", 0x7aae_55b0_c073_235c),
-            ("growth_heavy_depth1", 0x6ad6_bffb_c221_b05c),
-            ("growth_heavy_depth2", 0x1376_2957_d567_30f4),
-            ("frozen_depth0", 0x7f69_f0b6_5b14_9f9f),
-            ("frozen_depth1", 0xab8e_24b7_f873_638e),
-            ("wide_parallel_depth0", 0xeca6_8fea_7da0_3a22),
-            ("wide_parallel_depth1", 0x92ba_365d_6842_6e65),
+            ("growth_heavy", 0xb5d8_ba5f_fbf2_38bf),
+            ("growth_heavy_depth0", 0x2b0e_d6fd_4df8_04bd),
+            ("growth_heavy_depth1", 0x7d06_100c_b3b0_1f9a),
+            ("growth_heavy_depth2", 0x4b04_686f_4ec3_a37d),
+            ("frozen_depth0", 0xe4ef_95ef_4307_9a0f),
+            ("frozen_depth1", 0x80ed_7cd9_f8ae_fb0c),
+            ("wide_parallel_depth0", 0x08ec_ce02_f32c_ec9d),
+            ("wide_parallel_depth1", 0x5816_8fb4_4c53_2ab4),
         ],
     ),
 ];
