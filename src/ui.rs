@@ -24899,24 +24899,25 @@ impl eframe::App for App {
             let last_sensory_spikes = &self.last_sensory_spikes;
 
             if let Some(active_runner) = active_runner_opt {
-                let connected_outputs = (0..active_runner.w_out.nrows())
+                // In either storage: a sparse w_out leaves an (outputs, 0)
+                // placeholder whose rows hold no weights.
+                let out_rows = active_runner.out_rows();
+                let n_outputs = out_rows.nrows();
+                let connected_outputs = (0..n_outputs)
                     .filter(|&output| {
-                        active_runner
-                            .w_out
+                        out_rows
                             .row(output)
                             .iter()
-                            .any(|weight| weight.abs() > 1.0e-8)
+                            .any(|(_, weight)| weight.abs() > 1.0e-8)
                     })
                     .count();
                 let output_spikes = output_activity
                     .iter()
                     .filter(|activity| **activity > 0.0)
                     .count();
-                let diagnostic_colour = if connected_outputs == active_runner.w_out.nrows()
-                    && output_spikes > 0
-                {
+                let diagnostic_colour = if connected_outputs == n_outputs && output_spikes > 0 {
                     egui::Color32::from_rgb(160, 240, 120)
-                } else if connected_outputs == active_runner.w_out.nrows() {
+                } else if connected_outputs == n_outputs {
                     egui::Color32::YELLOW
                 } else {
                     egui::Color32::LIGHT_RED
@@ -24925,8 +24926,7 @@ impl eframe::App for App {
                     egui::pos2(panel_rect.left() + 8.0, panel_rect.top() + 58.0),
                     egui::Align2::LEFT_TOP,
                     format!(
-                        "Matrix output path: {connected_outputs}/{} connected, {output_spikes} active",
-                        active_runner.w_out.nrows()
+                        "Matrix output path: {connected_outputs}/{n_outputs} connected, {output_spikes} active"
                     ),
                     egui::FontId::proportional(11.0),
                     diagnostic_colour,
@@ -26096,18 +26096,21 @@ impl eframe::App for App {
                     }
                 } else if let Some(active_runner) = active_runner_opt {
                     // helper: draw up to K strongest incoming links from active senders to an active receiver set
-                    let draw_links = |painter: &egui::Painter, edge_shapes: &mut Vec<EdgeVisual>, send_pos: &Vec<egui::Pos2>, recv_pos: &Vec<egui::Pos2>, send_mask: &[i8], recv_mask: &[i8], weights: &ndarray::Array2<f64>, _color: egui::Color32, kind: &'static str, label_from: &str, label_to: &str, vis_from: bool, vis_to: bool, check_lt: Box<dyn Fn(usize, usize) -> bool>| {
+                    let draw_links = |painter: &egui::Painter, edge_shapes: &mut Vec<EdgeVisual>, send_pos: &Vec<egui::Pos2>, recv_pos: &Vec<egui::Pos2>, send_mask: &[i8], recv_mask: &[i8], weights: crate::aarnn::sparse::RowsRef<'_>, _color: egui::Color32, kind: &'static str, label_from: &str, label_to: &str, vis_from: bool, vis_to: bool, check_lt: Box<dyn Fn(usize, usize) -> bool>| {
                         if !vis_from && !vis_to && view_node_filter.is_some() { return; }
                         let kmax = max_highlight_lines.max(1);
                         let ns = send_pos.len().min(send_mask.len());
                         let nr = recv_pos.len().min(recv_mask.len());
+                        let nr = nr.min(weights.nrows());
                         for r in 0..nr {
                             if recv_mask[r] == 0 { continue; }
                             // collect (i, w) for active senders; keep top-k in a small vector
+                            // (the row's stored synapses in either storage)
                             let mut best: Vec<(usize, f32)> = Vec::new();
-                            for i in 0..ns {
+                            for (i, w) in weights.row(r).iter() {
+                                if i >= ns { break; }
                                 if send_mask[i] == 0 { continue; }
-                                let w = *weights.get((r, i)).unwrap_or(&0.0) as f32;
+                                let w = w as f32;
                                 if w.abs() <= 1e-8 { continue; }
                                 if best.len() < kmax { best.push((i, w)); }
                                 else {
@@ -26158,7 +26161,7 @@ impl eframe::App for App {
                     if in_l < hidden_positions.len() && !sensory_positions.is_empty() {
                         let (_, vis_h_in) = Self::get_layer_visuals(&view_source, &brain_id, &view_node_filter, in_l as isize, egui::Color32::TRANSPARENT, &network_registry);
                         let recv_mask = active_runner.last_spk_h.get(in_l).map(|a: &ndarray::Array1<i8>| a.as_slice().unwrap_or(&[])).unwrap_or(&[]);
-                        draw_links(&painter, &mut edge_shapes_vec, sensory_positions, &hidden_positions[in_l], last_sensory_spikes, recv_mask, &active_runner.w_in, egui::Color32::from_rgb(120, 170, 255), "in", "S", &format!("H{}:", in_l+1), vis_s, vis_h_in, Box::new(|r, i| active_runner.is_longterm_in(r, i)));
+                        draw_links(&painter, &mut edge_shapes_vec, sensory_positions, &hidden_positions[in_l], last_sensory_spikes, recv_mask, active_runner.in_rows(), egui::Color32::from_rgb(120, 170, 255), "in", "S", &format!("H{}:", in_l+1), vis_s, vis_h_in, Box::new(|r, i| active_runner.is_longterm_in(r, i)));
                     }
                     // H(l-1) -> H(l)
                     for l in 1..hidden_positions.len() {
@@ -26168,14 +26171,14 @@ impl eframe::App for App {
                         let send_mask = active_runner.last_spk_h.get(l-1).map(|a: &ndarray::Array1<i8>| a.as_slice().unwrap_or(&[])).unwrap_or(&[]);
                         let recv_mask = active_runner.last_spk_h.get(l).map(|a: &ndarray::Array1<i8>| a.as_slice().unwrap_or(&[])).unwrap_or(&[]);
                         if let Some(w) = active_runner.w_hh_fwd.get(l-1) {
-                            draw_links(&painter, &mut edge_shapes_vec, &hidden_positions[l-1], &hidden_positions[l], send_mask, recv_mask, w, egui::Color32::from_rgb(255, 190, 80), "fwd", &format!("H{}:", l), &format!("H{}:", l+1), vis_prev, vis_curr, Box::new(move |r, i| active_runner.is_longterm_fwd(l-1, r, i)));
+                            draw_links(&painter, &mut edge_shapes_vec, &hidden_positions[l-1], &hidden_positions[l], send_mask, recv_mask, crate::aarnn::sparse::RowsRef::of(w, None), egui::Color32::from_rgb(255, 190, 80), "fwd", &format!("H{}:", l), &format!("H{}:", l+1), vis_prev, vis_curr, Box::new(move |r, i| active_runner.is_longterm_fwd(l-1, r, i)));
                         }
                     }
                     // H(l) -> H(l) (recurrent)
                     for l in 0..hidden_positions.len() {
                         let (_, vis_h) = Self::get_layer_visuals(&view_source, &brain_id, &view_node_filter, l as isize, egui::Color32::TRANSPARENT, &network_registry);
                         let spk_mask = active_runner.last_spk_h.get(l).map(|a: &ndarray::Array1<i8>| a.as_slice().unwrap_or(&[])).unwrap_or(&[]);
-                        if let Some(w) = active_runner.w_hh_rec.get(l) {
+                        if let Some(w) = active_runner.rec_rows(l) {
                             draw_links(&painter, &mut edge_shapes_vec, &hidden_positions[l], &hidden_positions[l], spk_mask, spk_mask, w, egui::Color32::from_rgb(200, 200, 255), "rec", &format!("H{}:", l+1), &format!("H{}:", l+1), vis_h, vis_h, Box::new(move |r, i| active_runner.is_longterm_rec(l, r, i)));
                         }
                     }
@@ -26186,7 +26189,7 @@ impl eframe::App for App {
 
                         let send_mask = active_runner.last_spk_h.get(out_l).map(|a: &ndarray::Array1<i8>| a.as_slice().unwrap_or(&[])).unwrap_or(&[]);
                         let recv_mask = active_runner.last_spk_o.as_slice().unwrap_or(&[]);
-                        draw_links(&painter, &mut edge_shapes_vec, source_h, output_positions, send_mask, recv_mask, &active_runner.w_out, egui::Color32::from_rgb(160, 240, 160), "out", &format!("H{}:", out_l+1), "O", vis_source, vis_o, Box::new(move |k, j| active_runner.is_longterm_out(k, j)));
+                        draw_links(&painter, &mut edge_shapes_vec, source_h, output_positions, send_mask, recv_mask, active_runner.out_rows(), egui::Color32::from_rgb(160, 240, 160), "out", &format!("H{}:", out_l+1), "O", vis_source, vis_o, Box::new(move |k, j| active_runner.is_longterm_out(k, j)));
                     }
 
                     // Backward connections highlighting: H(l+1 prev) -> H(l current)
@@ -26202,7 +26205,7 @@ impl eframe::App for App {
                             let send_mask: &[i8] = previous_hidden_spikes.get(send_layer).map(|v| v.as_slice()).unwrap_or(&[]);
                             let recv_mask: &[i8] = active_runner.last_spk_h.get(l).map(|a: &ndarray::Array1<i8>| a.as_slice().unwrap_or(&[])).unwrap_or(&[]);
                             if let Some(w) = active_runner.w_hh_bwd.get(l) {
-                                draw_links(&painter, &mut edge_shapes_vec, send_pos, recv_pos, send_mask, recv_mask, w, egui::Color32::from_rgb(255, 120, 160), "bwd", &format!("H{}:", l+2), &format!("H{}:", l+1), vis_send, vis_recv, Box::new(move |r, i| active_runner.is_longterm_bwd(l, r, i)));
+                                draw_links(&painter, &mut edge_shapes_vec, send_pos, recv_pos, send_mask, recv_mask, crate::aarnn::sparse::RowsRef::of(w, None), egui::Color32::from_rgb(255, 120, 160), "bwd", &format!("H{}:", l+2), &format!("H{}:", l+1), vis_send, vis_recv, Box::new(move |r, i| active_runner.is_longterm_bwd(l, r, i)));
                             }
                         }
                     }
