@@ -7617,6 +7617,18 @@ fn warm_copy_to_evict<'a>(
         .map(|(id, _, _)| id)
 }
 
+/// Whether a worker still reports a load refusal `age` old. An owner-load
+/// refusal (`owner_load`) is reported until a load of its network is applied:
+/// the orchestrator places a layer pinned to the node elsewhere only while it
+/// is reported and the node lacks room for it
+/// ([`crate::node_sharing::refusal_holds`]). Were it to lapse with the
+/// window, the pin would hand the layer back to a node that still has no
+/// room, which refuses it again: the layer's owner would move every window.
+/// Any other refusal is reported for the window.
+fn refusal_still_reported(refusal: &proto::LoadRefusal, age: Duration, window: Duration) -> bool {
+    refusal.owner_load || age < window
+}
+
 /// `NM_LOAD_REFUSAL_REPORT_SECS` (default 900): how long a worker reports a
 /// load it refused. The orchestrator keeps the network off the node while it
 /// is reported and the node still lacks room for it.
@@ -23570,7 +23582,8 @@ impl DistributedNode {
     }
 
     /// The refusals this node reports in its heartbeat: those of the last
-    /// [`load_refusal_report_window`] (older ones are dropped).
+    /// [`load_refusal_report_window`] (older ones are dropped), and every
+    /// owner-load refusal ([`refusal_still_reported`]).
     async fn reported_load_refusals(&self) -> Vec<proto::LoadRefusal> {
         let window = load_refusal_report_window();
         let (mut refusals, stale) = {
@@ -23578,7 +23591,7 @@ impl DistributedNode {
             let fresh = state
                 .load_refusals
                 .values()
-                .filter(|(_, at)| at.elapsed() < window)
+                .filter(|(refusal, at)| refusal_still_reported(refusal, at.elapsed(), window))
                 .map(|(refusal, _)| refusal.clone())
                 .collect::<Vec<_>>();
             let stale = fresh.len() < state.load_refusals.len();
@@ -23589,7 +23602,7 @@ impl DistributedNode {
                 .write()
                 .await
                 .load_refusals
-                .retain(|_, (_, at)| at.elapsed() < window);
+                .retain(|_, (refusal, at)| refusal_still_reported(refusal, at.elapsed(), window));
         }
         refusals.sort_by(|lhs, rhs| lhs.network_id.cmp(&rhs.network_id));
         refusals
@@ -42029,6 +42042,24 @@ mod copy_discipline_tests {
         );
         assert!(load_makes_owner(&load(&[], &[])), "a single-target load");
         assert!(!load_makes_owner(&load(&[0, 1], &[0, 1])), "a warm copy");
+    }
+
+    #[test]
+    fn an_owner_load_refusal_is_reported_until_its_load_is_applied() {
+        let window = Duration::from_secs(900);
+        let refusal = |owner_load| proto::LoadRefusal {
+            network_id: "shared".to_owned(),
+            owner_load,
+            ..Default::default()
+        };
+        let old = Duration::from_secs(3_600);
+        assert!(refusal_still_reported(&refusal(true), old, window));
+        assert!(!refusal_still_reported(&refusal(false), old, window));
+        assert!(refusal_still_reported(
+            &refusal(false),
+            Duration::from_secs(60),
+            window
+        ));
     }
 
     #[test]
