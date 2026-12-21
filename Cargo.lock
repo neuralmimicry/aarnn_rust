@@ -275,6 +275,7 @@ dependencies = [
  "tonic-prost-build",
  "tower",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

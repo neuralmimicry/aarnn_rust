@@ -43,13 +43,31 @@
 //! ending in `*` is a prefix) and, for graded (non-spiking) cells, their mean
 //! spike-equivalent release rate. `--cell-log` writes `<fly>_cells.jsonl`: the same rate
 //! per window for every single cell of the named types (header: their labels).
-use std::io::{BufWriter, Read, Write};
-use std::path::PathBuf;
+//!
+//! # Interruption and resume
+//!
+//! `--checkpoint-every S` stores, every S simulated seconds, all that the run needs to go on:
+//! `<out>/ckpt/frame_<frames done>/` holds each brain's snapshot (streamed compact JSON,
+//! zstd), its continuation state (`Runner::continuation`: what a snapshot leaves out), its
+//! encoder phases, random state and log accumulators, and the byte offsets of its traces.
+//! It is written under a temporary name in the same directory, synced, then renamed, so a
+//! directory with the final name is complete. The newest `--checkpoint-keep` (2) stay, and
+//! those at a multiple of `--checkpoint-segment` seconds (start points for the UI capture).
+//!
+//! `--resume` continues from the newest checkpoint: the brains load it, their traces are
+//! truncated to its offsets, and the world is replayed. The world is a deterministic program
+//! of its inputs, so instead of a serialised MuJoCo, muscle, sense and photon-noise state
+//! (easy to get subtly wrong) it is given the recorded motor-neuron spikes of the frames
+//! already done, and a digest of every sense it sent must match the one in the checkpoint.
+//! That costs about 1/16 of the time the closed loop took. Without a checkpoint `--resume`
+//! starts from zero; when `summary.json` says the run is complete it does nothing.
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use aarnn_rust::config::{LIFParams, NetworkConfig, STDPParams};
-use aarnn_rust::runner::Runner;
+use aarnn_rust::runner::{Continuation, Runner, SnapshotJsonStyle};
 use aarnn_rust::sim::{Learning, NeuronModel};
 
 struct Args {
@@ -70,6 +88,10 @@ struct Args {
     cell_log: Vec<String>,
     graded_eyes: bool,
     eye_level_every: u64,
+    checkpoint_every_s: f64,
+    checkpoint_keep: usize,
+    checkpoint_segment_s: f64,
+    resume: bool,
 }
 
 /// Spike-equivalent release (model Hz) of a photoreceptor at full depolarisation (+60 mV):
@@ -95,6 +117,10 @@ fn parse() -> Result<Args, String> {
         cell_log: Vec::new(),
         graded_eyes: true,
         eye_level_every: 10,
+        checkpoint_every_s: 0.0,
+        checkpoint_keep: 2,
+        checkpoint_segment_s: 0.0,
+        resume: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -136,6 +162,16 @@ fn parse() -> Result<Args, String> {
             "--eye-level-every" => {
                 a.eye_level_every = v()?.parse().map_err(|_| "eye-level-every")?;
             }
+            "--checkpoint-every" => {
+                a.checkpoint_every_s = v()?.parse().map_err(|_| "checkpoint-every")?;
+            }
+            "--checkpoint-keep" => {
+                a.checkpoint_keep = v()?.parse().map_err(|_| "checkpoint-keep")?;
+            }
+            "--checkpoint-segment" => {
+                a.checkpoint_segment_s = v()?.parse().map_err(|_| "checkpoint-segment")?;
+            }
+            "--resume" => a.resume = true,
             "--placement" => {
                 for _ in 0..6 {
                     a.placement.push(v()?);
@@ -147,7 +183,127 @@ fn parse() -> Result<Args, String> {
     Ok(a)
 }
 
+/// A checkpoint directory's host state (`host.json`).
+const CHECKPOINT_SCHEMA: &str = "fly-pair-checkpoint-v1";
+const SNAPSHOT_FILE: &str = "snapshot.json.zst";
+const CONTINUATION_FILE: &str = "continuation.json";
+
+/// FNV-1a over everything the world sent; identifies a replay.
+#[derive(Clone, Copy)]
+struct Digest(u64);
+
+impl Digest {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn of_file(path: &Path) -> Result<String, String> {
+        let mut d = Self::new();
+        d.add(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        Ok(d.hex())
+    }
+    fn hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+/// zstd-compressed snapshot as the seekable reader the import wants: it only goes back to
+/// the start (its metadata pass), which restarts the decoder.
+struct ZstdSnapshot {
+    path: PathBuf,
+    decoder: zstd::Decoder<'static, std::io::BufReader<std::fs::File>>,
+    at: u64,
+}
+
+impl ZstdSnapshot {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            decoder: zstd::Decoder::new(std::fs::File::open(path)?)?,
+            at: 0,
+        })
+    }
+}
+
+impl Read for ZstdSnapshot {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.decoder.read(buf)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for ZstdSnapshot {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        match to {
+            SeekFrom::Current(0) => {}
+            SeekFrom::Start(0) => *self = Self::open(&self.path)?,
+            _ => return Err(std::io::ErrorKind::Unsupported.into()),
+        }
+        Ok(self.at)
+    }
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn from_bits(v: &serde_json::Value, what: &str) -> Result<Vec<f64>, String> {
+    numbers(v, what).map(|v| v.into_iter().map(f64::from_bits).collect())
+}
+
+fn numbers(v: &serde_json::Value, what: &str) -> Result<Vec<u64>, String> {
+    v.as_array()
+        .and_then(|a| a.iter().map(serde_json::Value::as_u64).collect())
+        .ok_or(format!("checkpoint: {what} is not a list of integers"))
+}
+
+fn number(v: &serde_json::Value, what: &str) -> Result<u64, String> {
+    v.as_u64()
+        .ok_or(format!("checkpoint: {what} is not an integer"))
+}
+
+/// Writes `path`, synced. The directory it is in is still temporary.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Checkpoints of a run, oldest first: (frames done, directory).
+fn checkpoints(out: &Path) -> Vec<(u64, PathBuf)> {
+    let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(out.join("ckpt"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let k = e
+                .file_name()
+                .to_str()?
+                .strip_prefix("frame_")?
+                .parse()
+                .ok()?;
+            e.path().join("host.json").is_file().then(|| (k, e.path()))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The checkpoint a run resumes from.
+struct Resume {
+    dir: PathBuf,
+    frames: u64,
+    host: serde_json::Value,
+}
+
 struct Brain {
+    name: &'static str,
+    out: PathBuf,
     runner: Runner,
     n_s: usize,
     n_o: usize,
@@ -198,18 +354,21 @@ impl CellLog {
         labels: &[String],
         window_frames: u64,
         mut out: BufWriter<std::fs::File>,
+        fresh: bool,
     ) -> Self {
         let idx: Vec<usize> = (0..labels.len())
             .filter(|&j| type_pattern(patterns, &labels[j]).is_some())
             .collect();
         let names: Vec<&str> = idx.iter().map(|&j| labels[j].as_str()).collect();
         let window_frames = window_frames.max(1);
-        let _ = writeln!(
-            out,
-            "{}",
-            serde_json::json!({"schema": "fly-pair-cells-v1", "window_ms": window_frames * 2,
-                               "hidden_index": idx, "cells": names})
-        );
+        if fresh {
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::json!({"schema": "fly-pair-cells-v1", "window_ms": window_frames * 2,
+                                   "hidden_index": idx, "cells": names})
+            );
+        }
         let n = idx.len();
         Self {
             idx,
@@ -220,6 +379,27 @@ impl CellLog {
             window_frames,
             out,
         }
+    }
+
+    fn state(&self) -> serde_json::Value {
+        serde_json::json!({"frames": self.frames, "spikes": self.spikes,
+                           "graded": bits(&self.graded), "is_graded": self.is_graded})
+    }
+
+    fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
+        let spikes = numbers(&v["spikes"], "cell spikes")?;
+        let graded = from_bits(&v["graded"], "cell graded")?;
+        let is_graded: Vec<bool> =
+            serde_json::from_value(v["is_graded"].clone()).map_err(|e| e.to_string())?;
+        let n = self.idx.len();
+        if spikes.len() != n || graded.len() != n || is_graded.len() != n {
+            return Err("checkpoint: --cell-log names other cells".into());
+        }
+        self.frames = number(&v["frames"], "cell frames")?;
+        self.spikes = spikes.into_iter().map(|x| x as u32).collect();
+        self.graded = graded;
+        self.is_graded = is_graded;
+        Ok(())
     }
 
     fn frame(&mut self, t_s: f64, spk: &[Vec<u8>], graded: &[Option<f64>]) {
@@ -291,6 +471,26 @@ impl TypeLog {
         }
     }
 
+    fn state(&self) -> serde_json::Value {
+        serde_json::json!({"groups": self.groups, "frames": self.frames, "spikes": self.spikes,
+                           "graded_sum": bits(&self.graded_sum),
+                           "graded_cells": self.graded_cells})
+    }
+
+    fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
+        if v["groups"] != serde_json::json!(self.groups) {
+            return Err("checkpoint: --type-log names other types".into());
+        }
+        self.frames = number(&v["frames"], "type frames")?;
+        self.spikes = numbers(&v["spikes"], "type spikes")?;
+        self.graded_sum = from_bits(&v["graded_sum"], "type graded")?;
+        self.graded_cells = numbers(&v["graded_cells"], "type graded cells")?
+            .into_iter()
+            .map(|x| x as usize)
+            .collect();
+        Ok(())
+    }
+
     fn frame(&mut self, t_s: f64, spk: &[Vec<u8>], graded: &[Option<f64>]) {
         for layer in spk.iter().take(1) {
             for (j, x) in layer.iter().enumerate() {
@@ -346,42 +546,16 @@ impl TypeLog {
 }
 
 impl Brain {
-    fn load(
-        name: &'static str,
-        path: &PathBuf,
-        out: &PathBuf,
-        seed: u64,
-        type_log: &[String],
-        type_window_ms: f64,
-        cell_log: &[String],
-        graded_eyes: bool,
-        eye_level_every: u64,
-    ) -> Result<Self, String> {
+    fn load(name: &'static str, a: &Args, resume: Option<&Resume>) -> Result<Self, String> {
         let t0 = Instant::now();
-        let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // hidden cell types and sensory labels from the trailing connectome_labels object
-        let (hidden_labels, sensory_labels): (Vec<String>, Vec<String>) =
-            if type_log.is_empty() && cell_log.is_empty() && !graded_eyes {
-                (Vec::new(), Vec::new())
-            } else {
-                let key = "\"connectome_labels\":";
-                let at = raw.rfind(key).ok_or("network has no connectome_labels")?;
-                let tail = raw[at + key.len()..].trim_end();
-                let tail = tail.strip_suffix('}').unwrap_or(tail);
-                let v: serde_json::Value =
-                    serde_json::from_str(tail).map_err(|e| format!("connectome_labels: {e}"))?;
-                let names = |key: &str| -> Vec<String> {
-                    v[key]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                (names("hidden_nodes"), names("sensory_nodes"))
-            };
+        let (path, seed) = match name {
+            "female" => (&a.female, a.seed),
+            _ => (&a.male, a.seed.wrapping_add(1)),
+        };
+        let graded_eyes = a.graded_eyes;
+        let out = &a.out;
+        let state = resume.map(|r| &r.host[name]);
+        let fresh = state.is_none();
         let mut runner = Runner::new(
             LIFParams::default(),
             STDPParams::default(),
@@ -389,12 +563,48 @@ impl Brain {
             NeuronModel::Aarnn,
             Learning::Aarnn,
         );
-        runner
-            .import_network_json(&raw)
-            .map_err(|e| e.to_string())?;
-        drop(raw);
+        // a resumed brain is the checkpoint's: weights, anatomy and state
+        if let Some(r) = resume {
+            let dir = r.dir.join(name);
+            let mut snapshot = std::io::BufReader::with_capacity(
+                1 << 20,
+                ZstdSnapshot::open(&dir.join(SNAPSHOT_FILE)).map_err(|e| e.to_string())?,
+            );
+            runner
+                .import_network_reader(&mut snapshot)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        } else {
+            runner
+                .import_network_file(path)
+                .map_err(|e| e.to_string())?;
+        }
         runner.set_dt(1.0);
-        runner.neuromod_trace_label = Some(format!("fly_pair_{name}"));
+        if let Some(r) = resume {
+            let bytes = std::fs::read(r.dir.join(name).join(CONTINUATION_FILE))
+                .map_err(|e| e.to_string())?;
+            Continuation::from_json(&bytes)
+                .and_then(|c| runner.restore_continuation(&c))
+                .map_err(|e| format!("{name}: {e}"))?;
+        }
+        // hidden cell types (`region:type:side:id`) and sensory labels
+        let names = |key: &str| -> Vec<String> {
+            runner
+                .connectome_labels
+                .as_ref()
+                .and_then(|v| v[key].as_array())
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (hidden_labels, sensory_labels) = (names("hidden_nodes"), names("sensory_nodes"));
+        // NM_NEUROMOD_TRACE_DIR: a resumed run writes its own file beside the first one
+        runner.neuromod_trace_label = Some(match resume {
+            Some(r) => format!("fly_pair_{name}_from_{:08}", r.frames),
+            None => format!("fly_pair_{name}"),
+        });
         let n_s = runner.net.num_sensory_neurons;
         let n_o = runner.last_spk_o.len().max(runner.net.num_output_neurons);
         let pass_through = matches!(
@@ -439,20 +649,44 @@ impl Brain {
             "neuromod_levels": runner.neuromod_levels(),
         });
         eprintln!("[brains] {info}");
-        std::fs::write(
-            out.join(format!("{name}_brain_info.json")),
-            info.to_string(),
-        )
-        .map_err(|e| e.to_string())?;
-        let open = |f: String| -> Result<BufWriter<std::fs::File>, String> {
-            Ok(BufWriter::new(
-                std::fs::File::create(out.join(f)).map_err(|e| e.to_string())?,
-            ))
+        if fresh {
+            std::fs::write(
+                out.join(format!("{name}_brain_info.json")),
+                info.to_string(),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        // a resumed trace goes on where the checkpoint left it
+        let open = |f: &str| -> Result<BufWriter<std::fs::File>, String> {
+            let file = format!("{name}_{f}.jsonl");
+            let path = out.join(&file);
+            let error = |e: std::io::Error| format!("{}: {e}", path.display());
+            let Some(state) = state else {
+                return Ok(BufWriter::new(std::fs::File::create(&path).map_err(error)?));
+            };
+            let at = number(&state["files"][f], &file)?;
+            let mut h = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(error)?;
+            if h.metadata().map_err(error)?.len() < at {
+                return Err(format!("{file} is shorter than the checkpoint says"));
+            }
+            h.set_len(at)
+                .and_then(|_| h.seek(SeekFrom::End(0)))
+                .map_err(error)?;
+            Ok(BufWriter::new(h))
         };
-        let mut trace = open(format!("{name}_sensors.jsonl"))?;
-        writeln!(
-            trace,
-            "{}",
+        let mut trace = open("sensors")?;
+        let header = |f: &mut BufWriter<std::fs::File>, v: serde_json::Value| {
+            if fresh {
+                writeln!(f, "{v}").map_err(|e| e.to_string())
+            } else {
+                Ok(())
+            }
+        };
+        header(
+            &mut trace,
             serde_json::json!({
                 "schema": "fly-pair-sensors-v1",
                 "brain": name,
@@ -462,31 +696,31 @@ impl Brain {
                 "graded_channels": graded,
                 "graded_release_hz_at_255": PHOTORECEPTOR_RELEASE_HZ,
                 "graded_encoding": "graded channels: photoreceptor depolarisation level 0..255 (0..60 mV above dark rest), released tonically at level / 255 x graded_release_hz_at_255 (model Hz) on every 1 ms substep",
-            })
-        )
-        .map_err(|e| e.to_string())?;
-        let eye_levels = if graded.is_empty() || eye_level_every == 0 {
+            }),
+        )?;
+        let eye_levels = if graded.is_empty() || a.eye_level_every == 0 {
             None
         } else {
-            let mut f = open(format!("{name}_eye_levels.jsonl"))?;
+            let mut f = open("eye_levels")?;
             let labels: Vec<&str> = graded.iter().map(|&i| sensory_labels[i].as_str()).collect();
-            writeln!(
-                f,
-                "{}",
+            header(
+                &mut f,
                 serde_json::json!({
                     "schema": "fly-pair-eye-levels-v1",
                     "brain": name,
-                    "every_frames": eye_level_every,
+                    "every_frames": a.eye_level_every,
                     "frame_ms": 2.0,
                     "encoding": "graded photoreceptor depolarisation, 0..255 = 0..60 mV above dark rest",
                     "sensory_index": graded,
                     "labels": labels,
-                })
-            )
-            .map_err(|e| e.to_string())?;
+                }),
+            )?;
             Some(f)
         };
-        Ok(Self {
+        let window = (a.type_window_ms / 2.0).round().max(1.0) as u64;
+        let mut brain = Self {
+            name,
+            out: out.clone(),
             runner,
             n_s,
             n_o,
@@ -494,37 +728,145 @@ impl Brain {
             pass_through,
             rng: fastrand::Rng::with_seed(seed),
             trace,
-            spikes: open(format!("{name}_mn_spikes.jsonl"))?,
-            neuromod: open(format!("{name}_neuromod.jsonl"))?,
+            spikes: open("mn_spikes")?,
+            neuromod: open("neuromod")?,
             out_total: 0,
             in_total: 0,
             hidden_total: 0,
-            types: if type_log.is_empty() {
+            types: if a.type_log.is_empty() {
                 None
             } else {
                 Some(TypeLog::new(
-                    type_log,
+                    &a.type_log,
                     &hidden_labels,
-                    (type_window_ms / 2.0).round().max(1.0) as u64,
-                    open(format!("{name}_types.jsonl"))?,
+                    window,
+                    open("types")?,
                 ))
             },
-            cells: if cell_log.is_empty() {
+            cells: if a.cell_log.is_empty() {
                 None
             } else {
                 Some(CellLog::new(
-                    cell_log,
+                    &a.cell_log,
                     &hidden_labels,
-                    (type_window_ms / 2.0).round().max(1.0) as u64,
-                    open(format!("{name}_cells.jsonl"))?,
+                    window,
+                    open("cells")?,
+                    fresh,
                 ))
             },
             graded,
             is_graded,
             graded_events: 0.0,
             eye_levels,
-            eye_level_every,
-        })
+            eye_level_every: a.eye_level_every,
+        };
+        if let Some(state) = state {
+            brain.restore(state)?;
+        }
+        Ok(brain)
+    }
+
+    /// The host's own state of this brain, with its trace files synced to disk.
+    fn state(&mut self) -> Result<serde_json::Value, String> {
+        self.flush();
+        let mut files = serde_json::Map::new();
+        let mut add = |f: &str, w: &BufWriter<std::fs::File>| -> Result<(), String> {
+            let at = w
+                .get_ref()
+                .sync_data()
+                .and_then(|_| w.get_ref().metadata())
+                .map_err(|e| format!("{f}: {e}"))?
+                .len();
+            files.insert(f.to_string(), at.into());
+            Ok(())
+        };
+        add("sensors", &self.trace)?;
+        add("mn_spikes", &self.spikes)?;
+        add("neuromod", &self.neuromod)?;
+        if let Some(t) = &self.types {
+            add("types", &t.out)?;
+        }
+        if let Some(c) = &self.cells {
+            add("cells", &c.out)?;
+        }
+        if let Some(e) = &self.eye_levels {
+            add("eye_levels", e)?;
+        }
+        Ok(serde_json::json!({
+            "phase": bits(&self.phase),
+            "rng": self.rng.get_seed(),
+            "in_total": self.in_total,
+            "hidden_total": self.hidden_total,
+            "out_total": self.out_total,
+            "graded_events": self.graded_events.to_bits(),
+            "types": self.types.as_ref().map(TypeLog::state),
+            "cells": self.cells.as_ref().map(CellLog::state),
+            "files": files,
+        }))
+    }
+
+    fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
+        let phase = from_bits(&v["phase"], "encoder phases")?;
+        if phase.len() != self.n_s {
+            return Err(format!("checkpoint: {} has other sensory cells", self.name));
+        }
+        self.phase = phase;
+        self.rng = fastrand::Rng::with_seed(number(&v["rng"], "rng")?);
+        self.in_total = number(&v["in_total"], "in_total")?;
+        self.hidden_total = number(&v["hidden_total"], "hidden_total")?;
+        self.out_total = number(&v["out_total"], "out_total")?;
+        self.graded_events = f64::from_bits(number(&v["graded_events"], "graded_events")?);
+        if let Some(t) = self.types.as_mut() {
+            t.restore(&v["types"])?;
+        }
+        if let Some(c) = self.cells.as_mut() {
+            c.restore(&v["cells"])?;
+        }
+        Ok(())
+    }
+
+    /// Writes this brain's part of a checkpoint into `<dir>/<name>/`; returns the host state
+    /// and the sizes (snapshot JSON, compressed).
+    fn checkpoint(&mut self, dir: &Path) -> Result<(serde_json::Value, u64, u64), String> {
+        let state = self.state()?;
+        let dir = dir.join(self.name);
+        let write = || -> anyhow::Result<(u64, u64)> {
+            std::fs::create_dir_all(&dir)?;
+            let file = std::fs::File::create(dir.join(SNAPSHOT_FILE))?;
+            let mut raw = CountingWriter(zstd::Encoder::new(file, 1)?, 0);
+            self.runner
+                .write_network_json(&mut raw, SnapshotJsonStyle::Compact)?;
+            let file = raw.0.finish()?;
+            file.sync_all()?;
+            write_synced(
+                &dir.join(CONTINUATION_FILE),
+                &self.runner.continuation().to_json()?,
+            )?;
+            std::fs::File::open(&dir)?.sync_all()?;
+            Ok((raw.1, file.metadata()?.len()))
+        };
+        let (raw, packed) = write().map_err(|e| format!("{} checkpoint: {e}", self.name))?;
+        Ok((state, raw, packed))
+    }
+
+    /// The motor neurons that fired in each of the first `frames` frames, from the trace.
+    fn recorded_spikes(&self, frames: u64) -> Result<Vec<Vec<usize>>, String> {
+        let path = self.out.join(format!("{}_mn_spikes.jsonl", self.name));
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut v = vec![Vec::new(); frames as usize];
+        for line in text.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            let k = (row["time_s"].as_f64().unwrap_or(-1.0) * 500.0).round();
+            let Some(slot) = (k >= 0.0).then(|| v.get_mut(k as usize)).flatten() else {
+                return Err(format!("{}: a row at frame {k}", path.display()));
+            };
+            *slot = numbers(&row["mn"], "mn")?
+                .into_iter()
+                .map(|x| x as usize)
+                .collect();
+        }
+        Ok(v)
     }
 
     /// One 2 ms frame: record and encode the senses, two 1 ms substeps, MN spikes out.
@@ -689,32 +1031,160 @@ impl Brain {
     }
 }
 
+/// Counts the bytes that pass through.
+struct CountingWriter<W: Write>(W, u64);
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(buf)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// What a checkpoint is a state of: resuming with another world, body, network or option
+/// would not continue the same run.
+fn identity(a: &Args) -> Result<serde_json::Value, String> {
+    let bytes = |p: &Path| {
+        std::fs::metadata(p)
+            .map(|m| m.len())
+            .map_err(|e| e.to_string())
+    };
+    let mut models = serde_json::Map::new();
+    let dir = a.model.parent().unwrap_or(Path::new("."));
+    for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "xml") {
+            let name = e.file_name().to_string_lossy().into_owned();
+            models.insert(name, Digest::of_file(&p)?.into());
+        }
+    }
+    Ok(serde_json::json!({
+        "female": [a.female, bytes(&a.female)?],
+        "male": [a.male, bytes(&a.male)?],
+        "world": Digest::of_file(&a.world)?,
+        "models": models,
+        "labels": [Digest::of_file(&a.female_labels)?, Digest::of_file(&a.male_labels)?],
+        "seed": a.seed,
+        "placement": a.placement,
+        "world_args": a.world_args,
+        "trace_every": a.trace_every,
+        "graded_eyes": a.graded_eyes,
+        "eye_level_every": a.eye_level_every,
+        "type_window_ms": a.type_window_ms,
+    }))
+}
+
+/// Stores the state after `done` frames; see the module documentation.
+fn store_checkpoint(
+    a: &Args,
+    done: u64,
+    digest: Digest,
+    identity: &serde_json::Value,
+    female: &mut Brain,
+    male: &mut Brain,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let root = a.out.join("ckpt");
+    let error = |e: std::io::Error| format!("checkpoint: {e}");
+    std::fs::create_dir_all(&root).map_err(error)?;
+    // leftovers of an interrupted write (only this run's own temporary directories)
+    for e in std::fs::read_dir(&root).map_err(error)?.flatten() {
+        if e.file_name().to_string_lossy().starts_with(".tmp_frame_") {
+            std::fs::remove_dir_all(e.path()).map_err(error)?;
+        }
+    }
+    let tmp = root.join(format!(".tmp_frame_{done:08}"));
+    std::fs::create_dir_all(&tmp).map_err(error)?;
+    let (f, m) = std::thread::scope(|s| {
+        let h = s.spawn(|| female.checkpoint(&tmp));
+        let m = male.checkpoint(&tmp);
+        (h.join().expect("female checkpoint"), m)
+    });
+    let ((f, f_raw, f_zst), (m, m_raw, m_zst)) = (f?, m?);
+    let host = serde_json::json!({
+        "schema": CHECKPOINT_SCHEMA,
+        "frames": done,
+        "senses_digest": digest.hex(),
+        "identity": identity,
+        "bytes": {"female": [f_raw, f_zst], "male": [m_raw, m_zst]},
+        "female": f,
+        "male": m,
+    });
+    write_synced(&tmp.join("host.json"), host.to_string().as_bytes()).map_err(error)?;
+    let sync = |p: &Path| std::fs::File::open(p).and_then(|d| d.sync_all());
+    sync(&tmp).map_err(error)?;
+    let dir = root.join(format!("frame_{done:08}"));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(error)?;
+    }
+    std::fs::rename(&tmp, &dir)
+        .and_then(|_| sync(&root))
+        .map_err(error)?;
+    let segment = (a.checkpoint_segment_s * 500.0).round() as u64;
+    let all = checkpoints(&a.out);
+    let old = all.len().saturating_sub(a.checkpoint_keep.max(1));
+    for (k, dir) in &all[..old] {
+        if segment == 0 || k % segment != 0 {
+            std::fs::remove_dir_all(dir).map_err(error)?;
+        }
+    }
+    eprintln!(
+        "[brains] checkpoint at frame {done}: female {:.2} GB JSON, {:.2} GB on disk; male {:.2} GB JSON, {:.2} GB on disk; {:.0} s",
+        f_raw as f64 * 1e-9,
+        f_zst as f64 * 1e-9,
+        m_raw as f64 * 1e-9,
+        m_zst as f64 * 1e-9,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let a = parse()?;
     std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
     let frames = (a.seconds * 500.0).round() as u64;
-    let mut female = Brain::load(
-        "female",
-        &a.female,
-        &a.out,
-        a.seed,
-        &a.type_log,
-        a.type_window_ms,
-        &a.cell_log,
-        a.graded_eyes,
-        a.eye_level_every,
-    )?;
-    let mut male = Brain::load(
-        "male",
-        &a.male,
-        &a.out,
-        a.seed.wrapping_add(1),
-        &a.type_log,
-        a.type_window_ms,
-        &a.cell_log,
-        a.graded_eyes,
-        a.eye_level_every,
-    )?;
+    let identity = identity(&a)?;
+    if a.resume
+        && let Ok(text) = std::fs::read_to_string(a.out.join("summary.json"))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        && v["frames"].as_u64() == Some(frames)
+        && v["identity"] == identity
+    {
+        eprintln!("[brains] already complete: {frames} frames");
+        return Ok(());
+    }
+    let resume = match checkpoints(&a.out).pop() {
+        Some((k, dir)) if a.resume && k <= frames => {
+            let text = std::fs::read_to_string(dir.join("host.json")).map_err(|e| e.to_string())?;
+            let host: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            if host["schema"] != CHECKPOINT_SCHEMA || host["identity"] != identity {
+                return Err(format!(
+                    "{} is a checkpoint of another run (network, body, world or options differ); use a new --out",
+                    dir.display()
+                ));
+            }
+            eprintln!("[brains] resuming after frame {k} from {}", dir.display());
+            Some(Resume {
+                dir,
+                frames: k,
+                host,
+            })
+        }
+        _ => None,
+    };
+    if resume.is_none() && !checkpoints(&a.out).is_empty() {
+        return Err(format!(
+            "{} holds the checkpoints of an earlier run: continue it with --resume, or use a new --out",
+            a.out.display()
+        ));
+    }
+    let start = resume.as_ref().map_or(0, |r| r.frames);
+    let mut female = Brain::load("female", &a, resume.as_ref())?;
+    let mut male = Brain::load("male", &a, resume.as_ref())?;
     let world_log = std::fs::File::create(a.out.join("world.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&a.world);
     cmd.arg(&a.model)
@@ -741,12 +1211,43 @@ fn main() -> Result<(), String> {
     let mut from_world = child.stdout.take().ok_or("world stdout")?;
     let (nsf, nsm) = (female.n_s, male.n_s);
     let mut senses = vec![0u8; nsf + nsm];
+    let mut digest = Digest::new();
+    if let Some(r) = &resume {
+        // the world again from its start, moved by the recorded motor-neuron spikes
+        let t0 = Instant::now();
+        let (sf, sm) = (female.recorded_spikes(start)?, male.recorded_spikes(start)?);
+        let mut buf = vec![0u8; female.n_o + male.n_o];
+        for (k, (f, m)) in sf.iter().zip(&sm).enumerate() {
+            from_world
+                .read_exact(&mut senses)
+                .map_err(|e| format!("world closed in replay at frame {k}: {e}"))?;
+            digest.add(&senses);
+            buf.fill(0);
+            f.iter().for_each(|&o| buf[o] = 1);
+            m.iter().for_each(|&o| buf[female.n_o + o] = 1);
+            to_world
+                .write_all(&buf)
+                .and_then(|_| to_world.flush())
+                .map_err(|e| format!("world write in replay at frame {k}: {e}"))?;
+        }
+        if r.host["senses_digest"] != digest.hex() {
+            return Err(format!(
+                "the world did not replay: its senses over {start} frames differ from the checkpoint's"
+            ));
+        }
+        eprintln!(
+            "[brains] world replayed {start} frames in {:.0} s, senses identical",
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    let checkpoint_every = (a.checkpoint_every_s * 500.0).round() as u64;
     let t0 = Instant::now();
-    let mut done = 0u64;
-    for k in 0..frames {
+    let mut done = start;
+    for k in start..frames {
         from_world
             .read_exact(&mut senses)
             .map_err(|e| format!("world closed at frame {k}: {e} (see world.log)"))?;
+        digest.add(&senses);
         let (sf, sm) = senses.split_at(nsf);
         let (of, om) = std::thread::scope(|s| {
             let h = s.spawn(|| female.frame(k, sf));
@@ -761,7 +1262,7 @@ fn main() -> Result<(), String> {
         done = k + 1;
         if done % 250 == 0 {
             let el = t0.elapsed().as_secs_f64();
-            let per = el / done as f64;
+            let per = el / (done - start) as f64;
             eprintln!(
                 "[brains] frame {done}/{frames} sim {:.2} s wall {:.0} s ({:.0} ms/frame, eta {:.0} min) | female in {} hid {} out {} | male in {} hid {} out {}",
                 done as f64 * 0.002,
@@ -778,6 +1279,9 @@ fn main() -> Result<(), String> {
             female.flush();
             male.flush();
         }
+        if checkpoint_every > 0 && done % checkpoint_every == 0 && done < frames {
+            store_checkpoint(&a, done, digest, &identity, &mut female, &mut male)?;
+        }
     }
     female.flush();
     male.flush();
@@ -785,6 +1289,9 @@ fn main() -> Result<(), String> {
     let status = child.wait().map_err(|e| e.to_string())?;
     let summary = serde_json::json!({
         "frames": done,
+        "resumed_from_frame": start,
+        "identity": identity,
+        "senses_digest": digest.hex(),
         "sim_s": done as f64 * 0.002,
         "wall_s": t0.elapsed().as_secs_f64(),
         "world_exit": status.code(),
@@ -792,6 +1299,10 @@ fn main() -> Result<(), String> {
         "male": {"sensory_spikes_in": male.in_total, "graded_photoreceptor_events_in": male.graded_events, "hidden_spikes": male.hidden_total, "mn_spikes": male.out_total, "neuromod_levels": male.runner.neuromod_levels()},
     });
     eprintln!("[brains] {summary}");
-    std::fs::write(a.out.join("summary.json"), summary.to_string()).map_err(|e| e.to_string())?;
+    // under its final name only when complete: --resume reads it as "nothing left to do"
+    let tmp = a.out.join(".summary.json.tmp");
+    write_synced(&tmp, summary.to_string().as_bytes())
+        .and_then(|_| std::fs::rename(&tmp, a.out.join("summary.json")))
+        .map_err(|e| e.to_string())?;
     Ok(())
 }

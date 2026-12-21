@@ -83,6 +83,8 @@ tonic-prost-build = "0.14"
 tower = { version = "0.5", features = ["util"] }
 # Paused-clock tests (tokio::time::pause / start_paused); no new crates.
 tokio = { version = "1", features = ["test-util"] }
+# Compressed checkpoints of examples/fly_pair_brains.rs; already in the tree through tonic.
+zstd = "0.13"
 
 [dependencies.eframe]
 version = "0.34"
