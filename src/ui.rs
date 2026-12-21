@@ -2795,6 +2795,42 @@ struct HierarchicalPlacementCard {
     source: String,
 }
 
+/// Whether a connectome cell label `region:type:side:id` matches `pattern`,
+/// a type glob (`*` any run) optionally restricted to a side (`LPLC2@R`).
+#[cfg(feature = "ui_screenshot")]
+fn replay_label_matches(pattern: &str, label: &str) -> bool {
+    let mut f = label.split(':');
+    let _region = f.next();
+    let t = f.next().unwrap_or("");
+    let side = f.next().unwrap_or("");
+    let (tp, want_side) = match pattern.split_once('@') {
+        Some((tp, sd)) => (tp, Some(sd)),
+        None => (pattern, None),
+    };
+    want_side.is_none_or(|sd| sd == side) && replay_glob(tp.as_bytes(), t.as_bytes())
+}
+
+#[cfg(feature = "ui_screenshot")]
+fn replay_glob(p: &[u8], s: &[u8]) -> bool {
+    match p.split_first() {
+        None => s.is_empty(),
+        Some((b'*', rest)) => (0..=s.len()).any(|k| replay_glob(rest, &s[k..])),
+        Some((c, rest)) => s.first() == Some(c) && replay_glob(rest, &s[1..]),
+    }
+}
+
+/// Oscilloscope name of a labelled cell: its type and side.
+#[cfg(feature = "ui_screenshot")]
+fn replay_probe_name(label: &str) -> String {
+    let mut f = label.split(':');
+    let _region = f.next();
+    match (f.next(), f.next()) {
+        (Some(t), Some(side)) if !side.is_empty() => format!("{t} {side}"),
+        (Some(t), _) => t.to_string(),
+        _ => label.to_string(),
+    }
+}
+
 /// Recorded sensory stream for lock-step replay capture (see
 /// `App::replay_capture_tick`). Input: the JSONL of a trace or probe input
 /// (header line, then `{"time_s", "sensors"}` rows).
@@ -2838,6 +2874,13 @@ struct ReplayCapture {
     /// as a humanoid gait have started.
     probes_final: bool,
     reselect_at: u64,
+    /// Named oscilloscope cells (`NM_UI_REPLAY_PROBES`: comma-separated
+    /// cell-type globs, `DNp01,LPLC2,DA1_lPN,KC*,P1*`; a type may name a
+    /// side as `LPLC2@R`). Each pattern takes its most variable matching
+    /// cell, so the trace shows an active, identified neuron rather than
+    /// the most variable cell overall (often a newborn one). Empty: the
+    /// three most variable hidden cells, as before.
+    probe_patterns: Vec<String>,
     /// The replayed network's 3D topology has been handed to the renderer.
     /// The idle sim thread publishes topology only while it steps a growing
     /// network, so without this the anatomical stages (4-6) stay locked and
@@ -2989,6 +3032,14 @@ impl ReplayCapture {
                 let every = env_u64("NM_UI_REPLAY_EVERY", 10).max(1);
                 ((end_ms / (2.0 * every as f64)) as u64 / 4).clamp(75, 300)
             },
+            probe_patterns: std::env::var("NM_UI_REPLAY_PROBES")
+                .map(|v| {
+                    v.split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 
@@ -11302,6 +11353,24 @@ impl App {
                 rp.cum_o[k] += *a;
             }
             let probe_dt = r.lif.dt.max(0.001) as f32;
+            // Named probes need the cell names: the network's own labels
+            // when no labelled network file was given.
+            if !rp.probe_patterns.is_empty() && rp.labels_h.is_empty() {
+                if let Some(v) = r.connectome_labels.as_ref() {
+                    let names = |key: &str| -> Vec<String> {
+                        v[key]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .map(|x| x.as_str().unwrap_or("").to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    rp.labels_h = names("hidden_nodes");
+                    rp.labels_o = names("output_nodes");
+                }
+            }
             drop(r);
             // After 1.5 s, put the most variable cells on the oscilloscope
             // (membrane potential, sampled every 1 ms sub-step); re-pick once
@@ -11342,15 +11411,55 @@ impl App {
                     })
                     .collect();
                 let mut desired: Vec<(ProbeTarget, String, egui::Color32)> = Vec::new();
+                // Named cells first: per pattern, its most variable match.
+                let named_colors = [
+                    (255u8, 190u8, 80u8),
+                    (255, 120, 90),
+                    (240, 225, 100),
+                    (200, 150, 255),
+                    (120, 200, 255),
+                ];
+                let mut named: Vec<(usize, usize, String)> = Vec::new();
+                for pat in &rp.probe_patterns {
+                    let mut best: Option<(f32, usize, usize, String)> = None;
+                    for (li, layer) in rp.v_stats_h.iter().enumerate() {
+                        for (j, st) in layer.iter().enumerate() {
+                            let Some(label) = rp.labels_h.get(flat[li] + j) else {
+                                continue;
+                            };
+                            if !replay_label_matches(pat, label)
+                                || named.iter().any(|(l, k, _)| (*l, *k) == (li, j))
+                            {
+                                continue;
+                            }
+                            let v = var(*st);
+                            if best.as_ref().is_none_or(|b| v > b.0) {
+                                best = Some((v, li, j, replay_probe_name(label)));
+                            }
+                        }
+                    }
+                    if let Some((_, li, j, name)) = best {
+                        named.push((li, j, name));
+                    }
+                }
+                for (n, (li, j, name)) in named.iter().take(named_colors.len()).enumerate() {
+                    let (r_, g_, b_) = named_colors[n];
+                    desired.push((
+                        ProbeTarget::Hidden(*li, *j),
+                        format!("{name} Vm"),
+                        egui::Color32::from_rgb(r_, g_, b_),
+                    ));
+                }
+                let named_n = desired.len();
                 let hidden_colors = [(255u8, 190u8, 80u8), (255, 120, 90), (240, 225, 100)];
-                for (n, (_, li, j)) in hs.iter().take(3).enumerate() {
+                for (n, (_, li, j)) in hs.iter().take(3usize.saturating_sub(named_n)).enumerate() {
                     let label = rp
                         .labels_h
                         .get(flat[*li] + j)
                         .filter(|x| !x.is_empty())
                         .cloned()
                         .unwrap_or_else(|| format!("H{}:{}", li + 1, j));
-                    let (r_, g_, b_) = hidden_colors[n];
+                    let (r_, g_, b_) = hidden_colors[(named_n + n).min(hidden_colors.len() - 1)];
                     desired.push((
                         ProbeTarget::Hidden(*li, *j),
                         format!("{} Vm", label),
@@ -11358,7 +11467,9 @@ impl App {
                     ));
                 }
                 let output_colors = [(160u8, 240u8, 120u8), (90u8, 220u8, 210u8)];
-                for (n, (_, k)) in os.iter().take(2).enumerate() {
+                // Five lanes in all: named cells take the output lanes too.
+                let outputs = 2usize.min(5usize.saturating_sub(named_n.max(3)));
+                for (n, (_, k)) in os.iter().take(outputs).enumerate() {
                     let label = rp
                         .labels_o
                         .get(*k)
@@ -12334,6 +12445,29 @@ fn snap_pid_vec3(state: &mut UiPid3State, target: [f32; 3]) -> [f32; 3] {
     state.integral = [0.0; 3];
     state.initialized = true;
     target
+}
+
+#[cfg(all(test, feature = "ui_screenshot"))]
+mod replay_probe_name_tests {
+    use super::{replay_label_matches, replay_probe_name};
+
+    #[test]
+    fn named_probes_match_type_globs_and_sides() {
+        assert!(replay_label_matches(
+            "DNp01",
+            "central_brain:DNp01:R:720575"
+        ));
+        assert!(!replay_label_matches(
+            "DNp0",
+            "central_brain:DNp01:R:720575"
+        ));
+        assert!(replay_label_matches("KC*", "central_brain:KCg-m:L:1"));
+        assert!(replay_label_matches("LPLC2@R", "optic:LPLC2:R:9"));
+        assert!(!replay_label_matches("LPLC2@L", "optic:LPLC2:R:9"));
+        assert!(!replay_label_matches("P1*", "central_brain:pC1a:R:3"));
+        assert_eq!(replay_probe_name("optic:LPLC2:R:9"), "LPLC2 R");
+        assert_eq!(replay_probe_name("vnc:DNp01::4"), "DNp01");
+    }
 }
 
 #[cfg(all(test, feature = "ui", feature = "growth3d"))]

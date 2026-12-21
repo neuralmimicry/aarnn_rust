@@ -6,6 +6,7 @@
 # The UI migrates a legacy network in memory and leaves the file as it is; a scratch copy is
 # still used so a run can never touch the source network.
 # Runs in a scratch cwd without config.json, so no I/O contract is applied (as in the closed loop).
+# PROBES: oscilloscope cell-type globs (NM_UI_REPLAY_PROBES), e.g. DNp01,LPLC2,DA1_lPN,KC*,pC1*.
 set -u
 NET=$1; IN=$2; OUT=$3; MAXF=${4:-}; TO=${5:-43200}
 W=${W:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -27,6 +28,7 @@ env -u WAYLAND_DISPLAY DISPLAY=${DISPLAY_NUM:-:93} __GLX_VENDOR_LIBRARY_NAME=mes
   NM_UI_VISUALIZATION_STAGE=${STAGE:-6} NM_UI_VISUALIZATION_AUTO=0 ${CAM:-} \
   NM_UI_REPLAY_INPUT="$IN" NM_UI_REPLAY_CAPTURE_DIR="$OUT/frames" NM_UI_REPLAY_EVERY=10 \
   NM_UI_REPLAY_WARMUP_FRAMES=${WARMUP:-60} ${MAXF:+NM_UI_REPLAY_MAX_FRAMES=$MAXF} \
+  NM_UI_REPLAY_PROBES="${PROBES:-}" \
   NM_DISABLE_OPENCL=1 RAYON_NUM_THREADS=${THREADS:-8} NM_AUTO_AARNN_DEPTH=0 \
   systemd-run --user --scope -q -p MemoryMax=${MEM:-20G} nice -n 10 timeout "$TO" \
   "$UI" --ui --network "$NET" > "$OUT/ui.log" 2>&1
