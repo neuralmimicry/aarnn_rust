@@ -381,9 +381,11 @@ pub struct BioDynamics {
     pub input_resistance_min_synapses: u64,
     /// Super classes whose reconstructions are of unknown completeness (the
     /// unannotated bodies, mostly fragments of fewer than the floor's input
-    /// synapses): their input count says nothing about their size, so they
-    /// get the median gain of the sized neurons, a typical neuron, instead of
-    /// the floor's maximum.
+    /// synapses): a body is at least as large as its synapses show, but may
+    /// be larger, so its gain is the smaller of its own and the median gain
+    /// of the sized neurons (a typical neuron), never the floor's maximum.
+    /// Large unannotated bodies (up to ~26,000 input synapses in BANC) keep
+    /// their own small gain.
     #[serde(default)]
     pub input_resistance_unknown_size_super_classes: Vec<String>,
     /// Transduction is a receptor current in the afferent's own membrane,
@@ -1285,11 +1287,26 @@ fn input_gains(cfg: &BioConfig, ds: &Dataset, lay: &Layout, in_syn: &[u64]) -> (
     if !cfg.dynamics.input_resistance_scaling {
         return (vec![1.0; h], json!({"enabled": false}));
     }
-    let graded: HashSet<&str> = cfg.graded_classes().map(|g| g.name.as_str()).collect();
+    // Graded classes keep their own membrane's gain (1) unless they opt in.
+    let graded: HashSet<&str> = cfg
+        .graded_classes()
+        .filter(|g| !g.input_resistance)
+        .map(|g| g.name.as_str())
+        .collect();
     let is_graded = |k: usize| {
         lay.type_override
             .get(&(k as u32))
             .is_some_and(|t| graded.contains(t.as_str()))
+    };
+    let graded_scaled: HashSet<&str> = cfg
+        .graded_classes()
+        .filter(|g| g.input_resistance)
+        .map(|g| g.name.as_str())
+        .collect();
+    let is_graded_scaled = |k: usize| {
+        lay.type_override
+            .get(&(k as u32))
+            .is_some_and(|t| graded_scaled.contains(t.as_str()))
     };
     let is_sensory = |k: usize| ds.neurons[k].super_class.starts_with("sensory");
     let mut ref_n: Vec<u64> = (0..h)
@@ -1315,16 +1332,17 @@ fn input_gains(cfg: &BioConfig, ds: &Dataset, lay: &Layout, in_syn: &[u64]) -> (
             }
         })
         .collect();
+    // The typical gain is that of the sized spiking neurons.
     let mut sized: Vec<f64> = (0..h)
-        .filter(|&k| !(is_sensory(k) || is_graded(k) || is_unknown(k)))
+        .filter(|&k| !(is_sensory(k) || is_graded(k) || is_graded_scaled(k) || is_unknown(k)))
         .map(|k| gain[k])
         .collect();
     sized.sort_by(f64::total_cmp);
     let typical = sized.get(sized.len() / 2).copied().unwrap_or(1.0);
     let mut unknown_cells = 0usize;
     for k in 0..h {
-        if is_unknown(k) && !(is_sensory(k) || is_graded(k)) {
-            gain[k] = typical;
+        if is_unknown(k) && !(is_sensory(k) || is_graded(k) || is_graded_scaled(k)) {
+            gain[k] = gain[k].min(typical);
             unknown_cells += 1;
         }
     }
@@ -1351,14 +1369,17 @@ fn input_gains(cfg: &BioConfig, ds: &Dataset, lay: &Layout, in_syn: &[u64]) -> (
     let report = json!({
         "enabled": true,
         "rule": "gain = n_ref / max(input synapses, floor) on every synapse onto a spiking \
-                 central neuron; sensory afferents and graded classes keep 1",
+                 central neuron and onto the graded classes that opt in; sensory afferents \
+                 and the other graded classes keep 1",
+        "graded_classes_scaled": graded_scaled.iter().collect::<std::collections::BTreeSet<_>>(),
         "reference": "median input synapse count of the uniglomerular antennal-lobe PNs",
         "reference_cells": ref_n.len(),
         "n_ref": n_ref,
         "floor_input_synapses": floor,
         "unknown_size": {"super_classes": unknown, "cells": unknown_cells,
                          "gain": typical,
-                         "rule": "median gain of the sized spiking neurons"},
+                         "rule": "the smaller of the body's own gain and the median gain of \
+                                  the sized spiking neurons"},
         "scaled_cells": pct(&mut scaled),
         "by_super_class": classes,
     });

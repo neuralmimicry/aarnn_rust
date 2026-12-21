@@ -125,6 +125,13 @@ pub struct GradedClass {
     /// Graded status assumed (no intracellular recording of these types).
     #[serde(default)]
     pub assumed: bool,
+    /// Scale the synapses onto these cells by their input resistance, like
+    /// the spiking central neurons (`dynamics.input_resistance_scaling`). A
+    /// graded neuron's membrane obeys the same physics: without it the
+    /// summed synaptic current of a medulla column cell is a few percent of
+    /// its tonic current and contrast barely moves its release.
+    #[serde(default)]
+    pub input_resistance: bool,
     #[serde(default)]
     pub why: String,
 }

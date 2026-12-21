@@ -341,8 +341,8 @@ fn every_cell_and_synapse_is_imported_and_glia_are_graded() {
     for (_, post, c) in edges() {
         *in_syn.entry(post).or_default() += f64::from(c);
     }
-    // The unannotated body (unknown completeness) gets the median gain of
-    // the sized spiking cells instead of its own count's.
+    // The unannotated body (unknown completeness) gets the smaller of its own
+    // gain and the median gain of the sized spiking cells.
     let sized = |post: &str| n_ref / in_syn.get(post).copied().unwrap_or(0.0).max(floor);
     let mut sized_gains: Vec<f64> = cells()
         .iter()
@@ -358,7 +358,7 @@ fn every_cell_and_synapse_is_imported_and_glia_are_graded() {
         if row.2.starts_with("sensory") || post == GLIA {
             1.0
         } else if post == UNANNOTATED {
-            typical
+            sized(post).min(typical)
         } else {
             sized(post)
         }
@@ -384,6 +384,21 @@ fn every_cell_and_synapse_is_imported_and_glia_are_graded() {
             "{pre} -> {post}: {v}"
         );
     }
+    // A graded class can opt in to the input-resistance gain (the visual
+    // classes do): here the glia, onto which IN_ACH makes 4 synapses.
+    let mut opt = cfg.clone();
+    opt.graded
+        .iter_mut()
+        .find(|g| g.name == "Glia:passive")
+        .unwrap()
+        .input_resistance = true;
+    let dir_opt = tempfile::tempdir().unwrap();
+    let (_, snap_opt) = run(&opt, dir_opt.path(), &[]).unwrap();
+    let wo = csr_map(&snap_opt["w_hh_rec"][0]);
+    let want = 4.0 * scale * sized(GLIA);
+    let v = wo[&(idx(GLIA), idx(IN_ACH))];
+    assert!((v - want).abs() < 1e-12 * want.max(1.0), "{v} vs {want}");
+    assert!((w[&(idx(GLIA), idx(IN_ACH))] - 4.0 * scale).abs() < 1e-12);
     // Channel nodes: transduction without short-term depression.
     let types = snap["net"]["neuron_types"].as_array().unwrap();
     let tr = types

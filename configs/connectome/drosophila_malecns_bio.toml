@@ -134,8 +134,9 @@ transduction_depression = false
 input_resistance_scaling = true
 input_resistance_min_synapses = 20
 # Unannotated bodies are of unknown completeness (mostly fragments below the
-# floor): their input count is not their size, so they get the median gain of
-# the sized neurons instead of the floor's maximum (128.8 here).
+# floor): a body is at least as large as its synapses show, so it gets the
+# smaller of its own gain and the median gain of the sized neurons, not the
+# floor's maximum (128.8 here).
 input_resistance_unknown_size_super_classes = ["unannotated"]
 
 [growth]
