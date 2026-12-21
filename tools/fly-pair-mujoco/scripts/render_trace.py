@@ -148,7 +148,10 @@ for line in lines:
         d.qpos[:] = base_q
         mujoco.mj_kinematics(m, d)
     # name tags: a label beside each fly, on its own side of the pair as seen by the camera,
-    # with a leader line down to its thorax (a fly lying under the other keeps its own tag)
+    # with a leader line down to its thorax (a fly lying under the other keeps its own tag).
+    # The thorax body's origin is its front (the neck), so the line ends at the thorax's
+    # centre of mass, on the fly's body.
+    pf, pm = d.xipos[tf].copy(), d.xipos[tm].copy()
     gc = r.scene.camera[0]
     fwd, upv = np.array(gc.forward), np.array(gc.up)
     right = np.cross(fwd, upv)

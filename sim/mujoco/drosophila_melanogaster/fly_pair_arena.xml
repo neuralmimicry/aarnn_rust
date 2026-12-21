@@ -37,7 +37,7 @@
     <mesh name="chamber_ring" file="arena/chamber_ring.obj" scale="0.05 0.05 0.036"/>
     <mesh name="chamber_lid_rim" file="arena/chamber_ring.obj" scale="0.05 0.05 0.004"/>
     <material name="acrylic" rgba="0.92 0.96 1 0.1" specular="0.9" shininess="0.95"/>
-    <material name="syrup" rgba="0.86 0.74 0.5 0.4" specular="1" shininess="1" reflectance="0.2"/>
+    <material name="syrup" rgba="0.97 0.95 0.88 0.16" specular="1" shininess="1" reflectance="0.3"/>
   </asset>
 
   <worldbody>

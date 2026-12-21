@@ -43,8 +43,16 @@
 //! `theta = 2 atan(l/v / (t_c - t))` from `theta0` to `theta1`), `recede` (the
 //! same, time-reversed), `dim` (the disc of the final size, uniformly darkened
 //! as the looming disc's covered fraction grows: the luminance-matched
-//! control). Ommatidium directions come from the lattice; the disc edge is
-//! smoothed over one acceptance angle.
+//! control), `grating` (a sinusoidal grating of `wavelength_deg` and
+//! `contrast` about the background drifting at `speed_deg_s` along azimuth,
+//! or elevation with `"axis": "el"`). Ommatidium directions come from the
+//! lattice; the disc edge is smoothed over one acceptance angle.
+//!
+//! `--bio TYPE:field=value` sets a neuron type's bio parameter and
+//! `--bio field=value` the network default (`aarnn_bio`), for controls. Each
+//! block also reports a census of every hidden cell by region (spiking
+//! cells' rate distribution and membrane potential; graded cells counted
+//! apart).
 //!
 //! ```text
 //! cargo run --release --features growth3d,morpho --example fly_pathway_probe -- \
@@ -88,6 +96,13 @@ struct EyeStim {
     theta0_deg: f64,
     theta1_deg: f64,
     dark: f64,
+    /// `grating`: spatial period (deg), drift speed (deg/s; positive moves
+    /// towards larger azimuth, or elevation with `axis` "el"), Michelson
+    /// contrast about the background.
+    wavelength_deg: f64,
+    speed_deg_s: f64,
+    contrast: f64,
+    axis: String,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -182,6 +197,8 @@ struct Args {
     seed: u64,
     bin_ms: f64,
     net_set: Vec<(String, Value)>,
+    /// `(type name or "*" for net.aarnn_bio, field, value)`.
+    bio_set: Vec<(String, String, Value)>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -192,6 +209,7 @@ fn parse() -> Result<Args, String> {
         seed: 7,
         bin_ms: 10.0,
         net_set: Vec::new(),
+        bio_set: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -209,6 +227,17 @@ fn parse() -> Result<Args, String> {
                     .ok_or(format!("--net {kv}: field=value"))?;
                 let val = serde_json::from_str(val).unwrap_or_else(|_| Value::String(val.into()));
                 a.net_set.push((k.to_string(), val));
+            }
+            "--bio" => {
+                // TYPE:field=value (a neuron type's bio params) or field=value
+                // (the network's default aarnn_bio)
+                let kv = v()?;
+                let (k, val) = kv
+                    .split_once('=')
+                    .ok_or(format!("--bio {kv}: [TYPE:]field=value"))?;
+                let (t, f) = k.rsplit_once(':').unwrap_or(("*", k));
+                let val = serde_json::from_str(val).unwrap_or_else(|_| Value::String(val.into()));
+                a.bio_set.push((t.to_string(), f.to_string(), val));
             }
             o => return Err(format!("unknown argument {o}")),
         }
@@ -331,6 +360,17 @@ fn eye_level(st: &EyeStim, ch: &EyeChannel, t_ms: f64, block_ms: f64, bg: f64, f
             let w = disc(th1);
             bg + (st.dark - bg) * w * frac.clamp(0.0, 1.0)
         }
+        "grating" => {
+            // sinusoidal luminance grating drifting along azimuth (or elevation)
+            let along = if st.axis == "el" {
+                ch.dir[2].clamp(-1.0, 1.0).asin().to_degrees()
+            } else {
+                ch.dir[1].atan2(ch.dir[0]).to_degrees()
+            };
+            let lambda = st.wavelength_deg.max(1.0);
+            let phase = (along - st.speed_deg_s * t_ms / 1000.0) / lambda;
+            bg * (1.0 + st.contrast.clamp(0.0, 1.0) * (std::f64::consts::TAU * phase).sin())
+        }
         _ => bg,
     }
 }
@@ -374,6 +414,31 @@ fn main() -> Result<(), String> {
             obj.insert(k.clone(), val.clone());
         }
         snap.net = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    }
+    if !a.bio_set.is_empty() {
+        let mut v = serde_json::to_value(&snap.net).map_err(|e| e.to_string())?;
+        for (t, f, val) in &a.bio_set {
+            let target = if t == "*" {
+                v.get_mut("aarnn_bio")
+            } else {
+                v.get_mut("neuron_types")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|ts| {
+                        ts.iter_mut()
+                            .find(|x| x.get("name").and_then(Value::as_str) == Some(t.as_str()))
+                    })
+                    .and_then(|x| x.get_mut("bio_params"))
+            }
+            .ok_or(format!("--bio: no bio params for type {t}"))?;
+            if target.is_null() {
+                *target = json!({});
+            }
+            target
+                .as_object_mut()
+                .ok_or(format!("--bio: bio params of {t} are not an object"))?
+                .insert(f.clone(), val.clone());
+        }
+        snap.net = serde_json::from_value(v).map_err(|e| format!("--bio: {e}"))?;
     }
     let mut runner = Runner::new(
         LIFParams::default(),
@@ -436,6 +501,7 @@ fn main() -> Result<(), String> {
         "neuromod_env_enabled": runner.net.aarnn_neuromod_env_enabled,
         "depth": runner.net.aarnn_layer_depth,
         "net_set": a.net_set.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<_, _>>(),
+        "bio_set": a.bio_set.iter().map(|(t, f, v)| json!([t, f, v])).collect::<Vec<_>>(),
         "groups": groups.iter().map(|g| (g.name.clone(), json!(g.cells.len()))).collect::<serde_json::Map<_, _>>(),
     });
     eprintln!("[probe] {info}");
@@ -444,6 +510,29 @@ fn main() -> Result<(), String> {
             eprintln!("[probe] warning: group {} matches no hidden cell", g.name);
         }
     }
+    // Census: every hidden cell by its region (the label's first field).
+    let mut region_names: Vec<String> = Vec::new();
+    let region_of: Vec<usize> = labels
+        .hidden_nodes
+        .iter()
+        .take(hidden0)
+        .map(|l| {
+            let r = l.split(':').next().unwrap_or("").to_string();
+            match region_names.iter().position(|x| *x == r) {
+                Some(i) => i,
+                None => {
+                    region_names.push(r);
+                    region_names.len() - 1
+                }
+            }
+        })
+        .collect();
+    let graded_cell: Vec<bool> = runner
+        .graded_equivalent_rate_h(0)
+        .iter()
+        .take(hidden0)
+        .map(Option::is_some)
+        .collect();
     let mut rng = fastrand::Rng::with_seed(a.seed);
     let bin_frames = ((a.bin_ms / 2.0).round() as u64).max(1);
     let mut results = Vec::new();
@@ -489,6 +578,9 @@ fn main() -> Result<(), String> {
             g.bin_spikes = 0;
         }
         let mut hidden_spikes = 0u64;
+        let mut cell_spk = vec![0u32; hidden0];
+        // per region: V sum, V samples, samples below -80 mV (spiking cells)
+        let mut v_acc = vec![(0.0f64, 0u64, 0u64); region_names.len()];
         let t_block = Instant::now();
         for k in 0..frames {
             let t_ms = k as f64 * 2.0;
@@ -560,7 +652,22 @@ fn main() -> Result<(), String> {
                     for (j, x) in l.iter().enumerate().take(hidden0) {
                         if *x != 0 {
                             frame_spk[j] += 1;
+                            cell_spk[j] += 1;
                             hidden_spikes += 1;
+                        }
+                    }
+                }
+            }
+            if k % 10 == 9
+                && let Some(v) = runner.v_h.first()
+            {
+                for (j, &vj) in v.iter().enumerate().take(hidden0) {
+                    if !graded_cell.get(j).copied().unwrap_or(false) && region_of.get(j).is_some() {
+                        let acc = &mut v_acc[region_of[j]];
+                        acc.0 += vj;
+                        acc.1 += 1;
+                        if vj < -80.0 {
+                            acc.2 += 1;
                         }
                     }
                 }
@@ -608,6 +715,54 @@ fn main() -> Result<(), String> {
                 }),
             );
         }
+        // Census of the block: spiking cells' rates and membrane potential
+        // per region; graded cells are counted apart.
+        let mut census = serde_json::Map::new();
+        let v_now = runner.v_h.first().cloned().unwrap_or_default();
+        for (ri, rname) in region_names.iter().enumerate() {
+            let mut hz: Vec<f64> = Vec::new();
+            let mut vs: Vec<f64> = Vec::new();
+            let mut graded_n = 0usize;
+            for j in 0..hidden0 {
+                if region_of[j] != ri {
+                    continue;
+                }
+                if graded_cell[j] {
+                    graded_n += 1;
+                    continue;
+                }
+                hz.push(f64::from(cell_spk[j]) / secs);
+                if let Some(v) = v_now.get(j) {
+                    vs.push(*v);
+                }
+            }
+            hz.sort_by(f64::total_cmp);
+            vs.sort_by(f64::total_cmp);
+            let q = |x: &[f64], f: f64| -> f64 {
+                if x.is_empty() {
+                    0.0
+                } else {
+                    x[((x.len() - 1) as f64 * f).round() as usize]
+                }
+            };
+            let n = hz.len().max(1) as f64;
+            let (vsum, vn, vlow) = v_acc[ri];
+            census.insert(
+                rname.clone(),
+                json!({
+                    "spiking_cells": hz.len(), "graded_cells": graded_n,
+                    "mean_hz": hz.iter().sum::<f64>() / n,
+                    "median_hz": q(&hz, 0.5), "p90_hz": q(&hz, 0.9), "p99_hz": q(&hz, 0.99),
+                    "max_hz": hz.last().copied().unwrap_or(0.0),
+                    "frac_silent": hz.iter().filter(|x| **x == 0.0).count() as f64 / n,
+                    "frac_over_1hz": hz.iter().filter(|x| **x > 1.0).count() as f64 / n,
+                    "frac_over_10hz": hz.iter().filter(|x| **x > 10.0).count() as f64 / n,
+                    "v_mean_mv": if vn > 0 { vsum / vn as f64 } else { 0.0 },
+                    "frac_v_below_minus80": if vn > 0 { vlow as f64 / vn as f64 } else { 0.0 },
+                    "v_end_p5_mv": q(&vs, 0.05), "v_end_p50_mv": q(&vs, 0.5), "v_end_p95_mv": q(&vs, 0.95),
+                }),
+            );
+        }
         let wall = t_block.elapsed().as_secs_f64();
         let r = json!({
             "name": b.name, "ms": b.ms,
@@ -620,6 +775,7 @@ fn main() -> Result<(), String> {
             "wall_s": wall,
             "ms_per_step": wall * 1000.0 / (frames as f64 * 2.0),
             "groups": gout,
+            "census": census,
         });
         eprintln!(
             "[probe] block {} done: {:.1} s wall ({:.0} ms/step), hidden {:.2} Hz",
