@@ -144,25 +144,42 @@ fn rmax() -> f64 {
 }
 
 impl GradedClass {
-    /// Whether `n` belongs to the class: one of its super classes (if any
-    /// are given) and one of its types or type prefixes in a type field. A
-    /// class with super classes and no types is the whole super class.
+    /// Whether `n` belongs to the class (see [`class_matches`]).
     pub fn matches(&self, n: &Neuron, type_fields: &[String]) -> bool {
-        if !self.super_classes.is_empty() && !self.super_classes.contains(&n.super_class) {
-            return false;
-        }
-        if self.types.is_empty() && self.type_prefixes.is_empty() {
-            return !self.super_classes.is_empty();
-        }
-        type_fields.iter().any(|f| {
-            n.field(f).is_some_and(|v| {
-                v.split([',', ';']).map(str::trim).any(|t| {
-                    self.types.iter().any(|w| w == t)
-                        || self.type_prefixes.iter().any(|p| t.starts_with(p.as_str()))
-                })
+        class_matches(
+            n,
+            type_fields,
+            &self.super_classes,
+            &self.types,
+            &self.type_prefixes,
+        )
+    }
+}
+
+/// Whether `n` belongs to a named cell class: one of its super classes (if
+/// any are given) and one of its types or type prefixes in a type field. A
+/// class with super classes and no types is the whole super class.
+pub fn class_matches(
+    n: &Neuron,
+    type_fields: &[String],
+    super_classes: &[String],
+    types: &[String],
+    type_prefixes: &[String],
+) -> bool {
+    if !super_classes.is_empty() && !super_classes.contains(&n.super_class) {
+        return false;
+    }
+    if types.is_empty() && type_prefixes.is_empty() {
+        return !super_classes.is_empty();
+    }
+    type_fields.iter().any(|f| {
+        n.field(f).is_some_and(|v| {
+            v.split([',', ';']).map(str::trim).any(|t| {
+                types.iter().any(|w| w == t)
+                    || type_prefixes.iter().any(|p| t.starts_with(p.as_str()))
             })
         })
-    }
+    })
 }
 
 /// The graded class of `n`, the first class in `cfg.graded` order that

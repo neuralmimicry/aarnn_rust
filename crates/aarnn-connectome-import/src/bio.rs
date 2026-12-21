@@ -105,6 +105,10 @@ pub struct BioConfig {
     /// their synapses and a graded membrane, never an action potential.
     #[serde(default)]
     pub graded: Vec<vision::GradedClass>,
+    /// Spiking cell types with measured membrane or release properties of
+    /// their own (Kenyon cell threshold, receptor neuron depression).
+    #[serde(default)]
+    pub spiking: Vec<SpikingClass>,
     /// Where and how the imported synapses learn (the `[plasticity]` table).
     /// Absent: no key is emitted and the network keeps the runner defaults.
     #[serde(default)]
@@ -212,6 +216,111 @@ impl BioConfig {
             .iter()
             .flat_map(|v| v.graded.iter())
             .chain(self.graded.iter())
+    }
+}
+
+/// A named class of spiking cells whose intrinsic parameters differ from the
+/// network default. The cells keep all their synapses; only their neuron
+/// type changes. Unset fields keep the runner's defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpikingClass {
+    pub name: String,
+    #[serde(default)]
+    pub types: Vec<String>,
+    #[serde(default)]
+    pub type_prefixes: Vec<String>,
+    #[serde(default)]
+    pub super_classes: Vec<String>,
+    /// Izhikevich preset (`dynamics.izh_preset` when absent).
+    #[serde(default)]
+    pub izh_preset: Option<String>,
+    /// Spike threshold above the preset's, as the depolarising current that
+    /// cancels it (mV/ms). An RS cell's rest and threshold are 15 mV apart
+    /// at 0 and `25 sqrt(0.36 + 0.16 x)` mV apart at `x`. The runner's
+    /// adaptive offset never falls below it; spikes add to it as usual.
+    #[serde(default)]
+    pub threshold_offset: Option<f64>,
+    /// Release of the cells' own output synapses: fraction of the available
+    /// transmitter used per spike, its recovery and its facilitation time.
+    #[serde(default)]
+    pub stp_u: Option<f64>,
+    #[serde(default)]
+    pub stp_tau_rec_ms: Option<f64>,
+    #[serde(default)]
+    pub stp_tau_facil_ms: Option<f64>,
+    /// The measurement the values come from.
+    pub why: String,
+}
+
+/// Room for spike-driven threshold adaptation above a class's own offset
+/// (mV/ms), the width of the runner's default range (-2 to 5).
+const THRESHOLD_ADAPTATION_RANGE: f64 = 7.0;
+
+impl SpikingClass {
+    fn matches(&self, n: &Neuron, type_fields: &[String]) -> bool {
+        vision::class_matches(
+            n,
+            type_fields,
+            &self.super_classes,
+            &self.types,
+            &self.type_prefixes,
+        )
+    }
+
+    fn check(&self) -> Result<()> {
+        let name = &self.name;
+        if self.types.is_empty() && self.type_prefixes.is_empty() && self.super_classes.is_empty() {
+            bail!("spiking class {name} names no type, prefix or super class");
+        }
+        if self.why.trim().is_empty() {
+            bail!("spiking class {name}: `why` must name the measurement");
+        }
+        if self
+            .threshold_offset
+            .is_some_and(|x| !(x.is_finite() && x >= 0.0))
+        {
+            bail!("spiking class {name}: threshold_offset must be finite and >= 0");
+        }
+        if self.stp_u.is_some_and(|u| !(u > 0.0 && u <= 1.0)) {
+            bail!("spiking class {name}: stp_u must be in (0, 1]");
+        }
+        for (k, v) in [
+            ("stp_tau_rec_ms", self.stp_tau_rec_ms),
+            ("stp_tau_facil_ms", self.stp_tau_facil_ms),
+        ] {
+            if v.is_some_and(|t| !(t.is_finite() && t > 0.0)) {
+                bail!("spiking class {name}: {k} must be finite and positive");
+            }
+        }
+        Ok(())
+    }
+
+    /// The runner's `bio_params` of the class.
+    fn bio_params(&self, preset: &str) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "izh_preset".into(),
+            json!(self.izh_preset.as_deref().unwrap_or(preset)),
+        );
+        m.insert("synaptic_gain".into(), json!(1.0));
+        if let Some(x) = self.threshold_offset {
+            m.insert("adaptive_threshold_min".into(), json!(x));
+            m.insert(
+                "adaptive_threshold_max".into(),
+                json!(x + THRESHOLD_ADAPTATION_RANGE),
+            );
+        }
+        for (k, v) in [
+            ("stp_u", self.stp_u),
+            ("stp_tau_rec_ms", self.stp_tau_rec_ms),
+            ("stp_tau_facil_ms", self.stp_tau_facil_ms),
+        ] {
+            if let Some(x) = v {
+                m.insert(k.into(), json!(x));
+            }
+        }
+        Value::Object(m)
     }
 }
 
@@ -396,6 +505,26 @@ pub struct BioDynamics {
     /// at 20/80/200 Hz: ORN_DA1 9.5/5.0/4.0 Hz against 10.0 at the 5 Hz floor).
     #[serde(default = "yes")]
     pub transduction_depression: bool,
+    /// How a cell integrates its synapses (`aarnn_synaptic_integration`):
+    /// `net`, one signed current, or `separate`, an excitatory and an
+    /// inhibitory conductance with their own reversal potentials, so
+    /// inhibition divides (shunts) instead of only subtracting. Absent: the
+    /// runner's default.
+    #[serde(default)]
+    pub synaptic_integration: Option<String>,
+    /// Calibrate the weight per synapse from the best measured unitary
+    /// connection of the fly brain instead of `scale`: the mean ORN ->
+    /// uniglomerular PN connection of the dataset (every receptor neuron x
+    /// projection neuron pair of a glomerulus, input resistance included)
+    /// gets this weight. A weight of 4.6 gives a 5.0 mV unitary EPSP from
+    /// rest in an RS cell under `separate` integration, the size recorded in
+    /// PNs (Kazama & Wilson 2008, doi:10.1016/j.neuron.2008.02.030; about 5
+    /// mV for 23 synapses in Tobin, Wilson & Lee 2017,
+    /// doi:10.7554/eLife.24838). Datasets detect different numbers of
+    /// synapses on the same connection, so one weight per synapse cannot be
+    /// right for two of them.
+    #[serde(default)]
+    pub unitary_orn_pn_weight: Option<f64>,
 }
 
 fn min_input_synapses_default() -> u64 {
@@ -483,6 +612,29 @@ impl BioConfig {
         if !c.signs.contains_key("unknown") {
             bail!("signs.unknown is required (cells without a transmitter keep their synapses)");
         }
+        if let Some(m) = c.dynamics.synaptic_integration.as_deref()
+            && !matches!(m, "net" | "separate")
+        {
+            bail!("dynamics.synaptic_integration = {m:?}: \"net\" or \"separate\" expected");
+        }
+        if let Some(w) = c.dynamics.unitary_orn_pn_weight
+            && !(w.is_finite() && w > 0.0)
+        {
+            bail!("dynamics.unitary_orn_pn_weight must be finite and positive");
+        }
+        for s in &c.spiking {
+            s.check()?;
+        }
+        let mut names = HashSet::new();
+        for name in c
+            .graded_classes()
+            .map(|g| &g.name)
+            .chain(c.spiking.iter().map(|s| &s.name))
+        {
+            if !names.insert(name) {
+                bail!("cell class {name} is defined twice");
+            }
+        }
         for g in c.graded_classes() {
             if g.types.is_empty() && g.type_prefixes.is_empty() && g.super_classes.is_empty() {
                 bail!(
@@ -532,7 +684,8 @@ pub struct Layout {
     pub mn_without_unit: BTreeMap<String, u64>,
     /// Sensory neurons without an input channel, by reason (still neurons).
     pub sensory_without_channel: BTreeMap<String, u64>,
-    /// Topology type name for cells with their own neuron type (graded).
+    /// Topology type name for cells with their own neuron type (graded and
+    /// spiking classes).
     pub type_override: HashMap<u32, String>,
     /// R1-R6 reconstruction entries: (channel, lamina cell, synapses).
     pub r16: Vec<(u32, u32, f64)>,
@@ -831,13 +984,20 @@ fn layout(
         lay.output_map.push(m);
     }
 
-    // 2. Graded (non-spiking) classes, over the whole dataset.
+    // 2. Graded (non-spiking) classes, then spiking classes with their own
+    //    parameters, over the whole dataset.
     for (i, n) in ds.neurons.iter().enumerate() {
         if let Some(g) = cfg
             .graded_classes()
             .find(|g| g.matches(n, &cfg.io.type_fields))
         {
             lay.type_override.insert(i as u32, g.name.clone());
+        } else if let Some(c) = cfg
+            .spiking
+            .iter()
+            .find(|c| c.matches(n, &cfg.io.type_fields))
+        {
+            lay.type_override.insert(i as u32, c.name.clone());
         }
     }
 
@@ -1117,12 +1277,45 @@ struct Built {
     sign: Vec<f64>,
     /// Input-resistance gains (report).
     gain_report: Value,
+    /// Weight per synapse and where it comes from (report).
+    scale_report: Value,
+}
+
+/// Mean synapses x postsynaptic gain of an ORN -> uniglomerular PN
+/// connection, over every pair of a receptor neuron `ORN_<G>` and a
+/// projection neuron `<G>_*PN` of the same glomerulus (a pair without a
+/// synapse counts as 0, as a recording from any pair would), and the number
+/// of pairs.
+fn mean_orn_pn_connection(ds: &Dataset, es: &EdgeStore, gain: &[f64]) -> (f64, u64) {
+    let glomerulus = |i: usize| -> Option<(&str, bool)> {
+        let t = ds.neurons[i].cell_type.as_deref()?;
+        match t.strip_prefix("ORN_") {
+            Some(g) => Some((g, true)),
+            None if is_uniglomerular_pn(t) => Some((t.split_once('_')?.0, false)),
+            None => None,
+        }
+    };
+    let cell: Vec<Option<(&str, bool)>> = (0..ds.neurons.len()).map(glomerulus).collect();
+    let mut n: HashMap<&str, [u64; 2]> = HashMap::new();
+    for &(g, orn) in cell.iter().flatten() {
+        n.entry(g).or_default()[usize::from(orn)] += 1;
+    }
+    let pairs: u64 = n.values().map(|[pn, orn]| pn * orn).sum();
+    let sum: f64 = (0..es.len())
+        .filter_map(|e| {
+            let (a, b) = (es.pre[e] as usize, es.post[e] as usize);
+            match (cell[a], cell[b]) {
+                (Some((g, true)), Some((p, false))) if g == p => Some(es.count[e] as f64 * gain[b]),
+                _ => None,
+            }
+        })
+        .sum();
+    (sum / pairs.max(1) as f64, pairs)
 }
 
 fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<Built> {
     let h = ds.neurons.len();
     let (s, o) = (lay.channels.len(), lay.outputs.len());
-    let scale = cfg.dynamics.scale;
     let sign: Vec<f64> = ds
         .neurons
         .iter()
@@ -1136,6 +1329,31 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
         in_syn[es.post[e] as usize] += es.count[e] as u64;
     }
     let (gain, gain_report) = input_gains(cfg, ds, lay, &in_syn);
+    let (scale, scale_report) = match cfg.dynamics.unitary_orn_pn_weight {
+        None => (
+            cfg.dynamics.scale,
+            json!({"weight_per_synapse": cfg.dynamics.scale, "from": "dynamics.scale"}),
+        ),
+        Some(w) => {
+            let (mean, pairs) = mean_orn_pn_connection(ds, es, &gain);
+            if !(mean.is_finite() && mean > 0.0) {
+                bail!(
+                    "dynamics.unitary_orn_pn_weight: the dataset has no ORN -> uniglomerular PN \
+                     connection to calibrate on"
+                );
+            }
+            let scale = w / mean;
+            eprintln!(
+                "[bio] weight per synapse {scale:.4}: {w} per ORN -> PN connection, {mean:.2} \
+                 synapses on average over {pairs} pairs"
+            );
+            (
+                scale,
+                json!({"weight_per_synapse": scale, "from": "dynamics.unitary_orn_pn_weight",
+                       "unitary_weight": w, "mean_synapses_x_gain": mean, "pairs": pairs}),
+            )
+        }
+    };
     let mut e_rec: Vec<(u32, u32, f64)> = Vec::with_capacity(es.len());
     let mut ledger = Ledger::new();
     for e in 0..es.len() {
@@ -1261,6 +1479,7 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
         in_syn,
         sign,
         gain_report,
+        scale_report,
     })
 }
 
@@ -2016,6 +2235,10 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
             "graded_release_v_half_mv": -50.0, "graded_release_slope_mv": 5.0,
             "tonic_current": g.tonic_current}}));
     }
+    for c in &cfg.spiking {
+        neuron_types
+            .push(json!({"name": c.name, "bio_params": c.bio_params(&cfg.dynamics.izh_preset)}));
+    }
     // Channel nodes: the stimulus-to-afferent coupling (see
     // `BioDynamics::transduction_depression`).
     let channel_type = if cfg.dynamics.transduction_depression {
@@ -2085,6 +2308,12 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     });
     if let (Some(netm), Some(off)) = (net.as_object_mut(), no_artificial_drives().as_object()) {
         netm.extend(off.clone());
+    }
+    if let (Some(net), Some(m)) = (
+        net.as_object_mut(),
+        cfg.dynamics.synaptic_integration.as_ref(),
+    ) {
+        net.insert("aarnn_synaptic_integration".into(), json!(m));
     }
     if let (Some(net), Some(p)) = (net.as_object_mut(), cfg.plasticity.as_ref()) {
         net.extend(p.network_keys());
@@ -2192,6 +2421,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     report["transmitters"] = transmitter_summary(cfg, &ds, Some(&es), &monoamines);
     report["positions"] = placement.report;
     report["input_resistance"] = b.gain_report.clone();
+    report["synapse_weight"] = b.scale_report.clone();
     report["fragments"] =
         fragments.unwrap_or_else(|| json!({"policy": "error", "rows": es.unknown_endpoint_rows}));
     let tables = tables(&ds, &lay, &b, &output_labels)?;

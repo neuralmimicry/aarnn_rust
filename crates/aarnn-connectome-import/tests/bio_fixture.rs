@@ -31,6 +31,7 @@ const ORN: &str = "720575941000000013";
 const DN: &str = "720575941000000015";
 const UNANNOTATED: &str = "720575941000000017";
 const ROUGH: &str = "720575941000000019";
+const PN: &str = "720575941000000021";
 const FRAGMENT: &str = "720575949999999999";
 
 /// (id, proofread, super_class, cell_class, cell_sub_class, cell_type,
@@ -138,6 +139,18 @@ fn cells() -> Vec<Row> {
             "",
             "acetylcholine",
         ),
+        (
+            PN,
+            true,
+            "central_brain_intrinsic",
+            "antennal_lobe_projection_neuron",
+            "uniglomerular_projection_neuron",
+            "DA1_lPN",
+            "left",
+            "",
+            "",
+            "acetylcholine",
+        ),
     ]
 }
 
@@ -161,6 +174,8 @@ fn edges() -> Vec<(&'static str, &'static str, i32)> {
         (UNANNOTATED, ROUGH, 1),
         (ROUGH, UNANNOTATED, 9),
         (IN_ACH, IN_ACH, 2),
+        (ORN, PN, 23),
+        (IN_ACH, PN, 7),
     ]
 }
 
@@ -249,7 +264,11 @@ fn config() -> BioConfig {
     .unwrap();
     let mut v: toml::Value = toml::from_str(&text).unwrap();
     v.as_table_mut().unwrap().remove("vision");
-    BioConfig::parse(&toml::to_string(&v).unwrap()).unwrap()
+    let mut c = BioConfig::parse(&toml::to_string(&v).unwrap()).unwrap();
+    // The weight per synapse as configured; the calibrated one has its own
+    // test.
+    c.dynamics.unitary_orn_pn_weight = None;
+    c
 }
 
 fn run(
@@ -441,6 +460,123 @@ fn every_cell_and_synapse_is_imported_and_glia_are_graded() {
         .clone();
     assert_eq!(orn[&k]["cells_with_a_channel"], 1);
     assert_eq!(r["fragments"]["policy"], "error");
+}
+
+#[test]
+fn a_unitary_connection_calibrates_the_weight_per_synapse() {
+    let idx = |id: &str| cells().iter().position(|c| c.0 == id).unwrap() as u64;
+    let mut cfg = config();
+    cfg.dynamics.unitary_orn_pn_weight = Some(4.6);
+    cfg.dynamics.synaptic_integration = Some("separate".into());
+    let dir = tempfile::tempdir().unwrap();
+    let (o, snap) = run(&cfg, dir.path(), &[]).unwrap();
+    // The fixture's one ORN -> PN connection (23 synapses) is the mean.
+    let w = csr_map(&snap["w_hh_rec"][0]);
+    let v = w[&(idx(PN), idx(ORN))];
+    assert!((v - 4.6).abs() < 1e-9, "{v}");
+    // Every other synapse has the same weight per synapse x gain.
+    let r = &o.report["synapse_weight"];
+    assert_eq!(r["pairs"], 1);
+    let per = r["weight_per_synapse"].as_f64().unwrap();
+    let onto_orn = w[&(idx(ORN), idx(IN_GABA))];
+    assert!(
+        (onto_orn + 3.0 * per).abs() < 1e-9,
+        "{onto_orn}: afferents keep gain 1"
+    );
+    assert_eq!(snap["net"]["aarnn_synaptic_integration"], "separate");
+    for (cat, row) in o.report["retention"].as_object().unwrap() {
+        assert_eq!(row["retention"], "100.000 %", "{cat}");
+    }
+    // Unset, the network keeps the runner's default integration.
+    let dir = tempfile::tempdir().unwrap();
+    let mut plain = config();
+    plain.dynamics.synaptic_integration = None;
+    let (_, snap) = run(&plain, dir.path(), &[]).unwrap();
+    assert!(snap["net"].get("aarnn_synaptic_integration").is_none());
+}
+
+#[test]
+fn a_spiking_class_changes_parameters_and_no_synapse() {
+    let idx = |id: &str| cells().iter().position(|c| c.0 == id).unwrap();
+    let class = |extra: &str| {
+        format!("name = \"Sensory:ORN\"\ntype_prefixes = [\"ORN_\"]\nwhy = \"test\"\n{extra}")
+    };
+    let mut cfg = config();
+    cfg.spiking.clear();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, before) = run(&cfg, dir.path(), &[]).unwrap();
+    cfg.spiking = vec![
+        toml::from_str(&class(
+            "stp_u = 0.09\nstp_tau_rec_ms = 629.0\nstp_tau_facil_ms = 0.001\nthreshold_offset = 3.0",
+        ))
+        .unwrap(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (_, after) = run(&cfg, dir.path(), &[]).unwrap();
+    let ty = |s: &Value, id: &str| s["topo"]["layers"][0][idx(id)]["type_name"].clone();
+    assert_eq!(ty(&after, ORN), "Sensory:ORN");
+    assert_eq!(ty(&after, FECO), ty(&before, FECO));
+    let types = after["net"]["neuron_types"].as_array().unwrap();
+    let b = &types.iter().find(|t| t["name"] == "Sensory:ORN").unwrap()["bio_params"];
+    assert_eq!(b["stp_u"], 0.09);
+    assert_eq!(b["stp_tau_rec_ms"], 629.0);
+    assert_eq!(b["adaptive_threshold_min"], 3.0);
+    assert_eq!(b["adaptive_threshold_max"], 10.0);
+    assert!(b.get("graded_enabled").is_none());
+    assert_eq!(
+        csr_map(&before["w_hh_rec"][0]),
+        csr_map(&after["w_hh_rec"][0])
+    );
+    assert_eq!(csr_map(&before["w_in"]), csr_map(&after["w_in"]));
+}
+
+#[test]
+fn unusable_class_and_integration_settings_are_refused() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../configs/connectome/drosophila_banc_bio.toml"
+    ))
+    .unwrap();
+    let with = |f: &dyn Fn(&mut toml::Table)| {
+        let mut v: toml::Table = toml::from_str(&text).unwrap();
+        f(&mut v);
+        BioConfig::parse(&toml::to_string(&v).unwrap())
+            .err()
+            .map(|e| format!("{e:#}"))
+    };
+    let class = |body: &'static str| {
+        move |v: &mut toml::Table| {
+            let c: toml::Value = toml::from_str(body).unwrap();
+            v.insert("spiking".into(), toml::Value::Array(vec![c]));
+        }
+    };
+    assert_eq!(with(&|_| ()), None);
+    let e = with(&|v| {
+        v["dynamics"]
+            .as_table_mut()
+            .unwrap()
+            .insert("synaptic_integration".into(), "both".into());
+    });
+    assert!(e.unwrap().contains("synaptic_integration"));
+    for (body, want) in [
+        ("name = \"A\"\ntypes = [\"KC\"]\nwhy = \"\"", "why"),
+        ("name = \"A\"\nwhy = \"x\"", "names no type"),
+        (
+            "name = \"A\"\ntypes = [\"KC\"]\nwhy = \"x\"\nstp_u = 0.0",
+            "stp_u",
+        ),
+        (
+            "name = \"A\"\ntypes = [\"KC\"]\nwhy = \"x\"\nthreshold_offset = -1.0",
+            "threshold_offset",
+        ),
+        (
+            "name = \"MB:APL\"\ntypes = [\"KC\"]\nwhy = \"x\"",
+            "defined twice",
+        ),
+    ] {
+        let e = with(&class(body)).unwrap_or_default();
+        assert!(e.contains(want), "{body}: {e}");
+    }
 }
 
 #[test]
