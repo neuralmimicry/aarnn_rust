@@ -48290,6 +48290,8 @@ mod plasticity_bound_regression {
     }
 }
 
+mod continuation;
+pub use continuation::{CONTINUATION_SCHEMA, Continuation};
 mod sparse;
 pub use sparse::RecShardRows;
 mod snapshot_write;
