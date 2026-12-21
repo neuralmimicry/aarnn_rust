@@ -233,7 +233,12 @@ min_votes = 5
 # physics, and without it a column cell's summed synaptic current was a few
 # percent of its tonic current, so a 0.6-contrast grating moved T4/T5 release
 # by under 2 Hz on 9 Hz (BANC). The photoreceptors are driven by their own
-# transduction and keep 1. Photoreceptors are
+# transduction and keep 1. Beyond the photoreceptors and LMCs the graded
+# classes get no tonic current: their resting potential comes from the tonic
+# release of their (now scaled) inputs. With the former tonic 3.0 on top, T5 released 37 Hz at
+# rest and LPLC2 fired 23 Hz, depressing its giant-fibre synapses so a loom
+# no longer reached the giant fibre; with 0, LPLC2 rests at 4 Hz and a loom
+# drives it to 11 Hz (BANC, fly_pathway_probe). Photoreceptors are
 # graded (R1-R8; Hardie & Juusola 2015). LMCs are graded (Laughlin 1981;
 # Juusola et al. 1995) and release tonically in light. The medulla and
 # lobula-plate column cells (Mi, Tm, T4, T5) are graded (Behnia et al. 2014;
@@ -264,7 +269,7 @@ name = "Visual:lamina-other"
 types = ["C2", "C3", "T1"]
 type_prefixes = ["Lawf"]
 super_classes = ["optic_lobe_intrinsic"]
-tonic_current = 3.0
+tonic_current = 0.0
 tau_ms = 20.0
 release_max_hz = 50.0
 assumed = true
@@ -275,7 +280,7 @@ why = "lamina centrifugal, amacrine-target and wide-field cells: assumed graded 
 name = "Visual:lobula-column"
 type_prefixes = ["TmY", "T2", "T3", "Y"]
 super_classes = ["optic_lobe_intrinsic"]
-tonic_current = 3.0
+tonic_current = 0.0
 tau_ms = 20.0
 release_max_hz = 50.0
 assumed = true
@@ -293,7 +298,7 @@ why = "lobula columns without intracellular recordings: assumed graded like thei
 name = "Visual:column-sustained"
 types = ["Mi4", "Mi9"]
 super_classes = ["optic_lobe_intrinsic"]
-tonic_current = 3.0
+tonic_current = 0.0
 tau_ms = 50.0
 release_max_hz = 50.0
 input_resistance = true
@@ -303,7 +308,7 @@ why = "Mi4 and Mi9 are slow, sustained (low-pass) T4 inputs (Arenz et al. 2017)"
 name = "Visual:column"
 type_prefixes = ["Mi", "Tm", "T4", "T5"]
 super_classes = ["optic_lobe_intrinsic"]
-tonic_current = 3.0
+tonic_current = 0.0
 tau_ms = 20.0
 release_max_hz = 50.0
 input_resistance = true
