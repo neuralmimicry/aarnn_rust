@@ -530,6 +530,38 @@ fn a_spiking_class_changes_parameters_and_no_synapse() {
     assert_eq!(csr_map(&before["w_in"]), csr_map(&after["w_in"]));
 }
 
+/// A receptor rule changes the effect of its synapses and nothing else: no
+/// synapse is lost, and a cell of another transmitter keeps its sign.
+#[test]
+fn a_receptor_rule_changes_only_its_synapses() {
+    let idx = |id: &str| cells().iter().position(|c| c.0 == id).unwrap();
+    let mut cfg = config();
+    cfg.receptors.clear();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, before) = run(&cfg, dir.path(), &[]).unwrap();
+    cfg.receptors = vec![
+        toml::from_str(
+            "name = \"M2-like\"\ntransmitter = \"acetylcholine\"\npre_prefixes = [\"IN\"]\n\
+             post_prefixes = [\"IN\"]\neffect = -0.25\nwhy = \"test\"",
+        )
+        .unwrap(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (out, after) = run(&cfg, dir.path(), &[]).unwrap();
+    let (a, b) = (
+        csr_map(&before["w_hh_rec"][0]),
+        csr_map(&after["w_hh_rec"][0]),
+    );
+    assert_eq!(a.len(), b.len());
+    let own = (idx(IN_ACH) as u64, idx(IN_ACH) as u64);
+    for (k, v) in &a {
+        let want = if *k == own { -0.25 * v } else { *v };
+        assert!((b[k] - want).abs() < 1e-12, "{k:?}: {} for {want}", b[k]);
+    }
+    let r = &out.report["receptors"][0];
+    assert_eq!((&r["connections"], &r["synapses"]), (&1.into(), &2.into()));
+}
+
 #[test]
 fn unusable_class_and_integration_settings_are_refused() {
     let text = std::fs::read_to_string(concat!(
@@ -550,6 +582,15 @@ fn unusable_class_and_integration_settings_are_refused() {
             v.insert("spiking".into(), toml::Value::Array(vec![c]));
         }
     };
+    let e = with(&|v| {
+        let r: toml::Value = toml::from_str(
+            "name = \"A\"\ntransmitter = \"acetylcholine\"\npre_prefixes = [\"KC\"]\n\
+             post_prefixes = [\"KC\"]\neffect = 0.0\nwhy = \"x\"",
+        )
+        .unwrap();
+        v.insert("receptors".into(), toml::Value::Array(vec![r]));
+    });
+    assert!(e.unwrap().contains("non-zero"));
     assert_eq!(with(&|_| ()), None);
     let e = with(&|v| {
         v["dynamics"]

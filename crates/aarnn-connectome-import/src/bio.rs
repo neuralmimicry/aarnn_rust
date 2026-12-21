@@ -17,7 +17,7 @@
 //! - hidden (`w_hh_rec[0]`, H x H): every neuron of the release, sensory
 //!   afferents and motor neurons included, in release order, and every
 //!   connectome synapse between them (count x scale x sign of the
-//!   presynaptic transmitter);
+//!   presynaptic transmitter, or the effect of a measured receptor);
 //! - sensory nodes (`w_in`, H x S): the body's transducers. Each channel of
 //!   the sensory contract drives its afferent neurons; every eye ommatidium
 //!   has R7, R8 and R1-R6 channels; every sensory cell type the contract does
@@ -109,6 +109,10 @@ pub struct BioConfig {
     /// their own (Kenyon cell threshold, receptor neuron depression).
     #[serde(default)]
     pub spiking: Vec<SpikingClass>,
+    /// Connections whose measured receptor, not the transmitter alone,
+    /// decides their effect. First match wins; the rest take `signs`.
+    #[serde(default)]
+    pub receptors: Vec<ReceptorRule>,
     /// Where and how the imported synapses learn (the `[plasticity]` table).
     /// Absent: no key is emitted and the network keeps the runner defaults.
     #[serde(default)]
@@ -216,6 +220,89 @@ impl BioConfig {
             .iter()
             .flat_map(|v| v.graded.iter())
             .chain(self.graded.iter())
+    }
+}
+
+/// Synapses of one transmitter between two cell classes that act through a
+/// known receptor: every synapse is kept, with this effect in place of its
+/// transmitter's sign. One transmitter can excite through one receptor and
+/// inhibit through another, and the connectome shows only the transmitter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceptorRule {
+    pub name: String,
+    /// Transmitter of the presynaptic cells the rule holds for.
+    pub transmitter: String,
+    pub pre_prefixes: Vec<String>,
+    pub post_prefixes: Vec<String>,
+    /// Effect of one synapse in units of the network's weight per synapse,
+    /// negative for inhibition.
+    pub effect: f64,
+    /// The measurement the effect comes from.
+    pub why: String,
+}
+
+impl ReceptorRule {
+    fn check(&self) -> Result<()> {
+        let name = &self.name;
+        if self.pre_prefixes.is_empty() || self.post_prefixes.is_empty() {
+            bail!("receptor rule {name} needs pre_prefixes and post_prefixes");
+        }
+        if self.why.trim().is_empty() {
+            bail!("receptor rule {name}: `why` must name the measurement");
+        }
+        // a zero effect would leave the synapse out of every matrix
+        if !self.effect.is_finite() || self.effect == 0.0 {
+            bail!("receptor rule {name}: effect must be finite and non-zero");
+        }
+        Ok(())
+    }
+}
+
+/// The receptor rules resolved to the cells of a dataset.
+struct Receptors<'a> {
+    rules: &'a [ReceptorRule],
+    /// Per cell, the rules it can be the presynaptic / postsynaptic side of.
+    pre: Vec<Vec<usize>>,
+    post: Vec<Vec<usize>>,
+}
+
+impl<'a> Receptors<'a> {
+    fn new(cfg: &'a BioConfig, ds: &Dataset) -> Self {
+        let side = |of: &dyn Fn(&'a ReceptorRule, &Neuron) -> bool| -> Vec<Vec<usize>> {
+            ds.neurons
+                .iter()
+                .map(|n| {
+                    (0..cfg.receptors.len())
+                        .filter(|&k| of(&cfg.receptors[k], n))
+                        .collect()
+                })
+                .collect()
+        };
+        let named = |n: &Neuron, prefixes: &[String]| {
+            vision::class_matches(n, &cfg.io.type_fields, &[], &[], prefixes)
+        };
+        Self {
+            rules: &cfg.receptors,
+            pre: side(&|r, n| {
+                n.nt.as_deref() == Some(r.transmitter.as_str()) && named(n, &r.pre_prefixes)
+            }),
+            post: side(&|r, n| named(n, &r.post_prefixes)),
+        }
+    }
+
+    /// The rule for a synapse from `pre` onto `post`, if one holds.
+    fn rule(&self, pre: usize, post: usize) -> Option<usize> {
+        self.pre[pre]
+            .iter()
+            .copied()
+            .find(|k| self.post[post].contains(k))
+    }
+
+    /// Effect of one synapse from `pre` onto `post`; `sign` is the
+    /// presynaptic transmitter's.
+    fn effect(&self, pre: usize, post: usize, sign: f64) -> f64 {
+        self.rule(pre, post).map_or(sign, |k| self.rules[k].effect)
     }
 }
 
@@ -624,6 +711,16 @@ impl BioConfig {
         }
         for s in &c.spiking {
             s.check()?;
+        }
+        for r in &c.receptors {
+            r.check()?;
+            if !c.signs.contains_key(&r.transmitter) {
+                bail!(
+                    "receptor rule {}: transmitter {:?} is not in [signs]",
+                    r.name,
+                    r.transmitter
+                );
+            }
         }
         let mut names = HashSet::new();
         for name in c
@@ -1279,6 +1376,8 @@ struct Built {
     gain_report: Value,
     /// Weight per synapse and where it comes from (report).
     scale_report: Value,
+    /// Synapses under each receptor rule (report).
+    receptor_report: Value,
 }
 
 /// Mean synapses x postsynaptic gain of an ORN -> uniglomerular PN
@@ -1354,6 +1453,8 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
             )
         }
     };
+    let receptors = Receptors::new(cfg, ds);
+    let mut under_rule = vec![Tally::default(); cfg.receptors.len()];
     let mut e_rec: Vec<(u32, u32, f64)> = Vec::with_capacity(es.len());
     let mut ledger = Ledger::new();
     for e in 0..es.len() {
@@ -1362,7 +1463,12 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
             format!("synapses from {}", ds.neurons[a as usize].super_class),
             c as u64,
         );
-        e_rec.push((b, a, c as f64 * scale * sign[a as usize] * gain[b as usize]));
+        if let Some(k) = receptors.rule(a as usize, b as usize) {
+            under_rule[k].edges += 1;
+            under_rule[k].synapses += c as u64;
+        }
+        let effect = receptors.effect(a as usize, b as usize, sign[a as usize]);
+        e_rec.push((b, a, c as f64 * scale * effect * gain[b as usize]));
     }
     let account = cfg.io.fragments == FragmentPolicy::Account;
     ledger.source(
@@ -1396,8 +1502,8 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
     let w_rec = Csr::from_entries(h, h, e_rec)?;
 
     // Count what the written matrix holds: each entry's synapses from its
-    // weight (count x scale x |sign| x the postsynaptic gain, a whole number
-    // of synapses to rounding).
+    // weight (count x scale x |effect| x the postsynaptic gain, a whole
+    // number of synapses to rounding).
     let mut by_class_pair: BTreeMap<(String, String), Tally> = BTreeMap::new();
     let mut class_ix: HashMap<&str, usize> = HashMap::new();
     let mut classes: Vec<&str> = Vec::new();
@@ -1414,7 +1520,8 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
     let nc = classes.len();
     let mut pair_tally = vec![Tally::default(); nc * nc];
     for (post, pre, v) in w_rec.iter() {
-        let x = v.abs() / (scale * sign[pre as usize].abs() * gain[post as usize]);
+        let effect = receptors.effect(pre as usize, post as usize, sign[pre as usize]);
+        let x = v.abs() / (scale * effect.abs() * gain[post as usize]);
         let c = x.round();
         if (x - c).abs() > 1e-6 * c.max(1.0) || c < 1.0 {
             bail!(
@@ -1480,6 +1587,15 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
         sign,
         gain_report,
         scale_report,
+        receptor_report: cfg
+            .receptors
+            .iter()
+            .zip(&under_rule)
+            .map(|(r, t)| {
+                json!({"name": r.name, "transmitter": r.transmitter, "effect": r.effect,
+                       "connections": t.edges, "synapses": t.synapses, "why": r.why})
+            })
+            .collect(),
     })
 }
 
@@ -2291,8 +2407,8 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
         "aarnn_import_topology_rewire_keep_fraction": 1.0,
         "aarnn_import_topology_rewire_region_bias": 0.0,
         "aarnn_gap_junction_strength": 0.0,
-        // The connectome fixes each synapse's sign by its presynaptic cell's
-        // transmitter (D38), so the network obeys Dale's law by construction.
+        // Each synapse's sign comes from its presynaptic cell's transmitter
+        // (D38), or from the receptor where one is measured ([[receptors]]).
         // The runner's Dale pass would instead read polarity from the type
         // name and clamp every weight to the STDP bound; row scaling would
         // pull each cell's summed input towards 1.0. Both rewrite the
@@ -2422,6 +2538,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     report["positions"] = placement.report;
     report["input_resistance"] = b.gain_report.clone();
     report["synapse_weight"] = b.scale_report.clone();
+    report["receptors"] = b.receptor_report.clone();
     report["fragments"] =
         fragments.unwrap_or_else(|| json!({"policy": "error", "rows": es.unknown_endpoint_rows}));
     let tables = tables(&ds, &lay, &b, &output_labels)?;
