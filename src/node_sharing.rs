@@ -648,14 +648,17 @@ pub fn fits_alone(resources: &Resources, need: u64) -> bool {
 /// The refusal a node's last heartbeat (`resources`) reports for a load of
 /// `network_id`, while the node still lacks room for it: its usable memory
 /// ([`usable_memory`]) does not cover the refused peak. A node whose memory
-/// has grown since (a network left it) may be sent the load again.
+/// has grown since (a network left it) may be sent the load again. A warm
+/// copy the node dropped to make room for an owner load (`evicted`) holds
+/// for as long as the node reports it: the room went to the owner.
 pub fn refusal_holds<'a>(
     resources: &'a Resources,
     network_id: &str,
 ) -> Option<&'a crate::distributed::proto::LoadRefusal> {
     resources.load_refusals.iter().find(|refusal| {
         refusal.network_id == network_id
-            && usable_memory(resources).is_none_or(|usable| usable < refusal.peak_bytes)
+            && (refusal.evicted
+                || usable_memory(resources).is_none_or(|usable| usable < refusal.peak_bytes))
     })
 }
 
@@ -1277,6 +1280,13 @@ mod tests {
         resources.memory_headroom_bytes = 16 * gib;
         resources.load_refusals = vec![refusal("fly", 2 * gib)];
         assert!(refusal_holds(&resources, "fly").is_none());
+        // A warm copy the node dropped for an owner load holds while it is
+        // reported, whatever the node's memory: the room went to the owner.
+        resources.load_refusals = vec![crate::distributed::proto::LoadRefusal {
+            evicted: true,
+            ..refusal("banc", 2 * gib)
+        }];
+        assert!(refusal_holds(&resources, "banc").is_some());
     }
 
     #[test]

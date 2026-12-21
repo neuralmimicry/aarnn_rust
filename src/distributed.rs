@@ -7552,6 +7552,33 @@ enum LoadAdmission {
     Refused(proto::LoadRefusal),
 }
 
+/// Whether applying a `LoadNetwork` makes the node an owner of the network:
+/// it hosts a layer that is not a warm backup (`layers` less
+/// `redundant_layers`), or the whole network (no backup layer), as
+/// [`ManagedNetwork::owns_active_layers`] judges the copy it builds.
+fn load_makes_owner(command: &NetworkCommand) -> bool {
+    command.redundant_layers.is_empty()
+        || command
+            .layers
+            .iter()
+            .any(|layer| !command.redundant_layers.contains(layer))
+}
+
+/// Of the networks a node runs (`id`, warm-only, neurons), the warm-only
+/// copy an owner load of `owner_network` drops first to make room: the
+/// largest copy of another network (ties: the lowest id). A warm copy is
+/// redundant: the orchestrator places it again where a node has room.
+fn warm_copy_to_evict<'a>(
+    networks: impl IntoIterator<Item = (&'a str, bool, usize)>,
+    owner_network: &str,
+) -> Option<&'a str> {
+    networks
+        .into_iter()
+        .filter(|(id, warm_only, _)| *warm_only && *id != owner_network)
+        .max_by(|lhs, rhs| lhs.2.cmp(&rhs.2).then_with(|| rhs.0.cmp(lhs.0)))
+        .map(|(id, _, _)| id)
+}
+
 /// `NM_LOAD_REFUSAL_REPORT_SECS` (default 900): how long a worker reports a
 /// load it refused. The orchestrator keeps the network off the node while it
 /// is reported and the node still lacks room for it.
@@ -12582,6 +12609,65 @@ fn apply_layer_pins(
     missing
 }
 
+/// Warm copies under memory (review of #194). Every node that hosts a
+/// network imports its whole payload, so a warm (backup-only) copy takes as
+/// much of a node as an owner does. A warm-only assignment on a node that
+/// `lacks_room` for the network is dropped. Each layer it backed that no
+/// other kept node (bar the layer's owner) backs moves to a kept node other
+/// than its owner: a warm-only one first, then the one with the fewest
+/// backup layers (ties: the lowest id). The network thus keeps a warm copy
+/// of every layer wherever a node has room for one. Owners never move.
+/// Returns the dropped nodes and the layers left with no warm copy.
+fn drop_warm_copies_without_room(
+    assignments: &mut Vec<(String, Vec<u32>, Vec<u32>)>,
+    lacks_room: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<u32>) {
+    let mut dropped = Vec::new();
+    let mut orphaned = BTreeSet::new();
+    assignments.retain(|(node_id, active, backup)| {
+        if active.is_empty() && lacks_room(node_id) {
+            dropped.push(node_id.clone());
+            orphaned.extend(backup.iter().copied());
+            false
+        } else {
+            true
+        }
+    });
+    let mut unbacked = Vec::new();
+    for layer in orphaned {
+        let owner = assignments
+            .iter()
+            .find(|(_, active, _)| active.contains(&layer))
+            .map(|(node_id, _, _)| node_id.clone());
+        let not_owner = |node_id: &String| owner.as_ref() != Some(node_id);
+        if assignments
+            .iter()
+            .any(|(node_id, _, backup)| not_owner(node_id) && backup.contains(&layer))
+        {
+            continue;
+        }
+        match assignments
+            .iter_mut()
+            .filter(|(node_id, _, _)| not_owner(node_id))
+            .min_by(|lhs, rhs| {
+                (!lhs.1.is_empty(), lhs.2.len(), &lhs.0).cmp(&(
+                    !rhs.1.is_empty(),
+                    rhs.2.len(),
+                    &rhs.0,
+                ))
+            }) {
+            Some((_, _, backup)) => {
+                backup.push(layer);
+                backup.sort_unstable();
+                backup.dedup();
+            }
+            None => unbacked.push(layer),
+        }
+    }
+    dropped.sort();
+    (dropped, unbacked)
+}
+
 /// The node a single-node network is pinned to: the connected node pinned
 /// for most of its layers (ties: the lowest layer's).
 fn pinned_single_node(
@@ -12929,6 +13015,9 @@ pub struct NodeState {
     pub layer_pins: LayerPins,
     /// Pins whose node is missing, already alerted (one alert per change).
     layer_pin_alerts: BTreeSet<(String, u32, String)>,
+    /// Pins whose node refused the network's load for lack of memory (and
+    /// does not run it), already alerted (one alert per change).
+    layer_pin_refusal_alerts: BTreeSet<(String, u32, String)>,
     /// Pins of layers a network does not have, already alerted.
     layer_pin_range_alerts: BTreeSet<(String, u32, String)>,
     /// Networks without payload or backup, already alerted.
@@ -12957,6 +13046,10 @@ pub struct NodeState {
     /// Orchestrator: the N5 verdict last logged for each network, so a
     /// verdict is logged when it changes rather than on every pass.
     node_sharing_verdicts: HashMap<String, String>,
+    /// Per network, the warm copies the last placement pass kept off nodes
+    /// without room for them (`drop_warm_copies_without_room`), logged when
+    /// it changes.
+    warm_copy_verdicts: HashMap<String, String>,
     /// Orchestrator: large networks whose primary keeps its layers past the
     /// load grace while it imports them, rather than moving onto a protected
     /// network's node (N5).
@@ -14671,6 +14764,7 @@ impl DistributedNode {
                 placement_hold: PlacementHold::default(),
                 layer_pins: LayerPins::default(),
                 layer_pin_alerts: BTreeSet::new(),
+                layer_pin_refusal_alerts: BTreeSet::new(),
                 layer_pin_range_alerts: BTreeSet::new(),
                 unplaceable_alerts: BTreeSet::new(),
                 inline_only_nodes: HashSet::new(),
@@ -14681,6 +14775,7 @@ impl DistributedNode {
                 eviction_discounts: HashMap::new(),
                 node_sharing: crate::node_sharing::NodeSharing::from_env(),
                 node_sharing_verdicts: HashMap::new(),
+                warm_copy_verdicts: HashMap::new(),
                 node_sharing_held_imports: HashSet::new(),
                 node_idle_load_memory: HashMap::new(),
                 load_refusals: HashMap::new(),
@@ -21520,6 +21615,7 @@ impl DistributedNode {
         let mut all_pending = Vec::new();
         let layer_pins = state.layer_pins.clone();
         let mut missing_pins = BTreeSet::<(String, u32, String)>::new();
+        let mut refused_pins = BTreeSet::<(String, u32, String)>::new();
         let mut pins_out_of_range = BTreeSet::<(String, u32, String)>::new();
         let mut unplaceable = BTreeSet::<String>::new();
         let mut spread_short = BTreeMap::<String, (Vec<String>, Vec<String>)>::new();
@@ -21571,6 +21667,7 @@ impl DistributedNode {
             .map(|(node_id, sample)| (node_id.clone(), sample.usable))
             .collect();
         let mut sharing_verdicts = std::mem::take(&mut state.node_sharing_verdicts);
+        let mut warm_copy_verdicts = std::mem::take(&mut state.warm_copy_verdicts);
         let mut held_imports = std::mem::take(&mut state.node_sharing_held_imports);
         let large_import_cap =
             primary_restore_import_cap(primary_load_grace, restore_clock.import_cap);
@@ -22458,19 +22555,37 @@ impl DistributedNode {
                     pins_out_of_range.insert((net_id.clone(), *layer, node_id.clone()));
                 }
             }
+            // A pinned node that refused this network's load for lack of
+            // memory, still lacks room for it and does not run it, is not
+            // where its pinned layers go while that holds: as for a pinned
+            // node that is not connected, they are placed normally, with an
+            // alert, rather than assigned to a node that will not load them
+            // (a layer silently left without an owner). A pinned node that
+            // runs the network keeps it: nothing moves.
+            let pin_refused = |node_id: &str| {
+                !existing_affinity_nodes.contains(node_id)
+                    && node_statuses_snapshot
+                        .get(node_id)
+                        .and_then(|node| node.resources.as_ref())
+                        .is_some_and(|resources| {
+                            crate::node_sharing::refusal_holds(resources, net_id).is_some()
+                        })
+            };
+            let pin_available =
+                |node_id: &str| node_capacity_map.contains_key(node_id) && !pin_refused(node_id);
             if !shard_across_nodes {
-                let pinned = layer_pins.for_network(net_id).and_then(|pins| {
-                    pinned_single_node(
-                        pins,
-                        |node_id| node_capacity_map.contains_key(node_id),
-                        total_layers,
-                    )
-                });
+                let pinned = layer_pins
+                    .for_network(net_id)
+                    .and_then(|pins| pinned_single_node(pins, pin_available, total_layers));
                 if pinned.is_none()
                     && let Some(pins) = layer_pins.for_network(net_id)
                 {
                     for (layer, node_id) in pins.range(..total_layers) {
-                        missing_pins.insert((net_id.clone(), *layer, node_id.clone()));
+                        if node_capacity_map.contains_key(node_id) && pin_refused(node_id) {
+                            refused_pins.insert((net_id.clone(), *layer, node_id.clone()));
+                        } else {
+                            missing_pins.insert((net_id.clone(), *layer, node_id.clone()));
+                        }
                     }
                 }
                 let node_id = if let Some(pinned) = pinned {
@@ -22609,7 +22724,8 @@ impl DistributedNode {
                     all_pending.push((node_id_clone, stop_cmd.into()));
                 }
             } else {
-                // A connected pinned node is always a target.
+                // A connected pinned node is always a target, unless it
+                // refused the network's load and still lacks room for it.
                 for pinned in layer_pins
                     .for_network(net_id)
                     .into_iter()
@@ -22618,6 +22734,7 @@ impl DistributedNode {
                     if !target_node_capacities
                         .iter()
                         .any(|(node_id, _)| node_id == pinned)
+                        && !pin_refused(pinned)
                         && let Some(capacity) = node_capacity_map.get(pinned)
                     {
                         target_node_capacities.push((pinned.clone(), *capacity));
@@ -22700,13 +22817,93 @@ impl DistributedNode {
                     total_layers,
                 );
                 if let Some(pins) = layer_pins.for_network(net_id) {
-                    for (layer, node_id) in apply_layer_pins(
-                        &mut node_assignments,
-                        pins,
-                        |node_id| node_capacity_map.contains_key(node_id),
-                        total_layers,
-                    ) {
-                        missing_pins.insert((net_id.clone(), layer, node_id));
+                    for (layer, node_id) in
+                        apply_layer_pins(&mut node_assignments, pins, pin_available, total_layers)
+                    {
+                        if node_capacity_map.contains_key(&node_id) && pin_refused(&node_id) {
+                            refused_pins.insert((net_id.clone(), layer, node_id));
+                        } else {
+                            missing_pins.insert((net_id.clone(), layer, node_id));
+                        }
+                    }
+                }
+                // A warm copy only where a node has room for the whole load
+                // (`drop_warm_copies_without_room`): a node that neither runs
+                // the network nor has a load of it queued, and cannot hold it
+                // beside what it runs and has queued (or refused it), holds
+                // no warm copy of it.
+                let warm_need = crate::node_loads::estimate_load_bytes(
+                    config_source.len() as u64,
+                    config_source.load_memory_bytes(),
+                );
+                let lacks_room_for_warm_copy = |node_id: &str| {
+                    if existing_affinity_nodes.contains(node_id)
+                        || promised_memory
+                            .get(node_id)
+                            .is_some_and(|loads| loads.contains_key(net_id.as_str()))
+                    {
+                        return false;
+                    }
+                    let Some(resources) = node_statuses_snapshot
+                        .get(node_id)
+                        .and_then(|node| node.resources.as_ref())
+                    else {
+                        return false;
+                    };
+                    if crate::node_sharing::refusal_holds(resources, net_id).is_some() {
+                        return true;
+                    }
+                    let queued = promised_memory
+                        .get(node_id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(other, _)| other.as_str() != net_id.as_str())
+                        .fold(
+                            crate::node_sharing::QueuedLoads::default(),
+                            |sum, (_, load)| sum + *load,
+                        );
+                    !matches!(
+                        crate::node_sharing::room_for(
+                            crate::node_sharing::node_memory(
+                                resources,
+                                idle_load_memory.get(node_id).copied(),
+                            ),
+                            queued,
+                            warm_need,
+                        ),
+                        crate::node_sharing::Room::Now | crate::node_sharing::Room::Queued
+                    )
+                };
+                let (no_warm_copy, unbacked) =
+                    drop_warm_copies_without_room(&mut node_assignments, lacks_room_for_warm_copy);
+                if no_warm_copy.is_empty() {
+                    warm_copy_verdicts.remove(net_id.as_str());
+                } else {
+                    let signature = format!("{no_warm_copy:?} {unbacked:?}");
+                    if warm_copy_verdicts.get(net_id.as_str()) != Some(&signature) {
+                        let holders = node_assignments
+                            .iter()
+                            .filter(|(_, active, backup)| active.is_empty() && !backup.is_empty())
+                            .map(|(node_id, _, _)| node_id.as_str())
+                            .collect::<Vec<_>>();
+                        if unbacked.is_empty() {
+                            nm_log!(
+                                "[placement] Network {}: no warm copy on {:?}, which cannot hold its whole load (about {} MB) beside what they run and have queued; its warm copies are on {:?}",
+                                net_id,
+                                no_warm_copy,
+                                warm_need >> 20,
+                                holders
+                            );
+                        } else {
+                            nm_err!(
+                                "[alert] [placement] Network {}: layer(s) {:?} have no warm copy: {:?} cannot hold its whole load (about {} MB) beside what they run and have queued, and no other node but the owners hosts it",
+                                net_id,
+                                unbacked,
+                                no_warm_copy,
+                                warm_need >> 20
+                            );
+                        }
+                        warm_copy_verdicts.insert(net_id.clone(), signature);
                     }
                 }
                 // Sticky placement never moves owners onto late joiners (a
@@ -23002,6 +23199,45 @@ impl DistributedNode {
             );
         }
         state.layer_pin_alerts = missing_pins;
+        for (network_id, layer, node_id) in refused_pins.difference(&state.layer_pin_refusal_alerts)
+        {
+            let refusal = state
+                .nodes
+                .get(node_id)
+                .and_then(|node| node.resources.as_ref())
+                .and_then(|resources| crate::node_sharing::refusal_holds(resources, network_id));
+            nm_err!(
+                "[alert] Network {}: layer {} is pinned to {}, which refused its load for lack of memory ({}); the layer is placed normally until {} has room for it",
+                network_id,
+                layer,
+                node_id,
+                refusal.map_or_else(
+                    || "no longer reported".to_owned(),
+                    |refusal| format!(
+                        "{} MB estimated peak, {} MB available for loads beside {} network(s){}",
+                        refusal.peak_bytes >> 20,
+                        refusal.available_bytes >> 20,
+                        refusal.networks_running,
+                        if refusal.owner_load {
+                            ", an owner load"
+                        } else {
+                            ""
+                        }
+                    )
+                ),
+                node_id
+            );
+        }
+        for (network_id, layer, node_id) in state.layer_pin_refusal_alerts.difference(&refused_pins)
+        {
+            nm_log!(
+                "[placement] Network {}: layer {} pinned to {} goes to its pinned node again: the node no longer refuses its load",
+                network_id,
+                layer,
+                node_id
+            );
+        }
+        state.layer_pin_refusal_alerts = refused_pins;
         for (network_id, layer, node_id) in
             pins_out_of_range.difference(&state.layer_pin_range_alerts)
         {
@@ -23068,6 +23304,8 @@ impl DistributedNode {
         state.primary_restore_since = primary_restore_since;
         sharing_verdicts.retain(|net_id, _| state.network_registry.contains_key(net_id));
         state.node_sharing_verdicts = sharing_verdicts;
+        warm_copy_verdicts.retain(|net_id, _| state.network_registry.contains_key(net_id));
+        state.warm_copy_verdicts = warm_copy_verdicts;
         held_imports.retain(|net_id| state.network_registry.contains_key(net_id));
         state.node_sharing_held_imports = held_imports;
         for (net_id, primary) in new_primaries {
@@ -23158,7 +23396,15 @@ impl DistributedNode {
             .load_refusals
             .get(&refusal.network_id)
             .is_some_and(|(previous, _)| previous.load_fingerprint == refusal.load_fingerprint);
-        if !repeated {
+        if !repeated && refusal.owner_load {
+            nm_err!(
+                "[alert] Refused the OWNER load of network {} ({} MB estimated peak): even with no warm copy of another network left to drop, this node can still allocate only {} MB for loads beside the {} network(s) it runs, and starting it would risk them (OOM). Its layers are not owned here: reported to the orchestrator, which alerts and places them elsewhere while this node lacks room",
+                refusal.network_id,
+                refusal.peak_bytes >> 20,
+                refusal.available_bytes >> 20,
+                refusal.networks_running
+            );
+        } else if !repeated {
             nm_err!(
                 "[alert] Refused to load network {} ({} MB estimated peak): this node can still allocate {} MB for loads beside the {} network(s) it runs, and starting it would risk them (OOM). Reported to the orchestrator, which places it elsewhere or leaves it unplaced until a node has room",
                 refusal.network_id,
@@ -23178,6 +23424,102 @@ impl DistributedNode {
             refusal.network_id.clone(),
             (refusal, std::time::Instant::now()),
         );
+    }
+
+    /// Drops this node's largest warm-only copy of a network other than
+    /// `owner_network` ([`warm_copy_to_evict`]), to make room for an owner
+    /// load of `owner_network` that does not fit, and records it for the
+    /// heartbeats (`LoadRefusal::evicted`), so the orchestrator places the
+    /// copy again on a node with room rather than send it back here. A warm
+    /// copy is never stepped (copy discipline), so dropping one stops no
+    /// running network. Returns the dropped network and its neurons; `None`
+    /// when the node holds no such copy. `refused`: the owner load's
+    /// refusal, reported with the eviction.
+    async fn evict_warm_copy_for(
+        &self,
+        owner_network: &str,
+        refused: crate::node_loads::LoadRefused,
+    ) -> Option<(String, usize)> {
+        let networks = {
+            let state = self.state.read().await;
+            state
+                .networks
+                .iter()
+                .filter(|(id, _)| id.as_str() != owner_network)
+                .map(|(id, net)| (id.clone(), Arc::clone(net)))
+                .collect::<Vec<_>>()
+        };
+        let mut copies = Vec::with_capacity(networks.len());
+        for (id, net) in &networks {
+            // A copy held long (an owner in a long step) is no warm copy:
+            // a held warm copy takes its lock for a moment each poll.
+            let Ok(net) = tokio::time::timeout(Duration::from_millis(250), net.read()).await else {
+                continue;
+            };
+            #[cfg(feature = "stable_executor_live")]
+            if net.stable_executor_registered() {
+                continue;
+            }
+            copies.push((
+                id.as_str(),
+                !net.owns_active_layers(),
+                net.runner.total_neurons(),
+            ));
+        }
+        let victim = warm_copy_to_evict(copies.iter().copied(), owner_network)?.to_owned();
+        let neurons = copies
+            .iter()
+            .find(|(id, _, _)| *id == victim)
+            .map_or(0, |(_, _, neurons)| *neurons);
+        drop(copies);
+        drop(networks);
+        let removed = {
+            let mut state = self.state.write().await;
+            let removed = state.networks.remove(&victim)?;
+            state.sensory_ingress_mailboxes.remove(&victim);
+            state.network_load_fingerprints.remove(&victim);
+            state.provisional_networks.remove(&victim);
+            state.load_refusals.insert(
+                victim.clone(),
+                (
+                    proto::LoadRefusal {
+                        network_id: victim.clone(),
+                        load_fingerprint: 0,
+                        peak_bytes: refused.bytes,
+                        available_bytes: refused.available,
+                        networks_running: u32::try_from(refused.networks_running)
+                            .unwrap_or(u32::MAX),
+                        refused_at_ms: now_ms(),
+                        evicted: true,
+                        owner_load: false,
+                    },
+                    std::time::Instant::now(),
+                ),
+            );
+            removed
+        };
+        nm_err!(
+            "[warn] Dropped this node's warm copy of network {} ({} neurons, not stepped) to make room for the owner load of {} ({} MB estimated peak, {} MB available for loads): a warm copy is redundant, and the orchestrator places it again on a node with room",
+            victim,
+            neurons,
+            owner_network,
+            refused.bytes >> 20,
+            refused.available >> 20
+        );
+        // Its step task lets go of it within a hold poll; the runner is freed
+        // off the async workers, then the allocator's free pages go back to
+        // the kernel, and the memory sample (cached for 500 ms) moves on.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&removed) > 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(WARM_COPY_IDLE_POLL).await;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(removed);
+            crate::monitor::release_free_heap(false);
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        Some((victim, neurons))
     }
 
     /// The refusals this node reports in its heartbeat: those of the last
@@ -23254,12 +23596,24 @@ impl DistributedNode {
     /// The budget's answer for a load: no permit for one that is already
     /// applied or small; a permit; or a refusal, when its estimated peak
     /// does not fit in what the node can still allocate beside the networks
-    /// it runs (`LoadBudget::acquire_beside`). A reload of a network the
-    /// node runs whose import does not fit may still change the running
-    /// copy's layers: it is admitted for its payload alone, and goes ahead
-    /// only if that payload is the running copy's
-    /// ([`LoadAdmission::WithoutImport`]). A load retried after a failed
-    /// fetch keeps the place in line it first had.
+    /// it runs (`LoadBudget::acquire_beside`).
+    ///
+    /// - An owner load (one that makes the node own layers of its network,
+    ///   [`load_makes_owner`]) makes room first: the node drops its warm
+    ///   copies of other networks, largest first, until the load fits
+    ///   ([`Self::evict_warm_copy_for`]). Only if it still does not fit is it
+    ///   refused, as an owner load the orchestrator alerts on.
+    /// - A warm (backup-only) load is redundant: it is never started past
+    ///   what the node can allocate, even on a node that runs nothing (a
+    ///   whole-network copy bigger than the node took it into the OOM killer
+    ///   on every restart, 20 Dec 2026).
+    /// - A reload of a network the node runs whose import does not fit may
+    ///   still change the running copy's layers: it is admitted for its
+    ///   payload alone, and goes ahead only if that payload is the running
+    ///   copy's ([`LoadAdmission::WithoutImport`]).
+    ///
+    /// A load retried after a failed fetch keeps the place in line it first
+    /// had.
     async fn admit_load(&self, command: &NetworkCommand) -> LoadAdmission {
         let (applied, reload) = {
             let state = self.state.read().await;
@@ -23279,12 +23633,17 @@ impl DistributedNode {
         }
         let load = (command.load_fingerprint != 0)
             .then_some((command.network_id.as_str(), command.load_fingerprint));
+        let owner = load_makes_owner(command);
         // The networks this node runs, asked whenever the load is judged:
-        // one that started while the load waited counts.
+        // one that started while the load waited counts. A warm load is
+        // judged as if one ran: it never runs alone past the node's room.
         let state = Arc::clone(&self.state);
         let networks_running = move || {
             let state = Arc::clone(&state);
-            async move { state.read().await.networks.len() }
+            async move {
+                let running = state.read().await.networks.len();
+                if owner { running } else { running.max(1) }
+            }
         };
         let budget = crate::node_loads::LoadBudget::node();
         let refusal = |refused: crate::node_loads::LoadRefused| proto::LoadRefusal {
@@ -23293,14 +23652,46 @@ impl DistributedNode {
             peak_bytes: refused.bytes,
             available_bytes: refused.available,
             networks_running: u32::try_from(refused.networks_running).unwrap_or(u32::MAX),
-            refused_at_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_millis() as u64),
+            refused_at_ms: now_ms(),
+            evicted: false,
+            owner_load: owner,
         };
-        let permit = match budget
+        let mut admitted = budget
             .acquire_beside(load, bytes, networks_running.clone())
-            .await
-        {
+            .await;
+        if owner {
+            let mut dropped = Vec::new();
+            loop {
+                let Err(refused) = &admitted else {
+                    break;
+                };
+                let refused = *refused;
+                let Some(evicted) = self.evict_warm_copy_for(&command.network_id, refused).await
+                else {
+                    break;
+                };
+                dropped.push(evicted.0);
+                admitted = budget
+                    .acquire_beside(load, bytes, networks_running.clone())
+                    .await;
+            }
+            if !dropped.is_empty() {
+                nm_err!(
+                    "[warn] Owner load of network {} ({} MB estimated peak): dropped the warm copies of {:?} to make room; {}",
+                    command.network_id,
+                    bytes >> 20,
+                    dropped,
+                    match &admitted {
+                        Ok(_) => "it fits now and is loaded".to_owned(),
+                        Err(refused) => format!(
+                            "it still does not fit ({} MB available for loads)",
+                            refused.available >> 20
+                        ),
+                    }
+                );
+            }
+        }
+        let permit = match admitted {
             Ok(permit) => permit,
             Err(refused) if reload => {
                 let payload_bytes = command.payload_bytes.max(command.config_json.len() as u64);
@@ -25601,22 +25992,59 @@ impl DistributedNeuromorphic for DistributedNode {
                             .is_some_and(|status| {
                                 status.distribution.remove(&req.node_id).is_some()
                             });
-                    nm_err!(
-                        "[alert] [placement] Node {} refused to load network {}: its {} MB estimated peak does not fit in the {} MB it can still allocate for loads beside the {} network(s) it runs. {} queued load(s) dropped; {}",
-                        req.node_id,
-                        refusal.network_id,
-                        refusal.peak_bytes >> 20,
-                        refusal.available_bytes >> 20,
-                        refusal.networks_running,
-                        dropped,
-                        if runs_it {
-                            "its running copy stays as it is, and the load is not sent again while the node lacks room for it"
-                        } else if unassigned {
-                            "it is placed again off this node, or left unplaced until a node has room"
-                        } else {
-                            "it is kept off this node while the node lacks room for it"
-                        }
-                    );
+                    let outcome = if runs_it {
+                        "its running copy stays as it is, and the load is not sent again while the node lacks room for it"
+                    } else if unassigned {
+                        "it is placed again off this node, or left unplaced until a node has room"
+                    } else {
+                        "it is kept off this node while the node lacks room for it"
+                    };
+                    if refusal.evicted {
+                        nm_err!(
+                            "[warn] [placement] Node {} dropped its warm copy of network {} to make room for an owner load ({} MB estimated peak, {} MB available for loads). {} queued load(s) dropped; the copy is placed again on a node with room, and not on this one while it reports the drop",
+                            req.node_id,
+                            refusal.network_id,
+                            refusal.peak_bytes >> 20,
+                            refusal.available_bytes >> 20,
+                            dropped
+                        );
+                    } else if refusal.owner_load {
+                        // An owner refused: the layers it was to own are not
+                        // owned there. A pinned layer is placed elsewhere
+                        // while the refusal holds (placement pass).
+                        let pinned = state
+                            .layer_pins
+                            .for_network(&refusal.network_id)
+                            .is_some_and(|pins| pins.values().any(|node| *node == req.node_id));
+                        let protected = state.node_sharing.is_protected(&refusal.network_id);
+                        nm_err!(
+                            "[alert] [placement] Node {} refused the OWNER load of network {}{}{}: its {} MB estimated peak does not fit in the {} MB it can still allocate for loads beside the {} network(s) it runs, with no warm copy of another network left to drop. The layers it was to own are not owned there. {} queued load(s) dropped; {}",
+                            req.node_id,
+                            refusal.network_id,
+                            if protected { " (protected)" } else { "" },
+                            if pinned {
+                                " (layers pinned to this node: placed elsewhere while it lacks room)"
+                            } else {
+                                ""
+                            },
+                            refusal.peak_bytes >> 20,
+                            refusal.available_bytes >> 20,
+                            refusal.networks_running,
+                            dropped,
+                            outcome
+                        );
+                    } else {
+                        nm_err!(
+                            "[alert] [placement] Node {} refused to load network {}: its {} MB estimated peak does not fit in the {} MB it can still allocate for loads beside the {} network(s) it runs. {} queued load(s) dropped; {}",
+                            req.node_id,
+                            refusal.network_id,
+                            refusal.peak_bytes >> 20,
+                            refusal.available_bytes >> 20,
+                            refusal.networks_running,
+                            dropped,
+                            outcome
+                        );
+                    }
                     needs_rebalance = true;
                 }
                 // Refusals the worker no longer reports are forgotten.
@@ -31072,6 +31500,7 @@ mod tests {
             available_bytes: 8 << 30,
             networks_running: 1,
             refused_at_ms: 1,
+            ..Default::default()
         };
         let heartbeat = |headroom| HeartbeatRequest {
             node_id: refuser.clone(),
@@ -41377,6 +41806,144 @@ mod copy_discipline_tests {
         net
     }
 
+    #[test]
+    fn an_owner_load_is_one_that_hosts_a_layer_that_is_not_a_backup() {
+        let load = |layers: &[u32], backup: &[u32]| NetworkCommand {
+            layers: layers.to_vec(),
+            redundant_layers: backup.to_vec(),
+            ..Default::default()
+        };
+        assert!(load_makes_owner(&load(&[1, 2], &[0])), "owns 1 and 2");
+        assert!(
+            load_makes_owner(&load(&[0, 1, 2], &[])),
+            "the whole network"
+        );
+        assert!(load_makes_owner(&load(&[], &[])), "a single-target load");
+        assert!(!load_makes_owner(&load(&[0, 1], &[0, 1])), "a warm copy");
+    }
+
+    #[test]
+    fn the_largest_warm_copy_of_another_network_is_dropped_first() {
+        let networks = [
+            ("shared", true, 9_000),
+            ("banc", true, 140_000),
+            ("tenant", false, 500_000),
+            ("nao", true, 1_200),
+        ];
+        assert_eq!(warm_copy_to_evict(networks, "shared"), Some("banc"));
+        // Its own network's copy and an owner are never dropped.
+        assert_eq!(
+            warm_copy_to_evict([("shared", true, 9_000), ("tenant", false, 1)], "shared"),
+            None
+        );
+        // Ties: the lowest id.
+        assert_eq!(
+            warm_copy_to_evict([("b", true, 5), ("a", true, 5)], "x"),
+            Some("a")
+        );
+    }
+
+    /// Review of #194, item 2: warm copies only where a node has room for
+    /// the whole load; a layer whose only warm copy was dropped keeps one on
+    /// a kept node other than its owner, and owners never move.
+    #[test]
+    fn warm_copies_are_kept_only_where_a_node_has_room() {
+        let mut assignments = vec![
+            ("qc00".to_owned(), vec![1, 2], vec![0]),
+            ("qc02".to_owned(), vec![], vec![1, 2]),
+            ("qc03".to_owned(), vec![], vec![0]),
+            ("qc04".to_owned(), vec![0], vec![]),
+        ];
+        let (dropped, unbacked) =
+            drop_warm_copies_without_room(&mut assignments, |node_id| node_id == "qc02");
+        assert_eq!(dropped, ["qc02"]);
+        assert!(unbacked.is_empty());
+        assert_eq!(
+            assignments,
+            vec![
+                ("qc00".to_owned(), vec![1, 2], vec![0]),
+                ("qc03".to_owned(), vec![], vec![0, 1, 2]),
+                ("qc04".to_owned(), vec![0], vec![]),
+            ],
+            "layers 1 and 2 keep a warm copy on qc03, the warm-only node with room"
+        );
+        // No node but the owners has room: the owners back each other's
+        // layers where they can, and a layer no other node can back is
+        // reported.
+        let mut assignments = vec![
+            ("qc04".to_owned(), vec![0, 1, 2], vec![]),
+            ("qc02".to_owned(), vec![], vec![0, 1, 2]),
+        ];
+        let (dropped, unbacked) =
+            drop_warm_copies_without_room(&mut assignments, |node_id| node_id == "qc02");
+        assert_eq!(dropped, ["qc02"]);
+        assert_eq!(unbacked, [0, 1, 2]);
+        assert_eq!(
+            assignments,
+            vec![("qc04".to_owned(), vec![0, 1, 2], vec![])]
+        );
+        // An owner without room is never dropped.
+        let mut assignments = vec![("qc00".to_owned(), vec![0], vec![])];
+        let (dropped, _) = drop_warm_copies_without_room(&mut assignments, |_| true);
+        assert!(dropped.is_empty());
+        assert_eq!(assignments.len(), 1);
+    }
+
+    /// Review of #194, item 1: an owner load that does not fit makes room
+    /// by dropping the node's warm copies of other networks, largest first.
+    /// Owners, and the copy of the owner load's own network, are never
+    /// dropped, and each drop is reported to the orchestrator
+    /// (`LoadRefusal::evicted`), which places the copy again elsewhere.
+    #[tokio::test]
+    async fn an_owner_load_drops_warm_copies_of_other_networks_to_make_room() {
+        let node = DistributedNode::new("qc00".to_owned(), false);
+        let runner = || {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            )
+        };
+        {
+            let mut state = node.state.write().await;
+            for net in [
+                managed("drosophila_banc_0", runner(), &[], &[0]),
+                managed("tenant", runner(), &[0], &[]),
+                managed("shared", runner(), &[], &[1, 2]),
+            ] {
+                state
+                    .networks
+                    .insert(net.id.clone(), Arc::new(RwLock::new(net)));
+            }
+        }
+        let refused = crate::node_loads::LoadRefused {
+            bytes: 23 << 30,
+            available: 9 << 30,
+            networks_running: 3,
+        };
+        let evicted = node.evict_warm_copy_for("shared", refused).await;
+        assert_eq!(
+            evicted.map(|(id, _)| id).as_deref(),
+            Some("drosophila_banc_0")
+        );
+        {
+            let state = node.state.read().await;
+            assert!(!state.networks.contains_key("drosophila_banc_0"));
+            assert!(state.networks.contains_key("tenant"), "an owner stays");
+            assert!(state.networks.contains_key("shared"), "its own copy stays");
+        }
+        let reported = node.reported_load_refusals().await;
+        assert_eq!(reported.len(), 1);
+        assert!(reported[0].evicted);
+        assert!(!reported[0].owner_load);
+        assert_eq!(reported[0].network_id, "drosophila_banc_0");
+        assert_eq!(reported[0].peak_bytes, 23 << 30);
+        // No warm copy of another network is left to drop.
+        assert!(node.evict_warm_copy_for("shared", refused).await.is_none());
+    }
+
     #[tokio::test]
     async fn a_held_warm_copy_is_not_stepped_and_schedules_one_refresh() {
         let node = DistributedNode::new("qc03".to_owned(), false);
@@ -42801,6 +43368,138 @@ mod central_backup_tests {
         assert!(distribution["qc04"].layers.contains(&0));
         assert!(!distribution["qc02"].layers.contains(&0));
         assert!(distribution["qc02"].backup_layers.contains(&0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn set_memory(
+        state: &mut NodeState,
+        node_id: &str,
+        limit: u64,
+        headroom: u64,
+        refusals: Vec<proto::LoadRefusal>,
+    ) {
+        let node = state.nodes.get_mut(node_id).expect("node");
+        node.resources = Some(Resources {
+            memory_limit_bytes: limit,
+            memory_headroom_bytes: headroom,
+            load_refusals: refusals,
+            ..Default::default()
+        });
+    }
+
+    /// Review of #194, item 1: a node a layer is pinned to that refused the
+    /// network's owner load for lack of memory (and does not run it) is not
+    /// left owning the layer it will not load: the layer is placed normally,
+    /// with an alert, while the refusal holds, and goes back to its pinned
+    /// node once the node has room.
+    #[tokio::test]
+    async fn a_pinned_layer_whose_node_refused_its_owner_load_is_placed_elsewhere() {
+        let root = temp_root("pin-refused");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(
+            &orchestrator,
+            "net",
+            &payload,
+            1,
+            &["qc02", "qc03", "qc04"],
+            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+        )
+        .await;
+        let gib = 1u64 << 30;
+        let refusal = proto::LoadRefusal {
+            network_id: "net".to_owned(),
+            peak_bytes: 4 * gib,
+            available_bytes: 0,
+            networks_running: 1,
+            refused_at_ms: 1,
+            owner_load: true,
+            ..Default::default()
+        };
+        {
+            let mut state = orchestrator.state.write().await;
+            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"qc04"}}"#).expect("valid pins");
+            state.release_startup_placement_hold(Duration::from_secs(60));
+            set_memory(&mut state, "qc04", 16 * gib, gib, vec![refusal.clone()]);
+        }
+        orchestrator.rebalance_networks().await;
+        {
+            let state = orchestrator.state.read().await;
+            let distribution = &state.network_registry["net"].distribution;
+            assert!(
+                distribution
+                    .get("qc04")
+                    .is_none_or(|range| !range.layers.contains(&0)),
+                "{distribution:?}"
+            );
+            assert!(
+                distribution.values().any(|range| range.layers.contains(&0)),
+                "layer 0 keeps an owner: {distribution:?}"
+            );
+            assert!(!queued_nodes(&state, "net").contains(&"qc04".to_owned()));
+            assert!(state.layer_pin_refusal_alerts.contains(&(
+                "net".to_owned(),
+                0,
+                "qc04".to_owned()
+            )));
+            assert!(state.layer_pin_alerts.is_empty(), "qc04 is connected");
+        }
+        // qc04 has room for the load now: the pin applies again.
+        {
+            let mut state = orchestrator.state.write().await;
+            set_memory(&mut state, "qc04", 16 * gib, 15 * gib, vec![refusal]);
+        }
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        assert!(
+            state.network_registry["net"].distribution["qc04"]
+                .layers
+                .contains(&0)
+        );
+        assert!(state.layer_pin_refusal_alerts.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review of #194, item 2: a node with no room for a network's whole
+    /// load beside what it runs gets no warm copy of it; the network keeps
+    /// its warm copy on a node with room.
+    #[tokio::test]
+    async fn a_warm_copy_goes_only_where_a_node_has_room_for_it() {
+        let root = temp_root("warm-room");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(
+            &orchestrator,
+            "net",
+            &payload,
+            1,
+            &["qc00", "qc02", "qc04"],
+            &[("qc00", &[0], &[])],
+        )
+        .await;
+        let gib = 1u64 << 30;
+        {
+            let mut state = orchestrator.state.write().await;
+            state.release_startup_placement_hold(Duration::from_secs(60));
+            // qc02: 20 GB, nothing left for loads; qc04: 80 GB, plenty.
+            set_memory(&mut state, "qc02", 20 * gib, 0, Vec::new());
+            set_memory(&mut state, "qc04", 80 * gib, 70 * gib, Vec::new());
+        }
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        let distribution = &state.network_registry["net"].distribution;
+        assert!(distribution["qc00"].layers.contains(&0), "{distribution:?}");
+        assert!(!distribution.contains_key("qc02"), "{distribution:?}");
+        assert!(
+            distribution["qc04"].backup_layers.contains(&0),
+            "{distribution:?}"
+        );
+        assert!(!queued_nodes(&state, "net").contains(&"qc02".to_owned()));
+        assert!(state.warm_copy_verdicts["net"].contains("qc02"));
+        drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
 

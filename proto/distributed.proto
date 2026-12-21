@@ -514,6 +514,15 @@ message LoadRefusal {
   // When it refused, in milliseconds since the Unix epoch: the orchestrator
   // acts once per refusal.
   uint64 refused_at_ms = 6;
+  // Not a refused load: the node dropped its warm (backup-only) copy of this
+  // network to make room for an owner load of another network. It no longer
+  // runs the copy, and is no candidate for it while it reports this (peak
+  // and available bytes are those of the owner load that needed the room).
+  bool evicted = 7;
+  // The refused load would have made the node an owner (active layers) of
+  // the network: the orchestrator alerts, and places a layer pinned to this
+  // node elsewhere while the refusal holds.
+  bool owner_load = 8;
 }
 message HeartbeatRequest {
   string node_id = 1;
