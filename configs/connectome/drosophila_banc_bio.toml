@@ -109,6 +109,10 @@ transduction_depression = false
 # rest.
 input_resistance_scaling = true
 input_resistance_min_synapses = 20
+# Unannotated bodies are of unknown completeness (mostly fragments below the
+# floor): their input count is not their size, so they get the median gain of
+# the sized neurons instead of the floor's maximum (69.6 here).
+input_resistance_unknown_size_super_classes = ["unannotated"]
 
 [growth]
 enabled = true
@@ -251,6 +255,22 @@ release_max_hz = 50.0
 assumed = true
 why = "lobula columns without intracellular recordings: assumed graded like their medulla neighbours"
 
+# T4's flanking inputs Mi9 (preferred side) and Mi4 (null side) are slow and
+# sustained, a temporal low-pass, while its central inputs Mi1 and Tm3 are
+# fast and transient (Arenz et al. 2017, doi:10.1016/j.cub.2017.01.051, as
+# summarised by Borst 2018, doi:10.1371/journal.pcbi.1006240, whose model
+# uses a 50 ms low-pass for the flanks). This delay between the arms is what
+# makes T4 direction-selective; with one time constant for every column cell
+# the arms are synchronous.
+[[vision.graded]]
+name = "Visual:column-sustained"
+types = ["Mi4", "Mi9"]
+super_classes = ["optic_lobe_intrinsic"]
+tonic_current = 3.0
+tau_ms = 50.0
+release_max_hz = 50.0
+why = "Mi4 and Mi9 are slow, sustained (low-pass) T4 inputs (Arenz et al. 2017)"
+
 [[vision.graded]]
 name = "Visual:column"
 type_prefixes = ["Mi", "Tm", "T4", "T5"]
@@ -313,3 +333,29 @@ tau_ms = 50.0
 release_max_hz = 20.0
 assumed = true
 why = "no glia model in AARNN (astrocyte Ca2+ / gliotransmission / K+ buffering): passive graded placeholder"
+
+# The anterior paired lateral neuron (APL) is non-spiking: its graded,
+# localised GABA release gives the Kenyon cells feedback inhibition (Amin et
+# al. 2020, doi:10.7554/eLife.56954). As a spiking point neuron with 16,574
+# input synapses its input-resistance gain is 0.08 and the KCs ran without
+# their feedback (BANC: 99 % of KCs active at 13 Hz at rest). Non-spiking is
+# measured; the membrane time constant and release ceiling are ASSUMED, as
+# for the other graded classes.
+[[graded]]
+name = "MB:APL"
+types = ["APL"]
+tonic_current = 0.0
+tau_ms = 20.0
+release_max_hz = 50.0
+why = "APL is non-spiking with graded, localised GABA release (Amin et al. 2020); tau and release ceiling assumed"
+
+# Bodies annotated as non-neural (trachea, not_a_neuron) are kept, as every
+# body is, but have no excitable membrane: passive like the glia.
+[[graded]]
+name = "NonNeural:passive"
+super_classes = ["trachea", "not_a_neuron"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+assumed = true
+why = "annotated non-neural bodies: kept, passive graded placeholder, never fire"

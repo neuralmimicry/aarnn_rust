@@ -379,6 +379,13 @@ pub struct BioDynamics {
     /// floor on the gain's denominator, for barely connected cells).
     #[serde(default = "min_input_synapses_default")]
     pub input_resistance_min_synapses: u64,
+    /// Super classes whose reconstructions are of unknown completeness (the
+    /// unannotated bodies, mostly fragments of fewer than the floor's input
+    /// synapses): their input count says nothing about their size, so they
+    /// get the median gain of the sized neurons, a typical neuron, instead of
+    /// the floor's maximum.
+    #[serde(default)]
+    pub input_resistance_unknown_size_super_classes: Vec<String>,
     /// Transduction is a receptor current in the afferent's own membrane,
     /// not a vesicular synapse: with this off the channel nodes get their own
     /// type (`Sensory:transduction`) without short-term depression, so an
@@ -1297,7 +1304,9 @@ fn input_gains(cfg: &BioConfig, ds: &Dataset, lay: &Layout, in_syn: &[u64]) -> (
     ref_n.sort_unstable();
     let n_ref = ref_n.get(ref_n.len() / 2).copied().unwrap_or(0).max(1) as f64;
     let floor = cfg.dynamics.input_resistance_min_synapses.max(1);
-    let gain: Vec<f64> = (0..h)
+    let unknown = &cfg.dynamics.input_resistance_unknown_size_super_classes;
+    let is_unknown = |k: usize| unknown.contains(&ds.neurons[k].super_class);
+    let mut gain: Vec<f64> = (0..h)
         .map(|k| {
             if is_sensory(k) || is_graded(k) {
                 1.0
@@ -1306,6 +1315,19 @@ fn input_gains(cfg: &BioConfig, ds: &Dataset, lay: &Layout, in_syn: &[u64]) -> (
             }
         })
         .collect();
+    let mut sized: Vec<f64> = (0..h)
+        .filter(|&k| !(is_sensory(k) || is_graded(k) || is_unknown(k)))
+        .map(|k| gain[k])
+        .collect();
+    sized.sort_by(f64::total_cmp);
+    let typical = sized.get(sized.len() / 2).copied().unwrap_or(1.0);
+    let mut unknown_cells = 0usize;
+    for k in 0..h {
+        if is_unknown(k) && !(is_sensory(k) || is_graded(k)) {
+            gain[k] = typical;
+            unknown_cells += 1;
+        }
+    }
     let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for (k, n) in ds.neurons.iter().enumerate() {
         by_class
@@ -1334,6 +1356,9 @@ fn input_gains(cfg: &BioConfig, ds: &Dataset, lay: &Layout, in_syn: &[u64]) -> (
         "reference_cells": ref_n.len(),
         "n_ref": n_ref,
         "floor_input_synapses": floor,
+        "unknown_size": {"super_classes": unknown, "cells": unknown_cells,
+                         "gain": typical,
+                         "rule": "median gain of the sized spiking neurons"},
         "scaled_cells": pct(&mut scaled),
         "by_super_class": classes,
     });

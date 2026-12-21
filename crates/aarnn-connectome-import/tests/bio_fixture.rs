@@ -327,7 +327,8 @@ fn every_cell_and_synapse_is_imported_and_glia_are_graded() {
     // Every edge is one entry of w_hh_rec (rows = post, cols = pre) with
     // weight count x scale x sign(pre) x the post cell's input-resistance
     // gain: n_ref / max(input synapses, floor) on spiking central cells, 1 on
-    // sensory afferents and graded classes (here the glia).
+    // sensory afferents and graded classes (here the glia), the sized cells'
+    // median on bodies of unknown completeness (here the unannotated one).
     let idx = |id: &str| cells().iter().position(|c| c.0 == id).unwrap() as u64;
     let w = csr_map(&snap["w_hh_rec"][0]);
     assert_eq!(w.len(), edges().len());
@@ -340,12 +341,26 @@ fn every_cell_and_synapse_is_imported_and_glia_are_graded() {
     for (_, post, c) in edges() {
         *in_syn.entry(post).or_default() += f64::from(c);
     }
+    // The unannotated body (unknown completeness) gets the median gain of
+    // the sized spiking cells instead of its own count's.
+    let sized = |post: &str| n_ref / in_syn.get(post).copied().unwrap_or(0.0).max(floor);
+    let mut sized_gains: Vec<f64> = cells()
+        .iter()
+        .filter(|c| !c.2.starts_with("sensory") && c.0 != GLIA && c.0 != UNANNOTATED)
+        .map(|c| sized(c.0))
+        .collect();
+    sized_gains.sort_by(f64::total_cmp);
+    let typical = sized_gains[sized_gains.len() / 2];
+    assert_eq!(ir["unknown_size"]["cells"], 1);
+    assert!((ir["unknown_size"]["gain"].as_f64().unwrap() - typical).abs() < 1e-12);
     let gain = |post: &str| {
         let row = cells().into_iter().find(|c| c.0 == post).unwrap();
         if row.2.starts_with("sensory") || post == GLIA {
             1.0
+        } else if post == UNANNOTATED {
+            typical
         } else {
-            n_ref / in_syn[post].max(floor)
+            sized(post)
         }
     };
     for (pre, post, c) in edges() {
