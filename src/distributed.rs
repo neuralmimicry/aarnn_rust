@@ -10856,10 +10856,18 @@ struct RunnerParameters {
 }
 
 impl RunnerParameters {
-    /// A fresh runner for `net` with these parameters, ready for an import.
-    fn new_runner(self, net: NetworkConfig) -> Runner {
+    /// A fresh runner for `snapshot`'s configuration with these parameters,
+    /// ready for its import (`Runner::for_snapshot_import`).
+    fn new_runner_for(self, snapshot: &crate::runner::Snapshot) -> Runner {
         #[allow(unused_mut)]
-        let mut runner = Runner::new(self.lif, self.stdp, net, self.model, self.learning);
+        let mut runner = Runner::for_snapshot_import(
+            self.lif,
+            self.stdp,
+            snapshot.net.clone(),
+            self.model,
+            self.learning,
+            snapshot.loads_sparse(),
+        );
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         runner.set_morpho_async(self.morpho_async);
         runner
@@ -10888,7 +10896,7 @@ fn build_warm_copy_runner(
         .map_err(|error| format!("owner {source} snapshot does not decode: {error}"))?;
     drop(snapshot_json);
     let owner_step = snapshot.t as u64;
-    let mut runner = parameters.new_runner(snapshot.net.clone());
+    let mut runner = parameters.new_runner_for(&snapshot);
     runner
         .import_snapshot(snapshot)
         .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
@@ -23287,7 +23295,7 @@ impl DistributedNode {
                         let has_snapshot_topo = false;
                         let built = crate::node_loads::run_background(move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
-                            let mut runner = runner_parameters.new_runner(snapshot.net.clone());
+                            let mut runner = runner_parameters.new_runner_for(&snapshot);
                             runner
                                 .import_snapshot(*snapshot)
                                 .map(|()| runner)
@@ -23533,6 +23541,10 @@ impl DistributedNode {
                         cfg.aarnn_layer_depth = cmd.desired_aarnn_depth as usize;
                         cfg
                     };
+                    // A snapshot whose weights load sparse is imported into
+                    // an import shell (`Runner::for_snapshot_import`),
+                    // never into dense matrices of its size.
+                    let loads_sparse = snapshot.as_ref().is_some_and(|snap| snap.loads_sparse());
                     // Default distributed networks to full AARNN mode if not specified.
                     if cmd.neuron_model.is_empty() || cmd.neuron_model == "aarnn" {
                         net_cfg.growth_enabled = true;
@@ -23577,8 +23589,21 @@ impl DistributedNode {
                         let active_layers = active_layers.clone();
                         crate::node_loads::run_background(move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
-                            let mut runner =
-                                Runner::new(lif, stdp, net_cfg.clone(), model, learning);
+                            let mut runner = Runner::for_snapshot_import(
+                                lif,
+                                stdp,
+                                net_cfg.clone(),
+                                model,
+                                learning,
+                                loads_sparse,
+                            );
+                            if loads_sparse {
+                                nm_log!(
+                                    "[info] LoadNetwork for {}: its weights load sparse; importing into an import shell ({} bytes of weights)",
+                                    network_id,
+                                    runner.resident_weight_bytes()
+                                );
+                            }
                             let import_error = snapshot.and_then(|snapshot| {
                                 runner
                                     .import_snapshot(*snapshot)
@@ -28568,6 +28593,146 @@ mod tests {
             applied_before,
             "the failed load is not reported as applied"
         );
+    }
+
+    /// An AARNN `LoadNetwork` of a snapshot whose weights load sparse (CSR,
+    /// growth and plasticity on) imports it into an import shell rather
+    /// than dense matrices of its size, and holds the runner a direct import
+    /// into a default runner gives (the step bench's load), before and after
+    /// steps. With `NM_SPARSE_PARITY_DIR` set, also the import agent's BANC
+    /// parity file `parity_csr.snapshot.json` (run it in release with
+    /// `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1`, see
+    /// `runner::sparse_tests::imported_parity_pair_runs_identically`).
+    #[tokio::test]
+    async fn load_network_imports_a_sparse_snapshot_like_a_direct_import() {
+        let net = NetworkConfig {
+            num_sensory_neurons: 6,
+            num_output_neurons: 4,
+            num_hidden_layers: 1,
+            max_layers: 1,
+            num_hidden_per_layer_initial: 24,
+            p_hidden: 0.3,
+            use_morphology: false,
+            morpho_growth_enabled: false,
+            growth_enabled: true,
+            aarnn_plasticity_enabled: true,
+            weight_storage: crate::config::WeightStorage::Sparse,
+            ..NetworkConfig::default()
+        };
+        let mut built = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        built.rng = fastrand::Rng::with_seed(0x5eed);
+        let mut sources = vec![(
+            "synthetic".to_owned(),
+            serde_json::to_string(&built.snapshot()).expect("snapshot json"),
+        )];
+        if let Some(dir) = std::env::var_os("NM_SPARSE_PARITY_DIR") {
+            let path = std::path::Path::new(&dir).join("parity_csr.snapshot.json");
+            sources.push((
+                "parity".to_owned(),
+                std::fs::read_to_string(path).expect("parity CSR snapshot"),
+            ));
+        }
+        let steps = std::env::var("NM_SPARSE_LOAD_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        for (name, text) in sources {
+            assert!(
+                crate::runner::decode_snapshot_with_profile_backfill(&text)
+                    .expect("decode")
+                    .loads_sparse(),
+                "{name} loads sparse"
+            );
+            let node = DistributedNode::new("worker".to_owned(), false);
+            let mut command =
+                load_command(&name, text.clone().into_bytes(), vec![0], Vec::new(), 1);
+            command.neuron_model = "aarnn".to_owned();
+            command.learning_rule = "aarnn".to_owned();
+            node.handle_command(command).await;
+            let net_arc = node
+                .state
+                .read()
+                .await
+                .networks
+                .get(&name)
+                .cloned()
+                .expect("loaded");
+            let mut net = net_arc.write().await;
+            let loaded = &mut net.runner;
+            assert!(loaded.any_sparse_weights(), "{name} is held sparse");
+
+            let mut direct = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            direct.import_network_json(&text).expect("direct import");
+            direct.layer_range = Some(0..1);
+            // A snapshot without runtime state (an importer's) keeps the
+            // output feedback map and the growth I/O targets of the runner
+            // it is imported into. `LoadNetwork`'s come from the snapshot's
+            // configuration (its I/O counts, and
+            // `restore_configured_io_dimensions`; the shell's import sets
+            // them so, `Runner::apply_network_io_defaults`);
+            // a default runner has none. They are compared apart, and the
+            // two runners step with their own.
+            let resumed = serde_json::from_str::<serde_json::Value>(&text)
+                .expect("json")
+                .get("runtime_state")
+                .is_some_and(|state| !state.is_null());
+            if !resumed {
+                assert!(!loaded.feedback_enabled);
+                let outputs = loaded.net.num_output_neurons;
+                let inputs = loaded.net.num_sensory_neurons.max(1);
+                let expected: Vec<i32> = (0..outputs).map(|k| (k % inputs) as i32).collect();
+                assert_eq!(loaded.feedback_map, expected);
+                #[cfg(feature = "growth3d")]
+                assert_eq!(
+                    (loaded.target_num_sensory, loaded.target_num_output),
+                    (loaded.net.num_sensory_neurons, outputs)
+                );
+            }
+            let state_of = |r: &Runner| {
+                let mut v = serde_json::to_value(r.snapshot()).expect("json");
+                if !resumed {
+                    let state = &mut v["runtime_state"];
+                    for key in ["feedback_map", "target_num_sensory", "target_num_output"] {
+                        state[key] = serde_json::Value::Null;
+                    }
+                }
+                v
+            };
+            assert!(
+                state_of(loaded) == state_of(&direct),
+                "{name} after the load"
+            );
+            let n_in = direct.net.num_sensory_neurons;
+            for r in [&mut *loaded, &mut direct] {
+                #[cfg(all(feature = "morpho", feature = "growth3d"))]
+                r.set_morpho_async(false);
+                fastrand::seed(0x5eed);
+                r.rng = fastrand::Rng::with_seed(0x5eed);
+                for step in 0..steps {
+                    let x: Vec<i8> = (0..n_in)
+                        .map(|i| i8::from((step * 7 + i * 3) % 5 < 2))
+                        .collect();
+                    r.step(Some(&x));
+                }
+            }
+            assert!(
+                state_of(loaded) == state_of(&direct),
+                "{name} after {steps} steps"
+            );
+            eprintln!("[sparse] LoadNetwork of {name}: {steps} steps identical to a direct import");
+        }
     }
 
     /// PR-6 N2: a reload into a fresh runner leaves the network exactly as a
