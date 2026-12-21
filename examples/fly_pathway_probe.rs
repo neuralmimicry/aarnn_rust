@@ -49,7 +49,11 @@
 //! lattice; the disc edge is smoothed over one acceptance angle.
 //!
 //! `--bio TYPE:field=value` sets a neuron type's bio parameter and
-//! `--bio field=value` the network default (`aarnn_bio`), for controls. Each
+//! `--bio field=value` the network default (`aarnn_bio`), for controls.
+//! `--sensory-type NAME` moves every sensory channel node to a new type copied
+//! from its current one (the afferent neurons keep theirs), so `--bio NAME:...`
+//! changes only the stimulus-to-afferent coupling. `--cell-spikes PATH`
+//! writes every hidden cell's spike count per block. Each
 //! block also reports a census of every hidden cell by region (spiking
 //! cells' rate distribution and membrane potential; graded cells counted
 //! apart).
@@ -199,6 +203,12 @@ struct Args {
     net_set: Vec<(String, Value)>,
     /// `(type name or "*" for net.aarnn_bio, field, value)`.
     bio_set: Vec<(String, String, Value)>,
+    /// Neuron type given to every sensory channel node (a copy of the
+    /// channels' current type), so `--bio` can tune the stimulus-to-afferent
+    /// coupling apart from the afferent neurons, which share the type.
+    sensory_type: Option<String>,
+    /// Write every hidden cell's spike count per block here.
+    cell_spikes: Option<PathBuf>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -210,6 +220,8 @@ fn parse() -> Result<Args, String> {
         bin_ms: 10.0,
         net_set: Vec::new(),
         bio_set: Vec::new(),
+        sensory_type: None,
+        cell_spikes: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -239,6 +251,8 @@ fn parse() -> Result<Args, String> {
                 let val = serde_json::from_str(val).unwrap_or_else(|_| Value::String(val.into()));
                 a.bio_set.push((t.to_string(), f.to_string(), val));
             }
+            "--sensory-type" => a.sensory_type = Some(v()?),
+            "--cell-spikes" => a.cell_spikes = Some(v()?.into()),
             o => return Err(format!("unknown argument {o}")),
         }
     }
@@ -415,6 +429,31 @@ fn main() -> Result<(), String> {
         }
         snap.net = serde_json::from_value(v).map_err(|e| e.to_string())?;
     }
+    if let Some(name) = &a.sensory_type {
+        let topo = snap
+            .topo
+            .as_mut()
+            .ok_or("--sensory-type: the snapshot has no topology")?;
+        let from = topo
+            .sensory_nodes
+            .first()
+            .and_then(|n| n.type_name.clone())
+            .ok_or("--sensory-type: the sensory nodes have no type")?;
+        if snap.net.neuron_types.iter().all(|t| &t.name != name) {
+            let mut t = snap
+                .net
+                .neuron_types
+                .iter()
+                .find(|t| t.name == from)
+                .cloned()
+                .ok_or(format!("--sensory-type: no neuron type {from}"))?;
+            t.name = name.clone();
+            snap.net.neuron_types.push(t);
+        }
+        for n in topo.sensory_nodes.iter_mut() {
+            n.type_name = Some(name.clone());
+        }
+    }
     if !a.bio_set.is_empty() {
         let mut v = serde_json::to_value(&snap.net).map_err(|e| e.to_string())?;
         for (t, f, val) in &a.bio_set {
@@ -491,6 +530,11 @@ fn main() -> Result<(), String> {
             }
         })
         .collect();
+    let mut effective_net = serde_json::to_value(&runner.net).unwrap_or(Value::Null);
+    if let Some(o) = effective_net.as_object_mut() {
+        o.remove("brain_regions");
+        o.remove("neuron_types");
+    }
     let info = json!({
         "network": a.network, "protocol": a.protocol, "load_s": load_s,
         "sensory": n_s, "hidden": hidden0, "eye_channels": eye.len(),
@@ -502,6 +546,8 @@ fn main() -> Result<(), String> {
         "depth": runner.net.aarnn_layer_depth,
         "net_set": a.net_set.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<_, _>>(),
         "bio_set": a.bio_set.iter().map(|(t, f, v)| json!([t, f, v])).collect::<Vec<_>>(),
+        "sensory_type": a.sensory_type,
+        "effective_net": effective_net,
         "groups": groups.iter().map(|g| (g.name.clone(), json!(g.cells.len()))).collect::<serde_json::Map<_, _>>(),
     });
     eprintln!("[probe] {info}");
@@ -536,6 +582,7 @@ fn main() -> Result<(), String> {
     let mut rng = fastrand::Rng::with_seed(a.seed);
     let bin_frames = ((a.bin_ms / 2.0).round() as u64).max(1);
     let mut results = Vec::new();
+    let mut cell_counts: Vec<Value> = Vec::new();
     let t_run = Instant::now();
     let mut steps_total = 0u64;
     for b in &proto.blocks {
@@ -785,6 +832,12 @@ fn main() -> Result<(), String> {
             hidden_spikes as f64 / (hidden0.max(1) as f64 * secs)
         );
         results.push(r);
+        if let Some(path) = &a.cell_spikes {
+            cell_counts.push(json!({"name": b.name, "ms": b.ms, "counts": cell_spk}));
+            let doc = json!({"network": a.network, "hidden": hidden0, "blocks": cell_counts});
+            std::fs::write(path, serde_json::to_string(&doc).unwrap())
+                .map_err(|e| e.to_string())?;
+        }
         let partial = json!({"info": info, "blocks": results, "complete": false});
         std::fs::write(&a.out, serde_json::to_string_pretty(&partial).unwrap())
             .map_err(|e| e.to_string())?;

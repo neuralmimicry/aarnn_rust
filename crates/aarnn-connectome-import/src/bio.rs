@@ -362,6 +362,35 @@ pub struct BioDynamics {
     /// Neuromuscular junction: weight of a motor neuron onto its effector
     /// unit.
     pub nmj_weight: f64,
+    /// Postsynaptic input resistance: scale every synapse onto a spiking
+    /// central neuron by `n_ref / n_in`, its input synapse count against the
+    /// median of the uniglomerular antennal-lobe projection neurons. A larger
+    /// neuron has more synapses and a proportionally lower input resistance,
+    /// so the depolarisation from a given fraction of its inputs is about the
+    /// same across sizes (Kazama & Wilson 2008, doi:10.1016/j.neuron.2008.02.030;
+    /// Tobin, Wilson & Lee 2017, doi:10.7554/eLife.24838). Without it a
+    /// neuron's drive grows with its synapse count and the many small neurons
+    /// cannot reach threshold. Sensory afferents (their CNS synapses sit on
+    /// axon terminals, away from their spike initiation zone) and graded
+    /// classes (their own calibrated membrane) keep 1.
+    #[serde(default)]
+    pub input_resistance_scaling: bool,
+    /// Input synapse count below which a neuron is treated as this size (a
+    /// floor on the gain's denominator, for barely connected cells).
+    #[serde(default = "min_input_synapses_default")]
+    pub input_resistance_min_synapses: u64,
+    /// Transduction is a receptor current in the afferent's own membrane,
+    /// not a vesicular synapse: with this off the channel nodes get their own
+    /// type (`Sensory:transduction`) without short-term depression, so an
+    /// afferent's rate rises with its channel's rate. The runner's default
+    /// depression (U 0.2, 800 ms recovery) inverted the dose-response (Or67d
+    /// at 20/80/200 Hz: ORN_DA1 9.5/5.0/4.0 Hz against 10.0 at the 5 Hz floor).
+    #[serde(default = "yes")]
+    pub transduction_depression: bool,
+}
+
+fn min_input_synapses_default() -> u64 {
+    20
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1077,6 +1106,8 @@ struct Built {
     /// Input synapses per neuron (all of them; the import keeps every one).
     in_syn: Vec<u64>,
     sign: Vec<f64>,
+    /// Input-resistance gains (report).
+    gain_report: Value,
 }
 
 fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<Built> {
@@ -1089,18 +1120,22 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
         .map(|n| cfg.sign(n.nt.as_deref()))
         .collect();
 
-    // Recurrent: every connectome synapse.
+    // Recurrent: every connectome synapse, scaled by the postsynaptic
+    // neuron's input resistance (1 unless configured).
+    let mut in_syn = vec![0u64; h];
+    for e in 0..es.len() {
+        in_syn[es.post[e] as usize] += es.count[e] as u64;
+    }
+    let (gain, gain_report) = input_gains(cfg, ds, lay, &in_syn);
     let mut e_rec: Vec<(u32, u32, f64)> = Vec::with_capacity(es.len());
     let mut ledger = Ledger::new();
-    let mut in_syn = vec![0u64; h];
     for e in 0..es.len() {
         let (a, b, c) = (es.pre[e], es.post[e], es.count[e]);
         ledger.source(
             format!("synapses from {}", ds.neurons[a as usize].super_class),
             c as u64,
         );
-        in_syn[b as usize] += c as u64;
-        e_rec.push((b, a, c as f64 * scale * sign[a as usize]));
+        e_rec.push((b, a, c as f64 * scale * sign[a as usize] * gain[b as usize]));
     }
     let account = cfg.io.fragments == FragmentPolicy::Account;
     ledger.source(
@@ -1134,7 +1169,8 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
     let w_rec = Csr::from_entries(h, h, e_rec)?;
 
     // Count what the written matrix holds: each entry's synapses from its
-    // weight (count x scale x |sign|, exact for an integer count).
+    // weight (count x scale x |sign| x the postsynaptic gain, a whole number
+    // of synapses to rounding).
     let mut by_class_pair: BTreeMap<(String, String), Tally> = BTreeMap::new();
     let mut class_ix: HashMap<&str, usize> = HashMap::new();
     let mut classes: Vec<&str> = Vec::new();
@@ -1151,7 +1187,7 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
     let nc = classes.len();
     let mut pair_tally = vec![Tally::default(); nc * nc];
     for (post, pre, v) in w_rec.iter() {
-        let x = v.abs() / (scale * sign[pre as usize].abs());
+        let x = v.abs() / (scale * sign[pre as usize].abs() * gain[post as usize]);
         let c = x.round();
         if (x - c).abs() > 1e-6 * c.max(1.0) || c < 1.0 {
             bail!(
@@ -1215,17 +1251,175 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
         ch_afferents,
         in_syn,
         sign,
+        gain_report,
     })
+}
+
+/// Whether `t` names a uniglomerular antennal-lobe projection neuron
+/// (`DA1_lPN`, `VA1v_adPN`, `VP1d_il2PN`, ...): a glomerulus (`D...`/`V...`)
+/// and a lineage tag ending in `PN`.
+fn is_uniglomerular_pn(t: &str) -> bool {
+    let Some((glom, tag)) = t.split_once('_') else {
+        return false;
+    };
+    glom.starts_with(['D', 'V'])
+        && glom.chars().all(|c| c.is_ascii_alphanumeric())
+        && tag.len() > 2
+        && tag.ends_with("PN")
+        && tag[..tag.len() - 2]
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// Per-neuron synaptic gain from input resistance (see
+/// `BioDynamics::input_resistance_scaling`) and its report.
+fn input_gains(cfg: &BioConfig, ds: &Dataset, lay: &Layout, in_syn: &[u64]) -> (Vec<f64>, Value) {
+    let h = ds.neurons.len();
+    if !cfg.dynamics.input_resistance_scaling {
+        return (vec![1.0; h], json!({"enabled": false}));
+    }
+    let graded: HashSet<&str> = cfg.graded_classes().map(|g| g.name.as_str()).collect();
+    let is_graded = |k: usize| {
+        lay.type_override
+            .get(&(k as u32))
+            .is_some_and(|t| graded.contains(t.as_str()))
+    };
+    let is_sensory = |k: usize| ds.neurons[k].super_class.starts_with("sensory");
+    let mut ref_n: Vec<u64> = (0..h)
+        .filter(|&k| {
+            ds.neurons[k]
+                .cell_type
+                .as_deref()
+                .is_some_and(is_uniglomerular_pn)
+        })
+        .map(|k| in_syn[k])
+        .collect();
+    ref_n.sort_unstable();
+    let n_ref = ref_n.get(ref_n.len() / 2).copied().unwrap_or(0).max(1) as f64;
+    let floor = cfg.dynamics.input_resistance_min_synapses.max(1);
+    let gain: Vec<f64> = (0..h)
+        .map(|k| {
+            if is_sensory(k) || is_graded(k) {
+                1.0
+            } else {
+                n_ref / in_syn[k].max(floor) as f64
+            }
+        })
+        .collect();
+    let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for (k, n) in ds.neurons.iter().enumerate() {
+        by_class
+            .entry(n.super_class.as_str())
+            .or_default()
+            .push(gain[k]);
+    }
+    let pct = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        json!({"cells": v.len(), "p5": q(0.05), "median": q(0.5), "p95": q(0.95), "max": q(1.0)})
+    };
+    let classes: serde_json::Map<String, Value> = by_class
+        .iter_mut()
+        .map(|(c, v)| (c.to_string(), pct(v)))
+        .collect();
+    let mut scaled: Vec<f64> = (0..h)
+        .filter(|&k| !(is_sensory(k) || is_graded(k)))
+        .map(|k| gain[k])
+        .collect();
+    let report = json!({
+        "enabled": true,
+        "rule": "gain = n_ref / max(input synapses, floor) on every synapse onto a spiking \
+                 central neuron; sensory afferents and graded classes keep 1",
+        "reference": "median input synapse count of the uniglomerular antennal-lobe PNs",
+        "reference_cells": ref_n.len(),
+        "n_ref": n_ref,
+        "floor_input_synapses": floor,
+        "scaled_cells": pct(&mut scaled),
+        "by_super_class": classes,
+    });
+    (gain, report)
 }
 
 // ------------------------------------------------------------- positions
 
-fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
+/// Quantiles of the measured soma positions that bound the bulk of the
+/// nervous system on each axis.
+const POSITION_BULK_QUANTILES: (f64, f64) = (0.001, 0.999);
+/// A measured position further outside the bulk than this fraction of the
+/// bulk's width, on any axis, is rejected as a registration error.
+const POSITION_OUTLIER_MARGIN: f64 = 0.25;
+
+/// Every neuron's position in network units, and how it was placed.
+struct Placement {
+    pos: Vec<[f64; 3]>,
+    report: Value,
+}
+
+/// Sorted-sample quantile by linear interpolation.
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let x = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let (i, f) = (x.floor() as usize, x - x.floor());
+    let j = (i + 1).min(sorted.len() - 1);
+    sorted[i] + (sorted[j] - sorted[i]) * f
+}
+
+/// Positions of `cells`, isotropically scaled so the largest extent maps to
+/// [-0.95, 0.95].
+///
+/// A measured position far outside the bulk of the nervous system (more than
+/// `POSITION_OUTLIER_MARGIN` of the bulk's width beyond its 0.1 % / 99.9 %
+/// quantiles on any axis) is not where that neuron's synapses are, and a
+/// single one would set the scale for every other neuron. Such a neuron is
+/// placed where its synapses are, at the synapse-weighted centroid of its
+/// partners that have accepted positions, and listed in the report with its
+/// measured position. A neuron without a measured position (a soma outside
+/// the reconstructed volume) is placed the same way. A second pass places
+/// neurons whose partners were all unplaced from the first pass's
+/// placements; a neuron with no placed partner at all sits at the centroid
+/// of its super class, with a deterministic jitter of +-5 um. The report
+/// gives the physical scale (um per network unit) and the placement of
+/// every unmeasured neuron by super class.
+fn place_neurons(ds: &Dataset, es: &EdgeStore, cells: &[u32]) -> Placement {
+    let measured: Vec<Option<[f64; 3]>> = cells
+        .iter()
+        .map(|&i| ds.neurons[i as usize].position_nm)
+        .collect();
+    let mut bulk = [(0.0f64, 0.0f64); 3];
+    let mut q_nm = Vec::new();
+    for (k, b) in bulk.iter_mut().enumerate() {
+        let mut v: Vec<f64> = measured.iter().flatten().map(|p| p[k]).collect();
+        v.sort_by(f64::total_cmp);
+        let (lo, hi) = (
+            quantile(&v, POSITION_BULK_QUANTILES.0),
+            quantile(&v, POSITION_BULK_QUANTILES.1),
+        );
+        *b = (lo, hi);
+        q_nm.push(json!({
+            "min": v.first(), "q0.1%": lo, "median": quantile(&v, 0.5), "q99.9%": hi,
+            "max": v.last()
+        }));
+    }
+    let accept = |p: &[f64; 3]| {
+        (0..3).all(|k| {
+            let (lo, hi) = bulk[k];
+            let m = POSITION_OUTLIER_MARGIN * (hi - lo);
+            p[k] >= lo - m && p[k] <= hi + m
+        })
+    };
+    let mut placed: Vec<Option<[f64; 3]>> =
+        measured.iter().map(|p| p.filter(|p| accept(p))).collect();
+    let outliers: Vec<usize> = (0..cells.len())
+        .filter(|&c| measured[c].is_some() && placed[c].is_none())
+        .collect();
+
     // Missing positions: centroid of cells of the same super class.
     let mut by_class: HashMap<&str, ([f64; 3], u64)> = HashMap::new();
-    for &i in cells {
+    for (c, &i) in cells.iter().enumerate() {
         let n = &ds.neurons[i as usize];
-        if let Some(p) = n.position_nm {
+        if let Some(p) = placed[c] {
             let e = by_class
                 .entry(n.super_class.as_str())
                 .or_insert(([0.0; 3], 0));
@@ -1251,15 +1445,104 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
         [s[0] / c, s[1] / c, s[2] / c]
     };
     let g = mean(global.0, global.1);
+    let class_centroid = |n: &Neuron| {
+        by_class
+            .get(n.super_class.as_str())
+            .map(|(s, c)| mean(*s, *c))
+            .unwrap_or(g)
+    };
+
+    // Rejected and missing positions: synapse-weighted centroid of the
+    // partners with placed positions, in edge order (deterministic); two
+    // passes, the second also using the first pass's placements.
+    let position_of: HashMap<u32, usize> = cells.iter().enumerate().map(|(c, &i)| (i, c)).collect();
+    let mut how: Vec<&'static str> = vec!["measured"; cells.len()];
+    for &c in &outliers {
+        how[c] = "rejected";
+    }
+    for (c, p) in measured.iter().enumerate() {
+        if p.is_none() {
+            how[c] = "missing";
+        }
+    }
+    let mut partner_pairs = vec![0u64; cells.len()];
+    let mut partner_syn = vec![0.0f64; cells.len()];
+    for pass in ["partner centroid", "partner centroid (second pass)"] {
+        let todo: Vec<usize> = (0..cells.len()).filter(|&c| placed[c].is_none()).collect();
+        if todo.is_empty() {
+            break;
+        }
+        let mut slot: HashMap<u32, usize> = HashMap::with_capacity(todo.len());
+        for (t, &c) in todo.iter().enumerate() {
+            slot.insert(cells[c], t);
+        }
+        let mut acc: Vec<([f64; 3], f64, u64)> = vec![([0.0; 3], 0.0, 0); todo.len()];
+        for k in 0..es.len() {
+            for (me, other) in [(es.pre[k], es.post[k]), (es.post[k], es.pre[k])] {
+                let Some(&t) = slot.get(&me) else {
+                    continue;
+                };
+                let Some(p) = position_of.get(&other).and_then(|&o| placed[o]) else {
+                    continue;
+                };
+                let w = f64::from(es.count[k]);
+                let e = &mut acc[t];
+                for (a, x) in e.0.iter_mut().zip(p) {
+                    *a += w * x;
+                }
+                e.1 += w;
+                e.2 += 1;
+            }
+        }
+        for (t, &c) in todo.iter().enumerate() {
+            let (sum, w, pairs) = acc[t];
+            if w > 0.0 {
+                placed[c] = Some([sum[0] / w, sum[1] / w, sum[2] / w]);
+                partner_pairs[c] = pairs;
+                partner_syn[c] = w;
+                how[c] = pass;
+            }
+        }
+    }
+    let mut outlier_rows = Vec::with_capacity(outliers.len());
+    for &c in &outliers {
+        let n = &ds.neurons[cells[c] as usize];
+        let placed_at = if placed[c].is_some() {
+            how[c]
+        } else {
+            placed[c] = Some(class_centroid(n));
+            "class centroid"
+        };
+        outlier_rows.push(json!({
+            "id": n.id.to_string(), "type": n.cell_type, "super_class": n.super_class,
+            "measured_nm": measured[c], "root_nm": n.root_nm,
+            "placed_nm": placed[c], "placed_at": placed_at,
+            "partner_connections": partner_pairs[c], "partner_synapses": partner_syn[c],
+        }));
+    }
+    let mut unmeasured: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+    for (c, &i) in cells.iter().enumerate() {
+        if measured[c].is_none() {
+            let how = if placed[c].is_some() {
+                how[c]
+            } else {
+                "class centroid (+-5 um jitter)"
+            };
+            *unmeasured
+                .entry(ds.neurons[i as usize].super_class.as_str())
+                .or_default()
+                .entry(how)
+                .or_default() += 1;
+        }
+    }
+
     let raw: Vec<[f64; 3]> = cells
         .iter()
-        .map(|&i| {
+        .enumerate()
+        .map(|(c, &i)| {
             let n = &ds.neurons[i as usize];
-            n.position_nm.unwrap_or_else(|| {
-                let base = by_class
-                    .get(n.super_class.as_str())
-                    .map(|(s, c)| mean(*s, *c))
-                    .unwrap_or(g);
+            placed[c].unwrap_or_else(|| {
+                let base = class_centroid(n);
                 // Deterministic jitter of +-5 um from the id.
                 let h = n.id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 let j = |s: u32| (((h >> s) & 0xffff) as f64 / 65535.0 - 0.5) * 10_000.0;
@@ -1282,7 +1565,8 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
         (lo[2] + hi[2]) / 2.0,
     ];
     // Isotropic: the largest extent maps to [-0.95, 0.95].
-    raw.iter()
+    let pos = raw
+        .iter()
         .map(|p| {
             [
                 (p[0] - mid[0]) / span * 1.9,
@@ -1290,7 +1574,28 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
                 (p[2] - mid[2]) / span * 1.9,
             ]
         })
-        .collect()
+        .collect();
+    let report = json!({
+        "rule": format!(
+            "measured soma positions more than {} of the bulk width beyond the \
+             {} / {} quantiles on any axis are rejected; rejected and missing \
+             positions are placed at the synapse-weighted centroid of their placed \
+             partners (two passes), else at their super class centroid (+-5 um \
+             jitter); the largest extent maps to [-0.95, 0.95]",
+            POSITION_OUTLIER_MARGIN, POSITION_BULK_QUANTILES.0, POSITION_BULK_QUANTILES.1
+        ),
+        "cells": cells.len(),
+        "measured": measured.iter().flatten().count(),
+        "missing": measured.iter().filter(|p| p.is_none()).count(),
+        "rejected": outlier_rows.len(),
+        "rejected_cells": outlier_rows,
+        "unmeasured_by_super_class": unmeasured,
+        "measured_quantiles_nm": {"x": q_nm[0], "y": q_nm[1], "z": q_nm[2]},
+        "extent_nm": {"lo": lo, "hi": hi},
+        "span_um": span / 1000.0,
+        "um_per_unit": span / 1.9 / 1000.0,
+    });
+    Placement { pos, report }
 }
 
 fn region_of(n: &Neuron) -> &'static str {
@@ -1575,7 +1880,15 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     // Positions: every neuron; a channel sits at the centroid of its
     // afferents' positions (the sensory centroid when it has none); an
     // effector unit at its MN.
-    let pos = normalise_positions(&ds, &all);
+    let placement = place_neurons(&ds, &es, &all);
+    let pos = placement.pos;
+    eprintln!(
+        "[bio] positions: {} measured, {} missing, {} rejected as outliers; {:.1} um per unit",
+        placement.report["measured"],
+        placement.report["missing"],
+        placement.report["rejected"],
+        placement.report["um_per_unit"].as_f64().unwrap_or(0.0)
+    );
     let mut ch_pos: Vec<([f64; 3], f64)> = vec![([0.0; 3], 0.0); s];
     for &(i, ch, _) in &lay.feeds {
         let e = &mut ch_pos[ch as usize];
@@ -1657,6 +1970,16 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
             "graded_release_v_half_mv": -50.0, "graded_release_slope_mv": 5.0,
             "tonic_current": g.tonic_current}}));
     }
+    // Channel nodes: the stimulus-to-afferent coupling (see
+    // `BioDynamics::transduction_depression`).
+    let channel_type = if cfg.dynamics.transduction_depression {
+        "Sensory"
+    } else {
+        neuron_types.push(json!({"name": "Sensory:transduction", "bio_params": {
+            "izh_preset": cfg.dynamics.izh_preset, "synaptic_gain": 1.0,
+            "stp_u": 1.0, "stp_tau_rec_ms": 0.001, "stp_tau_facil_ms": 0.001}}));
+        "Sensory:transduction"
+    };
     let newborn = "Growth:newborn";
     neuron_types.push(json!({"name": newborn, "bio_params": {
         "izh_preset": cfg.dynamics.izh_preset, "synaptic_gain": 1.0,
@@ -1787,7 +2110,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
                 sens_c
             };
             json!({"x": p[0], "y": p[1], "z": p[2], "layer": 0,
-                   "region_name": "sensory", "type_name": "Sensory"})
+                   "region_name": "sensory", "type_name": channel_type})
         })
         .collect();
     serde_json::to_writer(&mut w, &topo_sensory)?;
@@ -1821,6 +2144,8 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     // ------------------------------------------------------------ reports
     let mut report = reports(cfg, &ds, &es, &lay, &b, &retention, max_total, fmt)?;
     report["transmitters"] = transmitter_summary(cfg, &ds, Some(&es), &monoamines);
+    report["positions"] = placement.report;
+    report["input_resistance"] = b.gain_report.clone();
     report["fragments"] =
         fragments.unwrap_or_else(|| json!({"policy": "error", "rows": es.unknown_endpoint_rows}));
     let tables = tables(&ds, &lay, &b, &output_labels)?;
@@ -2548,6 +2873,34 @@ fn tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniglomerular_pn_names() {
+        for t in ["DA1_lPN", "VA1v_adPN", "VP1d_il2PN", "DM1_lPN", "VM7d_adPN"] {
+            assert!(is_uniglomerular_pn(t), "{t}");
+        }
+        for t in [
+            "M_lvPNm40",
+            "DA1",
+            "lLN2F_b",
+            "VP1d+VP4_l2PN1",
+            "DNp01",
+            "mALT_PN",
+            "D_PN",
+        ] {
+            assert!(!is_uniglomerular_pn(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn quantile_interpolates() {
+        let v = [0.0, 10.0, 20.0, 30.0, 40.0];
+        assert_eq!(quantile(&v, 0.0), 0.0);
+        assert_eq!(quantile(&v, 0.5), 20.0);
+        assert_eq!(quantile(&v, 0.125), 5.0);
+        assert_eq!(quantile(&v, 1.0), 40.0);
+        assert_eq!(quantile(&[], 0.5), 0.0);
+    }
 
     /// Every outside current source the runner's Drosophila profile would
     /// backfill is named, and off.

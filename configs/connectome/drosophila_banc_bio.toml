@@ -93,6 +93,22 @@ plasticity_enabled = true
 # runner (afferent rate against channel rate).
 transduction_weight = 20.0
 nmj_weight = 20.0
+# Transduction is a receptor current, not a vesicular synapse: the channel
+# nodes carry no short-term depression (Sensory:transduction), so an
+# afferent's rate rises with its channel's rate. With the runner's default
+# depression the BANC Or67d ORNs fired 9.5/5.0/4.0 Hz at 20/80/200 Hz channel
+# drive, against 10.0 Hz at the 5 Hz floor (fly_pathway_probe, 21 Dec 2026).
+transduction_depression = false
+# Postsynaptic input resistance: every synapse onto a spiking central neuron
+# is scaled by n_ref / n_in (its input synapses against the median of the
+# uniglomerular antennal-lobe PNs), as unitary currents match dendrite size
+# (Kazama & Wilson 2008; Tobin, Wilson & Lee 2017). Without it the median
+# central neuron's summed excitatory input (2.5 at 0.05 per synapse, BANC)
+# cannot reach threshold even when every input fires at once, and 97 % of
+# the central brain stayed silent at rest; the giant fibre (113) fired at
+# rest.
+input_resistance_scaling = true
+input_resistance_min_synapses = 20
 
 [growth]
 enabled = true

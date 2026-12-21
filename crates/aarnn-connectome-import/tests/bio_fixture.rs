@@ -325,18 +325,64 @@ fn every_cell_and_synapse_is_imported_and_glia_are_graded() {
     }
     assert_eq!(snap["net"]["num_hidden_per_layer_initial"], cells().len());
     // Every edge is one entry of w_hh_rec (rows = post, cols = pre) with
-    // weight count x scale x sign(pre).
+    // weight count x scale x sign(pre) x the post cell's input-resistance
+    // gain: n_ref / max(input synapses, floor) on spiking central cells, 1 on
+    // sensory afferents and graded classes (here the glia).
     let idx = |id: &str| cells().iter().position(|c| c.0 == id).unwrap() as u64;
     let w = csr_map(&snap["w_hh_rec"][0]);
     assert_eq!(w.len(), edges().len());
     let scale = cfg.dynamics.scale;
+    let ir = &r["input_resistance"];
+    assert_eq!(ir["enabled"], true);
+    let n_ref = ir["n_ref"].as_f64().unwrap();
+    let floor = ir["floor_input_synapses"].as_f64().unwrap();
+    let mut in_syn: BTreeMap<&str, f64> = BTreeMap::new();
+    for (_, post, c) in edges() {
+        *in_syn.entry(post).or_default() += f64::from(c);
+    }
+    let gain = |post: &str| {
+        let row = cells().into_iter().find(|c| c.0 == post).unwrap();
+        if row.2.starts_with("sensory") || post == GLIA {
+            1.0
+        } else {
+            n_ref / in_syn[post].max(floor)
+        }
+    };
     for (pre, post, c) in edges() {
         let v = w[&(idx(post), idx(pre))];
+        let want = f64::from(c) * scale * gain(post);
         assert!(
-            (v.abs() - c as f64 * scale).abs() < 1e-12,
+            (v.abs() - want).abs() < 1e-12 * want.max(1.0),
+            "{pre} -> {post}: {v} vs {want}"
+        );
+    }
+    // Without the scaling every weight is count x scale x sign(pre).
+    let mut flat = cfg.clone();
+    flat.dynamics.input_resistance_scaling = false;
+    let dir_flat = tempfile::tempdir().unwrap();
+    let (_, snap_flat) = run(&flat, dir_flat.path(), &[]).unwrap();
+    let wf = csr_map(&snap_flat["w_hh_rec"][0]);
+    for (pre, post, c) in edges() {
+        let v = wf[&(idx(post), idx(pre))];
+        assert!(
+            (v.abs() - f64::from(c) * scale).abs() < 1e-12,
             "{pre} -> {post}: {v}"
         );
     }
+    // Channel nodes: transduction without short-term depression.
+    let types = snap["net"]["neuron_types"].as_array().unwrap();
+    let tr = types
+        .iter()
+        .find(|t| t["name"] == "Sensory:transduction")
+        .expect("transduction type");
+    assert_eq!(tr["bio_params"]["stp_u"], 1.0);
+    let sensory_nodes = snap["topo"]["sensory_nodes"].as_array().unwrap();
+    assert!(!sensory_nodes.is_empty());
+    assert!(
+        sensory_nodes
+            .iter()
+            .all(|n| n["type_name"] == "Sensory:transduction")
+    );
     assert!(w[&(idx(MN_L), idx(IN_GABA))] < 0.0, "GABA is inhibitory");
     assert!(w[&(idx(MN_L), idx(IN_ACH))] > 0.0, "ACh is excitatory");
     // Sensory cells drive from their channel and keep their own inputs.
