@@ -2947,8 +2947,8 @@ impl Morphology {
         topo_layers: &Vec<Vec<crate::topology::Node3D>>,
         sensory_nodes: &Vec<crate::topology::Node3D>,
         output_nodes: &Vec<crate::topology::Node3D>,
-        w_in: &ndarray::Array2<f64>,
-        w_out: &ndarray::Array2<f64>,
+        w_in: crate::aarnn::sparse::RowsRef<'_>,
+        w_out: crate::aarnn::sparse::RowsRef<'_>,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
     ) {
@@ -3016,27 +3016,17 @@ impl Morphology {
         // Existing matrix weights are not a substitute for the grown anatomy.
         // Excluding them avoids both the destructive star reconstruction and
         // its whole-connectome pairwise relaxation cost on an I/O resize.
-        let mut new_in = ndarray::Array2::zeros(w_in.raw_dim());
-        let mut new_out = ndarray::Array2::zeros(w_out.raw_dim());
-        for ((post, pre), weight) in w_in.indexed_iter() {
-            if pre >= old_sensory {
-                new_in[(post, pre)] = *weight;
-            }
-        }
-        for ((post, pre), weight) in w_out.indexed_iter() {
-            if post >= old_output {
-                new_out[(post, pre)] = *weight;
-            }
-        }
-        let mut fresh = Self::from_weights(
+        let new_in = w_in.filtered(|_, pre| pre >= old_sensory);
+        let new_out = w_out.filtered(|post, _| post >= old_output);
+        let mut fresh = Self::from_weights_rows(
             topo_layers,
             sensory_nodes,
             output_nodes,
-            &new_in,
+            new_in.rows(),
             &Vec::new(),
             &Vec::new(),
-            &Vec::new(),
-            &new_out,
+            &[],
+            new_out.rows(),
             config,
             is_aarnn,
         );
@@ -3126,6 +3116,39 @@ impl Morphology {
         w_hh_bwd: &Vec<ndarray::Array2<f64>>,
         w_hh_rec: &Vec<ndarray::Array2<f64>>,
         w_out: &ndarray::Array2<f64>,
+        config: &crate::config::NetworkConfig,
+        is_aarnn: bool,
+    ) -> Self {
+        let rec: Vec<crate::aarnn::sparse::RowsRef<'_>> = w_hh_rec
+            .iter()
+            .map(crate::aarnn::sparse::RowsRef::Dense)
+            .collect();
+        Self::from_weights_rows(
+            topo_layers,
+            sensory_nodes,
+            output_nodes,
+            crate::aarnn::sparse::RowsRef::Dense(w_in),
+            w_hh_fwd,
+            w_hh_bwd,
+            &rec,
+            crate::aarnn::sparse::RowsRef::Dense(w_out),
+            config,
+            is_aarnn,
+        )
+    }
+
+    /// [`Self::from_weights`] with the recurrent matrices in either storage
+    /// (row-sparse layers of a connectome); the same morphology.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_weights_rows(
+        topo_layers: &Vec<Vec<crate::topology::Node3D>>,
+        sensory_nodes: &Vec<crate::topology::Node3D>,
+        output_nodes: &Vec<crate::topology::Node3D>,
+        w_in: crate::aarnn::sparse::RowsRef<'_>,
+        w_hh_fwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_bwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_rec: &[crate::aarnn::sparse::RowsRef<'_>],
+        w_out: crate::aarnn::sparse::RowsRef<'_>,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
     ) -> Self {
@@ -3860,12 +3883,11 @@ impl Morphology {
         {
             if let Some(layer_in) = topo_layers.get(in_l) {
                 let h_in_count = layer_in.len();
+                let n_in = num_sensory_neurons.min(w_in.ncols());
                 for j in 0..h_in_count {
-                    for i in 0..num_sensory_neurons.min(w_in.ncols()) {
-                        let w = w_in[(j, i)];
-                        if w == 0.0 {
-                            continue;
-                        }
+                    // Stored synapses in ascending channel order (a dense
+                    // row skips its zeros).
+                    for (i, w) in w_in.row(j).iter().take_while(|&(i, _)| i < n_in) {
                         let pre_soma = sensory_pos.get(i).cloned().unwrap_or(Point3 {
                             x: -1.2,
                             y: 0.0,
@@ -4042,13 +4064,9 @@ impl Morphology {
             for l in 0..l_count_topo {
                 let matrix = w_hh_rec.get(l);
                 let rows = matrix.map(|a| a.nrows()).unwrap_or(0);
-                let cols = matrix.map(|a| a.ncols()).unwrap_or(0);
                 for j in 0..rows {
-                    for i in 0..cols {
-                        let w = matrix.map(|a| a[(j, i)]).unwrap_or(0.0);
-                        if w == 0.0 {
-                            continue;
-                        }
+                    // Non-zero synapses of row j, columns ascending.
+                    for (i, w) in matrix.map(|a| a.row(j).iter()).into_iter().flatten() {
                         let Some(node) = topo_layers.get(l).and_then(|layer| layer.get(j)) else {
                             continue;
                         };
@@ -4109,12 +4127,9 @@ impl Morphology {
         {
             if let Some(source_nodes) = topo_layers.get(out_l) {
                 let h_out_count = source_nodes.len();
+                let n_src = h_out_count.min(w_out.ncols());
                 for k in 0..num_output_neurons.min(w_out.nrows()) {
-                    for j in 0..h_out_count.min(w_out.ncols()) {
-                        let w = w_out[(k, j)];
-                        if w == 0.0 {
-                            continue;
-                        }
+                    for (j, w) in w_out.row(k).iter().take_while(|&(j, _)| j < n_src) {
                         let pre_node = &source_nodes[j];
                         let post_soma = out_pos.get(k).cloned().unwrap_or(Point3 {
                             x: 1.2,

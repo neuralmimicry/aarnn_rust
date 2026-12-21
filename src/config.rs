@@ -717,6 +717,41 @@ impl AarnnLaminarAxis {
 /// a configuration that names the model). [`Self::ENV`] overrides the
 /// setting for every network the process builds or loads. Layers without
 /// morphology keep the distance between somas: there is no tree to walk.
+/// How the runner stores the weight matrices (see
+/// `docs/execplans/sparse-recurrent-weights.md`).
+///
+/// `Dense` (the default) keeps every matrix dense, as before. `Sparse`
+/// stores the recurrent matrices row-sparse. `Auto` (what connectome
+/// importers set) stores a recurrent matrix sparse when the snapshot gives
+/// it as CSR or its dense form would exceed
+/// [`NetworkConfig::weight_storage_dense_max_bytes`]. Both forms give the
+/// same results on a network small enough for either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightStorage {
+    #[default]
+    Dense,
+    Sparse,
+    Auto,
+}
+
+impl WeightStorage {
+    pub fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense)
+    }
+}
+
+/// Default [`NetworkConfig::weight_storage_dense_max_bytes`]: 2 GiB.
+pub const WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT: u64 = 2 << 30;
+
+fn weight_storage_dense_max_bytes_is_default(v: &u64) -> bool {
+    *v == WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
+}
+
+fn weight_storage_dense_max_bytes_default() -> u64 {
+    WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxonDelayModel {
@@ -3864,6 +3899,19 @@ pub struct NetworkConfig {
     /// Execution placement, sharding, grouping, and federation intent for this network.
     pub deployment: DeploymentConfig,
 
+    // --- Weight storage ---
+    /// Dense or row-sparse weight matrices ([`WeightStorage`]). Absent from
+    /// a document (and not written while dense): dense.
+    #[serde(default, skip_serializing_if = "WeightStorage::is_dense")]
+    pub weight_storage: WeightStorage,
+    /// Under [`WeightStorage::Auto`], the dense size (bytes) above which a
+    /// recurrent matrix is stored sparse (default 2 GiB).
+    #[serde(
+        default = "weight_storage_dense_max_bytes_default",
+        skip_serializing_if = "weight_storage_dense_max_bytes_is_default"
+    )]
+    pub weight_storage_dense_max_bytes: u64,
+
     // --- UI Configuration ---
     /// Target frame rate for the visualization engine.
     pub ui_target_fps: f32,
@@ -4104,6 +4152,8 @@ impl Default for NetworkConfig {
             spike_io: SpikeIoConfig::default(),
             fpaa: FpaaConfig::default(),
             deployment: DeploymentConfig::default(),
+            weight_storage: WeightStorage::Dense,
+            weight_storage_dense_max_bytes: WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT,
             ui_target_fps: 60.0,
         };
         apply_aarnn_human_biomimicry_defaults(&mut cfg);
