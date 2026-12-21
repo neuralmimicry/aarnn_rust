@@ -1099,3 +1099,318 @@ fn sparse_import_refuses_topology_rewiring() {
     let r = import(&resumed.to_string(), WeightStorage::Sparse).expect("resumed import");
     assert!(r.rec_is_sparse(0));
 }
+
+// ------------------------------------------------- production load
+
+/// A small sparse network (growth and plasticity on) after 40 steps, and
+/// its CSR snapshot (weights and presence counters as CSR).
+fn stepped_sparse_snapshot() -> (Runner, String) {
+    let mut s = twin(&small_network(1, true, true, false), WeightStorage::Sparse);
+    for step in 0..40 {
+        s.step(Some(&input(step, s.net.num_sensory_neurons)));
+    }
+    let text = serde_json::to_string(&s.snapshot()).expect("snapshot json");
+    (s, text)
+}
+
+fn decode(text: &str) -> Snapshot {
+    decode_snapshot_with_profile_backfill(text).expect("decode snapshot")
+}
+
+/// Heap bytes of the loaded weights, presence counters and their ledger
+/// (what the estimate models besides per-cell state and the base).
+fn connection_heap_bytes(r: &Runner) -> u64 {
+    r.heap_bytes_breakdown()
+        .into_iter()
+        .filter(|(name, _)| {
+            name.starts_with("w_")
+                || name.starts_with("conn_presence")
+                || *name == "presence ledger"
+        })
+        .map(|(_, b)| b as u64)
+        .sum()
+}
+
+/// The metadata decoder reads a CSR matrix's shape and entries and a CSR
+/// presence matrix's rows as the import stores them, and says which
+/// snapshots load sparse; a dense snapshot reads as before.
+#[test]
+fn snapshot_metadata_reads_csr_matrices() {
+    let (s, text) = stepped_sparse_snapshot();
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.loads_sparse() && decode(&text).loads_sparse());
+    let entries = |m: Option<&SparseRows>| Some(m.expect("sparse").nnz() as u64);
+    assert_eq!(meta.w_in.csr_entries, entries(s.sparse_in.as_ref()));
+    assert_eq!(meta.w_hh_rec.len(), 1);
+    assert_eq!(meta.w_hh_rec[0].csr_entries, entries(s.rec_sparse(0)));
+    assert_eq!(meta.w_out.csr_entries, entries(s.sparse_out.as_ref()));
+    assert_eq!(
+        (meta.w_hh_rec[0].rows, meta.w_hh_rec[0].cols),
+        (s.layer_size(0), s.layer_size(0))
+    );
+    assert!(meta.presence_csr_decoded_bytes > 0);
+
+    // Presence: exactly what the imported counters hold.
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        true,
+    );
+    r.import_snapshot(decode(&text)).expect("import");
+    let presence: usize = [&r.conn_presence_in, &r.conn_presence_out]
+        .into_iter()
+        .chain(&r.conn_presence_rec)
+        .chain(&r.conn_presence_fwd)
+        .chain(&r.conn_presence_bwd)
+        .map(|p| p.heap_bytes())
+        .sum();
+    assert!(presence > 0);
+    assert_eq!(meta.presence_bytes, Some(presence as u64));
+
+    // The same network dense: no CSR, nothing loads sparse.
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let dense_text = serde_json::to_string(&dense.snapshot()).expect("snapshot json");
+    let meta = decode_snapshot_metadata_from_slice(dense_text.as_bytes()).expect("metadata");
+    assert!(!meta.loads_sparse() && !decode(&dense_text).loads_sparse());
+    for m in std::iter::once(&meta.w_in)
+        .chain(&meta.w_hh_rec)
+        .chain(std::iter::once(&meta.w_out))
+    {
+        assert!(m.csr_entries.is_none() && m.has_data);
+    }
+    assert_eq!(meta.presence_csr_decoded_bytes, 0);
+    // Dense data under sparse storage loads sparse; its entries are
+    // bounded by its cells (they are not counted).
+    let mut forced = meta.clone();
+    forced.net.weight_storage = WeightStorage::Sparse;
+    assert!(forced.loads_sparse());
+    assert_eq!(
+        forced.w_hh_rec[0].sparse_entries(),
+        (forced.w_hh_rec[0].rows * forced.w_hh_rec[0].cols) as u64
+    );
+}
+
+/// The estimate of a sparse snapshot models its loaded connections (rows,
+/// presence counters, ledger) as the runner holds them; a dense
+/// snapshot's estimate does not change with the storage it could have.
+#[test]
+fn sparse_estimate_follows_the_loaded_runner() {
+    let (_, text) = stepped_sparse_snapshot();
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    let estimate = estimate_runner_memory(&meta, text.len() as u64);
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        true,
+    );
+    r.import_snapshot(decode(&text)).expect("import");
+    let cells: u64 = (0..r.net.num_hidden_layers)
+        .map(|l| r.layer_size(l) as u64)
+        .sum();
+    let synapses: u64 = r
+        .sparse_rec
+        .iter()
+        .flatten()
+        .chain(r.sparse_in.iter())
+        .chain(r.sparse_out.iter())
+        .map(|m| m.nnz() as u64)
+        .sum();
+    let modeled = estimate.steady
+        - cells * ESTIMATE_BYTES_PER_CELL_SPARSE
+        - synapses * ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING
+        - estimate_morphology_synapses(&meta) * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
+        - ESTIMATE_BASE_BYTES;
+    let held = connection_heap_bytes(&r);
+    let error = modeled as f64 / held as f64 - 1.0;
+    assert!(
+        error.abs() < 0.10,
+        "modeled {modeled} B, held {held} B ({:+.1} %)",
+        error * 100.0
+    );
+    assert!(estimate.import_peak > estimate.steady);
+    assert!(estimate.export_peak > estimate.steady);
+
+    // Dense: auto storage of small dense matrices is the dense estimate.
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let dense_text = serde_json::to_string(&dense.snapshot()).expect("snapshot json");
+    let mut meta = decode_snapshot_metadata_from_slice(dense_text.as_bytes()).expect("metadata");
+    let as_dense = estimate_runner_memory(&meta, dense_text.len() as u64);
+    meta.net.weight_storage = WeightStorage::Auto;
+    assert_eq!(
+        estimate_runner_memory(&meta, dense_text.len() as u64),
+        as_dense
+    );
+}
+
+/// A connectome-sized CSR snapshot (BANC: 160,000 cells, 16 M synapses) is
+/// estimated from its synapses, not from its 205 GB dense form, and its
+/// import from an import shell; the same shape stored dense is not.
+#[test]
+fn connectome_scale_csr_snapshot_is_not_estimated_dense() {
+    let (n, synapses) = (160_000u64, 16_000_000u64);
+    let csr = serde_json::json!({ "indptr": [0, synapses], "indices": [], "values": [] });
+    let mut net = NetworkConfig::default();
+    net.weight_storage = WeightStorage::Auto;
+    net.num_hidden_per_layer_initial = n as usize;
+    net.num_sensory_neurons = 4_000;
+    net.num_output_neurons = 400;
+    let payload = |net: &NetworkConfig| {
+        serde_json::json!({
+            "net": net,
+            "w_in": { "rows": n, "cols": 4_000, "csr": { "indptr": [0, 40_000] } },
+            "w_hh_fwd": [],
+            "w_hh_rec": [{ "rows": n, "cols": n, "csr": csr }],
+            "w_out": { "rows": 400, "cols": n, "csr": { "indptr": [0, 4_000] } },
+        })
+        .to_string()
+    };
+    let text = payload(&net);
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.loads_sparse());
+    assert_eq!(meta.w_hh_rec[0].csr_entries, Some(synapses));
+    let estimate = estimate_runner_memory(&meta, text.len() as u64);
+    let rows = sparse::sparse_rows_bytes(n, synapses);
+    // Its morphology (when the import builds one) is charged per synapse:
+    // 5 GiB more held, and its copy and JSON in an export.
+    let morph = estimate_morphology_synapses(&meta);
+    let held = morph * ESTIMATE_MORPH_BYTES_PER_SYNAPSE;
+    let exported =
+        morph * (ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE + ESTIMATE_PRETTY_BYTES_PER_MORPH_SYNAPSE);
+    assert!(estimate.steady > rows + held, "{estimate:?}");
+    assert!(estimate.steady < (2 << 30) + held, "{estimate:?}");
+    assert!(estimate.import_peak < (3 << 30) + 2 * held, "{estimate:?}");
+    assert!(
+        estimate.export_peak > estimate.steady + exported,
+        "{estimate:?}"
+    );
+    assert!(
+        estimate.export_peak < (4 << 30) + 4 * (held + exported),
+        "{estimate:?}"
+    );
+
+    // Dense storage of the same shape densifies it at import.
+    net.weight_storage = WeightStorage::Dense;
+    let meta = decode_snapshot_metadata_from_slice(payload(&net).as_bytes()).expect("metadata");
+    assert!(!meta.loads_sparse());
+    assert!(estimate_runner_memory(&meta, 0).steady > n * n * 8);
+}
+
+/// The estimate charges the morphology a network that loads sparse ends up
+/// holding: built at import unless the realtime policy skips the build,
+/// restored when the snapshot stores one (the policy aside); never for a
+/// dense load.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn estimate_charges_the_morphology_a_sparse_import_holds() {
+    let built = twin(&small_network(1, true, true, false), WeightStorage::Sparse);
+    let skip = |on: bool| FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(on));
+    let mut snap = built.snapshot();
+    let synapses = built.morpho_synapse_upper_bound() as u64;
+    assert!(synapses > 0);
+    let stored = serde_json::to_string(&snap).expect("snapshot json");
+    snap.runtime_state = None;
+    let unstored = serde_json::to_string(&snap).expect("snapshot json");
+    let meta = |text: &str| decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    let (stored, unstored) = (meta(&stored), meta(&unstored));
+    assert!(stored.stores_morphology && !unstored.stores_morphology);
+    assert!(stored.loads_sparse() && unstored.loads_sparse());
+
+    // Built at import: the estimate grows by the morphology term.
+    assert_eq!(estimate_morphology_synapses(&unstored), synapses);
+    let with = estimate_runner_memory(&unstored, 0);
+    skip(true);
+    assert_eq!(estimate_morphology_synapses(&unstored), 0);
+    let without = estimate_runner_memory(&unstored, 0);
+    // Restored whatever the policy says.
+    assert_eq!(estimate_morphology_synapses(&stored), synapses);
+    skip(false);
+    assert_eq!(
+        with.steady - without.steady,
+        synapses * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
+    );
+    assert_eq!(
+        with.import_peak - without.import_peak,
+        synapses * (ESTIMATE_MORPH_BYTES_PER_SYNAPSE + ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE)
+    );
+    assert!(
+        with.export_peak >= without.export_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+    );
+    assert!(
+        estimate_runner_memory(&stored, 0).import_peak
+            >= with.import_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+                - synapses * ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE
+    );
+
+    // A dense load is not charged.
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let dense = meta(&serde_json::to_string(&dense.snapshot()).expect("snapshot json"));
+    assert!(dense.stores_morphology && !dense.loads_sparse());
+    assert_eq!(estimate_morphology_synapses(&dense), 0);
+}
+
+/// A sparse snapshot imported into the runner `Runner::for_snapshot_import`
+/// builds for it (an import shell) gives the runner that importing it into
+/// `Runner::new` of its own configuration (with or without `LoadNetwork`'s
+/// routed morphology), or of the default one (the bench and the tests),
+/// gives, and they run alike (growth and plasticity on). The shell holds
+/// under 1 MB of weights before the import.
+#[test]
+fn shell_import_matches_new() {
+    let (_, text) = stepped_sparse_snapshot();
+    let build = |net: Option<NetworkConfig>, shell: bool| {
+        let snap = decode(&text);
+        assert!(snap.loads_sparse());
+        let net = net.unwrap_or_else(|| snap.net.clone());
+        let mut r = Runner::for_snapshot_import(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+            shell,
+        );
+        assert_eq!(r.is_import_shell(), shell);
+        if shell {
+            assert!(r.resident_weight_bytes() < 1 << 20);
+        }
+        r.import_snapshot(snap).expect("import");
+        assert!(!r.is_import_shell());
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        r.set_morpho_async(false);
+        r
+    };
+    let mut forced = decode(&text).net;
+    forced.use_morphology = true; // `LoadNetwork`'s AARNN default
+    let mut runners = [
+        build(None, true),
+        build(Some(forced.clone()), true),
+        build(None, false),
+        // `LoadNetwork` before the import shell.
+        build(Some(forced), false),
+        build(Some(NetworkConfig::default()), false),
+    ];
+    let text_of = |r: &Runner| serde_json::to_string(&r.snapshot()).expect("snapshot json");
+    let loaded = text_of(&runners[0]);
+    assert!(runners[0].any_sparse_weights());
+    for (k, r) in runners.iter().enumerate() {
+        assert_eq!(text_of(r), loaded, "runner {k} after the import");
+    }
+    let n_in = runners[0].net.num_sensory_neurons;
+    for r in &mut runners {
+        fastrand::seed(7);
+        r.rng = fastrand::Rng::with_seed(7);
+        for step in 0..60 {
+            r.step(Some(&input(step, n_in)));
+        }
+    }
+    let ran = text_of(&runners[0]);
+    for (k, r) in runners.iter().enumerate() {
+        assert_eq!(text_of(r), ran, "runner {k} after 60 steps");
+    }
+}
