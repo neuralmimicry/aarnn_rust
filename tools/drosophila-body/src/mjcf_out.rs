@@ -18,6 +18,21 @@
 //! Every name carries `prefix`, so a female and a male body can share one world. Collision
 //! filtering by `contype`/`conaffinity` replaces Webots' `selfCollision FALSE`: a body's
 //! colliders do not touch each other, but touch the world and the other fly.
+//!
+//! Feet: the claw/pulvillus contact sphere of each distal tarsus sits on its own jointless,
+//! massless body `<leg>_pretarsus` with an `<adhesion>` actuator `<leg>_adhesion`, so that
+//! attachment pulls on the pad's contacts alone. The actuator's gain is one foot's pull-off
+//! force at full claw flexion, [`FOOT_PULL_OFF_BW`] body weights of the model (Froude
+//! scaling keeps adhesion over body weight at the real fly's value; tools/fly-pair-mujoco/
+//! fly_feet.hpp has the derivation, the literature and the control). Without a controller
+//! its control is 0: no adhesion.
+
+/// One foot's pull-off force over body weight at full claw flexion: Bactrocera oleae females
+/// pull off glass at 39.7 body weights with six feet (Rebora et al. 2020 Insects 11:189).
+pub const FOOT_PULL_OFF_BW: f64 = 39.7 / 6.0;
+/// Reach of the adhesion beyond contact (real mm): the pad's fluid film and hair compliance
+/// (flybody's claws use the same 5 um; an estimate).
+const PAD_REACH_MM: f64 = 0.005;
 
 use crate::fly::{App, Dof, Geom, Inertial, Joint, Part};
 use crate::math::*;
@@ -72,6 +87,23 @@ struct W<'a> {
     /// Appearance keys used, in first-use order.
     used_apps: Vec<String>,
     actuators: Vec<String>,
+    /// One foot's pull-off force (model N).
+    foot_force: f64,
+}
+
+/// Mass of a part and its descendants (real units, as the inertials are written).
+fn total_mass(p: &Part) -> f64 {
+    let own = if p.physics {
+        bounded(&p.inertial).0
+    } else {
+        0.0
+    };
+    own + p.children.iter().map(total_mass).sum::<f64>()
+}
+
+/// Tarsal colliders rest on the substrate: they use the stiff `foot` contact class.
+fn is_foot(p: &Part) -> bool {
+    p.name.ends_with("_tarsus1") || p.name.ends_with("_tarsus_distal")
 }
 
 impl<'a> W<'a> {
@@ -150,9 +182,16 @@ impl<'a> W<'a> {
     }
 
     fn colliders(&mut self, d: usize, p: &Part) {
+        let class = format!(
+            "{}{}",
+            self.t.prefix,
+            if is_foot(p) { "foot" } else { "collider" }
+        );
         for (k, gm) in p.geoms.iter().enumerate() {
             let name = self.p(&format!("{}_col{k}", p.name));
             match gm {
+                // the claw/pulvillus contact sphere: on the pretarsus body (see `pretarsus`)
+                Geom::Sphere { .. } if is_foot(p) => {}
                 Geom::Capsule(c) if c.height > 1e-4 => {
                     let a = normalize(c.axis);
                     let h = 0.5 * c.height;
@@ -161,8 +200,7 @@ impl<'a> W<'a> {
                     self.ln(
                         d,
                         &format!(
-                            "<geom name=\"{name}\" class=\"{}collider\" type=\"capsule\" fromto=\"{} {}\" size=\"{}\"/>",
-                            self.t.prefix,
+                            "<geom name=\"{name}\" class=\"{class}\" type=\"capsule\" fromto=\"{} {}\" size=\"{}\"/>",
                             v3(p0),
                             v3(p1),
                             g(self.cfg.len(c.radius))
@@ -173,8 +211,7 @@ impl<'a> W<'a> {
                     self.ln(
                         d,
                         &format!(
-                            "<geom name=\"{name}\" class=\"{}collider\" type=\"sphere\" pos=\"{}\" size=\"{}\"/>",
-                            self.t.prefix,
+                            "<geom name=\"{name}\" class=\"{class}\" type=\"sphere\" pos=\"{}\" size=\"{}\"/>",
                             v3(self.len3(c.center)),
                             g(self.cfg.len(c.radius))
                         ),
@@ -184,14 +221,42 @@ impl<'a> W<'a> {
                     self.ln(
                         d,
                         &format!(
-                            "<geom name=\"{name}\" class=\"{}collider\" type=\"sphere\" pos=\"{}\" size=\"{}\"/>",
-                            self.t.prefix,
+                            "<geom name=\"{name}\" class=\"{class}\" type=\"sphere\" pos=\"{}\" size=\"{}\"/>",
                             v3(self.len3(*c)),
                             g(self.cfg.len(*r))
                         ),
                     );
                 }
             }
+        }
+    }
+
+    /// The pretarsus of a distal tarsus: its claw/pulvillus contact sphere and adhesion.
+    fn pretarsus(&mut self, d: usize, p: &Part) {
+        let Some(leg) = p.name.strip_suffix("_tarsus_distal") else {
+            return;
+        };
+        for gm in &p.geoms {
+            let Geom::Sphere { c, r } = gm else { continue };
+            let body = self.p(&format!("{leg}_pretarsus"));
+            let pad = self.p(&format!("{leg}_pad"));
+            self.ln(d, &format!("<body name=\"{body}\">"));
+            self.ln(
+                d + 1,
+                &format!(
+                    "<geom name=\"{pad}\" class=\"{}pad\" type=\"sphere\" pos=\"{}\" size=\"{}\"/>",
+                    self.t.prefix,
+                    v3(self.len3(*c)),
+                    g(self.cfg.len(*r))
+                ),
+            );
+            self.ln(d, "</body>");
+            // the control is the attached fraction of the pads plus that of the claws
+            self.actuators.push(format!(
+                "<adhesion name=\"{}\" body=\"{body}\" ctrlrange=\"0 2\" gain=\"{}\"/>",
+                self.p(&format!("{leg}_adhesion")),
+                g(self.foot_force)
+            ));
         }
     }
 
@@ -322,6 +387,7 @@ impl<'a> W<'a> {
         self.colliders(d, p);
         self.sites(d, p);
         self.cameras(d, p);
+        self.pretarsus(d, p);
         for c in &p.children {
             self.body(d, c);
         }
@@ -339,6 +405,7 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &MjcfText) -> String {
         meshes: BTreeMap::new(),
         used_apps: Vec::new(),
         actuators: Vec::new(),
+        foot_force: FOOT_PULL_OFF_BW * cfg.mass(total_mass(root)) * 9.81,
     };
     // body first (collects meshes, materials and actuators), then the file around it
     w.ln(
@@ -372,6 +439,24 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &MjcfText) -> String {
         s,
         "      <default class=\"{}collider\"><geom contype=\"{}\" conaffinity=\"{}\" group=\"3\" condim=\"3\" rgba=\"0.9 0.2 0.2 0.4\"/></default>",
         t.prefix, t.contype, t.conaffinity
+    );
+    // the tarsi and pads meet the substrate through stiff contacts (time constant two steps
+    // of 0.25 ms): with MuJoCo's default 20 ms a leg's small mass sinks 2 mm into the table
+    // under the stance load, and adhesion would draw the feet in further
+    let foot = format!(
+        "contype=\"{}\" conaffinity=\"{}\" group=\"3\" condim=\"3\" priority=\"1\" solref=\"0.0005 1\" solimp=\"0.95 0.99 0.0001\"",
+        t.contype, t.conaffinity
+    );
+    let _ = writeln!(
+        s,
+        "      <default class=\"{}foot\"><geom {foot} rgba=\"0.9 0.2 0.2 0.4\"/></default>",
+        t.prefix
+    );
+    let reach = g(cfg.len(PAD_REACH_MM));
+    let _ = writeln!(
+        s,
+        "      <default class=\"{}pad\"><geom {foot} mass=\"0\" margin=\"{reach}\" gap=\"{reach}\" rgba=\"0.95 0.6 0.2 0.5\"/></default>",
+        t.prefix
     );
     let _ = writeln!(
         s,

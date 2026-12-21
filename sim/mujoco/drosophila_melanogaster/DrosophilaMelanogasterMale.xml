@@ -45,6 +45,8 @@
     <default class="m_fly">
       <default class="m_visual"><geom type="mesh" contype="0" conaffinity="0" group="1" density="0"/></default>
       <default class="m_collider"><geom contype="4" conaffinity="3" group="3" condim="3" rgba="0.9 0.2 0.2 0.4"/></default>
+      <default class="m_foot"><geom contype="4" conaffinity="3" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" rgba="0.9 0.2 0.2 0.4"/></default>
+      <default class="m_pad"><geom contype="4" conaffinity="3" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" mass="0" margin="4.000000e-5" gap="4.000000e-5" rgba="0.95 0.6 0.2 0.5"/></default>
       <default class="m_gust"><site group="5" rgba="0.2 0.6 1 0.6"/></default>
     </default>
   </default>
@@ -310,7 +312,7 @@
                 <geom name="m_lf_tarsus1_vis0" class="m_visual" mesh="m_mesh_lf_tarsus1" material="m_mat_tarsus"/>
                 <geom name="m_lf_tarsus1_vis1" class="m_visual" mesh="m_mesh_lf_tarsus1_hairs" material="m_mat_leg_hair"/>
                 <geom name="m_lf_tarsus1_vis2" class="m_visual" mesh="m_mesh_lf_sex_comb_male" material="m_mat_sex_comb"/>
-                <geom name="m_lf_tarsus1_col0" class="m_collider" type="capsule" fromto="2.159062e-5 -2.591076e-5 -0.0016368 3.446096e-5 2.936696e-6 -3.364846e-4" size="2.010575e-4"/>
+                <geom name="m_lf_tarsus1_col0" class="m_foot" type="capsule" fromto="2.159062e-5 -2.591076e-5 -0.0016368 3.446096e-5 2.936696e-6 -3.364846e-4" size="2.010575e-4"/>
                 <site name="m_GUST_LF_TARSOMERE1_TASTE" class="m_gust" pos="-1.118273e-4 -5.977382e-5 -0.00116" size="8.000000e-5"/>
                 <body name="m_lf_tarsus_distal" pos="1.281280e-5 -6.878080e-6 -0.001584" quat="0.9990482 0 -0.0436194 0">
                   <joint name="m_lf_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="2.456352e-5" damping="1.303488e-6"/>
@@ -319,12 +321,14 @@
                   <geom name="m_lf_tarsus_distal_vis1" class="m_visual" mesh="m_mesh_lf_tarsus_distal_hairs" material="m_mat_leg_hair"/>
                   <geom name="m_lf_tarsus_distal_vis2" class="m_visual" mesh="m_mesh_lf_claws" material="m_mat_claw"/>
                   <geom name="m_lf_tarsus_distal_vis3" class="m_visual" mesh="m_mesh_lf_pulvilli" material="m_mat_pulvillus"/>
-                  <geom name="m_lf_tarsus_distal_col0" class="m_collider" type="capsule" fromto="2.885914e-4 -5.264645e-5 -0.0030233 -1.688614e-5 -3.165902e-6 -3.503898e-4" size="1.331582e-4"/>
-                  <geom name="m_lf_tarsus_distal_col1" class="m_collider" type="sphere" pos="3.495019e-4 7.926603e-5 -0.0031022" size="2.090769e-4"/>
+                  <geom name="m_lf_tarsus_distal_col0" class="m_foot" type="capsule" fromto="2.885914e-4 -5.264645e-5 -0.0030233 -1.688614e-5 -3.165902e-6 -3.503898e-4" size="1.331582e-4"/>
                   <site name="m_GUST_LF_TARSOMERE2_TASTE" class="m_gust" pos="-8.693396e-5 -6.099084e-5 -7.956191e-4" size="8.000000e-5"/>
                   <site name="m_GUST_LF_TARSOMERE3_TASTE" class="m_gust" pos="-2.070759e-5 -7.811135e-5 -0.0016114" size="8.000000e-5"/>
                   <site name="m_GUST_LF_TARSOMERE4_TASTE" class="m_gust" pos="3.280051e-5 -5.712696e-5 -0.0022114" size="8.000000e-5"/>
                   <site name="m_GUST_LF_TARSOMERE5_TASTE" class="m_gust" pos="1.979166e-4 -8.671505e-5 -0.0028398" size="8.000000e-5"/>
+                  <body name="m_lf_pretarsus">
+                    <geom name="m_lf_pad" class="m_pad" type="sphere" pos="3.495019e-4 7.926603e-5 -0.0031022" size="2.090769e-4"/>
+                  </body>
                 </body>
               </body>
             </body>
@@ -359,7 +363,7 @@
                 <inertial pos="-8.219562e-5 6.057279e-5 -0.0012021" quat="0.6188504 0.0169622 -0.0264731 -0.7848794" mass="5.120000e-7" diaginertia="1.837668e-13 1.829590e-13 1.531390e-14"/>
                 <geom name="m_lm_tarsus1_vis0" class="m_visual" mesh="m_mesh_lm_tarsus1" material="m_mat_tarsus"/>
                 <geom name="m_lm_tarsus1_vis1" class="m_visual" mesh="m_mesh_lm_tarsus1_hairs" material="m_mat_leg_hair"/>
-                <geom name="m_lm_tarsus1_col0" class="m_collider" type="capsule" fromto="-6.881516e-5 4.017320e-5 -0.0020465 -1.393853e-4 7.582128e-5 -3.566604e-4" size="2.008577e-4"/>
+                <geom name="m_lm_tarsus1_col0" class="m_foot" type="capsule" fromto="-6.881516e-5 4.017320e-5 -0.0020465 -1.393853e-4 7.582128e-5 -3.566604e-4" size="2.008577e-4"/>
                 <site name="m_GUST_LM_TARSOMERE1_TASTE" class="m_gust" pos="-2.247158e-4 6.982740e-5 -0.0014344" size="8.000000e-5"/>
                 <body name="m_lm_tarsus_distal" pos="3.604480e-6 -6.899200e-7 -0.0020557" quat="0.9990482 0 -0.0436194 0">
                   <joint name="m_lm_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="2.456352e-5" damping="1.303488e-6"/>
@@ -368,12 +372,14 @@
                   <geom name="m_lm_tarsus_distal_vis1" class="m_visual" mesh="m_mesh_lm_tarsus_distal_hairs" material="m_mat_leg_hair"/>
                   <geom name="m_lm_tarsus_distal_vis2" class="m_visual" mesh="m_mesh_lm_claws" material="m_mat_claw"/>
                   <geom name="m_lm_tarsus_distal_vis3" class="m_visual" mesh="m_mesh_lm_pulvilli" material="m_mat_pulvillus"/>
-                  <geom name="m_lm_tarsus_distal_col0" class="m_collider" type="capsule" fromto="1.411664e-4 7.057679e-5 -0.0028325 -1.380667e-4 7.410953e-5 -2.849883e-4" size="1.332438e-4"/>
-                  <geom name="m_lm_tarsus_distal_col1" class="m_collider" type="sphere" pos="1.719527e-4 -9.712392e-5 -0.0029116" size="2.112000e-4"/>
+                  <geom name="m_lm_tarsus_distal_col0" class="m_foot" type="capsule" fromto="1.411664e-4 7.057679e-5 -0.0028325 -1.380667e-4 7.410953e-5 -2.849883e-4" size="1.332438e-4"/>
                   <site name="m_GUST_LM_TARSOMERE2_TASTE" class="m_gust" pos="-2.380622e-4 1.559922e-4 -6.450867e-4" size="8.000000e-5"/>
                   <site name="m_GUST_LM_TARSOMERE3_TASTE" class="m_gust" pos="-1.401643e-4 1.415565e-4 -0.0015485" size="8.000000e-5"/>
                   <site name="m_GUST_LM_TARSOMERE4_TASTE" class="m_gust" pos="-8.540502e-5 1.214109e-4 -0.0020774" size="8.000000e-5"/>
                   <site name="m_GUST_LM_TARSOMERE5_TASTE" class="m_gust" pos="6.718869e-5 4.565526e-5 -0.0025977" size="8.000000e-5"/>
+                  <body name="m_lm_pretarsus">
+                    <geom name="m_lm_pad" class="m_pad" type="sphere" pos="1.719527e-4 -9.712392e-5 -0.0029116" size="2.112000e-4"/>
+                  </body>
                 </body>
               </body>
             </body>
@@ -408,7 +414,7 @@
                 <inertial pos="-8.995169e-5 8.855041e-5 -0.0012286" quat="0.9883021 -0.0048676 -0.0045763 0.1523627" mass="5.120000e-7" diaginertia="2.673675e-13 2.651716e-13 2.228063e-14"/>
                 <geom name="m_lh_tarsus1_vis0" class="m_visual" mesh="m_mesh_lh_tarsus1" material="m_mat_tarsus"/>
                 <geom name="m_lh_tarsus1_vis1" class="m_visual" mesh="m_mesh_lh_tarsus1_hairs" material="m_mat_leg_hair"/>
-                <geom name="m_lh_tarsus1_col0" class="m_collider" type="capsule" fromto="-1.476549e-4 1.068326e-4 -2.594467e-4 -1.137849e-4 9.842785e-5 -0.0023712" size="2.586752e-4"/>
+                <geom name="m_lh_tarsus1_col0" class="m_foot" type="capsule" fromto="-1.476549e-4 1.068326e-4 -2.594467e-4 -1.137849e-4 9.842785e-5 -0.0023712" size="2.586752e-4"/>
                 <site name="m_GUST_LH_TARSOMERE1_TASTE" class="m_gust" pos="-2.835185e-4 -1.834909e-5 -0.0016754" size="8.000000e-5"/>
                 <body name="m_lh_tarsus_distal" pos="6.821760e-7 3.590400e-6 -0.0024851" quat="0.9990482 0 -0.0436194 0">
                   <joint name="m_lh_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="2.456352e-5" damping="1.303488e-6"/>
@@ -417,12 +423,14 @@
                   <geom name="m_lh_tarsus_distal_vis1" class="m_visual" mesh="m_mesh_lh_tarsus_distal_hairs" material="m_mat_leg_hair"/>
                   <geom name="m_lh_tarsus_distal_vis2" class="m_visual" mesh="m_mesh_lh_claws" material="m_mat_claw"/>
                   <geom name="m_lh_tarsus_distal_vis3" class="m_visual" mesh="m_mesh_lh_pulvilli" material="m_mat_pulvillus"/>
-                  <geom name="m_lh_tarsus_distal_col0" class="m_collider" type="capsule" fromto="1.138401e-4 7.307583e-5 -0.0029966 -1.781334e-4 7.603443e-5 -2.089529e-4" size="1.513350e-4"/>
-                  <geom name="m_lh_tarsus_distal_col1" class="m_collider" type="sphere" pos="2.268231e-4 8.826865e-5 -0.0030901" size="2.112000e-4"/>
+                  <geom name="m_lh_tarsus_distal_col0" class="m_foot" type="capsule" fromto="1.138401e-4 7.307583e-5 -0.0029966 -1.781334e-4 7.603443e-5 -2.089529e-4" size="1.513350e-4"/>
                   <site name="m_GUST_LH_TARSOMERE2_TASTE" class="m_gust" pos="-2.645620e-4 -6.942788e-7 -7.172539e-4" size="8.000000e-5"/>
                   <site name="m_GUST_LH_TARSOMERE3_TASTE" class="m_gust" pos="-2.288147e-4 9.031701e-6 -0.0016659" size="8.000000e-5"/>
                   <site name="m_GUST_LH_TARSOMERE4_TASTE" class="m_gust" pos="-1.156366e-4 6.772047e-8 -0.00225" size="8.000000e-5"/>
                   <site name="m_GUST_LH_TARSOMERE5_TASTE" class="m_gust" pos="2.937566e-5 3.756734e-5 -0.0028537" size="8.000000e-5"/>
+                  <body name="m_lh_pretarsus">
+                    <geom name="m_lh_pad" class="m_pad" type="sphere" pos="2.268231e-4 8.826865e-5 -0.0030901" size="2.112000e-4"/>
+                  </body>
                 </body>
               </body>
             </body>
@@ -458,7 +466,7 @@
                 <geom name="m_rf_tarsus1_vis0" class="m_visual" mesh="m_mesh_rf_tarsus1" material="m_mat_tarsus"/>
                 <geom name="m_rf_tarsus1_vis1" class="m_visual" mesh="m_mesh_rf_tarsus1_hairs" material="m_mat_leg_hair"/>
                 <geom name="m_rf_tarsus1_vis2" class="m_visual" mesh="m_mesh_rf_sex_comb_male" material="m_mat_sex_comb"/>
-                <geom name="m_rf_tarsus1_col0" class="m_collider" type="capsule" fromto="2.159062e-5 2.591076e-5 -0.0016368 3.446096e-5 -2.936696e-6 -3.364846e-4" size="2.010575e-4"/>
+                <geom name="m_rf_tarsus1_col0" class="m_foot" type="capsule" fromto="2.159062e-5 2.591076e-5 -0.0016368 3.446096e-5 -2.936696e-6 -3.364846e-4" size="2.010575e-4"/>
                 <site name="m_GUST_RF_TARSOMERE1_TASTE" class="m_gust" pos="-1.118273e-4 5.977382e-5 -0.00116" size="8.000000e-5"/>
                 <body name="m_rf_tarsus_distal" pos="1.281280e-5 6.878080e-6 -0.001584" quat="0.9990482 0 -0.0436194 0">
                   <joint name="m_rf_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="2.456352e-5" damping="1.303488e-6"/>
@@ -467,12 +475,14 @@
                   <geom name="m_rf_tarsus_distal_vis1" class="m_visual" mesh="m_mesh_rf_tarsus_distal_hairs" material="m_mat_leg_hair"/>
                   <geom name="m_rf_tarsus_distal_vis2" class="m_visual" mesh="m_mesh_rf_claws" material="m_mat_claw"/>
                   <geom name="m_rf_tarsus_distal_vis3" class="m_visual" mesh="m_mesh_rf_pulvilli" material="m_mat_pulvillus"/>
-                  <geom name="m_rf_tarsus_distal_col0" class="m_collider" type="capsule" fromto="2.885914e-4 5.264645e-5 -0.0030233 -1.688614e-5 3.165902e-6 -3.503898e-4" size="1.331582e-4"/>
-                  <geom name="m_rf_tarsus_distal_col1" class="m_collider" type="sphere" pos="3.495019e-4 -7.926603e-5 -0.0031022" size="2.090769e-4"/>
+                  <geom name="m_rf_tarsus_distal_col0" class="m_foot" type="capsule" fromto="2.885914e-4 5.264645e-5 -0.0030233 -1.688614e-5 3.165902e-6 -3.503898e-4" size="1.331582e-4"/>
                   <site name="m_GUST_RF_TARSOMERE2_TASTE" class="m_gust" pos="-8.693396e-5 6.099084e-5 -7.956191e-4" size="8.000000e-5"/>
                   <site name="m_GUST_RF_TARSOMERE3_TASTE" class="m_gust" pos="-2.070759e-5 7.811135e-5 -0.0016114" size="8.000000e-5"/>
                   <site name="m_GUST_RF_TARSOMERE4_TASTE" class="m_gust" pos="3.280051e-5 5.712696e-5 -0.0022114" size="8.000000e-5"/>
                   <site name="m_GUST_RF_TARSOMERE5_TASTE" class="m_gust" pos="1.979166e-4 8.671505e-5 -0.0028398" size="8.000000e-5"/>
+                  <body name="m_rf_pretarsus">
+                    <geom name="m_rf_pad" class="m_pad" type="sphere" pos="3.495019e-4 -7.926603e-5 -0.0031022" size="2.090769e-4"/>
+                  </body>
                 </body>
               </body>
             </body>
@@ -507,7 +517,7 @@
                 <inertial pos="-8.219562e-5 -6.057279e-5 -0.0012021" quat="0.7848794 0.0264731 -0.0169622 -0.6188504" mass="5.120000e-7" diaginertia="1.837668e-13 1.829590e-13 1.531390e-14"/>
                 <geom name="m_rm_tarsus1_vis0" class="m_visual" mesh="m_mesh_rm_tarsus1" material="m_mat_tarsus"/>
                 <geom name="m_rm_tarsus1_vis1" class="m_visual" mesh="m_mesh_rm_tarsus1_hairs" material="m_mat_leg_hair"/>
-                <geom name="m_rm_tarsus1_col0" class="m_collider" type="capsule" fromto="-6.881516e-5 -4.017320e-5 -0.0020465 -1.393853e-4 -7.582128e-5 -3.566604e-4" size="2.008577e-4"/>
+                <geom name="m_rm_tarsus1_col0" class="m_foot" type="capsule" fromto="-6.881516e-5 -4.017320e-5 -0.0020465 -1.393853e-4 -7.582128e-5 -3.566604e-4" size="2.008577e-4"/>
                 <site name="m_GUST_RM_TARSOMERE1_TASTE" class="m_gust" pos="-2.247158e-4 -6.982740e-5 -0.0014344" size="8.000000e-5"/>
                 <body name="m_rm_tarsus_distal" pos="3.604480e-6 6.899200e-7 -0.0020557" quat="0.9990482 0 -0.0436194 0">
                   <joint name="m_rm_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="2.456352e-5" damping="1.303488e-6"/>
@@ -516,12 +526,14 @@
                   <geom name="m_rm_tarsus_distal_vis1" class="m_visual" mesh="m_mesh_rm_tarsus_distal_hairs" material="m_mat_leg_hair"/>
                   <geom name="m_rm_tarsus_distal_vis2" class="m_visual" mesh="m_mesh_rm_claws" material="m_mat_claw"/>
                   <geom name="m_rm_tarsus_distal_vis3" class="m_visual" mesh="m_mesh_rm_pulvilli" material="m_mat_pulvillus"/>
-                  <geom name="m_rm_tarsus_distal_col0" class="m_collider" type="capsule" fromto="1.411664e-4 -7.057679e-5 -0.0028325 -1.380667e-4 -7.410953e-5 -2.849883e-4" size="1.332438e-4"/>
-                  <geom name="m_rm_tarsus_distal_col1" class="m_collider" type="sphere" pos="1.719527e-4 9.712392e-5 -0.0029116" size="2.112000e-4"/>
+                  <geom name="m_rm_tarsus_distal_col0" class="m_foot" type="capsule" fromto="1.411664e-4 -7.057679e-5 -0.0028325 -1.380667e-4 -7.410953e-5 -2.849883e-4" size="1.332438e-4"/>
                   <site name="m_GUST_RM_TARSOMERE2_TASTE" class="m_gust" pos="-2.380622e-4 -1.559922e-4 -6.450867e-4" size="8.000000e-5"/>
                   <site name="m_GUST_RM_TARSOMERE3_TASTE" class="m_gust" pos="-1.401643e-4 -1.415565e-4 -0.0015485" size="8.000000e-5"/>
                   <site name="m_GUST_RM_TARSOMERE4_TASTE" class="m_gust" pos="-8.540502e-5 -1.214109e-4 -0.0020774" size="8.000000e-5"/>
                   <site name="m_GUST_RM_TARSOMERE5_TASTE" class="m_gust" pos="6.718869e-5 -4.565526e-5 -0.0025977" size="8.000000e-5"/>
+                  <body name="m_rm_pretarsus">
+                    <geom name="m_rm_pad" class="m_pad" type="sphere" pos="1.719527e-4 9.712392e-5 -0.0029116" size="2.112000e-4"/>
+                  </body>
                 </body>
               </body>
             </body>
@@ -556,7 +568,7 @@
                 <inertial pos="-8.995169e-5 -8.855041e-5 -0.0012286" quat="0.9883021 0.0048676 -0.0045763 -0.1523627" mass="5.120000e-7" diaginertia="2.673675e-13 2.651716e-13 2.228063e-14"/>
                 <geom name="m_rh_tarsus1_vis0" class="m_visual" mesh="m_mesh_rh_tarsus1" material="m_mat_tarsus"/>
                 <geom name="m_rh_tarsus1_vis1" class="m_visual" mesh="m_mesh_rh_tarsus1_hairs" material="m_mat_leg_hair"/>
-                <geom name="m_rh_tarsus1_col0" class="m_collider" type="capsule" fromto="-1.476549e-4 -1.068326e-4 -2.594467e-4 -1.137849e-4 -9.842785e-5 -0.0023712" size="2.586752e-4"/>
+                <geom name="m_rh_tarsus1_col0" class="m_foot" type="capsule" fromto="-1.476549e-4 -1.068326e-4 -2.594467e-4 -1.137849e-4 -9.842785e-5 -0.0023712" size="2.586752e-4"/>
                 <site name="m_GUST_RH_TARSOMERE1_TASTE" class="m_gust" pos="-2.835185e-4 1.834909e-5 -0.0016754" size="8.000000e-5"/>
                 <body name="m_rh_tarsus_distal" pos="6.821760e-7 -3.590400e-6 -0.0024851" quat="0.9990482 0 -0.0436194 0">
                   <joint name="m_rh_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="2.456352e-5" damping="1.303488e-6"/>
@@ -565,12 +577,14 @@
                   <geom name="m_rh_tarsus_distal_vis1" class="m_visual" mesh="m_mesh_rh_tarsus_distal_hairs" material="m_mat_leg_hair"/>
                   <geom name="m_rh_tarsus_distal_vis2" class="m_visual" mesh="m_mesh_rh_claws" material="m_mat_claw"/>
                   <geom name="m_rh_tarsus_distal_vis3" class="m_visual" mesh="m_mesh_rh_pulvilli" material="m_mat_pulvillus"/>
-                  <geom name="m_rh_tarsus_distal_col0" class="m_collider" type="capsule" fromto="1.138401e-4 -7.307583e-5 -0.0029966 -1.781334e-4 -7.603443e-5 -2.089529e-4" size="1.513350e-4"/>
-                  <geom name="m_rh_tarsus_distal_col1" class="m_collider" type="sphere" pos="2.268231e-4 -8.826865e-5 -0.0030901" size="2.112000e-4"/>
+                  <geom name="m_rh_tarsus_distal_col0" class="m_foot" type="capsule" fromto="1.138401e-4 -7.307583e-5 -0.0029966 -1.781334e-4 -7.603443e-5 -2.089529e-4" size="1.513350e-4"/>
                   <site name="m_GUST_RH_TARSOMERE2_TASTE" class="m_gust" pos="-2.645620e-4 6.942788e-7 -7.172539e-4" size="8.000000e-5"/>
                   <site name="m_GUST_RH_TARSOMERE3_TASTE" class="m_gust" pos="-2.288147e-4 -9.031701e-6 -0.0016659" size="8.000000e-5"/>
                   <site name="m_GUST_RH_TARSOMERE4_TASTE" class="m_gust" pos="-1.156366e-4 -6.772047e-8 -0.00225" size="8.000000e-5"/>
                   <site name="m_GUST_RH_TARSOMERE5_TASTE" class="m_gust" pos="2.937566e-5 -3.756734e-5 -0.0028537" size="8.000000e-5"/>
+                  <body name="m_rh_pretarsus">
+                    <geom name="m_rh_pad" class="m_pad" type="sphere" pos="2.268231e-4 -8.826865e-5 -0.0030901" size="2.112000e-4"/>
+                  </body>
                 </body>
               </body>
             </body>
@@ -597,6 +611,7 @@
     <motor name="m_lf_ctr_roll" joint="m_lf_ctr_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lf_fti" joint="m_lf_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_lf_tita" joint="m_lf_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
+    <adhesion name="m_lf_adhesion" body="m_lf_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
     <motor name="m_lm_thc_yaw" joint="m_lm_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lm_thc_pitch" joint="m_lm_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lm_thc_roll" joint="m_lm_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -604,6 +619,7 @@
     <motor name="m_lm_ctr_roll" joint="m_lm_ctr_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lm_fti" joint="m_lm_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_lm_tita" joint="m_lm_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
+    <adhesion name="m_lm_adhesion" body="m_lm_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
     <motor name="m_lh_thc_yaw" joint="m_lh_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lh_thc_pitch" joint="m_lh_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lh_thc_roll" joint="m_lh_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -611,6 +627,7 @@
     <motor name="m_lh_ctr_roll" joint="m_lh_ctr_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lh_fti" joint="m_lh_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_lh_tita" joint="m_lh_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
+    <adhesion name="m_lh_adhesion" body="m_lh_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
     <motor name="m_rf_thc_yaw" joint="m_rf_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rf_thc_pitch" joint="m_rf_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rf_thc_roll" joint="m_rf_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -618,6 +635,7 @@
     <motor name="m_rf_ctr_roll" joint="m_rf_ctr_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rf_fti" joint="m_rf_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_rf_tita" joint="m_rf_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
+    <adhesion name="m_rf_adhesion" body="m_rf_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
     <motor name="m_rm_thc_yaw" joint="m_rm_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rm_thc_pitch" joint="m_rm_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rm_thc_roll" joint="m_rm_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -625,6 +643,7 @@
     <motor name="m_rm_ctr_roll" joint="m_rm_ctr_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rm_fti" joint="m_rm_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_rm_tita" joint="m_rm_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
+    <adhesion name="m_rm_adhesion" body="m_rm_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
     <motor name="m_rh_thc_yaw" joint="m_rh_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rh_thc_pitch" joint="m_rh_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rh_thc_roll" joint="m_rh_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -632,6 +651,7 @@
     <motor name="m_rh_ctr_roll" joint="m_rh_ctr_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rh_fti" joint="m_rh_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_rh_tita" joint="m_rh_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
+    <adhesion name="m_rh_adhesion" body="m_rh_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
   </actuator>
   <custom>
     <text name="nm:m_thorax" data="nm_substances: chc_7t=1"/>

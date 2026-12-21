@@ -27,6 +27,11 @@
   <include file="DrosophilaMelanogaster.xml"/>
   <include file="DrosophilaMelanogasterMale.xml"/>
 
+  <default>
+    <default class="chamber_dot"><geom type="cylinder" size="0.002 0.00004" material="print" contype="0"
+             conaffinity="0" group="1" mass="0"/></default>
+  </default>
+
   <asset>
     <texture name="sky" type="skybox" builtin="gradient" rgb1="0.9 0.91 0.92" rgb2="0.62 0.64 0.67" width="512" height="3072"/>
     <texture name="wood" type="2d" file="arena/wood.png"/>
@@ -37,6 +42,7 @@
     <mesh name="chamber_ring" file="arena/chamber_ring.obj" scale="0.05 0.05 0.036"/>
     <mesh name="chamber_lid_rim" file="arena/chamber_ring.obj" scale="0.05 0.05 0.004"/>
     <material name="acrylic" rgba="0.92 0.96 1 0.1" specular="0.9" shininess="0.95"/>
+    <material name="print" rgba="0.3 0.33 0.38 0.75" specular="0.05" shininess="0.1"/>
     <material name="syrup" rgba="0.97 0.95 0.88 0.16" specular="1" shininess="1" reflectance="0.3"/>
   </asset>
 
@@ -100,6 +106,80 @@
       <geom name="chamber_wall_37" type="box" size="0.0040 0.00457 0.0180" pos="0.048042 -0.019900 0.0180" quat="-0.980785 0 0 0.195090" contype="1" conaffinity="6" group="3" rgba="0.6 0.8 1 0.2"/>
       <geom name="chamber_wall_38" type="box" size="0.0040 0.00457 0.0180" pos="0.050563 -0.012139 0.0180" quat="-0.993068 0 0 0.117537" contype="1" conaffinity="6" group="3" rgba="0.6 0.8 1 0.2"/>
       <geom name="chamber_wall_39" type="box" size="0.0040 0.00457 0.0180" pos="0.051840 -0.004080 0.0180" quat="-0.999229 0 0 0.039260" contype="1" conaffinity="6" group="3" rgba="0.6 0.8 1 0.2"/>
+      <!-- printed dots, 0.5 mm across (real), on the lid's underside and in two rings round the
+           wall: clear acrylic gives a fly nothing to see, so without them the walls and the lid
+           it can land on have no optic flow. Seen by the flies' eyes and the camera, never felt -->
+      <geom name="chamber_dot_lid_00" class="chamber_dot" pos="-0.008 -0.041569 0.03594"/>
+      <geom name="chamber_dot_lid_01" class="chamber_dot" pos="0.008 -0.041569 0.03594"/>
+      <geom name="chamber_dot_lid_02" class="chamber_dot" pos="-0.032 -0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_03" class="chamber_dot" pos="-0.016 -0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_04" class="chamber_dot" pos="0 -0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_05" class="chamber_dot" pos="0.016 -0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_06" class="chamber_dot" pos="0.032 -0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_07" class="chamber_dot" pos="-0.04 -0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_08" class="chamber_dot" pos="-0.024 -0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_09" class="chamber_dot" pos="-0.008 -0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_10" class="chamber_dot" pos="0.008 -0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_11" class="chamber_dot" pos="0.024 -0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_12" class="chamber_dot" pos="0.04 -0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_13" class="chamber_dot" pos="-0.032 0 0.03594"/>
+      <geom name="chamber_dot_lid_14" class="chamber_dot" pos="-0.016 0 0.03594"/>
+      <geom name="chamber_dot_lid_15" class="chamber_dot" pos="0 0 0.03594"/>
+      <geom name="chamber_dot_lid_16" class="chamber_dot" pos="0.016 0 0.03594"/>
+      <geom name="chamber_dot_lid_17" class="chamber_dot" pos="0.032 0 0.03594"/>
+      <geom name="chamber_dot_lid_18" class="chamber_dot" pos="-0.04 0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_19" class="chamber_dot" pos="-0.024 0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_20" class="chamber_dot" pos="-0.008 0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_21" class="chamber_dot" pos="0.008 0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_22" class="chamber_dot" pos="0.024 0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_23" class="chamber_dot" pos="0.04 0.013856 0.03594"/>
+      <geom name="chamber_dot_lid_24" class="chamber_dot" pos="-0.032 0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_25" class="chamber_dot" pos="-0.016 0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_26" class="chamber_dot" pos="0 0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_27" class="chamber_dot" pos="0.016 0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_28" class="chamber_dot" pos="0.032 0.027713 0.03594"/>
+      <geom name="chamber_dot_lid_29" class="chamber_dot" pos="-0.008 0.041569 0.03594"/>
+      <geom name="chamber_dot_lid_30" class="chamber_dot" pos="0.008 0.041569 0.03594"/>
+      <geom name="chamber_dot_wall_00" class="chamber_dot" pos="0.04775 0 0.0208" quat="0.707107 0 0.707107 0"/>
+      <geom name="chamber_dot_wall_01" class="chamber_dot" pos="0.045413 0.014756 0.0208" quat="0.707107 -0.218508 0.672499 0"/>
+      <geom name="chamber_dot_wall_02" class="chamber_dot" pos="0.038631 0.028067 0.0208" quat="0.707107 -0.415627 0.572061 0"/>
+      <geom name="chamber_dot_wall_03" class="chamber_dot" pos="0.028067 0.038631 0.0208" quat="0.707107 -0.572061 0.415627 0"/>
+      <geom name="chamber_dot_wall_04" class="chamber_dot" pos="0.014756 0.045413 0.0208" quat="0.707107 -0.672499 0.218508 0"/>
+      <geom name="chamber_dot_wall_05" class="chamber_dot" pos="0 0.04775 0.0208" quat="0.707107 -0.707107 0 0"/>
+      <geom name="chamber_dot_wall_06" class="chamber_dot" pos="-0.014756 0.045413 0.0208" quat="0.707107 -0.672499 -0.218508 0"/>
+      <geom name="chamber_dot_wall_07" class="chamber_dot" pos="-0.028067 0.038631 0.0208" quat="0.707107 -0.572061 -0.415627 0"/>
+      <geom name="chamber_dot_wall_08" class="chamber_dot" pos="-0.038631 0.028067 0.0208" quat="0.707107 -0.415627 -0.572061 0"/>
+      <geom name="chamber_dot_wall_09" class="chamber_dot" pos="-0.045413 0.014756 0.0208" quat="0.707107 -0.218508 -0.672499 0"/>
+      <geom name="chamber_dot_wall_10" class="chamber_dot" pos="-0.04775 0 0.0208" quat="0.707107 0 -0.707107 0"/>
+      <geom name="chamber_dot_wall_11" class="chamber_dot" pos="-0.045413 -0.014756 0.0208" quat="0.707107 0.218508 -0.672499 0"/>
+      <geom name="chamber_dot_wall_12" class="chamber_dot" pos="-0.038631 -0.028067 0.0208" quat="0.707107 0.415627 -0.572061 0"/>
+      <geom name="chamber_dot_wall_13" class="chamber_dot" pos="-0.028067 -0.038631 0.0208" quat="0.707107 0.572061 -0.415627 0"/>
+      <geom name="chamber_dot_wall_14" class="chamber_dot" pos="-0.014756 -0.045413 0.0208" quat="0.707107 0.672499 -0.218508 0"/>
+      <geom name="chamber_dot_wall_15" class="chamber_dot" pos="0 -0.04775 0.0208" quat="0.707107 0.707107 0 0"/>
+      <geom name="chamber_dot_wall_16" class="chamber_dot" pos="0.014756 -0.045413 0.0208" quat="0.707107 0.672499 0.218508 0"/>
+      <geom name="chamber_dot_wall_17" class="chamber_dot" pos="0.028067 -0.038631 0.0208" quat="0.707107 0.572061 0.415627 0"/>
+      <geom name="chamber_dot_wall_18" class="chamber_dot" pos="0.038631 -0.028067 0.0208" quat="0.707107 0.415627 0.572061 0"/>
+      <geom name="chamber_dot_wall_19" class="chamber_dot" pos="0.045413 -0.014756 0.0208" quat="0.707107 0.218508 0.672499 0"/>
+      <geom name="chamber_dot_wall_20" class="chamber_dot" pos="0.047162 0.00747 0.0296" quat="0.707107 -0.110616 0.698401 0"/>
+      <geom name="chamber_dot_wall_21" class="chamber_dot" pos="0.042546 0.021678 0.0296" quat="0.707107 -0.32102 0.630037 0"/>
+      <geom name="chamber_dot_wall_22" class="chamber_dot" pos="0.033764 0.033764 0.0296" quat="0.707107 -0.5 0.5 0"/>
+      <geom name="chamber_dot_wall_23" class="chamber_dot" pos="0.021678 0.042546 0.0296" quat="0.707107 -0.630037 0.32102 0"/>
+      <geom name="chamber_dot_wall_24" class="chamber_dot" pos="0.00747 0.047162 0.0296" quat="0.707107 -0.698401 0.110616 0"/>
+      <geom name="chamber_dot_wall_25" class="chamber_dot" pos="-0.00747 0.047162 0.0296" quat="0.707107 -0.698401 -0.110616 0"/>
+      <geom name="chamber_dot_wall_26" class="chamber_dot" pos="-0.021678 0.042546 0.0296" quat="0.707107 -0.630037 -0.32102 0"/>
+      <geom name="chamber_dot_wall_27" class="chamber_dot" pos="-0.033764 0.033764 0.0296" quat="0.707107 -0.5 -0.5 0"/>
+      <geom name="chamber_dot_wall_28" class="chamber_dot" pos="-0.042546 0.021678 0.0296" quat="0.707107 -0.32102 -0.630037 0"/>
+      <geom name="chamber_dot_wall_29" class="chamber_dot" pos="-0.047162 0.00747 0.0296" quat="0.707107 -0.110616 -0.698401 0"/>
+      <geom name="chamber_dot_wall_30" class="chamber_dot" pos="-0.047162 -0.00747 0.0296" quat="0.707107 0.110616 -0.698401 0"/>
+      <geom name="chamber_dot_wall_31" class="chamber_dot" pos="-0.042546 -0.021678 0.0296" quat="0.707107 0.32102 -0.630037 0"/>
+      <geom name="chamber_dot_wall_32" class="chamber_dot" pos="-0.033764 -0.033764 0.0296" quat="0.707107 0.5 -0.5 0"/>
+      <geom name="chamber_dot_wall_33" class="chamber_dot" pos="-0.021678 -0.042546 0.0296" quat="0.707107 0.630037 -0.32102 0"/>
+      <geom name="chamber_dot_wall_34" class="chamber_dot" pos="-0.00747 -0.047162 0.0296" quat="0.707107 0.698401 -0.110616 0"/>
+      <geom name="chamber_dot_wall_35" class="chamber_dot" pos="0.00747 -0.047162 0.0296" quat="0.707107 0.698401 0.110616 0"/>
+      <geom name="chamber_dot_wall_36" class="chamber_dot" pos="0.021678 -0.042546 0.0296" quat="0.707107 0.630037 0.32102 0"/>
+      <geom name="chamber_dot_wall_37" class="chamber_dot" pos="0.033764 -0.033764 0.0296" quat="0.707107 0.5 0.5 0"/>
+      <geom name="chamber_dot_wall_38" class="chamber_dot" pos="0.042546 -0.021678 0.0296" quat="0.707107 0.32102 0.630037 0"/>
+      <geom name="chamber_dot_wall_39" class="chamber_dot" pos="0.047162 -0.00747 0.0296" quat="0.707107 0.110616 0.698401 0"/>
     </body>
     <!-- banana slice: 30 mm across, 4 mm thick (real) -->
     <body name="banana" pos="-0.11 0.2 0">
@@ -123,5 +203,17 @@
          by Or67d trichoid neurons in both sexes (Kurtovic et al. 2007 Nature 446:542). The
          strength (dilution-equivalent at 1 mm, falling as 1/r) is an estimate: low confidence -->
     <text name="nm:m_abdomen" data="nm_odours: cva=5e-6"/>
+    <!-- how the flies' feet hold on (tools/fly-pair-mujoco/fly_feet.hpp): the fraction of the
+         pulvilli's and of the claws' holding force each surface allows. Pads hold best on
+         smooth, clean surfaces and less on rough, waxy or wet ones (Rebora et al. 2020 Insects
+         11:189; Salerno et al. 2020 Zoology 139:125748); claws need asperities larger than
+         their tips (Dai et al. 2002 J Exp Biol 205:2479), so none on polished acrylic. The
+         order is measured, the values are estimates -->
+    <text name="nmfoot:chamber" data="pad=1 claw=0"/>
+    <text name="nmfoot:table" data="pad=0.5 claw=1"/>
+    <text name="nmfoot:banana" data="pad=0.3 claw=1"/>
+    <text name="nmfoot:sugar_drop" data="pad=0.3 claw=0.5"/>
+    <text name="nmfoot:f_thorax" data="pad=0.3 claw=0.5"/>
+    <text name="nmfoot:m_thorax" data="pad=0.3 claw=0.5"/>
   </custom>
 </mujoco>

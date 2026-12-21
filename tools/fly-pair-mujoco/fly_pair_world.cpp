@@ -25,6 +25,7 @@
 //
 // usage: fly_pair_world MODEL.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR FRAMES
 //        [--frame-ms 2] [--trace-every 10] [--placement x y yaw x y yaw]
+//        [--foot-adhesion on|off]  (fly_feet.hpp; off is the friction-only control)
 
 #include <mujoco/mujoco.h>
 
@@ -50,6 +51,7 @@
 #include "fly_wings.hpp"
 #include "fly_mn_rate_drive.hpp"
 #include "fly_compound_eye.hpp"
+#include "fly_feet.hpp"
 
 using namespace nm_webots::fly;
 
@@ -116,6 +118,7 @@ struct Fly {
   FlySenses senses;
   FlySpikeDrive drive;      // fleet decoder (--mn-decoder legacy)
   MnRateDrive rate_drive;   // per-spike decoder for the 2 ms loop (default)
+  nm_fly_feet::FlyFeet feet;  // pulvillus and claw attachment of the six pretarsi
   nm_fly_eye::FlyCompoundEye eye;  // both compound eyes (off when the network has no eye channel)
   double next_eye_ms = 0.0;
   SubstanceTable cuticle;
@@ -172,6 +175,23 @@ std::ostream &operator<<(std::ostream &o, const HearingDiag &h) {
            << "]";
 }
 
+// world_diag fields of one fly's feet (lf lm lh rf rm rh): claw flexor activation, attached
+// pad fraction, holding force and load, both in body weights (load < 0: the leg hangs)
+std::string feet_json(const Fly &f) {
+  const double weight = body_weight_model_n(f.male);
+  std::string out[4];
+  for (const auto &foot : f.feet.feet()) {
+    const double v[4] = {foot.flex, foot.contact, foot.force / weight, foot.load / weight};
+    for (int k = 0; k < 4; ++k) {
+      char num[32];
+      std::snprintf(num, sizeof num, "%s%.4g", out[k].empty() ? "" : ",", v[k]);
+      out[k] += num;
+    }
+  }
+  return "{\"flex\":[" + out[0] + "],\"attached\":[" + out[1] + "],\"hold_bw\":[" + out[2] +
+         "],\"load_bw\":[" + out[3] + "]}";
+}
+
 struct OdourSource {
   int body = -1;
   OdourTable table;
@@ -189,6 +209,8 @@ class World {
   double ambient_rh = 0.5;
   double now_ms = 0.0;
   bool legacy_decoder = false;  // --mn-decoder legacy: the fleet's 600 ms spike trace
+  nm_fly_feet::GripMap grips;       // how pads and claws hold on each geom
+  nm_fly_feet::FootConfig foot_cfg;
   nm_fly_eye::EyeScene scene;
   double eye_ms = 2.0;  // compound-eye frame period (model ms); 0 = eyes off
   PhotoreceptorIo pr_io = PhotoreceptorIo::spike;
@@ -215,6 +237,7 @@ class World {
       std::cerr << "MuJoCo warning: " << err << std::endl;
     d = mj_makeData(m);
     scene.configure(m);
+    grips.configure(m);
     // surface chemistry and odour sources: <custom><text name="nm:<body>" data="..."/>
     tables.reserve(static_cast<std::size_t>(m->ntext) + 2);
     for (int t = 0; t < m->ntext; ++t) {
@@ -298,6 +321,16 @@ class World {
       std::cerr << "[world] " << prefix << " compound eyes: " << f.eye.kept()[0].size() << " of "
                 << f.eye.count(0) << " + " << f.eye.kept()[1].size() << " of " << f.eye.count(1)
                 << " ommatidia kept, frame every " << eye_ms << " ms" << std::endl;
+    if (f.feet.configure(m, prefix, f.map, foot_cfg)) {
+      std::cerr << "[world] " << prefix << " feet: adhesion " << (foot_cfg.adhesion ? "on" : "OFF (control)")
+                << ", " << m->actuator_gainprm[mjNGAIN * f.feet.feet()[0].act] / body_weight_model_n(male)
+                << " body weights per foot at full claw flexion; LTM MNs per leg";
+      for (const auto &foot : f.feet.feet())
+        std::cerr << " " << foot.ltm.size();
+      std::cerr << std::endl;
+    } else {
+      std::cerr << "[world] " << prefix << " feet: this body model has no pads, friction only" << std::endl;
+    }
     f.root = body(prefix + "thorax");
     f.head = body(prefix + "head");
     f.rostrum = body(prefix + "rostrum");
@@ -339,6 +372,10 @@ class World {
     for (int leg = 0; leg < 6; ++leg)
       for (int s = 0; s < kLegSegments; ++s)
         add_part(f, std::string(kLegPrefix[leg]) + "_" + segs[s], {PartKind::leg, leg, s});
+    // the claw/pulvillus sphere belongs to the distal tarsus for touch and taste
+    if (f.feet.active())
+      for (int leg = 0; leg < 6; ++leg)
+        add_part(f, std::string(kLegPrefix[leg]) + "_pretarsus", {PartKind::leg, leg, kTarsusDistal});
     add_part(f, "head", {PartKind::head});
     add_part(f, "rostrum", {PartKind::rostrum});
     add_part(f, "haustellum", {PartKind::haustellum});
@@ -450,6 +487,7 @@ class World {
     std::fill(f.torque.begin(), f.torque.end(), 0.0);
     f.legs.step(f.exc, f.q.data(), f.qdot.data(), dt_ms, f.torque.data());
     f.proboscis.step(f.exc, dt_ms, f.torque.data());
+    f.feet.step(m, d, grips, f.legs, dt_ms);
     for (int i = 0; i < kDofCount; ++i)
       if (f.act[i] >= 0 && !kDofs[i].kinematic)
         d->ctrl[f.act[i]] = f.torque[i];
@@ -920,6 +958,7 @@ bool dump_eye_lattice(const mjModel *m, const std::string &path) {
 
 }  // namespace
 
+#ifndef FLY_PAIR_WORLD_LIBRARY  // the tests include this file for World and Fly
 int main(int argc, char **argv) {
   if (argc < 6) {
     std::cerr << "usage: fly_pair_world MODEL.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR FRAMES "
@@ -927,7 +966,7 @@ int main(int argc, char **argv) {
                  "[--placement xf yf yawf xm ym yawm] [--eye-ms 2 (0 = eyes off)] "
                  "[--eye-trace] [--puppet-male x0 y0 x1 y1 t0_ms t1_ms] "
                  "[--dump-eye-lattice PATH] [--photoreceptor-io spike|graded] [--photon-noise on|off] "
-                 "[--female-eye-lattice PATH] [--male-eye-lattice PATH]"
+                 "[--female-eye-lattice PATH] [--male-eye-lattice PATH] [--foot-adhesion on|off]"
               << std::endl;
     return 2;
   }
@@ -944,6 +983,7 @@ int main(int argc, char **argv) {
   std::string lattice_out;
   PhotoreceptorIo pr_io = PhotoreceptorIo::spike;
   bool photon_noise = true;
+  bool foot_adhesion = true;
   std::string eye_lattice[2];
   for (int i = 6; i < argc; ++i) {
     const std::string a = argv[i];
@@ -975,6 +1015,8 @@ int main(int argc, char **argv) {
       pr_io = v == "graded" ? PhotoreceptorIo::graded : PhotoreceptorIo::spike;
     } else if (a == "--photon-noise" && i + 1 < argc)
       photon_noise = std::string(argv[++i]) != "off";
+    else if (a == "--foot-adhesion" && i + 1 < argc)
+      foot_adhesion = std::string(argv[++i]) != "off";
     else if (a == "--female-eye-lattice" && i + 1 < argc)
       eye_lattice[0] = argv[++i];
     else if (a == "--male-eye-lattice" && i + 1 < argc)
@@ -989,6 +1031,7 @@ int main(int argc, char **argv) {
   w.eye_ms = eye_ms < 0.0 ? frame_ms : eye_ms;
   w.pr_io = pr_io;
   w.photon_noise = photon_noise;
+  w.foot_cfg.adhesion = foot_adhesion;
   w.eye_lattice[0] = eye_lattice[0];
   w.eye_lattice[1] = eye_lattice[1];
   w.load(model);
@@ -1114,6 +1157,16 @@ int main(int argc, char **argv) {
       trace << (f ? "," : "") << mask;
     }
     trace << "]";
+    // holding force of each foot (lf lm lh rf rm rh) in body weights
+    trace << ",\"feet_bw\":[";
+    for (int f = 0; f < 2; ++f) {
+      const double weight = body_weight_model_n(w.fly[f].male);
+      trace << (f ? ",[" : "[");
+      for (std::size_t i = 0; i < 6; ++i)
+        trace << (i ? "," : "") << std::round(1e3 * w.fly[f].feet.feet()[i].force / weight) * 1e-3;
+      trace << "]";
+    }
+    trace << "]";
     if (!wing_steps[0].empty() || !wing_steps[1].empty()) {
       trace << ",\"wing_qpos\":[";
       for (int f = 0; f < 2; ++f) {
@@ -1189,7 +1242,7 @@ int main(int argc, char **argv) {
              << ",\"lobe\":[" << fl.in.lobe_contact[0] << "," << fl.in.lobe_contact[1] << "]"
              << ",\"flying\":" << fl.wings.flying() << ",\"pump\":" << fl.in.pump
              << ",\"touch_other_steps\":" << fl.touch_other_steps
-             << ",\"tarsal_taste_other_steps\":" << fl.tarsal_taste_other_steps
+             << ",\"feet\":" << feet_json(fl) << ",\"tarsal_taste_other_steps\":" << fl.tarsal_taste_other_steps
              << ",\"lobe_taste_other_steps\":" << fl.lobe_taste_other_steps
              << ",\"eye\":{\"frames\":" << fl.eye.frames() << ",\"ms_per_frame\":"
              << (fl.eye.frames() ? fl.eye.ms() / static_cast<double>(fl.eye.frames()) : 0.0)
@@ -1230,3 +1283,4 @@ int main(int argc, char **argv) {
   mj_deleteModel(w.m);
   return 0;
 }
+#endif  // FLY_PAIR_WORLD_LIBRARY
