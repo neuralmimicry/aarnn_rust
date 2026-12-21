@@ -647,6 +647,15 @@ impl std::ops::AddAssign<f64> for EiSum {
     }
 }
 
+/// A sparse row walk adds each synapse's term exactly as the dense loop's
+/// `acc += x` does, so a sparse layer splits its drive like a dense one.
+impl crate::aarnn::sparse::DriveAccumulator for EiSum {
+    #[inline(always)]
+    fn add_synapse(&mut self, _w: f64, x: f64) {
+        *self += x;
+    }
+}
+
 /// Add `x` to cell `j` of an inhibitory sum vector that is empty under the
 /// net integration (no-op then).
 #[inline(always)]

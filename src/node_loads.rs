@@ -586,6 +586,14 @@ pub fn run_on_own_pool<R: Send>(threads: usize, work: impl FnOnce() -> R + Send)
     work()
 }
 
+/// Runs `work` on a pool of its own with threads from the node's import
+/// share ([`ImportThreadShare::run`]) at `NM_IMPORT_NICE`, and blocks until it
+/// returns: [`run_background`] for a caller already off the async runtime
+/// (a prepared workspace import, through `Runner::import_snapshot_with`).
+pub fn run_import<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    ImportThreadShare::node().run(import_threads(), work)
+}
+
 /// Runs `work` off the async runtime on a pool of its own, with threads
 /// from the node's import share ([`ImportThreadShare::run`]) at
 /// `NM_IMPORT_NICE`. The whole closure runs on one thread, so a

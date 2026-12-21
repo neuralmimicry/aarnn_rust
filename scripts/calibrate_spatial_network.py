@@ -71,8 +71,8 @@ def gains(a):
     if not rows:
         print("no morphological synapses (point cells: nothing to calibrate)")
         return
-    exc = [r["attenuation"] * r["p_release"] for r in rows if r["weight"] > 0]
-    inh = [r["attenuation"] * r["p_release"] for r in rows if r["weight"] < 0]
+    exc = [r["attenuation"] * r.get("p_release", 1.0) for r in rows if r["weight"] > 0]
+    inh = [r["attenuation"] * r.get("p_release", 1.0) for r in rows if r["weight"] < 0]
     print(f"{len(rows)} synapses; effective gain (attenuation x p_release):")
     for tag, v in (("excitatory", exc), ("inhibitory", inh)):
         if v:
@@ -102,7 +102,7 @@ def route_correct(spatial, out, clamp=(0.5, 2.0)):
         m, idx = matrix_entry(snap, r)
         if m is None:
             continue
-        per.setdefault((id(m), idx), (m, idx, []))[2].append(r["attenuation"] * max(r["p_release"], 1e-3))
+        per.setdefault((id(m), idx), (m, idx, []))[2].append(r["attenuation"] * max(r.get("p_release", 1.0), 1e-3))
     n = 0
     for m, idx, g in per.values():
         eff = sum(g) / len(g)

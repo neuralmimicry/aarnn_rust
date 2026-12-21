@@ -46,7 +46,6 @@ pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<NoHasher>>;
 use rayon::prelude::*;
 #[cfg(feature = "opencl")]
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "opencl")]
 use crate::cl_compute::OpenCLManager;
@@ -301,87 +300,500 @@ fn aabb_overlap(a0: &Point3, a1: &Point3, b0: &Point3, b1: &Point3, pad: f32) ->
     !(ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0 || az1 < bz0 || bz1 < az0)
 }
 
-/// Uniform-grid broad phase for `aabb_overlap(.., pad)` between synapse
-/// segments. `candidates` returns, in ascending index order, a superset of
-/// every segment whose padded box overlaps the query's padded box, so a loop
-/// over the candidates sees exactly the overlapping segments in the same order
-/// as a loop over all segments that skips non-overlapping ones. Segments whose
-/// box spans more than `MAX_CELLS` cells are kept in a list every query scans.
-struct SegmentBoxGrid {
-    cell: f32,
-    pad: f32,
-    cells: HashMap<(i32, i32, i32), Vec<u32>>,
-    large: Vec<u32>,
+/// The synapses the uniqueness pass (`from_weights` with
+/// `enforce_unique_geometry`) acts on for each synapse, found without the
+/// pairwise scan.
+///
+/// The pass acts on `j` for `i` when the segments' boxes, padded by `eps`,
+/// overlap and the segments are closer than `eps` (`seg_seg_min_dist_sq`)
+/// or nearly colinear (`near_colinear_overlap`). Both tests read only the
+/// original sites, so the set of such `j` and their distances do not depend
+/// on the order in which the pass visits them. [`UniquenessIndex::conflicts`]
+/// returns them in ascending `j`, the order of the pairwise scan, so the
+/// pass gives the same bits.
+///
+/// Two indexes each hold a superset of one clause:
+///
+/// - Near. A computed `seg_seg_min_dist_sq < eps²` means two points of the
+///   segments lie closer than `near` (`eps` plus a bound on the f32
+///   rounding). Their midpoint lies within `near / 2` of both segments, so
+///   the segments share a cell when each is entered into every cell that
+///   its `near / 2` neighbourhood touches. A segment touches cells along
+///   its length, not across its bounding box.
+/// - Colinear. `near_colinear_overlap` needs directions within
+///   acos(0.995) of each other (either sense), `j` at least 5 % as long as
+///   `i`, and overlapping padded boxes. Segments are binned by direction
+///   (a cube map) and by padded-box size (a loose grid per level, entered
+///   at the cell of the box's low corner). A query visits the
+///   neighbouring direction bins, the levels that can hold long enough
+///   segments, and the cells whose boxes can reach its own.
+///
+/// Cost is about the local density, not the number of synapses.
+#[cfg(feature = "parallel")]
+struct UniquenessIndex {
+    segments: Vec<(Point3, Point3)>,
+    eps: f32,
+    eps2: f32,
+    near: CellLists,
+    near_radius: f64,
+    near_cell: f64,
+    colinear: CellLists,
+    colinear_level0: f64,
+    colinear_levels: u32,
+    /// Neighbouring direction bins (either sense) of each bin.
+    dir_neighbours: Vec<Vec<u16>>,
+    /// Segments with a non-finite coordinate, which neither index holds
+    /// (`near_colinear_overlap` can still accept them): every query scans
+    /// them, and they scan everything.
+    wild: Vec<u32>,
 }
 
-impl SegmentBoxGrid {
-    const MAX_CELLS: i64 = 64;
+/// Grid cells to the ascending segment indices entered there.
+#[cfg(feature = "parallel")]
+struct CellLists {
+    ranges: FastHashMap<u64, (u32, u32)>,
+    items: Vec<u32>,
+}
 
-    fn cell_range(&self, a0: &Point3, a1: &Point3) -> [(i32, i32); 3] {
-        let axis = |lo: f32, hi: f32| {
-            (
-                ((lo - self.pad) / self.cell).floor() as i32,
-                ((hi + self.pad) / self.cell).floor() as i32,
-            )
-        };
-        [
-            axis(a0.x.min(a1.x), a0.x.max(a1.x)),
-            axis(a0.y.min(a1.y), a0.y.max(a1.y)),
-            axis(a0.z.min(a1.z), a0.z.max(a1.z)),
-        ]
-    }
-
-    fn span(range: &[(i32, i32); 3]) -> i64 {
-        range
-            .iter()
-            .map(|(lo, hi)| (*hi as i64 - *lo as i64 + 1).max(1))
-            .product()
-    }
-
-    fn build(segments: &[(Point3, Point3)], cell: f32, pad: f32) -> Self {
-        let mut grid = Self {
-            cell: cell.max(1.0e-6),
-            pad,
-            cells: HashMap::new(),
-            large: Vec::new(),
-        };
-        for (index, (a0, a1)) in segments.iter().enumerate() {
-            let range = grid.cell_range(a0, a1);
-            if Self::span(&range) > Self::MAX_CELLS {
-                grid.large.push(index as u32);
-                continue;
+#[cfg(feature = "parallel")]
+impl CellLists {
+    fn build(mut pairs: Vec<(u64, u32)>) -> Self {
+        pairs.par_sort_unstable();
+        pairs.dedup();
+        let mut ranges = FastHashMap::default();
+        let mut start = 0usize;
+        while start < pairs.len() {
+            let key = pairs[start].0;
+            let mut end = start + 1;
+            while end < pairs.len() && pairs[end].0 == key {
+                end += 1;
             }
+            ranges.insert(key, (start as u32, end as u32));
+            start = end;
+        }
+        let items = pairs.into_iter().map(|(_, j)| j).collect();
+        Self { ranges, items }
+    }
+
+    fn get(&self, key: u64) -> &[u32] {
+        match self.ranges.get(&key) {
+            Some(&(start, end)) => &self.items[start as usize..end as usize],
+            None => &[],
+        }
+    }
+}
+
+/// A grid cell (16 bits per axis, wrapping: far cells may share a key,
+/// which only adds candidates) under `tag`, mixed for the identity hasher.
+#[cfg(feature = "parallel")]
+fn grid_key(tag: u64, x: i64, y: i64, z: i64) -> u64 {
+    let packed = (tag << 48)
+        ^ (((x as u64) & 0xffff) << 32)
+        ^ (((y as u64) & 0xffff) << 16)
+        ^ ((z as u64) & 0xffff);
+    let h = packed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 29)
+}
+
+#[cfg(feature = "parallel")]
+const UNIQUENESS_DIR_BINS: usize = 8;
+
+/// The cube-map direction bin of `d` (not normalised; non-zero).
+#[cfg(feature = "parallel")]
+fn uniqueness_dir_bin(d: [f64; 3]) -> usize {
+    let (ax, ay, az) = (d[0].abs(), d[1].abs(), d[2].abs());
+    let (face, u, v) = if ax >= ay && ax >= az {
+        (usize::from(d[0] < 0.0), d[1] / ax, d[2] / ax)
+    } else if ay >= az {
+        (2 + usize::from(d[1] < 0.0), d[0] / ay, d[2] / ay)
+    } else {
+        (4 + usize::from(d[2] < 0.0), d[0] / az, d[1] / az)
+    };
+    let g = UNIQUENESS_DIR_BINS as f64;
+    let cell = |w: f64| (((w + 1.0) * 0.5 * g).floor() as i64).clamp(0, g as i64 - 1) as usize;
+    (face * UNIQUENESS_DIR_BINS + cell(u)) * UNIQUENESS_DIR_BINS + cell(v)
+}
+
+/// Bin centre (unit) and angular radius: the largest angle to a corner,
+/// which bounds every direction of the (convex, gnomonic) cell.
+#[cfg(feature = "parallel")]
+fn uniqueness_dir_bin_shape(bin: usize) -> ([f64; 3], f64) {
+    let g = UNIQUENESS_DIR_BINS;
+    let face = bin / (g * g);
+    let (iu, iv) = ((bin / g) % g, bin % g);
+    let on_face = |u: f64, v: f64| -> [f64; 3] {
+        let s = if face.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let p = match face / 2 {
+            0 => [s, u, v],
+            1 => [u, s, v],
+            _ => [u, v, s],
+        };
+        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        [p[0] / n, p[1] / n, p[2] / n]
+    };
+    let edge = |i: usize| -1.0 + 2.0 * i as f64 / g as f64;
+    let mid = |i: usize| -1.0 + 2.0 * (i as f64 + 0.5) / g as f64;
+    let centre = on_face(mid(iu), mid(iv));
+    let mut radius: f64 = 0.0;
+    for (a, b) in [(iu, iv), (iu + 1, iv), (iu, iv + 1), (iu + 1, iv + 1)] {
+        let c = on_face(edge(a), edge(b));
+        let dot = (c[0] * centre[0] + c[1] * centre[1] + c[2] * centre[2]).clamp(-1.0, 1.0);
+        radius = radius.max(libm::acos(dot));
+    }
+    (centre, radius)
+}
+
+#[cfg(feature = "parallel")]
+impl UniquenessIndex {
+    /// `acos(0.995)` (`near_colinear_overlap`) plus a margin for its f32
+    /// rounding.
+    const COLINEAR_ANGLE: f64 = 0.100_167_421_161_559_8 + 0.01;
+    /// `near_colinear_overlap` needs a projected overlap above 5 % of the
+    /// query's length, so the other segment is at least that long.
+    const COLINEAR_MIN_LENGTH_RATIO: f64 = 0.049;
+
+    fn build(segments: Vec<(Point3, Point3)>, eps: f32) -> Self {
+        let max_abs = segments
+            .par_iter()
+            .map(|(a, b)| {
+                [a.x, a.y, a.z, b.x, b.y, b.z]
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f64, |m, v| m.max((*v as f64).abs()))
+            })
+            .reduce(|| 0.0, f64::max);
+        // A computed distance below `eps` leaves the true distance below
+        // `near`: the f32 rounding of `seg_seg_min_dist_sq` is a few ulps of
+        // the coordinates (see `uniqueness_index_finds_every_conflict`).
+        let near = eps as f64 * (1.0 + 1.0e-4) + 2.0e-5 * (1.0 + max_abs);
+        let near_radius = near * 0.5;
+        let near_cell = near * 2.0;
+
+        let mut index = Self {
+            segments,
+            eps,
+            eps2: eps * eps,
+            near: CellLists::build(Vec::new()),
+            near_radius,
+            near_cell,
+            colinear: CellLists::build(Vec::new()),
+            colinear_level0: 0.0,
+            colinear_levels: 0,
+            dir_neighbours: Vec::new(),
+            wild: Vec::new(),
+        };
+        index.wild = (0..index.segments.len())
+            .filter(|&i| !Self::finite(&index.segments[i]))
+            .map(|i| i as u32)
+            .collect();
+        let near_pairs: Vec<(u64, u32)> = (0..index.segments.len())
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                let mut keys = Vec::new();
+                index.near_cells(i, &mut keys);
+                keys.into_iter().map(move |k| (k, i as u32))
+            })
+            .collect();
+        index.near = CellLists::build(near_pairs);
+
+        // Loose grid for the colinear clause: level 0 holds padded boxes up
+        // to the median extent.
+        let mut extents: Vec<f64> = index
+            .segments
+            .par_iter()
+            .map(|(a, b)| Self::padded_extent(a, b, eps))
+            .filter(|e| e.is_finite())
+            .collect();
+        let level0 = if extents.is_empty() {
+            1.0
+        } else {
+            let mid = extents.len() / 2;
+            let (_, median, _) = extents.select_nth_unstable_by(mid, f64::total_cmp);
+            median.max(2.0 * eps as f64).max(1.0e-9)
+        };
+        let largest = extents.iter().copied().fold(0.0f64, f64::max);
+        let mut levels = 1u32;
+        while levels < 48 && libm::scalbn(level0, levels as i32 - 1) < largest {
+            levels += 1;
+        }
+        index.colinear_level0 = level0;
+        index.colinear_levels = levels;
+        let colinear_pairs: Vec<(u64, u32)> = (0..index.segments.len())
+            .into_par_iter()
+            .filter_map(|i| index.colinear_key(i).map(|k| (k, i as u32)))
+            .collect();
+        index.colinear = CellLists::build(colinear_pairs);
+
+        let bins = 6 * UNIQUENESS_DIR_BINS * UNIQUENESS_DIR_BINS;
+        let shapes: Vec<([f64; 3], f64)> = (0..bins).map(uniqueness_dir_bin_shape).collect();
+        index.dir_neighbours = shapes
+            .iter()
+            .map(|(c, r)| {
+                (0..bins)
+                    .filter(|&b| {
+                        let (d, rb) = shapes[b];
+                        let dot = (c[0] * d[0] + c[1] * d[1] + c[2] * d[2]).abs().min(1.0);
+                        libm::acos(dot) <= r + rb + Self::COLINEAR_ANGLE
+                    })
+                    .map(|b| b as u16)
+                    .collect()
+            })
+            .collect();
+        index
+    }
+
+    fn finite((a, b): &(Point3, Point3)) -> bool {
+        [a.x, a.y, a.z, b.x, b.y, b.z].iter().all(|v| v.is_finite())
+    }
+
+    /// The box `aabb_overlap` uses, per axis `(lo, hi)`, as f32 then f64.
+    fn padded_box(a: &Point3, b: &Point3, pad: f32) -> [(f64, f64); 3] {
+        let axis = |p: f32, q: f32| ((p.min(q) - pad) as f64, (p.max(q) + pad) as f64);
+        [axis(a.x, b.x), axis(a.y, b.y), axis(a.z, b.z)]
+    }
+
+    fn padded_extent(a: &Point3, b: &Point3, pad: f32) -> f64 {
+        Self::padded_box(a, b, pad)
+            .iter()
+            .map(|(lo, hi)| hi - lo)
+            .fold(0.0f64, f64::max)
+    }
+
+    /// Every near-grid cell within `near_radius` of segment `i`, covering
+    /// the segment piece by piece (each piece at most one cell long).
+    fn near_cells(&self, i: usize, keys: &mut Vec<u64>) {
+        let (a, b) = self.segments[i];
+        let p = [a.x as f64, a.y as f64, a.z as f64];
+        let q = [b.x as f64, b.y as f64, b.z as f64];
+        if p.iter().chain(q.iter()).any(|v| !v.is_finite()) {
+            return; // never closer than eps to anything
+        }
+        let c = self.near_cell;
+        let span = (0..3).map(|k| (q[k] - p[k]).abs()).fold(0.0f64, f64::max);
+        let pieces = ((span / c).ceil() as usize).clamp(1, 1 << 20);
+        // Rounding of the piece ends and of the cell division.
+        let r = self.near_radius * (1.0 + 1.0e-9) + 1.0e-12 * (1.0 + p[0].abs().max(q[0].abs()));
+        let at = |t: f64| [0, 1, 2].map(|k| p[k] + (q[k] - p[k]) * t);
+        keys.clear();
+        for s in 0..pieces {
+            let e0 = at(s as f64 / pieces as f64);
+            let e1 = at((s + 1) as f64 / pieces as f64);
+            let range = [0, 1, 2].map(|k| {
+                let lo = e0[k].min(e1[k]) - r;
+                let hi = e0[k].max(e1[k]) + r;
+                ((lo / c).floor() as i64, (hi / c).floor() as i64)
+            });
             for x in range[0].0..=range[0].1 {
                 for y in range[1].0..=range[1].1 {
                     for z in range[2].0..=range[2].1 {
-                        grid.cells.entry((x, y, z)).or_default().push(index as u32);
+                        keys.push(grid_key(0, x, y, z));
                     }
                 }
             }
         }
-        grid
+        keys.sort_unstable();
+        keys.dedup();
     }
 
-    /// `None` = the query box is too large for the grid: scan everything.
-    fn candidates(&self, a0: &Point3, a1: &Point3) -> Option<Vec<u32>> {
-        let range = self.cell_range(a0, a1);
-        if Self::span(&range) > Self::MAX_CELLS {
+    /// `(u, |u|²)` as `near_colinear_overlap` computes them, if non-degenerate.
+    fn colinear_direction(a: &Point3, b: &Point3) -> Option<[f64; 3]> {
+        let (ux, uy, uz) = (b.x - a.x, b.y - a.y, b.z - a.z);
+        let du2 = ux * ux + uy * uy + uz * uz;
+        if du2 < 1e-12 || !du2.is_finite() {
+            return None; // `near_colinear_overlap` is false either way
+        }
+        Some([ux as f64, uy as f64, uz as f64])
+    }
+
+    fn colinear_level(&self, extent: f64) -> u32 {
+        let mut level = 0u32;
+        while level + 1 < self.colinear_levels
+            && libm::scalbn(self.colinear_level0, level as i32) < extent
+        {
+            level += 1;
+        }
+        level
+    }
+
+    fn colinear_tag(bin: usize, level: u32) -> u64 {
+        1 + bin as u64 + 512 * level as u64
+    }
+
+    fn colinear_key(&self, i: usize) -> Option<u64> {
+        if !Self::finite(&self.segments[i]) {
             return None;
         }
-        let mut out = self.large.clone();
-        for x in range[0].0..=range[0].1 {
-            for y in range[1].0..=range[1].1 {
-                for z in range[2].0..=range[2].1 {
-                    if let Some(items) = self.cells.get(&(x, y, z)) {
-                        out.extend_from_slice(items);
+        let (a, b) = &self.segments[i];
+        let d = Self::colinear_direction(a, b)?;
+        let bx = Self::padded_box(a, b, self.eps);
+        let extent = bx.iter().map(|(lo, hi)| hi - lo).fold(0.0f64, f64::max);
+        let level = self.colinear_level(extent);
+        let c = libm::scalbn(self.colinear_level0, level as i32);
+        let cell = |v: f64| (v / c).floor() as i64;
+        Some(grid_key(
+            Self::colinear_tag(uniqueness_dir_bin(d), level),
+            cell(bx[0].0),
+            cell(bx[1].0),
+            cell(bx[2].0),
+        ))
+    }
+
+    /// The `j` the uniqueness pass acts on for synapse `i`, ascending, with
+    /// `seg_seg_min_dist_sq` of the original segments.
+    fn conflicts(&self, i: usize, found: &mut Vec<(u32, f32)>, keys: &mut Vec<u64>) {
+        found.clear();
+        let (a0, a1) = self.segments[i];
+        let consider = |j: u32, found: &mut Vec<(u32, f32)>| {
+            let ju = j as usize;
+            if ju == i {
+                return;
+            }
+            let (b0, b1) = self.segments[ju];
+            if !aabb_overlap(&a0, &a1, &b0, &b1, self.eps) {
+                return;
+            }
+            let dist2 = seg_seg_min_dist_sq(a0, a1, b0, b1);
+            if dist2 < self.eps2 || near_colinear_overlap(a0, a1, b0, b1) {
+                found.push((j, dist2));
+            }
+        };
+
+        if !Self::finite(&self.segments[i]) {
+            for j in 0..self.segments.len() as u32 {
+                consider(j, found);
+            }
+            return; // ascending and unique already
+        }
+        for &j in &self.wild {
+            consider(j, found);
+        }
+        self.near_cells(i, keys);
+        for &key in keys.iter() {
+            for &j in self.near.get(key) {
+                consider(j, found);
+            }
+        }
+
+        if let Some(d) = Self::colinear_direction(&a0, &a1) {
+            let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let bx = Self::padded_box(&a0, &a1, self.eps);
+            let bin = uniqueness_dir_bin(d);
+            for level in 0..self.colinear_levels {
+                let c = libm::scalbn(self.colinear_level0, level as i32);
+                // A box at this level spans at most `c` per axis, so the
+                // segment is at most sqrt(3) c long.
+                if 3f64.sqrt() * c * (1.0 + 1.0e-6) < Self::COLINEAR_MIN_LENGTH_RATIO * length {
+                    continue;
+                }
+                // Low corners that can reach this box: [lo - c, hi].
+                let range = bx.map(|(lo, hi)| {
+                    (
+                        ((lo - c) / c - 1.0e-6).floor() as i64,
+                        (hi / c + 1.0e-6).floor() as i64,
+                    )
+                });
+                for &nb in &self.dir_neighbours[bin] {
+                    let tag = Self::colinear_tag(nb as usize, level);
+                    for x in range[0].0..=range[0].1 {
+                        for y in range[1].0..=range[1].1 {
+                            for z in range[2].0..=range[2].1 {
+                                for &j in self.colinear.get(grid_key(tag, x, y, z)) {
+                                    consider(j, found);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        found.sort_unstable_by_key(|&(j, _)| j);
+        found.dedup_by_key(|&mut (j, _)| j);
     }
+}
+
+/// The uniqueness pass (`from_weights`, `enforce_unique_geometry`) on the
+/// parallel path: each synapse against the synapses `conflicts` names for
+/// it (ascending, with their `seg_seg_min_dist_sq`), reading the sites of
+/// `others`, the synapses before the pass. A conflicting synapse's post
+/// site moves by a growing jitter until it clears, or is marked bent.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn enforce_unique_synapse_segments<C, J>(
+    synapses: &mut [Synapse],
+    others: &[Synapse],
+    conflicts: C,
+    eps2: f32,
+    max_tries: usize,
+    synapse_offset: f32,
+    use_mid_bends: bool,
+    jitter2: &J,
+) where
+    C: Fn(usize, &mut Vec<(u32, f32)>, &mut Vec<u64>) + Sync,
+    J: Fn(u64) -> (f32, f32) + Sync,
+{
+    synapses.par_iter_mut().enumerate().for_each_init(
+        || (Vec::new(), Vec::new()),
+        |(found, keys), (i, syn_i)| {
+            let a0 = syn_i.pre_site;
+            let a1 = syn_i.post_site;
+            conflicts(i, found, keys);
+            for &(j, dist2) in found.iter() {
+                let j = j as usize;
+                let b0 = others[j].pre_site;
+                let b1 = others[j].post_site;
+                let seed = ((syn_i.pre_id() as u64) << 20)
+                    ^ (syn_i.post_id() as u64)
+                    ^ (i as u64)
+                    ^ 0x55AACC55;
+                let (jx, jy) = jitter2(seed);
+                let mut fixed = false;
+                for t in 1..=max_tries {
+                    let dz = jy * (synapse_offset * 0.25) * (t as f32 / max_tries as f32);
+                    let dx = jx * (synapse_offset * 0.12) * (t as f32 / max_tries as f32);
+                    let dy = jy * (synapse_offset * 0.12) * (t as f32 / max_tries as f32);
+                    let mut new_post = syn_i.post_site;
+                    new_post.z = (new_post.z + dz).clamp(-1.0, 1.0);
+                    new_post.x = (new_post.x + dx).clamp(-1.0, 1.0);
+                    new_post.y = (new_post.y + dy).clamp(-1.0, 1.0);
+                    let nd2 = seg_seg_min_dist_sq(a0, new_post, b0, b1);
+                    if nd2 >= eps2 {
+                        syn_i.post_site = new_post;
+                        fixed = true;
+                        break;
+                    }
+                }
+                if !fixed && use_mid_bends {
+                    let seed2 = ((others[j].pre_id() as u64) << 20)
+                        ^ (others[j].post_id() as u64)
+                        ^ (j as u64)
+                        ^ 0xAA55AA55;
+                    let (jx2, jy2) = jitter2(seed2);
+                    let mid = Point3 {
+                        x: (a0.x + a1.x) * 0.5 + jx2 * synapse_offset * 0.25,
+                        y: (a0.y + a1.y) * 0.5 + jy2 * synapse_offset * 0.25,
+                        z: (a0.z + a1.z) * 0.5 + jy * synapse_offset * 0.2,
+                    };
+                    // Accept the bend if it improves separation against j.
+                    let nd1 = seg_seg_min_dist_sq(a0, mid, b0, b1)
+                        .min(seg_seg_min_dist_sq(mid, a1, b0, b1));
+                    if nd1 > dist2 {
+                        syn_i.set_bent(true);
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// `from_weights`' site jitter (a copy for the pass tests).
+#[cfg(all(test, feature = "parallel"))]
+fn site_jitter2(seed: u64) -> (f32, f32) {
+    let mut x = seed.wrapping_mul(0x9E3779B185EBCA87);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    let a = ((x as u128).wrapping_mul(48271) % 10_000) as f32 / 5000.0 - 1.0;
+    let b = ((x as u128).wrapping_mul(69621) % 10_000) as f32 / 5000.0 - 1.0;
+    (a.max(-1.0).min(1.0), b.max(-1.0).min(1.0))
 }
 
 /// Uniform-grid neighbours of points closer than `radius` (cell = radius):
@@ -559,6 +971,27 @@ pub struct AxonSeg {
     pub parent_idx: Option<usize>,
     pub syn_index: Option<usize>,
     pub is_trunk: bool,
+    /// Myelin of this stretch of axon in `[0, 1]` (the per-segment myelin
+    /// model, `crate::config::MyelinModel::PerSegment`): 0 is bare axon,
+    /// 1 fully wrapped internodes. Every bouton downstream shares it. A new
+    /// segment starts unmyelinated; the axon initial segment
+    /// ([`Self::is_axon_initial_segment`]) never myelinates. Absent from
+    /// files written before 18 Dec 2026 (and omitted while 0).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub myelin: f32,
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl AxonSeg {
+    /// The axon initial segment: the trunk that leaves the soma (no parent)
+    /// and carries no bouton (a root that carries one is a collateral grown
+    /// from the soma). Spikes start here; it is never myelinated.
+    pub fn is_axon_initial_segment(&self) -> bool {
+        self.parent_idx.is_none() && self.is_trunk && self.syn_index.is_none()
+    }
 }
 
 impl Default for AxonSeg {
@@ -579,6 +1012,7 @@ impl Default for AxonSeg {
             parent_idx: None,
             syn_index: None,
             is_trunk: true,
+            myelin: 0.0,
         }
     }
 }
@@ -649,26 +1083,471 @@ pub struct Dendrite {
     pub organelles: Vec<Organelle>,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Synapse {
-    pub kind: SynKind,
-    pub pre_layer: isize, // -1 for sensory, L for output sinks
-    pub pre_id: usize,
-    pub post_layer: isize, // -1 for sensory sources, L for output layer
-    pub post_id: usize,
-    pub pre_site: Point3,
-    pub post_site: Point3,
-    pub axon_seg_idx: Option<usize>, // index of segment in axon.segments
-    pub dend_seg_idx: Option<usize>, // index of segment in dendrite.tree.branches
-    /// Optional mid-connection bend point used only for visualization.
-    /// Bends are introduced when straight segments would nearly coincide.
-    pub bend: Option<Point3>,
-    pub weight: f64,
-    #[allow(dead_code)]
-    pub p_release: f32,
-    #[allow(dead_code)]
-    pub delay_ms: f32,
-    pub stimuli: f32,
+pub use synapse_record::{MAX_HIDDEN_LAYERS, NO_SEGMENT, Synapse, SynapseSpec};
+
+/// The per-synapse morphology record, slimmed (18 Dec 2026,
+/// docs/execplans/morphology-slimming.md): narrow private fields behind
+/// accessors that keep the old wide types at the call sites.
+mod synapse_record {
+    use super::{Point3, SynKind};
+
+    /// The stored "no segment" index.
+    pub const NO_SEGMENT: u32 = u32::MAX;
+
+    /// Largest layer value a synapse can name: hidden layers are
+    /// `0..num_hidden_layers` and the output sink is `num_hidden_layers`, so
+    /// a morphology network holds at most [`MAX_HIDDEN_LAYERS`].
+    const MAX_LAYER: isize = u8::MAX as isize - 1;
+
+    /// Most hidden layers a morphology network can have (the output sink's
+    /// index must fit [`Synapse`]'s layer byte).
+    pub const MAX_HIDDEN_LAYERS: usize = MAX_LAYER as usize;
+
+    /// One contact between a presynaptic bouton and a postsynaptic site.
+    ///
+    /// 48 bytes. The weight lives only in the runner's weight matrices (the
+    /// creation-time copy this record used to carry went stale as soon as
+    /// plasticity ran). Release probability and the creation-time delay are
+    /// not stored: release follows `NetworkConfig::p_release_default` and the
+    /// delay is the route's (`Runner::syn_delay_and_atten`).
+    #[derive(Clone, Copy)]
+    pub struct Synapse {
+        pub kind: SynKind,
+        /// The renderer's bend flag: the straight line from `pre_site` to
+        /// `post_site` nearly coincided with another synapse's and could not
+        /// be moved clear, so the renderer draws it bent. Visual only.
+        bent: bool,
+        /// Layer + 1 (0 is the sensory source, `L + 1` the output sink).
+        pre_layer: u8,
+        post_layer: u8,
+        pre_id: u32,
+        post_id: u32,
+        /// Index into the presynaptic axon's segments, or [`NO_SEGMENT`].
+        axon_seg: u32,
+        /// Index into the postsynaptic dendrite's branches, or [`NO_SEGMENT`].
+        dend_seg: u32,
+        pub pre_site: Point3,
+        pub post_site: Point3,
+        pub stimuli: f32,
+    }
+
+    /// A synapse in the engine's wide types, for building one
+    /// (`Synapse::from(SynapseSpec { .. })`) and for reading all of it.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SynapseSpec {
+        pub kind: SynKind,
+        /// -1 for the sensory source, `L` for the output sink.
+        pub pre_layer: isize,
+        pub pre_id: usize,
+        /// -1 for the sensory source, `L` for the output layer.
+        pub post_layer: isize,
+        pub post_id: usize,
+        pub pre_site: Point3,
+        pub post_site: Point3,
+        /// Index of the bouton's segment in `axon.segments`.
+        pub axon_seg_idx: Option<usize>,
+        /// Index of the contact's segment in `dendrite.tree.branches`.
+        pub dend_seg_idx: Option<usize>,
+        pub bent: bool,
+        pub stimuli: f32,
+    }
+
+    fn layer_code(layer: isize) -> u8 {
+        assert!(
+            (-1..=MAX_LAYER).contains(&layer),
+            "synapse layer {layer} is outside -1..={MAX_LAYER}"
+        );
+        (layer + 1) as u8
+    }
+
+    fn id_code(id: usize) -> u32 {
+        u32::try_from(id).unwrap_or_else(|_| panic!("synapse neuron index {id} exceeds u32"))
+    }
+
+    fn segment_code(idx: Option<usize>) -> u32 {
+        match idx {
+            None => NO_SEGMENT,
+            Some(i) => match u32::try_from(i) {
+                Ok(code) if code != NO_SEGMENT => code,
+                _ => panic!("synapse segment index {i} exceeds u32::MAX - 1"),
+            },
+        }
+    }
+
+    fn segment_of(code: u32) -> Option<usize> {
+        (code != NO_SEGMENT).then_some(code as usize)
+    }
+
+    impl From<SynapseSpec> for Synapse {
+        fn from(spec: SynapseSpec) -> Self {
+            Self {
+                kind: spec.kind,
+                bent: spec.bent,
+                pre_layer: layer_code(spec.pre_layer),
+                post_layer: layer_code(spec.post_layer),
+                pre_id: id_code(spec.pre_id),
+                post_id: id_code(spec.post_id),
+                axon_seg: segment_code(spec.axon_seg_idx),
+                dend_seg: segment_code(spec.dend_seg_idx),
+                pre_site: spec.pre_site,
+                post_site: spec.post_site,
+                stimuli: spec.stimuli,
+            }
+        }
+    }
+
+    impl Synapse {
+        pub fn spec(&self) -> SynapseSpec {
+            SynapseSpec {
+                kind: self.kind,
+                pre_layer: self.pre_layer(),
+                pre_id: self.pre_id(),
+                post_layer: self.post_layer(),
+                post_id: self.post_id(),
+                pre_site: self.pre_site,
+                post_site: self.post_site,
+                axon_seg_idx: self.axon_seg_idx(),
+                dend_seg_idx: self.dend_seg_idx(),
+                bent: self.bent,
+                stimuli: self.stimuli,
+            }
+        }
+        #[inline]
+        pub fn pre_layer(&self) -> isize {
+            self.pre_layer as isize - 1
+        }
+        #[inline]
+        pub fn post_layer(&self) -> isize {
+            self.post_layer as isize - 1
+        }
+        #[inline]
+        pub fn pre_id(&self) -> usize {
+            self.pre_id as usize
+        }
+        #[inline]
+        pub fn post_id(&self) -> usize {
+            self.post_id as usize
+        }
+        #[inline]
+        pub fn axon_seg_idx(&self) -> Option<usize> {
+            segment_of(self.axon_seg)
+        }
+        #[inline]
+        pub fn dend_seg_idx(&self) -> Option<usize> {
+            segment_of(self.dend_seg)
+        }
+        #[inline]
+        pub fn bent(&self) -> bool {
+            self.bent
+        }
+        pub fn set_pre_layer(&mut self, layer: isize) {
+            self.pre_layer = layer_code(layer);
+        }
+        pub fn set_post_layer(&mut self, layer: isize) {
+            self.post_layer = layer_code(layer);
+        }
+        pub fn set_pre_id(&mut self, id: usize) {
+            self.pre_id = id_code(id);
+        }
+        pub fn set_post_id(&mut self, id: usize) {
+            self.post_id = id_code(id);
+        }
+        pub fn set_axon_seg_idx(&mut self, idx: Option<usize>) {
+            self.axon_seg = segment_code(idx);
+        }
+        pub fn set_dend_seg_idx(&mut self, idx: Option<usize>) {
+            self.dend_seg = segment_code(idx);
+        }
+        pub fn set_bent(&mut self, bent: bool) {
+            self.bent = bent;
+        }
+    }
+
+    impl std::fmt::Debug for Synapse {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.spec().fmt(f)
+        }
+    }
+
+    /// The file form: the old field names and wide types. Files written
+    /// before the slimming also carry `weight`, `p_release`, `delay_ms`
+    /// (ignored: the matrices hold the weights) and `bend`, whose point
+    /// was only ever drawn as a flag.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SynapseRecord {
+        kind: SynKind,
+        pre_layer: isize,
+        pre_id: usize,
+        post_layer: isize,
+        post_id: usize,
+        pre_site: Point3,
+        post_site: Point3,
+        #[serde(default)]
+        axon_seg_idx: Option<usize>,
+        #[serde(default)]
+        dend_seg_idx: Option<usize>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bent: bool,
+        #[serde(default, skip_serializing)]
+        bend: Option<Point3>,
+        #[serde(default)]
+        stimuli: f32,
+    }
+
+    impl serde::Serialize for Synapse {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let s = self.spec();
+            SynapseRecord {
+                kind: s.kind,
+                pre_layer: s.pre_layer,
+                pre_id: s.pre_id,
+                post_layer: s.post_layer,
+                post_id: s.post_id,
+                pre_site: s.pre_site,
+                post_site: s.post_site,
+                axon_seg_idx: s.axon_seg_idx,
+                dend_seg_idx: s.dend_seg_idx,
+                bent: s.bent,
+                bend: None,
+                stimuli: s.stimuli,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Synapse {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::Error;
+            let r = SynapseRecord::deserialize(deserializer)?;
+            if !(-1..=MAX_LAYER).contains(&r.pre_layer) || !(-1..=MAX_LAYER).contains(&r.post_layer)
+            {
+                return Err(D::Error::custom(format!(
+                    "synapse layers {}/{} outside -1..={MAX_LAYER}",
+                    r.pre_layer, r.post_layer
+                )));
+            }
+            let fits = |v: Option<usize>| v.is_none_or(|i| i < NO_SEGMENT as usize);
+            if u32::try_from(r.pre_id).is_err()
+                || u32::try_from(r.post_id).is_err()
+                || !fits(r.axon_seg_idx)
+                || !fits(r.dend_seg_idx)
+            {
+                return Err(D::Error::custom("synapse index exceeds u32"));
+            }
+            Ok(Synapse::from(SynapseSpec {
+                kind: r.kind,
+                pre_layer: r.pre_layer,
+                pre_id: r.pre_id,
+                post_layer: r.post_layer,
+                post_id: r.post_id,
+                pre_site: r.pre_site,
+                post_site: r.post_site,
+                axon_seg_idx: r.axon_seg_idx,
+                dend_seg_idx: r.dend_seg_idx,
+                bent: r.bent || r.bend.is_some(),
+                stimuli: r.stimuli,
+            }))
+        }
+    }
+}
+
+/// A contact site as a fraction along one of its cell's segments, bit-exact
+/// (docs/execplans/morphology-slimming.md, "Sites").
+///
+/// [`site_codec::encode`] returns the fraction `t` whose
+/// [`site_codec::decode`] reproduces every coordinate's f32 bits, or `None`
+/// when no single `t` does (the site is off the segment line, or rounding
+/// makes it unreachable); such a site needs its exact xyz in a side table.
+pub mod site_codec {
+    use super::Point3;
+
+    /// Fractions searched: `[-SPAN, SPAN]` (a site in line with its segment
+    /// but past an end still encodes).
+    const SPAN: f32 = 8.0;
+
+    /// The point at fraction `t` from `from` to `to`; the endpoints exactly.
+    #[inline]
+    pub fn decode(from: Point3, to: Point3, t: f32) -> Point3 {
+        if t == 0.0 {
+            from
+        } else if t == 1.0 {
+            to
+        } else {
+            from.lerp(to, t)
+        }
+    }
+
+    #[inline]
+    pub fn same_bits(a: Point3, b: Point3) -> bool {
+        a.x.to_bits() == b.x.to_bits()
+            && a.y.to_bits() == b.y.to_bits()
+            && a.z.to_bits() == b.z.to_bits()
+    }
+
+    /// The float's position in the total order of finite floats: adjacent
+    /// values differ by one.
+    fn ordered(t: f32) -> i32 {
+        let bits = t.to_bits() as i32;
+        if bits < 0 { i32::MIN - bits } else { bits }
+    }
+
+    fn unordered(o: i32) -> f32 {
+        f32::from_bits((if o < 0 { i32::MIN - o } else { o }) as u32)
+    }
+
+    /// The middle of `[a, b)`; the ordered range spans more than `i32::MAX`.
+    fn midpoint(a: i32, b: i32) -> i32 {
+        ((a as i64 + b as i64).div_euclid(2)) as i32
+    }
+
+    /// The ordered fractions `[lo, hi)` within `[lo, hi)` whose coordinate
+    /// `from + d * t` equals `site`. The coordinate is monotone in `t` (a
+    /// rounded product, then a rounded sum), so two binary searches find
+    /// the run; a coordinate the segment does not span (`d == 0`) is
+    /// either every fraction or none.
+    fn axis_run(from: f32, d: f32, site: f32, lo: i32, hi: i32) -> (i32, i32) {
+        let at = |o: i32| from + d * unordered(o);
+        if d == 0.0 {
+            return if at(lo).to_bits() == site.to_bits() {
+                (lo, hi)
+            } else {
+                (lo, lo)
+            };
+        }
+        // `key` rises with `t` whatever the sign of `d`.
+        let key = |o: i32| if d > 0.0 { at(o) } else { -at(o) };
+        let target = if d > 0.0 { site } else { -site };
+        let first = |pred: &dyn Fn(f32) -> bool| {
+            let (mut a, mut b) = (lo, hi);
+            while a < b {
+                let m = midpoint(a, b);
+                if pred(key(m)) {
+                    b = m;
+                } else {
+                    a = m + 1;
+                }
+            }
+            a
+        };
+        (first(&|v| v >= target), first(&|v| v > target))
+    }
+
+    /// The fraction along `from -> to` that decodes to `site` bit for bit,
+    /// if any: the intersection of the three coordinates' runs.
+    pub fn encode(from: Point3, to: Point3, site: Point3) -> Option<f32> {
+        if same_bits(site, from) {
+            return Some(0.0);
+        }
+        if same_bits(site, to) {
+            return Some(1.0);
+        }
+        let (mut lo, mut hi) = (ordered(-SPAN), ordered(SPAN) + 1);
+        for (f, t, p) in [
+            (from.x, to.x, site.x),
+            (from.y, to.y, site.y),
+            (from.z, to.z, site.z),
+        ] {
+            let (a, b) = axis_run(f, t - f, p, lo, hi);
+            (lo, hi) = (lo.max(a), hi.min(b));
+            if lo >= hi {
+                return None;
+            }
+        }
+        let zero = ordered(0.0);
+        let one = ordered(1.0);
+        // Any fraction in the run decodes alike; prefer one that is not an
+        // endpoint marker (0 and 1 decode as the endpoints themselves).
+        [midpoint(lo, hi), lo, hi - 1]
+            .into_iter()
+            .filter(|&o| o != zero && o != one && o != ordered(-0.0))
+            .map(unordered)
+            .find(|&t| same_bits(decode(from, to, t), site))
+    }
+
+    /// How many synapse sites of a morphology a fraction holds exactly.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+    pub struct SiteCensus {
+        /// Presynaptic sites on their bouton's axon segment.
+        pub pre_on_segment: usize,
+        /// Presynaptic sites with a segment that no fraction reproduces.
+        pub pre_off_segment: usize,
+        /// Presynaptic sites with no axon segment.
+        pub pre_no_segment: usize,
+        pub post_on_segment: usize,
+        pub post_off_segment: usize,
+        pub post_no_segment: usize,
+    }
+
+    impl SiteCensus {
+        /// Sites a fraction holds exactly, of all sites.
+        pub fn on_segment_share(&self) -> f64 {
+            let on = self.pre_on_segment + self.post_on_segment;
+            let all = on
+                + self.pre_off_segment
+                + self.post_off_segment
+                + self.pre_no_segment
+                + self.post_no_segment;
+            if all == 0 {
+                0.0
+            } else {
+                on as f64 / all as f64
+            }
+        }
+    }
+}
+
+impl Morphology {
+    /// The axon segment synapse `syn`'s bouton sits on.
+    pub fn bouton_segment(&self, syn: &Synapse) -> Option<&AxonSeg> {
+        let seg = syn.axon_seg_idx()?;
+        let axon = match syn.pre_layer() {
+            -1 => self.sensory_axons.get(syn.pre_id())?,
+            l => self.axons.get(l as usize)?.get(syn.pre_id())?,
+        };
+        axon.segments.get(seg)
+    }
+
+    /// The dendrite segment synapse `syn` contacts (`hidden_layers` is the
+    /// output layer's index).
+    pub fn contact_segment(&self, syn: &Synapse, hidden_layers: usize) -> Option<&DendSeg> {
+        let seg = syn.dend_seg_idx()?;
+        let dendrite = match syn.post_layer() {
+            l if l == hidden_layers as isize => self.output_dendrites.get(syn.post_id())?,
+            -1 => self.sensory_dendrites.get(syn.post_id())?,
+            l => self.dendrites.get(l as usize)?.get(syn.post_id())?,
+        };
+        dendrite.tree.branches.get(seg)
+    }
+
+    /// Count the synapse sites [`site_codec`] holds exactly, checking every
+    /// encoded one decodes to the same bits.
+    pub fn site_census(&self, hidden_layers: usize) -> site_codec::SiteCensus {
+        use site_codec::{decode, encode, same_bits};
+        let mut c = site_codec::SiteCensus::default();
+        for syn in &self.synapses {
+            match self.bouton_segment(syn) {
+                None => c.pre_no_segment += 1,
+                Some(seg) => match encode(seg.from, seg.to, syn.pre_site) {
+                    Some(t) => {
+                        assert!(same_bits(decode(seg.from, seg.to, t), syn.pre_site));
+                        c.pre_on_segment += 1;
+                    }
+                    None => c.pre_off_segment += 1,
+                },
+            }
+            match self.contact_segment(syn, hidden_layers) {
+                None => c.post_no_segment += 1,
+                Some(seg) => match encode(seg.from, seg.to, syn.post_site) {
+                    Some(t) => {
+                        assert!(same_bits(decode(seg.from, seg.to, t), syn.post_site));
+                        c.post_on_segment += 1;
+                    }
+                    None => c.post_off_segment += 1,
+                },
+            }
+        }
+        c
+    }
 }
 
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -1492,7 +2371,7 @@ struct MorphoStats {
     contact_tip_energy_count: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MorphoEnergyTuning {
     ema: f32,
     dev: f32,
@@ -1509,61 +2388,99 @@ impl MorphoEnergyTuning {
     };
 }
 
-/// The contact-search tuning that every 100th `Morphology::evolve` call
-/// adapts. Process-wide: every network evolving in the process reads and
-/// adapts the same tuning.
-fn morpho_energy_tuning() -> &'static Mutex<MorphoEnergyTuning> {
-    #[cfg(test)]
-    if let Some((tuning, _)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
-        return tuning;
-    }
-    static TUNING: OnceLock<Mutex<MorphoEnergyTuning>> = OnceLock::new();
-    TUNING.get_or_init(|| Mutex::new(MorphoEnergyTuning::INITIAL))
+/// A network's [`Morphology::evolve`] state: its evolve-call count, which
+/// paces the contact-search tuning updates and their log (every 100th
+/// call), and that tuning.
+///
+/// Each network (each `Runner`) owns one, so one network's growth never
+/// adapts another's: GA individuals, the networks of a multi-network node
+/// and a UI copy beside a worker each keep their own. It was process-wide
+/// before, so a network's growth depended on what else evolved in the
+/// process. A process with one network evolves exactly as it did then.
+/// Saved in the snapshot's runtime state, so a restored network evolves on
+/// as it would have (a durable worker re-imports its network before every
+/// step); a network without one (a config, an older snapshot) starts from
+/// the initial state.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EvolveState {
+    calls: u64,
+    tuning: MorphoEnergyTuning,
 }
 
-/// `Morphology::evolve` calls so far, which pace the tuning updates and
-/// their log (every 100th call). Process-wide, as the tuning.
-fn morpho_evolve_calls() -> &'static std::sync::atomic::AtomicU64 {
-    #[cfg(test)]
-    if let Some((_, calls)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
-        return calls;
-    }
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    &CALLS
-}
-
-#[cfg(test)]
-type PrivateEvolveState = (
-    &'static Mutex<MorphoEnergyTuning>,
-    &'static std::sync::atomic::AtomicU64,
-);
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only evolve state of this thread ([`with_private_evolve_state`]).
-    static PRIVATE_EVOLVE_STATE: std::cell::Cell<Option<PrivateEvolveState>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test-only: run `f` with its own contact-search tuning and evolve-call
-/// count, fresh as at process start, in place of the process-wide ones that
-/// every network evolving at the same time (tests run in parallel) also
-/// advances. A bit-exact comparison of growing networks needs it, with
-/// morphology evolved on this thread (`Runner::set_morpho_async(false)`).
-#[cfg(test)]
-pub(crate) fn with_private_evolve_state<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<PrivateEvolveState>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PRIVATE_EVOLVE_STATE.with(|state| state.set(self.0));
+impl Default for EvolveState {
+    fn default() -> Self {
+        Self {
+            calls: 0,
+            tuning: MorphoEnergyTuning::INITIAL,
         }
     }
-    // Leaked: a few bytes per scope, test builds only.
-    let private: PrivateEvolveState = (
-        Box::leak(Box::new(Mutex::new(MorphoEnergyTuning::INITIAL))),
-        Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0))),
-    );
-    let _restore = Restore(PRIVATE_EVOLVE_STATE.with(|state| state.replace(Some(private))));
+}
+
+impl EvolveState {
+    /// `Morphology::evolve` calls so far.
+    pub fn calls(&self) -> u64 {
+        self.calls
+    }
+
+    /// Whether this is the state of a network that has never evolved.
+    pub fn is_initial(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The state to write to a snapshot: a non-finite tuning (JSON has no
+    /// NaN, and would write `null`, which no snapshot load accepts) goes
+    /// back to the initial one.
+    pub fn for_snapshot(self) -> Self {
+        let t = self.tuning;
+        if [t.ema, t.dev, t.cap_scale, t.skip_bias]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            self
+        } else {
+            Self {
+                calls: self.calls,
+                tuning: MorphoEnergyTuning::INITIAL,
+            }
+        }
+    }
+
+    /// Test-only: the initial tuning, `calls` calls in.
+    #[cfg(test)]
+    pub(crate) fn after_calls(calls: u64) -> Self {
+        Self {
+            calls,
+            ..Self::default()
+        }
+    }
+
+    /// Test-only: a state at call 0 with the given tuning.
+    #[cfg(test)]
+    pub(crate) fn with_tuning(ema: f32, dev: f32, cap_scale: f32, skip_bias: f32) -> Self {
+        Self {
+            calls: 0,
+            tuning: MorphoEnergyTuning {
+                ema,
+                dev,
+                cap_scale,
+                skip_bias,
+            },
+        }
+    }
+
+    /// Test-only: whether the tuning has moved from its initial value.
+    #[cfg(test)]
+    pub(crate) fn tuning_adapted(&self) -> bool {
+        self.tuning != MorphoEnergyTuning::INITIAL
+    }
+}
+
+/// Test-only: run `f`. Each runner now has its own evolve state
+/// ([`EvolveState`]), so a bit-exact comparison of growing networks no
+/// longer needs a private scope; kept for the tests that use it.
+#[cfg(test)]
+pub(crate) fn with_private_evolve_state<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
@@ -1804,6 +2721,7 @@ impl Morphology {
                 parent_idx: None,
                 syn_index: None,
                 is_trunk: true,
+                myelin: 0.0,
             });
         }
 
@@ -2029,8 +2947,8 @@ impl Morphology {
         topo_layers: &Vec<Vec<crate::topology::Node3D>>,
         sensory_nodes: &Vec<crate::topology::Node3D>,
         output_nodes: &Vec<crate::topology::Node3D>,
-        w_in: &ndarray::Array2<f64>,
-        w_out: &ndarray::Array2<f64>,
+        w_in: crate::aarnn::sparse::RowsRef<'_>,
+        w_out: crate::aarnn::sparse::RowsRef<'_>,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
     ) {
@@ -2047,8 +2965,8 @@ impl Morphology {
             let mut next = 0;
             self.synapses.retain(|s| {
                 let keep = match s.kind {
-                    SynKind::In => s.pre_id < sensory,
-                    SynKind::Out => s.post_id < output,
+                    SynKind::In => s.pre_id() < sensory,
+                    SynKind::Out => s.post_id() < output,
                     _ => true,
                 };
                 if keep {
@@ -2098,27 +3016,17 @@ impl Morphology {
         // Existing matrix weights are not a substitute for the grown anatomy.
         // Excluding them avoids both the destructive star reconstruction and
         // its whole-connectome pairwise relaxation cost on an I/O resize.
-        let mut new_in = ndarray::Array2::zeros(w_in.raw_dim());
-        let mut new_out = ndarray::Array2::zeros(w_out.raw_dim());
-        for ((post, pre), weight) in w_in.indexed_iter() {
-            if pre >= old_sensory {
-                new_in[(post, pre)] = *weight;
-            }
-        }
-        for ((post, pre), weight) in w_out.indexed_iter() {
-            if post >= old_output {
-                new_out[(post, pre)] = *weight;
-            }
-        }
-        let mut fresh = Self::from_weights(
+        let new_in = w_in.filtered(|_, pre| pre >= old_sensory);
+        let new_out = w_out.filtered(|post, _| post >= old_output);
+        let mut fresh = Self::from_weights_rows(
             topo_layers,
             sensory_nodes,
             output_nodes,
-            &new_in,
+            new_in.rows(),
             &Vec::new(),
             &Vec::new(),
-            &Vec::new(),
-            &new_out,
+            &[],
+            new_out.rows(),
             config,
             is_aarnn,
         );
@@ -2133,8 +3041,8 @@ impl Morphology {
                 for mut segment in axon.segments.drain(..) {
                     segment.parent_idx = segment.parent_idx.map(|i| i + base);
                     if let Some(si) = segment.syn_index {
-                        fresh.synapses[si].axon_seg_idx =
-                            fresh.synapses[si].axon_seg_idx.map(|i| i + base);
+                        let moved = fresh.synapses[si].axon_seg_idx().map(|i| i + base);
+                        fresh.synapses[si].set_axon_seg_idx(moved);
                         segment.syn_index = Some(si + synapse_base);
                     }
                     target.push(segment);
@@ -2151,8 +3059,8 @@ impl Morphology {
                 for mut segment in dendrite.tree.branches.drain(..) {
                     segment.parent_idx = segment.parent_idx.map(|i| i + base);
                     if let Some(si) = segment.syn_index {
-                        fresh.synapses[si].dend_seg_idx =
-                            fresh.synapses[si].dend_seg_idx.map(|i| i + base);
+                        let moved = fresh.synapses[si].dend_seg_idx().map(|i| i + base);
+                        fresh.synapses[si].set_dend_seg_idx(moved);
                         segment.syn_index = Some(si + synapse_base);
                     }
                     target.push(segment);
@@ -2211,11 +3119,43 @@ impl Morphology {
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
     ) -> Self {
+        let rec: Vec<crate::aarnn::sparse::RowsRef<'_>> = w_hh_rec
+            .iter()
+            .map(crate::aarnn::sparse::RowsRef::Dense)
+            .collect();
+        Self::from_weights_rows(
+            topo_layers,
+            sensory_nodes,
+            output_nodes,
+            crate::aarnn::sparse::RowsRef::Dense(w_in),
+            w_hh_fwd,
+            w_hh_bwd,
+            &rec,
+            crate::aarnn::sparse::RowsRef::Dense(w_out),
+            config,
+            is_aarnn,
+        )
+    }
+
+    /// [`Self::from_weights`] with the recurrent matrices in either storage
+    /// (row-sparse layers of a connectome); the same morphology.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_weights_rows(
+        topo_layers: &Vec<Vec<crate::topology::Node3D>>,
+        sensory_nodes: &Vec<crate::topology::Node3D>,
+        output_nodes: &Vec<crate::topology::Node3D>,
+        w_in: crate::aarnn::sparse::RowsRef<'_>,
+        w_hh_fwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_bwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_rec: &[crate::aarnn::sparse::RowsRef<'_>],
+        w_out: crate::aarnn::sparse::RowsRef<'_>,
+        config: &crate::config::NetworkConfig,
+        is_aarnn: bool,
+    ) -> Self {
         let mut m = Morphology::new();
         let num_sensory_neurons = config.num_sensory_neurons;
         let num_output_neurons = config.num_output_neurons;
         let synapse_offset = config.synapse_offset;
-        let velocity = config.aarnn_velocity;
         let max_tries = config.max_reroute_tries.max(1);
         let enforce_uniqueness = config.enforce_unique_geometry;
         let relax_iters = config.relax_iters;
@@ -2439,6 +3379,7 @@ impl Morphology {
                                     parent_idx: None,
                                     syn_index: None,
                                     is_trunk: true,
+                                    myelin: 0.0,
                                 }],
                                 stimuli: 1.0,
                                 atp: 1.0,
@@ -2534,12 +3475,6 @@ impl Morphology {
                 })
                 .collect();
         }
-
-        // Helper to compute delay (ms) from euclidean distance in normalized units
-        let to_delay = |dist: f32| -> f32 {
-            let v = velocity.max(1e-6);
-            dist / v
-        };
 
         // (unique helpers already defined above)
 
@@ -2796,6 +3731,7 @@ impl Morphology {
                         parent_idx: None,
                         syn_index: None,
                         is_trunk: true,
+                        myelin: 0.0,
                     }],
                     stimuli: 1.0,
                     atp: 1.0,
@@ -2884,6 +3820,7 @@ impl Morphology {
                         parent_idx: None,
                         syn_index: None,
                         is_trunk: true,
+                        myelin: 0.0,
                     }],
                     stimuli: 1.0,
                     atp: 1.0,
@@ -2946,12 +3883,11 @@ impl Morphology {
         {
             if let Some(layer_in) = topo_layers.get(in_l) {
                 let h_in_count = layer_in.len();
+                let n_in = num_sensory_neurons.min(w_in.ncols());
                 for j in 0..h_in_count {
-                    for i in 0..num_sensory_neurons.min(w_in.ncols()) {
-                        let w = w_in[(j, i)];
-                        if w == 0.0 {
-                            continue;
-                        }
+                    // Stored synapses in ascending channel order (a dense
+                    // row skips its zeros).
+                    for (i, w) in w_in.row(j).iter().take_while(|&(i, _)| i < n_in) {
                         let pre_soma = sensory_pos.get(i).cloned().unwrap_or(Point3 {
                             x: -1.2,
                             y: 0.0,
@@ -2965,7 +3901,6 @@ impl Morphology {
                         let dx = pre_soma.x - post_soma.x;
                         let dy = pre_soma.y - post_soma.y;
                         let dz = pre_soma.z - post_soma.z;
-                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                         // offset sites along connection direction: meet in the middle
                         let mut pre = Point3 {
                             x: pre_soma.x - dx * 0.5,
@@ -2980,7 +3915,7 @@ impl Morphology {
                         // ensure uniqueness with small jitter
                         pre = ensure_unique_point(pre, ((i as u64) << 32) ^ (j as u64) ^ 0x11);
                         post = ensure_unique_point(post, ((i as u64) << 32) ^ (j as u64) ^ 0x12);
-                        m.synapses.push(Synapse {
+                        m.synapses.push(Synapse::from(SynapseSpec {
                             kind: SynKind::In,
                             pre_layer: -1,
                             pre_id: i,
@@ -2990,12 +3925,9 @@ impl Morphology {
                             post_site: post,
                             axon_seg_idx: None,
                             dend_seg_idx: None,
-                            bend: None,
-                            weight: w,
-                            p_release: 1.0,
-                            delay_ms: to_delay(dist),
+                            bent: false,
                             stimuli: 1.0,
-                        });
+                        }));
                     }
                 }
             }
@@ -3029,7 +3961,6 @@ impl Morphology {
                             let dx = pre_soma.x - post_soma.x;
                             let dy = pre_soma.y - post_soma.y;
                             let dz = pre_soma.z - post_soma.z;
-                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                             let mut pre = Point3 {
                                 x: pre_soma.x - dx * 0.5,
                                 y: pre_soma.y - dy * 0.5,
@@ -3048,7 +3979,7 @@ impl Morphology {
                                 post,
                                 ((l as u64) << 40) ^ ((i as u64) << 20) ^ (j as u64) ^ 0x22,
                             );
-                            m.synapses.push(Synapse {
+                            m.synapses.push(Synapse::from(SynapseSpec {
                                 kind: SynKind::HiddenFwd,
                                 pre_layer: l as isize,
                                 pre_id: i,
@@ -3058,12 +3989,9 @@ impl Morphology {
                                 post_site: post,
                                 axon_seg_idx: None,
                                 dend_seg_idx: None,
-                                bend: None,
-                                weight: w,
-                                p_release: 1.0,
-                                delay_ms: to_delay(dist),
+                                bent: false,
                                 stimuli: 1.0,
-                            });
+                            }));
                         }
                     }
                 }
@@ -3092,7 +4020,6 @@ impl Morphology {
                             let dx = pre_soma.x - post_soma.x;
                             let dy = pre_soma.y - post_soma.y;
                             let dz = pre_soma.z - post_soma.z;
-                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                             let mut pre = Point3 {
                                 x: pre_soma.x - dx * 0.5,
                                 y: pre_soma.y - dy * 0.5,
@@ -3111,7 +4038,7 @@ impl Morphology {
                                 post,
                                 ((l as u64) << 40) ^ ((i as u64) << 20) ^ (j as u64) ^ 0x32,
                             );
-                            m.synapses.push(Synapse {
+                            m.synapses.push(Synapse::from(SynapseSpec {
                                 kind: SynKind::HiddenBwd,
                                 pre_layer: (l + 1) as isize,
                                 pre_id: j,
@@ -3121,12 +4048,9 @@ impl Morphology {
                                 post_site: post,
                                 axon_seg_idx: None,
                                 dend_seg_idx: None,
-                                bend: None,
-                                weight: w,
-                                p_release: 1.0,
-                                delay_ms: to_delay(dist),
+                                bent: false,
                                 stimuli: 1.0,
-                            });
+                            }));
                         }
                     }
                 }
@@ -3140,13 +4064,9 @@ impl Morphology {
             for l in 0..l_count_topo {
                 let matrix = w_hh_rec.get(l);
                 let rows = matrix.map(|a| a.nrows()).unwrap_or(0);
-                let cols = matrix.map(|a| a.ncols()).unwrap_or(0);
                 for j in 0..rows {
-                    for i in 0..cols {
-                        let w = matrix.map(|a| a[(j, i)]).unwrap_or(0.0);
-                        if w == 0.0 {
-                            continue;
-                        }
+                    // Non-zero synapses of row j, columns ascending.
+                    for (i, w) in matrix.map(|a| a.row(j).iter()).into_iter().flatten() {
                         let Some(node) = topo_layers.get(l).and_then(|layer| layer.get(j)) else {
                             continue;
                         };
@@ -3167,7 +4087,6 @@ impl Morphology {
                         let dx = pre_soma.x - post_soma.x;
                         let dy = pre_soma.y - post_soma.y;
                         let dz = pre_soma.z - post_soma.z;
-                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                         let mut pre = Point3 {
                             x: pre_soma.x - dx * 0.5,
                             y: pre_soma.y - dy * 0.5,
@@ -3186,7 +4105,7 @@ impl Morphology {
                             post,
                             ((l as u64) << 40) ^ ((i as u64) << 20) ^ (j as u64) ^ 0x52,
                         );
-                        m.synapses.push(Synapse {
+                        m.synapses.push(Synapse::from(SynapseSpec {
                             kind: SynKind::HiddenRec,
                             pre_layer: l as isize,
                             pre_id: i,
@@ -3196,12 +4115,9 @@ impl Morphology {
                             post_site: post,
                             axon_seg_idx: None,
                             dend_seg_idx: None,
-                            bend: None,
-                            weight: w,
-                            p_release: 1.0,
-                            delay_ms: to_delay(dist),
+                            bent: false,
                             stimuli: 1.0,
-                        });
+                        }));
                     }
                 }
             }
@@ -3211,12 +4127,9 @@ impl Morphology {
         {
             if let Some(source_nodes) = topo_layers.get(out_l) {
                 let h_out_count = source_nodes.len();
+                let n_src = h_out_count.min(w_out.ncols());
                 for k in 0..num_output_neurons.min(w_out.nrows()) {
-                    for j in 0..h_out_count.min(w_out.ncols()) {
-                        let w = w_out[(k, j)];
-                        if w == 0.0 {
-                            continue;
-                        }
+                    for (j, w) in w_out.row(k).iter().take_while(|&(j, _)| j < n_src) {
                         let pre_node = &source_nodes[j];
                         let post_soma = out_pos.get(k).cloned().unwrap_or(Point3 {
                             x: 1.2,
@@ -3231,7 +4144,6 @@ impl Morphology {
                         let dx = pre_soma.x - post_soma.x;
                         let dy = pre_soma.y - post_soma.y;
                         let dz = pre_soma.z - post_soma.z;
-                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                         let mut pre = Point3 {
                             x: pre_soma.x - dx * 0.5,
                             y: pre_soma.y - dy * 0.5,
@@ -3244,7 +4156,7 @@ impl Morphology {
                         };
                         pre = ensure_unique_point(pre, ((j as u64) << 20) ^ (k as u64) ^ 0x41);
                         post = ensure_unique_point(post, ((j as u64) << 20) ^ (k as u64) ^ 0x42);
-                        m.synapses.push(Synapse {
+                        m.synapses.push(Synapse::from(SynapseSpec {
                             kind: SynKind::Out,
                             pre_layer: out_l as isize,
                             pre_id: j,
@@ -3254,12 +4166,9 @@ impl Morphology {
                             post_site: post,
                             axon_seg_idx: None,
                             dend_seg_idx: None,
-                            bend: None,
-                            weight: w,
-                            p_release: 1.0,
-                            delay_ms: to_delay(dist),
+                            bent: false,
                             stimuli: 1.0,
-                        });
+                        }));
                     }
                 }
             }
@@ -3283,49 +4192,49 @@ impl Morphology {
                 match s.kind {
                     SynKind::In => {
                         // post is in hidden layer 0
-                        if s.post_layer >= 0 {
-                            let l = s.post_layer as usize;
-                            if l < incoming.len() && s.post_id < incoming[l].len() {
-                                incoming[l][s.post_id].push((s.post_site, si));
+                        if s.post_layer() >= 0 {
+                            let l = s.post_layer() as usize;
+                            if l < incoming.len() && s.post_id() < incoming[l].len() {
+                                incoming[l][s.post_id()].push((s.post_site, si));
                             }
                         }
                     }
                     SynKind::HiddenFwd => {
                         // pre: layer l, post: l+1
-                        if s.pre_layer >= 0 {
-                            let lpre = s.pre_layer as usize;
-                            if lpre < outgoing.len() && s.pre_id < outgoing[lpre].len() {
-                                outgoing[lpre][s.pre_id].push((s.pre_site, si));
+                        if s.pre_layer() >= 0 {
+                            let lpre = s.pre_layer() as usize;
+                            if lpre < outgoing.len() && s.pre_id() < outgoing[lpre].len() {
+                                outgoing[lpre][s.pre_id()].push((s.pre_site, si));
                             }
                         }
-                        if s.post_layer >= 0 {
-                            let lpost = s.post_layer as usize;
-                            if lpost < incoming.len() && s.post_id < incoming[lpost].len() {
-                                incoming[lpost][s.post_id].push((s.post_site, si));
+                        if s.post_layer() >= 0 {
+                            let lpost = s.post_layer() as usize;
+                            if lpost < incoming.len() && s.post_id() < incoming[lpost].len() {
+                                incoming[lpost][s.post_id()].push((s.post_site, si));
                             }
                         }
                     }
                     SynKind::HiddenBwd | SynKind::HiddenRec => {
                         // pre: layer l+1 (Bwd) or l (Rec), post: l
-                        if s.pre_layer >= 0 {
-                            let lpre = s.pre_layer as usize;
-                            if lpre < outgoing.len() && s.pre_id < outgoing[lpre].len() {
-                                outgoing[lpre][s.pre_id].push((s.pre_site, si));
+                        if s.pre_layer() >= 0 {
+                            let lpre = s.pre_layer() as usize;
+                            if lpre < outgoing.len() && s.pre_id() < outgoing[lpre].len() {
+                                outgoing[lpre][s.pre_id()].push((s.pre_site, si));
                             }
                         }
-                        if s.post_layer >= 0 {
-                            let lpost = s.post_layer as usize;
-                            if lpost < incoming.len() && s.post_id < incoming[lpost].len() {
-                                incoming[lpost][s.post_id].push((s.post_site, si));
+                        if s.post_layer() >= 0 {
+                            let lpost = s.post_layer() as usize;
+                            if lpost < incoming.len() && s.post_id() < incoming[lpost].len() {
+                                incoming[lpost][s.post_id()].push((s.post_site, si));
                             }
                         }
                     }
                     SynKind::Out => {
                         // pre is last hidden layer neuron
-                        if s.pre_layer >= 0 {
-                            let lpre = s.pre_layer as usize;
-                            if lpre < outgoing.len() && s.pre_id < outgoing[lpre].len() {
-                                outgoing[lpre][s.pre_id].push((s.pre_site, si));
+                        if s.pre_layer() >= 0 {
+                            let lpre = s.pre_layer() as usize;
+                            if lpre < outgoing.len() && s.pre_id() < outgoing[lpre].len() {
+                                outgoing[lpre][s.pre_id()].push((s.pre_site, si));
                             }
                         }
                     }
@@ -3370,6 +4279,7 @@ impl Morphology {
                             parent_idx: None,
                             syn_index: None,
                             is_trunk: true,
+                            myelin: 0.0,
                         });
                     }
                     // An empty AARNN arbor may have no separate hillock
@@ -3395,9 +4305,10 @@ impl Morphology {
                             parent_idx: trunk_idx,
                             syn_index: Some(si),
                             is_trunk: false,
+                            myelin: 0.0,
                         });
                         if si < m.synapses.len() {
-                            m.synapses[si].axon_seg_idx = Some(asi);
+                            m.synapses[si].set_axon_seg_idx(Some(asi));
                         }
                     }
                     if let Some(layer_axons) = m.axons.get_mut(l) {
@@ -3491,7 +4402,7 @@ impl Morphology {
                                         is_trunk: false,
                                     });
                                     if si < m.synapses.len() {
-                                        m.synapses[si].dend_seg_idx = Some(dsi);
+                                        m.synapses[si].set_dend_seg_idx(Some(dsi));
                                     }
                                 }
                             }
@@ -3518,10 +4429,11 @@ impl Morphology {
             for (si, synapse) in m.synapses.iter_mut().enumerate() {
                 match synapse.kind {
                     SynKind::In => {
-                        let Some(soma) = m.sensory_somas.get(synapse.pre_id).map(|s| s.pos) else {
+                        let Some(soma) = m.sensory_somas.get(synapse.pre_id()).map(|s| s.pos)
+                        else {
                             continue;
                         };
-                        let Some(axon) = m.sensory_axons.get_mut(synapse.pre_id) else {
+                        let Some(axon) = m.sensory_axons.get_mut(synapse.pre_id()) else {
                             continue;
                         };
                         let from = axon
@@ -3542,14 +4454,16 @@ impl Morphology {
                             parent_idx: index.checked_sub(1),
                             syn_index: Some(si),
                             is_trunk: false,
+                            myelin: 0.0,
                         });
-                        synapse.axon_seg_idx = Some(index);
+                        synapse.set_axon_seg_idx(Some(index));
                     }
                     SynKind::Out => {
-                        let Some(soma) = m.output_somas.get(synapse.post_id).map(|s| s.pos) else {
+                        let Some(soma) = m.output_somas.get(synapse.post_id()).map(|s| s.pos)
+                        else {
                             continue;
                         };
-                        let Some(dendrite) = m.output_dendrites.get_mut(synapse.post_id) else {
+                        let Some(dendrite) = m.output_dendrites.get_mut(synapse.post_id()) else {
                             continue;
                         };
                         let from = synapse.post_site;
@@ -3568,7 +4482,7 @@ impl Morphology {
                             syn_index: Some(si),
                             is_trunk: false,
                         });
-                        synapse.dend_seg_idx = Some(index);
+                        synapse.set_dend_seg_idx(Some(index));
                     }
                     SynKind::HiddenFwd | SynKind::HiddenBwd | SynKind::HiddenRec => {}
                 }
@@ -3590,86 +4504,27 @@ impl Morphology {
                 // Each worker reads an immutable base. Reading the vector via
                 // a raw pointer while par_iter_mut updates it was a data race.
                 let other_syns = m.synapses.clone();
-                // Broad phase: only segments whose padded boxes overlap can
-                // pass `aabb_overlap` below; visiting them in ascending order
-                // gives the same result as the full pairwise scan (which cost
-                // hours for ~700k synapses).
-                let segments: Vec<(Point3, Point3)> = other_syns
-                    .iter()
-                    .map(|syn| (syn.pre_site, syn.post_site))
-                    .collect();
-                let grid = SegmentBoxGrid::build(&segments, (eps * 4.0).max(1.0 / 64.0), eps);
-                m.synapses
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(i, syn_i)| {
-                        let a0 = syn_i.pre_site;
-                        let a1 = syn_i.post_site;
-                        let candidates: Vec<usize> = match grid.candidates(&a0, &a1) {
-                            Some(list) => list.into_iter().map(|j| j as usize).collect(),
-                            None => (0..n_syn).collect(),
-                        };
-
-                        for j in candidates {
-                            if i == j {
-                                continue;
-                            }
-                            let b0 = other_syns[j].pre_site;
-                            let b1 = other_syns[j].post_site;
-
-                            if !aabb_overlap(&a0, &a1, &b0, &b1, eps) {
-                                continue;
-                            }
-                            let dist2 = seg_seg_min_dist_sq(a0, a1, b0, b1);
-                            if dist2 < eps2 || near_colinear_overlap(a0, a1, b0, b1) {
-                                let seed = ((syn_i.pre_id as u64) << 20)
-                                    ^ (syn_i.post_id as u64)
-                                    ^ (i as u64)
-                                    ^ 0x55AACC55;
-                                let (jx, jy) = jitter2(seed);
-                                let mut fixed = false;
-                                for t in 1..=max_tries {
-                                    let dz = jy
-                                        * (synapse_offset * 0.25)
-                                        * (t as f32 / max_tries as f32);
-                                    let dx = jx
-                                        * (synapse_offset * 0.12)
-                                        * (t as f32 / max_tries as f32);
-                                    let dy = jy
-                                        * (synapse_offset * 0.12)
-                                        * (t as f32 / max_tries as f32);
-                                    let mut new_post = syn_i.post_site;
-                                    new_post.z = (new_post.z + dz).clamp(-1.0, 1.0);
-                                    new_post.x = (new_post.x + dx).clamp(-1.0, 1.0);
-                                    new_post.y = (new_post.y + dy).clamp(-1.0, 1.0);
-                                    let nd2 = seg_seg_min_dist_sq(a0, new_post, b0, b1);
-                                    if nd2 >= eps2 {
-                                        syn_i.post_site = new_post;
-                                        fixed = true;
-                                        break;
-                                    }
-                                }
-                                if !fixed && use_mid_bends {
-                                    let seed2 = ((other_syns[j].pre_id as u64) << 20)
-                                        ^ (other_syns[j].post_id as u64)
-                                        ^ (j as u64)
-                                        ^ 0xAA55AA55;
-                                    let (jx2, jy2) = jitter2(seed2);
-                                    let mid = Point3 {
-                                        x: (a0.x + a1.x) * 0.5 + jx2 * synapse_offset * 0.25,
-                                        y: (a0.y + a1.y) * 0.5 + jy2 * synapse_offset * 0.25,
-                                        z: (a0.z + a1.z) * 0.5 + jy * synapse_offset * 0.2,
-                                    };
-                                    // accept bend if it improves separation against segment j
-                                    let nd1 = seg_seg_min_dist_sq(a0, mid, b0, b1)
-                                        .min(seg_seg_min_dist_sq(mid, a1, b0, b1));
-                                    if nd1 > dist2 {
-                                        syn_i.bend = Some(mid);
-                                    }
-                                }
-                            }
-                        }
-                    });
+                // Broad phase: only the synapses the pass acts on, in the
+                // ascending order of the full pairwise scan (which cost hours
+                // for ~700k synapses, and a box grid still hung on a
+                // complete fly brain's packing).
+                let index = UniquenessIndex::build(
+                    other_syns
+                        .iter()
+                        .map(|syn| (syn.pre_site, syn.post_site))
+                        .collect(),
+                    eps,
+                );
+                enforce_unique_synapse_segments(
+                    &mut m.synapses,
+                    &other_syns,
+                    |i, found, keys| index.conflicts(i, found, keys),
+                    eps2,
+                    max_tries,
+                    synapse_offset,
+                    use_mid_bends,
+                    &jitter2,
+                );
             }
 
             #[cfg(not(feature = "parallel"))]
@@ -3684,8 +4539,8 @@ impl Morphology {
                     }
                     let dist2 = seg_seg_min_dist_sq(a0, a1, b0, b1);
                     if dist2 < eps2 || near_colinear_overlap(a0, a1, b0, b1) {
-                        let seed = ((m.synapses[i].pre_id as u64) << 20)
-                            ^ (m.synapses[i].post_id as u64)
+                        let seed = ((m.synapses[i].pre_id() as u64) << 20)
+                            ^ (m.synapses[i].post_id() as u64)
                             ^ 0x55AACC55;
                         let (jx, jy) = jitter2(seed);
                         let mut fixed = false;
@@ -3705,8 +4560,8 @@ impl Morphology {
                             }
                         }
                         if !fixed && use_mid_bends {
-                            let seed2 = ((m.synapses[j].pre_id as u64) << 20)
-                                ^ (m.synapses[j].post_id as u64)
+                            let seed2 = ((m.synapses[j].pre_id() as u64) << 20)
+                                ^ (m.synapses[j].post_id() as u64)
                                 ^ 0xAA55AA55;
                             let (jx2, jy2) = jitter2(seed2);
                             let mid = Point3 {
@@ -3717,7 +4572,7 @@ impl Morphology {
                             let nd1 = seg_seg_min_dist_sq(a0, mid, b0, b1)
                                 .min(seg_seg_min_dist_sq(mid, a1, b0, b1));
                             if nd1 > dist2 {
-                                m.synapses[i].bend = Some(mid);
+                                m.synapses[i].set_bent(true);
                             }
                         }
                     }
@@ -3871,18 +4726,18 @@ impl Morphology {
         for s in self.synapses.iter().take(8) {
             match s.kind {
                 SynKind::In => {
-                    assert!(s.post_layer >= 0 && (s.post_layer as usize) < l_topo);
+                    assert!(s.post_layer() >= 0 && (s.post_layer() as usize) < l_topo);
                 }
                 SynKind::HiddenFwd => {
-                    assert!(s.pre_layer >= 0 && (s.pre_layer as usize) < l_topo);
-                    assert!(s.post_layer >= 0 && (s.post_layer as usize) < l_topo);
+                    assert!(s.pre_layer() >= 0 && (s.pre_layer() as usize) < l_topo);
+                    assert!(s.post_layer() >= 0 && (s.post_layer() as usize) < l_topo);
                 }
                 SynKind::HiddenBwd | SynKind::HiddenRec => {
-                    assert!(s.pre_layer >= 0 && (s.pre_layer as usize) < l_topo);
-                    assert!(s.post_layer >= 0 && (s.post_layer as usize) < l_topo);
+                    assert!(s.pre_layer() >= 0 && (s.pre_layer() as usize) < l_topo);
+                    assert!(s.post_layer() >= 0 && (s.post_layer() as usize) < l_topo);
                 }
                 SynKind::Out => {
-                    assert!(s.pre_layer >= 0 && (s.pre_layer as usize) < l_topo);
+                    assert!(s.pre_layer() >= 0 && (s.pre_layer() as usize) < l_topo);
                 }
             }
         }
@@ -4971,13 +5826,14 @@ impl Morphology {
     /// Evolve morphology: grow towards energy, detect axon contact, and shrink inactive components.
     pub fn evolve(
         &mut self,
+        state: &mut EvolveState,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
         dt: f32,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
-        let should_log =
-            morpho_evolve_calls().fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 99;
+        let should_log = state.calls % 100 == 99;
+        state.calls = state.calls.wrapping_add(1);
         let is_trace = std::env::var("NM_TRACE").is_ok();
         let mut stats = MorphoStats::default();
         let mut phase_start = std::time::Instant::now();
@@ -4996,9 +5852,7 @@ impl Morphology {
         }
 
         let (t_ema, t_dev, t_skip, t_cap) = if is_aarnn {
-            let tuning = morpho_energy_tuning()
-                .lock()
-                .expect("morpho tuning lock poisoned");
+            let tuning = state.tuning;
             (tuning.ema, tuning.dev, tuning.skip_bias, tuning.cap_scale)
         } else {
             (0.0, 0.0, 1.0, 1.0)
@@ -5465,33 +6319,33 @@ impl Morphology {
                 new_idx += 1;
             } else {
                 if is_trace {
-                    let pre_name = if syn.pre_layer == -1 {
+                    let pre_name = if syn.pre_layer() == -1 {
                         "sensory".to_string()
                     } else {
-                        format!("hidden {}", syn.pre_layer)
+                        format!("hidden {}", syn.pre_layer())
                     };
-                    let post_name = if syn.post_layer == -1 {
+                    let post_name = if syn.post_layer() == -1 {
                         "sensory".to_string()
-                    } else if (syn.post_layer as usize) == num_layers {
+                    } else if (syn.post_layer() as usize) == num_layers {
                         "output".to_string()
                     } else {
-                        format!("hidden {}", syn.post_layer)
+                        format!("hidden {}", syn.post_layer())
                     };
                     nm_log!(
                         "[trace] synapse pruned: {}:{} -> {}:{} - stimuli {:.4} < {:.4}",
                         pre_name,
-                        syn.pre_id,
+                        syn.pre_id(),
                         post_name,
-                        syn.post_id,
+                        syn.post_id(),
                         syn.stimuli,
                         break_threshold
                     );
                 }
                 res.broken_connections.push((
-                    syn.pre_layer,
-                    syn.pre_id,
-                    syn.post_layer,
-                    syn.post_id,
+                    syn.pre_layer(),
+                    syn.pre_id(),
+                    syn.post_layer(),
+                    syn.post_id(),
                 ));
                 observe_hit!("morphology/synapse_pruned");
             }
@@ -5653,7 +6507,7 @@ impl Morphology {
                     if let Some(idx) = seg.syn_index {
                         if let Some(real_si) = old_to_new[idx] {
                             seg.syn_index = Some(real_si);
-                            self.synapses[real_si].axon_seg_idx = Some(asi);
+                            self.synapses[real_si].set_axon_seg_idx(Some(asi));
                         } else {
                             seg.syn_index = None;
                         }
@@ -5674,7 +6528,7 @@ impl Morphology {
                     if let Some(idx) = seg.syn_index {
                         if let Some(real_si) = old_to_new[idx] {
                             seg.syn_index = Some(real_si);
-                            self.synapses[real_si].dend_seg_idx = Some(dsi);
+                            self.synapses[real_si].set_dend_seg_idx(Some(dsi));
                         } else {
                             seg.syn_index = None;
                         }
@@ -5692,7 +6546,12 @@ impl Morphology {
         // Pre-build existence set for fast contact detection
         let mut pair_counts: FastHashMap<u64, usize> = FastHashMap::default();
         for syn in &self.synapses {
-            let key = pack_neuron_pair(syn.pre_layer, syn.pre_id, syn.post_layer, syn.post_id);
+            let key = pack_neuron_pair(
+                syn.pre_layer(),
+                syn.pre_id(),
+                syn.post_layer(),
+                syn.post_id(),
+            );
             *pair_counts.entry(key).or_insert(0) += 1;
         }
         // Keep final insertion deduplication O(1). `pair_counts` is also
@@ -5710,13 +6569,13 @@ impl Morphology {
         let mut output_syn_indices = vec![Vec::<usize>::new(); config.num_output_neurons];
 
         for (si, syn) in self.synapses.iter().enumerate() {
-            if syn.pre_layer == -1 && syn.pre_id < sensory_conn_counts.len() {
-                sensory_conn_counts[syn.pre_id] += 1;
-                sensory_syn_indices[syn.pre_id].push(si);
+            if syn.pre_layer() == -1 && syn.pre_id() < sensory_conn_counts.len() {
+                sensory_conn_counts[syn.pre_id()] += 1;
+                sensory_syn_indices[syn.pre_id()].push(si);
             }
-            if syn.post_layer == num_layers as isize && syn.post_id < output_conn_counts.len() {
-                output_conn_counts[syn.post_id] += 1;
-                output_syn_indices[syn.post_id].push(si);
+            if syn.post_layer() == num_layers as isize && syn.post_id() < output_conn_counts.len() {
+                output_conn_counts[syn.post_id()] += 1;
+                output_syn_indices[syn.post_id()].push(si);
             }
         }
 
@@ -5789,8 +6648,8 @@ impl Morphology {
                 connected_pre_by_post = vec![FastHashMap::default(); total_neurons.max(1)];
                 for syn in &self.synapses {
                     if let (Some(pre_i), Some(post_i)) = (
-                        index_of(syn.pre_layer, syn.pre_id),
-                        index_of(syn.post_layer, syn.post_id),
+                        index_of(syn.pre_layer(), syn.pre_id()),
+                        index_of(syn.post_layer(), syn.post_id()),
                     ) {
                         let entry = connected_pre_by_post[post_i].entry(pre_i).or_insert(0);
                         *entry += 1;
@@ -5839,23 +6698,23 @@ impl Morphology {
             close_conn_counts = vec![0usize; total_neurons];
 
             for syn in &self.synapses {
-                let pre_idx = if syn.pre_layer == -1 {
-                    neuron_index_sensory.get(syn.pre_id).copied()
-                } else if syn.pre_layer == num_layers as isize {
-                    neuron_index_output.get(syn.pre_id).copied()
+                let pre_idx = if syn.pre_layer() == -1 {
+                    neuron_index_sensory.get(syn.pre_id()).copied()
+                } else if syn.pre_layer() == num_layers as isize {
+                    neuron_index_output.get(syn.pre_id()).copied()
                 } else {
                     neuron_index_hidden
-                        .get(syn.pre_layer as usize)
-                        .and_then(|layer| layer.get(syn.pre_id).copied())
+                        .get(syn.pre_layer() as usize)
+                        .and_then(|layer| layer.get(syn.pre_id()).copied())
                 };
-                let post_idx = if syn.post_layer == -1 {
-                    neuron_index_sensory.get(syn.post_id).copied()
-                } else if syn.post_layer == num_layers as isize {
-                    neuron_index_output.get(syn.post_id).copied()
+                let post_idx = if syn.post_layer() == -1 {
+                    neuron_index_sensory.get(syn.post_id()).copied()
+                } else if syn.post_layer() == num_layers as isize {
+                    neuron_index_output.get(syn.post_id()).copied()
                 } else {
                     neuron_index_hidden
-                        .get(syn.post_layer as usize)
-                        .and_then(|layer| layer.get(syn.post_id).copied())
+                        .get(syn.post_layer() as usize)
+                        .and_then(|layer| layer.get(syn.post_id()).copied())
                 };
                 if let (Some(pre_i), Some(post_i)) = (pre_idx, post_idx) {
                     conn_counts[pre_i] += 1;
@@ -6440,6 +7299,7 @@ impl Morphology {
                                     parent_idx,
                                     syn_index: None,
                                     is_trunk: axon.segments.is_empty(),
+                                    myelin: 0.0,
                                 },
                             ));
                         }
@@ -6992,10 +7852,10 @@ impl Morphology {
                                                 }
 
                                                 if let Some(si) = migration_idx {
-                                                    let old_pre_l = self.synapses[si].pre_layer;
-                                                    let old_pre_id = self.synapses[si].pre_id;
-                                                    let old_post_l = self.synapses[si].post_layer;
-                                                    let old_post_id = self.synapses[si].post_id;
+                                                    let old_pre_l = self.synapses[si].pre_layer();
+                                                    let old_pre_id = self.synapses[si].pre_id();
+                                                    let old_post_l = self.synapses[si].post_layer();
+                                                    let old_post_id = self.synapses[si].post_id();
 
                                                     let old_pair_key = pack_neuron_pair(
                                                         old_pre_l,
@@ -7095,7 +7955,7 @@ impl Morphology {
                                                     );
                                                 }
                                                 observe_hit!("morphology/synapse_formed");
-                                                new_syns.push(Synapse {
+                                                new_syns.push(Synapse::from(SynapseSpec {
                                                     kind: if al == -1 {
                                                         SynKind::In
                                                     } else if is_output {
@@ -7115,12 +7975,9 @@ impl Morphology {
                                                     post_site: tip,
                                                     axon_seg_idx: None,
                                                     dend_seg_idx: Some(seg_idx),
-                                                    bend: None,
-                                                    weight: w,
-                                                    p_release: 1.0,
-                                                    delay_ms: 1.0,
+                                                    bent: false,
                                                     stimuli: 1.0,
-                                                });
+                                                }));
                                                 *pair_counts
                                                     .entry(pack_neuron_pair(al, aj, l_idx, j))
                                                     .or_insert(0) += 1;
@@ -7324,10 +8181,10 @@ impl Morphology {
                                         }
 
                                         if let Some(si) = migration_idx {
-                                            let old_pre_l = self.synapses[si].pre_layer;
-                                            let old_pre_id = self.synapses[si].pre_id;
-                                            let old_post_l = self.synapses[si].post_layer;
-                                            let old_post_id = self.synapses[si].post_id;
+                                            let old_pre_l = self.synapses[si].pre_layer();
+                                            let old_pre_id = self.synapses[si].pre_id();
+                                            let old_post_l = self.synapses[si].post_layer();
+                                            let old_post_id = self.synapses[si].post_id();
 
                                             let old_pair_key = pack_neuron_pair(
                                                 old_pre_l,
@@ -7424,7 +8281,7 @@ impl Morphology {
                                             );
                                         }
                                         observe_hit!("morphology/synapse_formed");
-                                        new_syns.push(Synapse {
+                                        new_syns.push(Synapse::from(SynapseSpec {
                                             kind: if al == -1 {
                                                 SynKind::In
                                             } else if is_output {
@@ -7444,12 +8301,9 @@ impl Morphology {
                                             post_site: tip,
                                             axon_seg_idx: Some(asi),
                                             dend_seg_idx: Some(seg_idx),
-                                            bend: None,
-                                            weight: w,
-                                            p_release: 1.0,
-                                            delay_ms: 1.0,
+                                            bent: false,
                                             stimuli: 1.0,
-                                        });
+                                        }));
                                         *pair_counts
                                             .entry(pack_neuron_pair(al, aj, l_idx, j))
                                             .or_insert(0) += 1;
@@ -7690,10 +8544,10 @@ impl Morphology {
                                     }
 
                                     if let Some(si) = migration_idx {
-                                        let old_pre_l = self.synapses[si].pre_layer;
-                                        let old_pre_id = self.synapses[si].pre_id;
-                                        let old_post_l = self.synapses[si].post_layer;
-                                        let old_post_id = self.synapses[si].post_id;
+                                        let old_pre_l = self.synapses[si].pre_layer();
+                                        let old_pre_id = self.synapses[si].pre_id();
+                                        let old_post_l = self.synapses[si].post_layer();
+                                        let old_post_id = self.synapses[si].post_id();
 
                                         let old_pair_key = pack_neuron_pair(
                                             old_pre_l,
@@ -7799,7 +8653,7 @@ impl Morphology {
                                 );
 
                                 observe_hit!("morphology/synapse_formed");
-                                new_syns.push(Synapse {
+                                new_syns.push(Synapse::from(SynapseSpec {
                                     kind: if al == -1 {
                                         SynKind::In
                                     } else if is_output {
@@ -7819,12 +8673,9 @@ impl Morphology {
                                     post_site: tip,
                                     axon_seg_idx: Some(asi),
                                     dend_seg_idx: Some(seg_idx),
-                                    bend: None,
-                                    weight: w,
-                                    p_release: 1.0,
-                                    delay_ms: 1.0,
+                                    bent: false,
                                     stimuli: 1.0,
-                                });
+                                }));
                                 *pair_counts
                                     .entry(pack_neuron_pair(al, aj, l_idx, j))
                                     .or_insert(0) += 1;
@@ -8059,10 +8910,10 @@ impl Morphology {
                                         }
 
                                         if let Some(si) = migration_idx {
-                                            let old_pre_l = self.synapses[si].pre_layer;
-                                            let old_pre_id = self.synapses[si].pre_id;
-                                            let old_post_l = self.synapses[si].post_layer;
-                                            let old_post_id = self.synapses[si].post_id;
+                                            let old_pre_l = self.synapses[si].pre_layer();
+                                            let old_pre_id = self.synapses[si].pre_id();
+                                            let old_post_l = self.synapses[si].post_layer();
+                                            let old_post_id = self.synapses[si].post_id();
 
                                             let old_pair_key = pack_neuron_pair(
                                                 old_pre_l,
@@ -8161,7 +9012,7 @@ impl Morphology {
                                         );
                                     }
                                     observe_hit!("morphology/synapse_formed");
-                                    new_syns.push(Synapse {
+                                    new_syns.push(Synapse::from(SynapseSpec {
                                         kind: if al == -1 {
                                             SynKind::In
                                         } else if is_output {
@@ -8181,12 +9032,9 @@ impl Morphology {
                                         post_site: tip,
                                         axon_seg_idx: Some(asi),
                                         dend_seg_idx: Some(seg_idx),
-                                        bend: None,
-                                        weight: w,
-                                        p_release: 1.0,
-                                        delay_ms: 1.0,
+                                        bent: false,
                                         stimuli: 1.0,
-                                    });
+                                    }));
                                     *pair_counts
                                         .entry(pack_neuron_pair(al, aj, l_idx, j))
                                         .or_insert(0) += 1;
@@ -8260,55 +9108,62 @@ impl Morphology {
         }
         for syn in new_syns {
             // Final deduplication before adding to flat vector
-            let pair_key = pack_neuron_pair(syn.pre_layer, syn.pre_id, syn.post_layer, syn.post_id);
+            let pair_key = pack_neuron_pair(
+                syn.pre_layer(),
+                syn.pre_id(),
+                syn.post_layer(),
+                syn.post_id(),
+            );
             if accepted_pairs.insert(pair_key, ()).is_none() {
                 let si = self.synapses.len();
                 // Link segment to synapse
-                if let Some(asi) = syn.axon_seg_idx {
-                    if syn.pre_layer == -1 {
-                        if syn.pre_id < self.sensory_axons.len()
-                            && asi < self.sensory_axons[syn.pre_id].segments.len()
+                if let Some(asi) = syn.axon_seg_idx() {
+                    if syn.pre_layer() == -1 {
+                        if syn.pre_id() < self.sensory_axons.len()
+                            && asi < self.sensory_axons[syn.pre_id()].segments.len()
                         {
-                            self.sensory_axons[syn.pre_id].segments[asi].syn_index = Some(si);
+                            self.sensory_axons[syn.pre_id()].segments[asi].syn_index = Some(si);
                         }
-                    } else if syn.pre_layer == num_layers as isize {
-                        if syn.pre_id < self.output_axons.len()
-                            && asi < self.output_axons[syn.pre_id].segments.len()
+                    } else if syn.pre_layer() == num_layers as isize {
+                        if syn.pre_id() < self.output_axons.len()
+                            && asi < self.output_axons[syn.pre_id()].segments.len()
                         {
-                            self.output_axons[syn.pre_id].segments[asi].syn_index = Some(si);
+                            self.output_axons[syn.pre_id()].segments[asi].syn_index = Some(si);
                         }
-                    } else if syn.pre_layer >= 0 && (syn.pre_layer as usize) < self.axons.len() {
-                        let l = syn.pre_layer as usize;
-                        if syn.pre_id < self.axons[l].len()
-                            && asi < self.axons[l][syn.pre_id].segments.len()
+                    } else if syn.pre_layer() >= 0 && (syn.pre_layer() as usize) < self.axons.len()
+                    {
+                        let l = syn.pre_layer() as usize;
+                        if syn.pre_id() < self.axons[l].len()
+                            && asi < self.axons[l][syn.pre_id()].segments.len()
                         {
-                            self.axons[l][syn.pre_id].segments[asi].syn_index = Some(si);
+                            self.axons[l][syn.pre_id()].segments[asi].syn_index = Some(si);
                         }
                     }
                 }
-                if let Some(dsi) = syn.dend_seg_idx {
-                    if syn.post_layer == -1 {
-                        if syn.post_id < self.sensory_dendrites.len()
-                            && dsi < self.sensory_dendrites[syn.post_id].tree.branches.len()
+                if let Some(dsi) = syn.dend_seg_idx() {
+                    if syn.post_layer() == -1 {
+                        if syn.post_id() < self.sensory_dendrites.len()
+                            && dsi < self.sensory_dendrites[syn.post_id()].tree.branches.len()
                         {
-                            self.sensory_dendrites[syn.post_id].tree.branches[dsi].syn_index =
+                            self.sensory_dendrites[syn.post_id()].tree.branches[dsi].syn_index =
                                 Some(si);
                         }
-                    } else if syn.post_layer == num_layers as isize {
-                        if syn.post_id < self.output_dendrites.len()
-                            && dsi < self.output_dendrites[syn.post_id].tree.branches.len()
+                    } else if syn.post_layer() == num_layers as isize {
+                        if syn.post_id() < self.output_dendrites.len()
+                            && dsi < self.output_dendrites[syn.post_id()].tree.branches.len()
                         {
-                            self.output_dendrites[syn.post_id].tree.branches[dsi].syn_index =
+                            self.output_dendrites[syn.post_id()].tree.branches[dsi].syn_index =
                                 Some(si);
                         }
-                    } else if syn.post_layer >= 0
-                        && (syn.post_layer as usize) < self.dendrites.len()
+                    } else if syn.post_layer() >= 0
+                        && (syn.post_layer() as usize) < self.dendrites.len()
                     {
-                        let l = syn.post_layer as usize;
-                        if syn.post_id < self.dendrites[l].len()
-                            && dsi < self.dendrites[l][syn.post_id].tree.branches.len()
+                        let l = syn.post_layer() as usize;
+                        if syn.post_id() < self.dendrites[l].len()
+                            && dsi < self.dendrites[l][syn.post_id()].tree.branches.len()
                         {
-                            self.dendrites[l][syn.post_id].tree.branches[dsi].syn_index = Some(si);
+                            self.dendrites[l][syn.post_id()].tree.branches[dsi].syn_index =
+                                Some(si);
                         }
                     }
                 }
@@ -8323,9 +9178,9 @@ impl Morphology {
             // Sensory -> Hidden layer
             let mut syn_by_sens: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
             for (si, s) in self.synapses.iter().enumerate() {
-                if s.kind as i32 == 0 || s.pre_layer == -1 {
+                if s.kind as i32 == 0 || s.pre_layer() == -1 {
                     // SynKind::In or sensory pre-layer
-                    syn_by_sens.entry(s.pre_id).or_default().push(si);
+                    syn_by_sens.entry(s.pre_id()).or_default().push(si);
                 }
             }
 
@@ -8355,11 +9210,11 @@ impl Morphology {
                 {
                     for &si in &sis {
                         let s = &self.synapses[si];
-                        if s.post_layer != in_l as isize {
+                        if s.post_layer() != in_l as isize {
                             continue;
                         }
                         let pre_p = s.pre_site;
-                        let cur_post = s.post_id;
+                        let cur_post = s.post_id();
                         let cur_post_p = if cur_post < dend_cands_in.len() {
                             dend_cands_in[cur_post]
                         } else {
@@ -8416,7 +9271,7 @@ impl Morphology {
                                 new_post_l: in_l as isize,
                                 new_post_id: best_j,
                                 new_dsi,
-                                new_asi: s.axon_seg_idx.unwrap_or(0),
+                                new_asi: s.axon_seg_idx().unwrap_or(0),
                                 new_pre_site: pre_p,
                                 new_post_site,
                             });
@@ -8427,9 +9282,9 @@ impl Morphology {
             // Output <- Hidden layer
             let mut syn_by_out: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
             for (si, s) in self.synapses.iter().enumerate() {
-                if s.kind as i32 == 2 || s.post_layer == num_layers as isize {
+                if s.kind as i32 == 2 || s.post_layer() == num_layers as isize {
                     // SynKind::Out or output post-layer
-                    syn_by_out.entry(s.post_id).or_default().push(si);
+                    syn_by_out.entry(s.post_id()).or_default().push(si);
                 }
             }
 
@@ -8459,11 +9314,11 @@ impl Morphology {
                 if config.max_output_connections > 0 && sis.len() >= config.max_output_connections {
                     for &si in &sis {
                         let s = &self.synapses[si];
-                        if s.pre_layer < 0 {
+                        if s.pre_layer() < 0 {
                             continue;
                         }
-                        let pre_l = s.pre_layer as usize;
-                        let pre_id = s.pre_id;
+                        let pre_l = s.pre_layer() as usize;
+                        let pre_id = s.pre_id();
                         let post_p = s.post_site;
 
                         let cur_pre_p = if pre_l < axon_cands_by_layer.len()
@@ -8528,7 +9383,7 @@ impl Morphology {
                                 new_pre_id: best_i,
                                 new_post_l: num_layers as isize,
                                 new_post_id: out_id,
-                                new_dsi: s.dend_seg_idx.unwrap_or(0),
+                                new_dsi: s.dend_seg_idx().unwrap_or(0),
                                 new_asi,
                                 new_pre_site,
                                 new_post_site: post_p,
@@ -8552,9 +9407,7 @@ impl Morphology {
                 stats.contact_tip_energy_sum / stats.contact_tip_energy_count as f32
             };
             if is_aarnn && stats.contact_tip_energy_count > 0 {
-                let mut tuning = morpho_energy_tuning()
-                    .lock()
-                    .expect("morpho tuning lock poisoned");
+                let tuning = &mut state.tuning;
                 let alpha = 0.05;
                 let prev = tuning.ema;
                 tuning.ema = prev * (1.0 - alpha) + tip_avg * alpha;
@@ -8600,16 +9453,14 @@ impl Morphology {
                 }
             }
             let (t_ema, t_dev, t_cap, t_skip) = if is_aarnn {
-                let tuning = morpho_energy_tuning()
-                    .lock()
-                    .expect("morpho tuning lock poisoned");
+                let tuning = state.tuning;
                 (tuning.ema, tuning.dev, tuning.cap_scale, tuning.skip_bias)
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
             nm_log!(
                 "[morpho] evolve {} - Axons: {} (sprouted {}/{}), Dendrites: {} (sprouted {}/{}, too_near {}, low_e {}), Synapses: {} (checks {}, candidates {}, incompatible {}, too_far {}, successes {}, rejected_cap {}, rejected_close {}, self_skips {}, exist_skips {}, post_cap_skips {}, probe_checks {}, skipped_low_e {}, cap_hits {}, tip_e avg {:.3} min {:.3} max {:.3}, tune_ema {:.3} tune_dev {:.3} cap_scale {:.2} skip_bias {:.2}, pair_cap {})",
-                morpho_evolve_calls().load(std::sync::atomic::Ordering::Relaxed),
+                state.calls,
                 total_axons,
                 stats.axon_sprout_successes,
                 stats.axon_sprout_attempts,
@@ -8665,12 +9516,12 @@ impl Morphology {
         }
         for mig in &res.migrations {
             let si = mig.syn_idx;
-            let old_pre_l = self.synapses[si].pre_layer;
-            let old_pre_id = self.synapses[si].pre_id;
-            let old_post_l = self.synapses[si].post_layer;
-            let old_post_id = self.synapses[si].post_id;
-            let old_asi = self.synapses[si].axon_seg_idx;
-            let old_dsi = self.synapses[si].dend_seg_idx;
+            let old_pre_l = self.synapses[si].pre_layer();
+            let old_pre_id = self.synapses[si].pre_id();
+            let old_post_l = self.synapses[si].post_layer();
+            let old_post_id = self.synapses[si].post_id();
+            let old_asi = self.synapses[si].axon_seg_idx();
+            let old_dsi = self.synapses[si].dend_seg_idx();
 
             // 1. Clear old indices
             if let Some(oasi) = old_asi {
@@ -8706,39 +9557,40 @@ impl Morphology {
 
             // 2. Update synapse in place
             let syn = &mut self.synapses[si];
-            syn.pre_layer = mig.new_pre_l;
-            syn.pre_id = mig.new_pre_id;
-            syn.post_layer = mig.new_post_l;
-            syn.post_id = mig.new_post_id;
+            syn.set_pre_layer(mig.new_pre_l);
+            syn.set_pre_id(mig.new_pre_id);
+            syn.set_post_layer(mig.new_post_l);
+            syn.set_post_id(mig.new_post_id);
             syn.pre_site = mig.new_pre_site;
             syn.post_site = mig.new_post_site;
-            syn.axon_seg_idx = Some(mig.new_asi);
-            syn.dend_seg_idx = Some(mig.new_dsi);
+            syn.set_axon_seg_idx(Some(mig.new_asi));
+            syn.set_dend_seg_idx(Some(mig.new_dsi));
             syn.stimuli = 1.0;
 
             // 3. Set new indices
-            if syn.pre_layer == -1 {
-                if let Some(ax) = self.sensory_axons.get_mut(syn.pre_id) {
+            if syn.pre_layer() == -1 {
+                if let Some(ax) = self.sensory_axons.get_mut(syn.pre_id()) {
                     if let Some(seg) = ax.segments.get_mut(mig.new_asi) {
                         seg.syn_index = Some(si);
                     }
                 }
-            } else if syn.pre_layer >= 0 && syn.pre_layer < self.axons.len() as isize {
-                if let Some(ax) = self.axons[syn.pre_layer as usize].get_mut(syn.pre_id) {
+            } else if syn.pre_layer() >= 0 && syn.pre_layer() < self.axons.len() as isize {
+                if let Some(ax) = self.axons[syn.pre_layer() as usize].get_mut(syn.pre_id()) {
                     if let Some(seg) = ax.segments.get_mut(mig.new_asi) {
                         seg.syn_index = Some(si);
                     }
                 }
             }
 
-            if syn.post_layer == num_layers as isize {
-                if let Some(dend) = self.output_dendrites.get_mut(syn.post_id) {
+            if syn.post_layer() == num_layers as isize {
+                if let Some(dend) = self.output_dendrites.get_mut(syn.post_id()) {
                     if let Some(seg) = dend.tree.branches.get_mut(mig.new_dsi) {
                         seg.syn_index = Some(si);
                     }
                 }
-            } else if syn.post_layer >= 0 && syn.post_layer < self.dendrites.len() as isize {
-                if let Some(dend) = self.dendrites[syn.post_layer as usize].get_mut(syn.post_id) {
+            } else if syn.post_layer() >= 0 && syn.post_layer() < self.dendrites.len() as isize {
+                if let Some(dend) = self.dendrites[syn.post_layer() as usize].get_mut(syn.post_id())
+                {
                     if let Some(seg) = dend.tree.branches.get_mut(mig.new_dsi) {
                         seg.syn_index = Some(si);
                     }
@@ -8779,19 +9631,19 @@ impl Morphology {
             let mut output_sources = vec![HashSet::<usize>::new(); output_count];
 
             for syn in &self.synapses {
-                if syn.pre_layer == -1
-                    && syn.post_layer == in_l as isize
-                    && syn.pre_id < sensory_count
+                if syn.pre_layer() == -1
+                    && syn.post_layer() == in_l as isize
+                    && syn.pre_id() < sensory_count
                 {
-                    sensory_conn_counts[syn.pre_id] += 1;
-                    sensory_targets[syn.pre_id].insert(syn.post_id);
+                    sensory_conn_counts[syn.pre_id()] += 1;
+                    sensory_targets[syn.pre_id()].insert(syn.post_id());
                 }
-                if syn.post_layer == num_layers as isize
-                    && syn.pre_layer == out_l as isize
-                    && syn.post_id < output_count
+                if syn.post_layer() == num_layers as isize
+                    && syn.pre_layer() == out_l as isize
+                    && syn.post_id() < output_count
                 {
-                    output_conn_counts[syn.post_id] += 1;
-                    output_sources[syn.post_id].insert(syn.pre_id);
+                    output_conn_counts[syn.post_id()] += 1;
+                    output_sources[syn.post_id()].insert(syn.pre_id());
                 }
             }
 
@@ -8866,7 +9718,7 @@ impl Morphology {
                 for (target_j, pre_site, post_site, _d2) in candidates.into_iter().take(needed) {
                     let w =
                         (config.initial_synaptic_weight * (0.8 + 0.4 * fastrand::f64())).max(0.01);
-                    self.synapses.push(Synapse {
+                    self.synapses.push(Synapse::from(SynapseSpec {
                         kind: SynKind::In,
                         pre_layer: -1,
                         pre_id: sens_id,
@@ -8876,12 +9728,9 @@ impl Morphology {
                         post_site,
                         axon_seg_idx: None,
                         dend_seg_idx: None,
-                        bend: None,
-                        weight: w,
-                        p_release: 1.0,
-                        delay_ms: 1.0,
+                        bent: false,
                         stimuli: 1.0,
-                    });
+                    }));
                     res.new_connections
                         .push((-1, sens_id, in_l as isize, target_j, w));
                     sensory_conn_counts[sens_id] += 1;
@@ -8959,7 +9808,7 @@ impl Morphology {
                 for (pre_j, pre_site, post_site, _d2) in candidates.into_iter().take(needed) {
                     let w =
                         (config.initial_synaptic_weight * (0.8 + 0.4 * fastrand::f64())).max(0.01);
-                    self.synapses.push(Synapse {
+                    self.synapses.push(Synapse::from(SynapseSpec {
                         kind: SynKind::Out,
                         pre_layer: out_l as isize,
                         pre_id: pre_j,
@@ -8969,12 +9818,9 @@ impl Morphology {
                         post_site,
                         axon_seg_idx: None,
                         dend_seg_idx: None,
-                        bend: None,
-                        weight: w,
-                        p_release: 1.0,
-                        delay_ms: 1.0,
+                        bent: false,
                         stimuli: 1.0,
-                    });
+                    }));
                     res.new_connections.push((
                         out_l as isize,
                         pre_j,
@@ -9031,9 +9877,248 @@ mod tests {
         ((*state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     }
 
-    /// The broad-phase grids must return every index the full pairwise scan
-    /// would accept, in ascending order, so the loops over them in
-    /// `from_weights` give exactly the full-scan results.
+    /// The pairwise scan the uniqueness pass used to run (the old box grid
+    /// only skipped `j` whose padded boxes cannot overlap).
+    #[cfg(feature = "parallel")]
+    fn pairwise_conflicts(
+        segments: &[(Point3, Point3)],
+        eps: f32,
+        i: usize,
+        found: &mut Vec<(u32, f32)>,
+    ) {
+        found.clear();
+        let (a0, a1) = segments[i];
+        for (j, &(b0, b1)) in segments.iter().enumerate() {
+            if j == i || !aabb_overlap(&a0, &a1, &b0, &b1, eps) {
+                continue;
+            }
+            let dist2 = seg_seg_min_dist_sq(a0, a1, b0, b1);
+            if dist2 < eps * eps || near_colinear_overlap(a0, a1, b0, b1) {
+                found.push((j as u32, dist2));
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    fn uniqueness_segment_sets() -> Vec<(&'static str, Vec<(Point3, Point3)>)> {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut lcg = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let p = |x: f32, y: f32, z: f32| Point3 { x, y, z };
+        let mut sets = Vec::new();
+
+        // A complete fly's packing: thousands of short contacts in a box a
+        // few eps across (BANC puts 13.6 M of them in ~6e-4 cubic units).
+        let mut dense = Vec::new();
+        for _ in 0..3000 {
+            let a = p(
+                0.02 * lcg() - 0.05,
+                0.02 * lcg() - 0.25,
+                0.01 * lcg() - 0.92,
+            );
+            let len = 0.0044 * (0.5 + 0.5 * lcg());
+            dense.push((
+                a,
+                p(
+                    a.x + len * lcg(),
+                    a.y + len * lcg(),
+                    a.z + len * lcg() * 0.5,
+                ),
+            ));
+        }
+        // Coincident and zero-length contacts, and broken ones.
+        for k in 0..60 {
+            let (a, b) = dense[k * 7];
+            dense.push((a, b));
+            dense.push((a, a));
+        }
+        let (a, b) = dense[3];
+        dense.push((p(f32::NAN, a.y, a.z), b));
+        dense.push((a, p(b.x, f32::INFINITY, b.z)));
+        sets.push(("dense", dense));
+
+        // Mostly short, some spanning the volume, some on cell boundaries.
+        let mut mixed = Vec::new();
+        for k in 0..1200 {
+            let a = p(lcg(), lcg(), lcg());
+            let len = if k % 40 == 0 { 1.2 } else { 0.02 };
+            let b = p(
+                (a.x + len * lcg()).clamp(-1.0, 1.0),
+                (a.y + len * lcg()).clamp(-1.0, 1.0),
+                (a.z + len * lcg()).clamp(-1.0, 1.0),
+            );
+            let a = if k % 97 == 0 {
+                p(0.0625, -0.125, 0.0)
+            } else {
+                a
+            };
+            mixed.push((a, b));
+        }
+        sets.push(("mixed", mixed));
+
+        // Bundles of long, nearly parallel tracts (colinear without being
+        // close), with angles on both sides of acos(0.995), plus short
+        // pieces lying along them.
+        let mut bundles = Vec::new();
+        for k in 0..400 {
+            let dir = if k % 2 == 0 {
+                p(0.6, 0.5, 0.62)
+            } else {
+                p(-0.1, 0.9, -0.42)
+            };
+            let tilt = 0.12 * lcg();
+            let off = p(0.3 * lcg(), 0.3 * lcg(), 0.3 * lcg());
+            let len = if k % 5 == 0 { 0.03 } else { 0.9 };
+            let a = p(
+                off.x - 0.4 * dir.x,
+                off.y - 0.4 * dir.y,
+                off.z - 0.4 * dir.z,
+            );
+            let b = p(
+                a.x + len * (dir.x + tilt),
+                a.y + len * (dir.y - tilt),
+                a.z + len * dir.z,
+            );
+            bundles.push((a, b));
+        }
+        sets.push(("bundles", bundles));
+        sets
+    }
+
+    /// The index finds exactly the pairwise scan's conflicts, in its order
+    /// and with its distances, so the uniqueness pass gives the same bits.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn uniqueness_index_finds_every_conflict() {
+        for (name, segments) in uniqueness_segment_sets() {
+            for &eps in &[1.0e-4f32, 0.0015, 0.004, 0.03] {
+                let index = UniquenessIndex::build(segments.clone(), eps);
+                let (mut expected, mut found, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+                let mut conflicts = 0usize;
+                let mut colinear_only = 0usize;
+                for i in 0..segments.len() {
+                    pairwise_conflicts(&segments, eps, i, &mut expected);
+                    index.conflicts(i, &mut found, &mut keys);
+                    let bits = |v: &Vec<(u32, f32)>| {
+                        v.iter().map(|&(j, d)| (j, d.to_bits())).collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        bits(&found),
+                        bits(&expected),
+                        "{name}, eps {eps}, segment {i}"
+                    );
+                    conflicts += expected.len();
+                    colinear_only += expected.iter().filter(|&&(_, d)| d >= eps * eps).count();
+                }
+                if name != "mixed" || eps >= 0.004 {
+                    assert!(conflicts > 0, "{name}, eps {eps}: no conflicts exercised");
+                }
+                if name == "bundles" {
+                    assert!(colinear_only > 0, "eps {eps}: no colinear-only conflicts");
+                }
+            }
+        }
+    }
+
+    /// `from_weights` with the index gives the same synapses as the
+    /// pairwise pass on the same pre-pass geometry.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn uniqueness_pass_matches_the_pairwise_scan() {
+        let mut config = crate::config::NetworkConfig::default();
+        config.num_hidden_layers = 2;
+        config.num_hidden_per_layer_initial = 14;
+        config.num_sensory_neurons = 0;
+        config.num_output_neurons = 0;
+        config.relax_iters = 0;
+        let topo = (0..2)
+            .map(|layer| {
+                (0..14)
+                    .map(|index| crate::topology::Node3D {
+                        x: layer as f32 * 0.02,
+                        y: index as f32 * 0.0007,
+                        z: (index % 3) as f32 * 0.0004,
+                        layer,
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let dense = |n: usize, seed: u64| {
+            let mut w = ndarray::Array2::<f64>::zeros((n, n));
+            for (k, v) in w.iter_mut().enumerate() {
+                if (k as u64).wrapping_mul(seed) % 5 != 0 {
+                    *v = 0.3;
+                }
+            }
+            w
+        };
+        let fwd = vec![dense(14, 7)];
+        let bwd = vec![dense(14, 11)];
+        let rec = vec![dense(14, 13), dense(14, 17)];
+        let build = |enforce: bool| {
+            let mut c = config.clone();
+            c.enforce_unique_geometry = enforce;
+            Morphology::from_weights(
+                &topo,
+                &Vec::new(),
+                &Vec::new(),
+                &ndarray::Array2::zeros((14, 0)),
+                &fwd,
+                &bwd,
+                &rec,
+                &ndarray::Array2::zeros((0, 14)),
+                &c,
+                true,
+            )
+        };
+        let indexed = build(true);
+        let mut expected = build(false).synapses;
+        assert!(
+            expected.len() > 128,
+            "the pass needs more than 128 synapses"
+        );
+        let others = expected.clone();
+        let segments: Vec<(Point3, Point3)> =
+            others.iter().map(|s| (s.pre_site, s.post_site)).collect();
+        let eps = config.seg_eps.max(1e-4);
+        let mut touched = 0usize;
+        {
+            let mut probe = Vec::new();
+            for i in 0..segments.len() {
+                pairwise_conflicts(&segments, eps, i, &mut probe);
+                touched += usize::from(!probe.is_empty());
+            }
+        }
+        assert!(touched > 0, "no conflicts in the test network");
+        enforce_unique_synapse_segments(
+            &mut expected,
+            &others,
+            |i, found, _keys| pairwise_conflicts(&segments, eps, i, found),
+            eps * eps,
+            config.max_reroute_tries.max(1),
+            config.synapse_offset,
+            config.use_mid_bends,
+            &site_jitter2,
+        );
+        assert_eq!(indexed.synapses.len(), expected.len());
+        for (k, (a, b)) in indexed.synapses.iter().zip(&expected).enumerate() {
+            assert!(
+                site_codec::same_bits(a.pre_site, b.pre_site)
+                    && site_codec::same_bits(a.post_site, b.post_site)
+                    && a.bent() == b.bent(),
+                "synapse {k}: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    /// The relaxation's point grid must return every index the full
+    /// pairwise scan would accept, in ascending order, so the loops over
+    /// them in `from_weights` give exactly the full-scan results.
     #[test]
     fn synapse_grids_cover_every_pair_the_full_scan_accepts() {
         let mut state = 7u64;
@@ -9061,30 +10146,6 @@ mod tests {
                 a
             };
             segments.push((a, b));
-        }
-        for &eps in &[1.0e-4f32, 0.004, 0.03] {
-            let grid = SegmentBoxGrid::build(&segments, (eps * 4.0).max(1.0 / 64.0), eps);
-            for (i, (a0, a1)) in segments.iter().enumerate() {
-                let brute: Vec<u32> = (0..segments.len())
-                    .filter(|&j| {
-                        j != i && aabb_overlap(a0, a1, &segments[j].0, &segments[j].1, eps)
-                    })
-                    .map(|j| j as u32)
-                    .collect();
-                let Some(cands) = grid.candidates(a0, a1) else {
-                    continue;
-                };
-                assert!(
-                    cands.windows(2).all(|w| w[0] < w[1]),
-                    "ascending and unique"
-                );
-                for j in &brute {
-                    assert!(
-                        cands.binary_search(j).is_ok(),
-                        "segment {i}: missed {j} (eps {eps})"
-                    );
-                }
-            }
         }
         let points: Vec<Point3> = segments.iter().map(|s| s.0).collect();
         for &radius in &[0.0001f32, 0.002, 0.05] {
@@ -9462,6 +10523,7 @@ mod tests {
             let old_axon = m.axons[0][0].segments[1].to;
             let old_dendrite = m.dendrites[0][0].tree.branches[1].from;
             m.evolve(
+                &mut EvolveState::default(),
                 &config,
                 false,
                 1000.0,
@@ -9655,12 +10717,12 @@ mod tests {
                 let s1 = &m.synapses[i];
                 let s2 = &m.synapses[j];
                 // Skip if they share a pre or post neuron, or are reciprocal
-                if (s1.pre_layer == s2.pre_layer && s1.pre_id == s2.pre_id)
-                    || (s1.post_layer == s2.post_layer && s1.post_id == s2.post_id)
-                    || (s1.pre_layer == s2.post_layer
-                        && s1.pre_id == s2.post_id
-                        && s1.post_layer == s2.pre_layer
-                        && s1.post_id == s2.pre_id)
+                if (s1.pre_layer() == s2.pre_layer() && s1.pre_id() == s2.pre_id())
+                    || (s1.post_layer() == s2.post_layer() && s1.post_id() == s2.post_id())
+                    || (s1.pre_layer() == s2.post_layer()
+                        && s1.pre_id() == s2.post_id()
+                        && s1.post_layer() == s2.pre_layer()
+                        && s1.post_id() == s2.pre_id())
                 {
                     continue;
                 }
@@ -9777,28 +10839,28 @@ mod tests {
         );
 
         for synapse in &first.synapses {
-            let axon_segments = if synapse.pre_layer < 0 {
-                &first.sensory_axons[synapse.pre_id].segments
+            let axon_segments = if synapse.pre_layer() < 0 {
+                &first.sensory_axons[synapse.pre_id()].segments
             } else {
-                &first.axons[synapse.pre_layer as usize][synapse.pre_id].segments
+                &first.axons[synapse.pre_layer() as usize][synapse.pre_id()].segments
             };
-            let dendrite_branches = if synapse.post_layer == topo.len() as isize {
-                &first.output_dendrites[synapse.post_id].tree.branches
+            let dendrite_branches = if synapse.post_layer() == topo.len() as isize {
+                &first.output_dendrites[synapse.post_id()].tree.branches
             } else {
-                &first.dendrites[synapse.post_layer as usize][synapse.post_id]
+                &first.dendrites[synapse.post_layer() as usize][synapse.post_id()]
                     .tree
                     .branches
             };
             assert!(
                 synapse
-                    .axon_seg_idx
+                    .axon_seg_idx()
                     .is_some_and(|index| index < axon_segments.len()),
                 "matrix edge {:?} has no committed axon route",
                 synapse.kind
             );
             assert!(
                 synapse
-                    .dend_seg_idx
+                    .dend_seg_idx()
                     .is_some_and(|index| index < dendrite_branches.len()),
                 "matrix edge {:?} has no committed dendrite route",
                 synapse.kind

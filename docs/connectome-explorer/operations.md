@@ -31,7 +31,7 @@
 
 - **Objects.** Objects are immutable. They are written under `tmp/`, fsynced, verified and renamed into place. Publishing the same content twice is idempotent.
 - **Index.** `index.json` is updated under an exclusive lock file; a lock older than 60 s is treated as stale.
-- **Size guard.** Objects over 1 GiB are refused on read.
+- **Size guard.** An object up to 1 GiB is read whole. A larger JSON object, up to 64 GiB, is parsed from a stream that is hashed as it is read (a complete fly connectome's sparse document and topology are both past 1 GiB); reading one as raw bytes is refused, and so is a native snapshot input over 1 GiB.
 - **Retention.** Nothing is deleted automatically, and cancellation never purges data. Delete a project directory only when no job is running against it.
 - **Git.** Generated projects (`target/explorer-*`) stay out of Git.
 

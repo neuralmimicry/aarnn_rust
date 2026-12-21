@@ -142,6 +142,15 @@ pub enum AarnnBiomimicryProfile {
 }
 
 impl AarnnBiomimicryProfile {
+    /// Whether the taxon's axons carry compact myelin. Vertebrates do:
+    /// oligodendrocytes (CNS) and Schwann cells (PNS) wrap internodes
+    /// between nodes of Ranvier. Invertebrates (Drosophila, C. elegans, the
+    /// insect-like hexapod) have no compact myelin: their axons conduct
+    /// without it, so their myelin stays 0 and never grows.
+    pub fn has_compact_myelin(self) -> bool {
+        matches!(self, Self::Human | Self::ZebraFish)
+    }
+
     /// Best-effort parser from metadata hints (dataset names, species tags, file paths).
     pub fn from_hint(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
@@ -810,6 +819,41 @@ impl AarnnLaminarAxis {
 /// a configuration that names the model). [`Self::ENV`] overrides the
 /// setting for every network the process builds or loads. Layers without
 /// morphology keep the distance between somas: there is no tree to walk.
+/// How the runner stores the weight matrices (see
+/// `docs/execplans/sparse-recurrent-weights.md`).
+///
+/// `Dense` (the default) keeps every matrix dense, as before. `Sparse`
+/// stores the recurrent matrices row-sparse. `Auto` (what connectome
+/// importers set) stores a recurrent matrix sparse when the snapshot gives
+/// it as CSR or its dense form would exceed
+/// [`NetworkConfig::weight_storage_dense_max_bytes`]. Both forms give the
+/// same results on a network small enough for either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightStorage {
+    #[default]
+    Dense,
+    Sparse,
+    Auto,
+}
+
+impl WeightStorage {
+    pub fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense)
+    }
+}
+
+/// Default [`NetworkConfig::weight_storage_dense_max_bytes`]: 2 GiB.
+pub const WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT: u64 = 2 << 30;
+
+fn weight_storage_dense_max_bytes_is_default(v: &u64) -> bool {
+    *v == WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
+}
+
+fn weight_storage_dense_max_bytes_default() -> u64 {
+    WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxonDelayModel {
@@ -879,6 +923,88 @@ impl AxonDelayModel {
 }
 
 impl std::fmt::Display for AxonDelayModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where an axon's myelin lives (`NetworkConfig::myelin_model`).
+///
+/// Myelin wraps an axon's internodes, between nodes of Ranvier, so every
+/// bouton downstream of a stretch of axon shares that stretch's myelin, and
+/// adaptive myelination follows the axon's own spike traffic (Gibson et al.
+/// 2014, Science 344:1252304). [`Self::PerSegment`] stores the myelin on
+/// each axon segment (`AxonSeg::myelin`): a bouton's axonal conduction time
+/// integrates length / velocity(myelin) over its path along the tree, and
+/// the dendritic part and the bouton latency are not myelinated.
+/// [`Self::PerSynapseLegacy`] is the model before 18 Dec 2026: one myelin
+/// value per synapse, driven by pre x post coincidence, dividing the whole
+/// route delay; it reproduces results recorded with it.
+///
+/// Taxa without compact myelin
+/// ([`AarnnBiomimicryProfile::has_compact_myelin`]) keep no myelin state in
+/// either model. [`Self::ENV`] overrides the setting for every network the
+/// process builds or loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MyelinModel {
+    /// Myelin per axon segment (the default).
+    #[default]
+    PerSegment,
+    /// One myelin value per synapse (the model before 18 Dec 2026).
+    PerSynapseLegacy,
+}
+
+impl MyelinModel {
+    /// Environment variable that overrides the configured model
+    /// (`per_segment` or `per_synapse_legacy`).
+    pub const ENV: &'static str = "NM_MYELIN_MODEL";
+
+    /// Parse `per_segment` or `per_synapse_legacy` (case, surrounding space
+    /// and `-`/`_` ignored).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "per_segment" | "segment" => Some(Self::PerSegment),
+            "per_synapse_legacy" | "per_synapse" | "legacy" => Some(Self::PerSynapseLegacy),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerSegment => "per_segment",
+            Self::PerSynapseLegacy => "per_synapse_legacy",
+        }
+    }
+
+    /// The model named by [`Self::ENV`], if it is set to a valid value. An
+    /// invalid value is ignored (and reported once).
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var(Self::ENV).ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let parsed = Self::parse(&raw);
+        if parsed.is_none() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                crate::nm_err!(
+                    "[warn] {}={raw:?} is not `per_segment` or `per_synapse_legacy`; ignored",
+                    Self::ENV
+                );
+            });
+        }
+        parsed
+    }
+
+    /// The model a network uses: [`Self::ENV`] when set, else the
+    /// configured model, else [`Self::PerSegment`].
+    pub fn resolve(configured: Option<Self>) -> Self {
+        Self::from_env().or(configured).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Display for MyelinModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -3384,6 +3510,12 @@ pub struct NetworkConfig {
     /// running network keeps the network's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axon_delay_model: Option<AxonDelayModel>,
+    /// Where axonal myelin is kept ([`MyelinModel`]). `None` (absent from
+    /// the document) is [`MyelinModel::PerSegment`]; a snapshot written
+    /// before this field existed has its per-synapse myelin moved onto the
+    /// axon segments when it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub myelin_model: Option<MyelinModel>,
 
     // --- Geometry & Physics Constraints ---
     /// If true, the system ensures neurons and segments do not occupy the same 3D space.
@@ -3645,17 +3777,22 @@ pub struct NetworkConfig {
     pub aarnn_release_prob_heterogeneity: f32,
     /// Enable activity-dependent myelination / demyelination of conduction.
     pub aarnn_myelination_enabled: bool,
-    /// Myelin growth rate per ms for active synapses.
+    /// Myelin growth rate per ms above the activity target (of an axon's
+    /// segments, or of a synapse in the legacy model).
     pub aarnn_myelination_rate: f32,
-    /// Myelin decay rate per ms for underused synapses.
+    /// Myelin decay rate per ms below the activity target.
     pub aarnn_demyelination_rate: f32,
-    /// Activity target above which myelin tends to increase.
+    /// Activity target above which myelin tends to increase: the axon's
+    /// presynaptic spike trace per segment, the pre x post trace product
+    /// per synapse in the legacy model.
     pub aarnn_myelination_activity_target: f32,
     /// Minimum conduction gain for poorly myelinated pathways.
     pub aarnn_myelin_min_conduction_gain: f32,
     /// Maximum conduction gain for highly myelinated pathways.
     pub aarnn_myelin_max_conduction_gain: f32,
-    /// Initial per-synapse myelin factor in [0,1].
+    /// Myelin in [0,1] at the onset of myelination: of every myelinatable
+    /// axon segment ([`MyelinModel::PerSegment`]), or of every synapse
+    /// ([`MyelinModel::PerSynapseLegacy`]).
     pub aarnn_myelin_initial: f32,
     /// Enable deterministic topology-aware sparse rewiring when importing snapshots.
     pub aarnn_import_topology_rewire_enabled: bool,
@@ -3868,6 +4005,19 @@ pub struct NetworkConfig {
     /// Execution placement, sharding, grouping, and federation intent for this network.
     pub deployment: DeploymentConfig,
 
+    // --- Weight storage ---
+    /// Dense or row-sparse weight matrices ([`WeightStorage`]). Absent from
+    /// a document (and not written while dense): dense.
+    #[serde(default, skip_serializing_if = "WeightStorage::is_dense")]
+    pub weight_storage: WeightStorage,
+    /// Under [`WeightStorage::Auto`], the dense size (bytes) above which a
+    /// recurrent matrix is stored sparse (default 2 GiB).
+    #[serde(
+        default = "weight_storage_dense_max_bytes_default",
+        skip_serializing_if = "weight_storage_dense_max_bytes_is_default"
+    )]
+    pub weight_storage_dense_max_bytes: u64,
+
     // --- UI Configuration ---
     /// Target frame rate for the visualization engine.
     pub ui_target_fps: f32,
@@ -3928,6 +4078,7 @@ impl Default for NetworkConfig {
             bouton_latency_ms: 0.5,
             bouton_jitter_ms: 0.1,
             axon_delay_model: None,
+            myelin_model: None,
             // Geometry defaults (conservative; normalized scene units ~ [-1,1])
             enforce_unique_geometry: true,
             min_node_sep: 0.02,
@@ -4108,6 +4259,8 @@ impl Default for NetworkConfig {
             spike_io: SpikeIoConfig::default(),
             fpaa: FpaaConfig::default(),
             deployment: DeploymentConfig::default(),
+            weight_storage: WeightStorage::Dense,
+            weight_storage_dense_max_bytes: WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT,
             ui_target_fps: 60.0,
         };
         apply_aarnn_human_biomimicry_defaults(&mut cfg);

@@ -89,6 +89,7 @@ mod neuron_shard;
 mod node_auth;
 mod node_liveness;
 mod node_loads;
+mod node_preload;
 mod node_sharing;
 #[cfg(feature = "openmpi")]
 mod openmpi_runtime;
@@ -6483,8 +6484,6 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
 
                 let lif = LIFParams::default();
                 let stdp = STDPParams::default();
-                let mut runner =
-                    Runner::new(lif.clone(), stdp.clone(), cfg.clone(), model, learning);
 
                 // Fingerprint the preloaded network the way the load path
                 // fingerprints the orchestrator's later LoadNetwork, so an
@@ -6496,54 +6495,79 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 // here matches it. Before, this stored a hash of the raw file
                 // bytes, which never matched; the first load re-applied the
                 // FAFB configuration and the worker was OOM-killed.
-                let mut preload_snapshot_hash = None;
-                if let Some(json) = preload_snapshot_json.take() {
-                    // Hash the whole checkpoint only when the orchestrator
-                    // will hold and send it (see
-                    // `orchestrator_holds_startup_snapshot`); for larger
-                    // snapshots it sends the configuration only.
-                    let hash_snapshot = orchestrator_holds_startup_snapshot(json.len());
-                    match crate::runner::decode_snapshot_with_profile_backfill(&json) {
-                        Ok(mut snapshot) => {
-                            // Free the text (2.7 GB for FAFB) before the
-                            // runner state is built from the decoded copy.
-                            drop(json);
-                            if hash_snapshot {
-                                preload_snapshot_hash =
-                                    Some(crate::distributed::snapshot_fingerprint(&mut snapshot));
-                            }
-                            if let Err(e) = runner.import_snapshot(snapshot) {
-                                nm_err!(
-                                    "[warn] Failed to preload startup snapshot for node {}: {}",
-                                    args.brain_id,
-                                    e
-                                );
-                            } else {
-                                // What the loaded copy holds, next to the
-                                // admission estimate logged above.
-                                let mut held = runner.heap_bytes_breakdown();
-                                held.sort_by(|a, b| b.1.cmp(&a.1));
-                                let total: usize = held.iter().map(|(_, b)| b).sum();
-                                let largest: Vec<String> = held
-                                    .iter()
-                                    .take(4)
-                                    .map(|(name, b)| format!("{name} {} MB", b >> 20))
-                                    .collect();
-                                nm_log!(
-                                    "[startup] node {} runner holds ~{} MB in its large containers \
-                                     ({})",
-                                    args.brain_id,
-                                    total >> 20,
-                                    largest.join(", ")
-                                );
-                            }
-                        }
-                        Err(e) => nm_err!(
-                            "[warn] Failed to preload startup snapshot for node {}: {}",
-                            args.brain_id,
-                            e
-                        ),
-                    }
+                // Hash the whole checkpoint only when the orchestrator will
+                // hold and send it (see `orchestrator_holds_startup_snapshot`);
+                // for larger snapshots it sends the configuration only.
+                let hash_snapshot = preload_snapshot_json
+                    .as_ref()
+                    .is_some_and(|json| orchestrator_holds_startup_snapshot(json.len()));
+                // A startup snapshot goes into a shell runner
+                // (`Runner::import_shell`, see `crate::node_preload`) rather
+                // than one built for its own network first: the import
+                // throws that build away, and for large networks it took
+                // longer than the import itself. The decode, build and import
+                // run on the node's bounded, lower-priority import pool, off
+                // the async runtime, with a progress line every few seconds.
+                let preload_started = std::time::Instant::now();
+                let progress = std::sync::Arc::new(crate::node_preload::PreloadProgress::new());
+                let preloaded = {
+                    let recipe = crate::node_preload::RunnerRecipe {
+                        lif,
+                        stdp,
+                        model,
+                        learning,
+                    };
+                    let cfg = cfg.clone();
+                    let json = preload_snapshot_json.take();
+                    let label = args.brain_id.clone();
+                    let task_progress = progress.clone();
+                    crate::node_preload::log_progress_until(
+                        crate::node_loads::run_background(move || {
+                            crate::node_preload::preload_startup_runner(
+                                &recipe,
+                                &cfg,
+                                json,
+                                hash_snapshot,
+                                &label,
+                                &task_progress,
+                            )
+                        }),
+                        &progress,
+                        &args.brain_id,
+                        crate::node_preload::PROGRESS_LOG_EVERY,
+                    )
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("node {} startup preload failed: {}", args.brain_id, e)
+                    })?
+                };
+                let mut runner = preloaded.runner;
+                let preload_snapshot_hash = preloaded.snapshot_hash;
+                nm_log!(
+                    "[startup] node {} preloaded its startup network in {:.1}s ({:?} built in \
+                     {:.3}s)",
+                    args.brain_id,
+                    preload_started.elapsed().as_secs_f64(),
+                    preloaded.base,
+                    preloaded.base_build.as_secs_f64()
+                );
+                if preloaded.snapshot_imported {
+                    // What the loaded copy holds, next to the admission
+                    // estimate logged above.
+                    let mut held = runner.heap_bytes_breakdown();
+                    held.sort_by(|a, b| b.1.cmp(&a.1));
+                    let total: usize = held.iter().map(|(_, b)| b).sum();
+                    let largest: Vec<String> = held
+                        .iter()
+                        .take(4)
+                        .map(|(name, b)| format!("{name} {} MB", b >> 20))
+                        .collect();
+                    nm_log!(
+                        "[startup] node {} runner holds ~{} MB in its large containers ({})",
+                        args.brain_id,
+                        total >> 20,
+                        largest.join(", ")
+                    );
                 }
                 let preload_config_fingerprint = preload_raw_fingerprint.map(|raw| {
                     crate::distributed::ConfigFingerprint::preloaded(
@@ -7093,6 +7117,14 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         node_stalls.run_stall_monitor(shutdown_rx_stalls).await;
     });
 
+    // Orchestrator: judge silent workers on a timer, not in every heartbeat
+    // (returns at once on a worker; F02).
+    let node_eviction = node.clone();
+    let shutdown_rx_eviction = shutdown_rx.clone();
+    tokio::spawn(async move {
+        node_eviction.run_eviction_judge(shutdown_rx_eviction).await;
+    });
+
     // Orchestrator capacity policy (NM_AUTOSCALE=1; returns at once when off
     // or on a worker): other node, new node and FPAA before any depth cut.
     let node_capacity = node.clone();
@@ -7181,6 +7213,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             // carrying an acknowledgement is lost, the orchestrator can
             // safely receive the identical digest-bound result again.
             let mut command_results: Vec<NetworkCommandResult> = Vec::new();
+            // The last full cluster view the orchestrator sent, applied again
+            // when a heartbeat response says it is unchanged (F02).
+            let mut view_copy = crate::distributed::HeartbeatViewCopy::default();
             let mut pending_commands: std::collections::VecDeque<NetworkCommand> =
                 std::collections::VecDeque::new();
             let mut in_flight_loads = std::collections::HashSet::new();
@@ -7400,6 +7435,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         stable_executor_capabilities,
                         command_results: command_results.clone(),
                         load_payload_fetch: true,
+                        known_view_generation: view_copy.known_generation(),
                     };
                     let mut heartbeat_request = tonic::Request::new(hb_req);
                     if let Err(error) = crate::node_auth::attach_node_metadata(
@@ -7439,7 +7475,17 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 };
                                 node_inner.state.write().await.aarnn_depth_hold = Some(hold);
                             }
-                            if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
+                            // An "unchanged" response is completed from the
+                            // copy; one naming a view this worker does not
+                            // hold leaves its view as it is (the next
+                            // heartbeat asks for the whole view).
+                            let view_known = view_copy.resolve(&mut resp);
+                            if !view_known {
+                                nm_err!(
+                                    "[warn] Heartbeat response names cluster view {} that this worker does not hold; keeping its view",
+                                    resp.view_generation
+                                );
+                            } else if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
                                 let mut state = node_inner.state.write().await;
                                 if !resp.peers.is_empty() {
                                     let now = std::time::Instant::now();
