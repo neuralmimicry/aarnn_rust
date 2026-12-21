@@ -48290,6 +48290,8 @@ mod plasticity_bound_regression {
     }
 }
 
+mod checkpoint;
+pub use checkpoint::{CheckpointSize, publish_dir, write_synced};
 mod continuation;
 pub use continuation::{CONTINUATION_SCHEMA, Continuation};
 mod sparse;

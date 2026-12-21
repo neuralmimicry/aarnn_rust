@@ -51,8 +51,7 @@
 //! zstd), its continuation state (`Runner::continuation`: what a snapshot leaves out), its
 //! encoder phases, random state and log accumulators, and the byte offsets of its traces.
 //! It is written under a temporary name in the same directory, synced, then renamed, so a
-//! directory with the final name is complete. The newest `--checkpoint-keep` (2) stay, and
-//! those at a multiple of `--checkpoint-segment` seconds (start points for the UI capture).
+//! directory with the final name is complete. The newest `--checkpoint-keep` (2) stay.
 //!
 //! `--resume` continues from the newest checkpoint: the brains load it, their traces are
 //! truncated to its offsets, and the world is replayed. The world is a deterministic program
@@ -67,7 +66,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use aarnn_rust::config::{LIFParams, NetworkConfig, STDPParams};
-use aarnn_rust::runner::{Continuation, Runner, SnapshotJsonStyle};
+use aarnn_rust::runner::{CheckpointSize, Runner, publish_dir, write_synced};
 use aarnn_rust::sim::{Learning, NeuronModel};
 
 struct Args {
@@ -90,7 +89,6 @@ struct Args {
     eye_level_every: u64,
     checkpoint_every_s: f64,
     checkpoint_keep: usize,
-    checkpoint_segment_s: f64,
     resume: bool,
 }
 
@@ -119,7 +117,6 @@ fn parse() -> Result<Args, String> {
         eye_level_every: 10,
         checkpoint_every_s: 0.0,
         checkpoint_keep: 2,
-        checkpoint_segment_s: 0.0,
         resume: false,
     };
     let mut it = std::env::args().skip(1);
@@ -168,9 +165,6 @@ fn parse() -> Result<Args, String> {
             "--checkpoint-keep" => {
                 a.checkpoint_keep = v()?.parse().map_err(|_| "checkpoint-keep")?;
             }
-            "--checkpoint-segment" => {
-                a.checkpoint_segment_s = v()?.parse().map_err(|_| "checkpoint-segment")?;
-            }
             "--resume" => a.resume = true,
             "--placement" => {
                 for _ in 0..6 {
@@ -185,8 +179,6 @@ fn parse() -> Result<Args, String> {
 
 /// A checkpoint directory's host state (`host.json`).
 const CHECKPOINT_SCHEMA: &str = "fly-pair-checkpoint-v1";
-const SNAPSHOT_FILE: &str = "snapshot.json.zst";
-const CONTINUATION_FILE: &str = "continuation.json";
 
 /// FNV-1a over everything the world sent; identifies a replay.
 #[derive(Clone, Copy)]
@@ -211,43 +203,6 @@ impl Digest {
     }
 }
 
-/// zstd-compressed snapshot as the seekable reader the import wants: it only goes back to
-/// the start (its metadata pass), which restarts the decoder.
-struct ZstdSnapshot {
-    path: PathBuf,
-    decoder: zstd::Decoder<'static, std::io::BufReader<std::fs::File>>,
-    at: u64,
-}
-
-impl ZstdSnapshot {
-    fn open(path: &Path) -> std::io::Result<Self> {
-        Ok(Self {
-            path: path.to_path_buf(),
-            decoder: zstd::Decoder::new(std::fs::File::open(path)?)?,
-            at: 0,
-        })
-    }
-}
-
-impl Read for ZstdSnapshot {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.decoder.read(buf)?;
-        self.at += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for ZstdSnapshot {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        match to {
-            SeekFrom::Current(0) => {}
-            SeekFrom::Start(0) => *self = Self::open(&self.path)?,
-            _ => return Err(std::io::ErrorKind::Unsupported.into()),
-        }
-        Ok(self.at)
-    }
-}
-
 fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
 }
@@ -265,13 +220,6 @@ fn numbers(v: &serde_json::Value, what: &str) -> Result<Vec<u64>, String> {
 fn number(v: &serde_json::Value, what: &str) -> Result<u64, String> {
     v.as_u64()
         .ok_or(format!("checkpoint: {what} is not an integer"))
-}
-
-/// Writes `path`, synced. The directory it is in is still temporary.
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
 }
 
 /// Checkpoints of a run, oldest first: (frames done, directory).
@@ -566,25 +514,14 @@ impl Brain {
         // a resumed brain is the checkpoint's: weights, anatomy and state
         if let Some(r) = resume {
             let dir = r.dir.join(name);
-            let mut snapshot = std::io::BufReader::with_capacity(
-                1 << 20,
-                ZstdSnapshot::open(&dir.join(SNAPSHOT_FILE)).map_err(|e| e.to_string())?,
-            );
             runner
-                .import_network_reader(&mut snapshot)
+                .read_checkpoint(&dir, 1.0)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         } else {
             runner
                 .import_network_file(path)
                 .map_err(|e| e.to_string())?;
-        }
-        runner.set_dt(1.0);
-        if let Some(r) = resume {
-            let bytes = std::fs::read(r.dir.join(name).join(CONTINUATION_FILE))
-                .map_err(|e| e.to_string())?;
-            Continuation::from_json(&bytes)
-                .and_then(|c| runner.restore_continuation(&c))
-                .map_err(|e| format!("{name}: {e}"))?;
+            runner.set_dt(1.0);
         }
         // hidden cell types (`region:type:side:id`) and sensory labels
         let names = |key: &str| -> Vec<String> {
@@ -826,27 +763,14 @@ impl Brain {
     }
 
     /// Writes this brain's part of a checkpoint into `<dir>/<name>/`; returns the host state
-    /// and the sizes (snapshot JSON, compressed).
-    fn checkpoint(&mut self, dir: &Path) -> Result<(serde_json::Value, u64, u64), String> {
+    /// and the sizes.
+    fn checkpoint(&mut self, dir: &Path) -> Result<(serde_json::Value, CheckpointSize), String> {
         let state = self.state()?;
-        let dir = dir.join(self.name);
-        let write = || -> anyhow::Result<(u64, u64)> {
-            std::fs::create_dir_all(&dir)?;
-            let file = std::fs::File::create(dir.join(SNAPSHOT_FILE))?;
-            let mut raw = CountingWriter(zstd::Encoder::new(file, 1)?, 0);
-            self.runner
-                .write_network_json(&mut raw, SnapshotJsonStyle::Compact)?;
-            let file = raw.0.finish()?;
-            file.sync_all()?;
-            write_synced(
-                &dir.join(CONTINUATION_FILE),
-                &self.runner.continuation().to_json()?,
-            )?;
-            std::fs::File::open(&dir)?.sync_all()?;
-            Ok((raw.1, file.metadata()?.len()))
-        };
-        let (raw, packed) = write().map_err(|e| format!("{} checkpoint: {e}", self.name))?;
-        Ok((state, raw, packed))
+        let size = self
+            .runner
+            .write_checkpoint(&dir.join(self.name))
+            .map_err(|e| format!("{} checkpoint: {e}", self.name))?;
+        Ok((state, size))
     }
 
     /// The motor neurons that fired in each of the first `frames` frames, from the trace.
@@ -1047,6 +971,8 @@ impl<W: Write> Write for CountingWriter<W> {
 
 /// What a checkpoint is a state of: resuming with another world, body, network or option
 /// would not continue the same run.
+/// What a checkpoint is a state of: resuming with another world, body, network or option
+/// would not continue the same run.
 fn identity(a: &Args) -> Result<serde_json::Value, String> {
     let bytes = |p: &Path| {
         std::fs::metadata(p)
@@ -1104,40 +1030,29 @@ fn store_checkpoint(
         let m = male.checkpoint(&tmp);
         (h.join().expect("female checkpoint"), m)
     });
-    let ((f, f_raw, f_zst), (m, m_raw, m_zst)) = (f?, m?);
+    let ((f, f_size), (m, m_size)) = (f?, m?);
     let host = serde_json::json!({
         "schema": CHECKPOINT_SCHEMA,
         "frames": done,
         "senses_digest": digest.hex(),
         "identity": identity,
-        "bytes": {"female": [f_raw, f_zst], "male": [m_raw, m_zst]},
+        "bytes": {"female": [f_size.json, f_size.stored], "male": [m_size.json, m_size.stored]},
         "female": f,
         "male": m,
     });
     write_synced(&tmp.join("host.json"), host.to_string().as_bytes()).map_err(error)?;
-    let sync = |p: &Path| std::fs::File::open(p).and_then(|d| d.sync_all());
-    sync(&tmp).map_err(error)?;
-    let dir = root.join(format!("frame_{done:08}"));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(error)?;
-    }
-    std::fs::rename(&tmp, &dir)
-        .and_then(|_| sync(&root))
-        .map_err(error)?;
-    let segment = (a.checkpoint_segment_s * 500.0).round() as u64;
+    publish_dir(&tmp, &root.join(format!("frame_{done:08}"))).map_err(error)?;
     let all = checkpoints(&a.out);
     let old = all.len().saturating_sub(a.checkpoint_keep.max(1));
-    for (k, dir) in &all[..old] {
-        if segment == 0 || k % segment != 0 {
-            std::fs::remove_dir_all(dir).map_err(error)?;
-        }
+    for (_, dir) in &all[..old] {
+        std::fs::remove_dir_all(dir).map_err(error)?;
     }
     eprintln!(
         "[brains] checkpoint at frame {done}: female {:.2} GB JSON, {:.2} GB on disk; male {:.2} GB JSON, {:.2} GB on disk; {:.0} s",
-        f_raw as f64 * 1e-9,
-        f_zst as f64 * 1e-9,
-        m_raw as f64 * 1e-9,
-        m_zst as f64 * 1e-9,
+        f_size.json as f64 * 1e-9,
+        f_size.stored as f64 * 1e-9,
+        m_size.json as f64 * 1e-9,
+        m_size.stored as f64 * 1e-9,
         t0.elapsed().as_secs_f64()
     );
     Ok(())

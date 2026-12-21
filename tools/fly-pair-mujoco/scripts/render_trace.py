@@ -4,6 +4,7 @@
 
 usage: render_trace.py ARENA.xml physics_trace.jsonl OUT.mp4 [--size 1920x1080] [--max-frames N]
                        [--start N] [--stills DIR] [--fps 50] [--blur-samples 12]
+                       [--segments DIR] [--segment-frames 100]
 The camera follows the midpoint of the two thoraxes (smoothed) at a fixed bearing and widens
 with their separation, so both flies stay in view. Each fly carries a small name tag.
 
@@ -11,6 +12,11 @@ A trace written every frame (fly-pair-physics-v2, --trace-every 1) is sampled at
 pose at each video frame's time). While a fly beats its wings the trace carries the wing
 pose of every physics step, and the wings are drawn as the camera would see them over a
 1/fps shutter: --blur-samples translucent copies spread over the frame interval.
+
+--segments makes the render resumable: DIR/seg_00000.mp4, ... hold --segment-frames video
+frames each, a segment already there is not rendered again (the camera's smoothing still
+follows its frames, so the later ones come out the same), and OUT.mp4 is their join. Every
+file is written under a temporary name, synced and renamed: under its own name it is complete.
 """
 from collections import deque
 import json, math, os, subprocess, sys
@@ -31,6 +37,47 @@ azimuth = arg("--azimuth", 100.0, float)
 video_fps = arg("--fps", 50.0, float)
 blur_n = arg("--blur-samples", 12, int)
 elevation = arg("--elevation", -45.0, float)
+seg_dir = arg("--segments", None)
+seg_frames = arg("--segment-frames", 100, int)
+
+
+def publish(tmp, path):
+    """Give the finished file its name; after a crash it is there complete, or not at all."""
+    with open(tmp, "rb") as f:
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    folder = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    os.fsync(folder)
+    os.close(folder)
+
+
+def temporary(path):
+    return os.path.join(os.path.dirname(os.path.abspath(path)), ".tmp_" + os.path.basename(path))
+
+
+class Encoder:
+    """One MP4 from raw frames."""
+
+    def __init__(self, path):
+        self.path, self.tmp = path, temporary(path)
+        self.ff = subprocess.Popen(
+            ["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+             "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-", "-c:v", "libx264", "-preset", "slow",
+             "-crf", "18", "-pix_fmt", "yuv420p", self.tmp], stdin=subprocess.PIPE)
+
+    def close(self):
+        self.ff.stdin.close()
+        if self.ff.wait() != 0:
+            sys.exit(f"ffmpeg failed on {self.path}")
+        publish(self.tmp, self.path)
+
+
+def segment(i):
+    return os.path.join(seg_dir, f"seg_{i:05d}.mp4")
+
+
+if seg_dir:
+    os.makedirs(seg_dir, exist_ok=True)
 
 m = mujoco.MjModel.from_xml_path(xml)
 d = mujoco.MjData(m)
@@ -76,9 +123,7 @@ wing_opt.sitegroup[:] = [0] * 6
 pert = mujoco.MjvPerturb()
 shutter = deque(maxlen=every)
 blurred_frames = 0
-ff = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                       "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-", "-c:v", "libx264", "-preset", "slow",
-                       "-crf", "18", "-pix_fmt", "yuv420p", out], stdin=subprocess.PIPE)
+encoder = None
 look = None
 dist = None
 k = 0
@@ -88,7 +133,11 @@ for line in lines:
     if row["frame"] < start or (row["frame"] // header["trace_every_frames"]) % every:
         continue
     d.qpos[:] = row["qpos"]
-    mujoco.mj_forward(m, d)
+    finished = seg_dir and os.path.exists(segment(k // seg_frames))
+    if finished:
+        mujoco.mj_kinematics(m, d)
+    else:
+        mujoco.mj_forward(m, d)
     pf, pm = d.xpos[tf].copy(), d.xpos[tm].copy()
     mid = 0.5 * (pf + pm)
     sep = float(np.linalg.norm(pf[:2] - pm[:2]))
@@ -111,6 +160,13 @@ for line in lines:
     look = target if look is None else look + a * (target - look)
     dist = want if dist is None else dist + a * (want - dist)
     bear = want_dir if k == 0 else bear + b * (want_dir - bear)
+    if finished:
+        k += 1
+        if max_frames and k >= max_frames:
+            break
+        continue
+    if encoder is None:
+        encoder = Encoder(segment(k // seg_frames) if seg_dir else out)
     cam.lookat[:] = look
     cam.distance = dist
     cam.azimuth = math.degrees(math.atan2(bear[1], bear[0]))
@@ -181,7 +237,7 @@ for line in lines:
             mujoco.mjv_connector(g, mujoco.mjtGeom.mjGEOM_LINE, 2.0, tag, p)
             scn.ngeom += 1
     img = r.render()
-    ff.stdin.write(np.ascontiguousarray(img).tobytes())
+    encoder.ff.stdin.write(np.ascontiguousarray(img).tobytes())
     if stills and k % 250 == 0:
         os.makedirs(stills, exist_ok=True)
         import zlib, struct
@@ -192,12 +248,26 @@ for line in lines:
             return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
         png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
         png += chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
-        open(os.path.join(stills, f"robot_{row['time_s']:07.3f}s.png"), "wb").write(png)
+        still = os.path.join(stills, f"robot_{row['time_s']:07.3f}s.png")
+        with open(temporary(still), "wb") as f:
+            f.write(png)
+        publish(temporary(still), still)
     k += 1
+    if seg_dir and k % seg_frames == 0:
+        encoder.close()
+        encoder = None
     if k % 250 == 0:
         print(f"rendered {k} frames (t {row['time_s']:.2f} s)", flush=True)
     if max_frames and k >= max_frames:
         break
-ff.stdin.close()
-ff.wait()
+if encoder is not None:
+    encoder.close()
+if seg_dir:
+    parts = os.path.join(seg_dir, "list.txt")
+    with open(parts, "w") as f:
+        for i in range((k + seg_frames - 1) // seg_frames):
+            f.write(f"file '{os.path.abspath(segment(i))}'\n")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", parts,
+                    "-c", "copy", "-movflags", "+faststart", temporary(out)], check=True)
+    publish(temporary(out), out)
 print(f"done: {k} frames at {fps:g} fps ({blurred_frames} with integrated wingbeat) -> {out}", flush=True)

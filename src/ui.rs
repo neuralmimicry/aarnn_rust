@@ -25,6 +25,8 @@
 //! rendering paradigm for high responsiveness.
 #[cfg(feature = "growth3d")]
 mod anatomy;
+#[cfg(feature = "ui_screenshot")]
+mod replay_checkpoint;
 
 #[cfg(feature = "ui")]
 use eframe::{egui, egui::vec2};
@@ -2796,9 +2798,13 @@ struct HierarchicalPlacementCard {
 }
 
 /// Whether a connectome cell label `region:type:side:id` matches `pattern`,
-/// a type glob (`*` any run) optionally restricted to a side (`LPLC2@R`).
+/// a type glob (`*` any run) optionally restricted to a side (`LPLC2@R`), or
+/// one cell's whole label.
 #[cfg(feature = "ui_screenshot")]
 fn replay_label_matches(pattern: &str, label: &str) -> bool {
+    if pattern.contains(':') {
+        return pattern == label;
+    }
     let mut f = label.split(':');
     let _region = f.next();
     let t = f.next().unwrap_or("");
@@ -2878,8 +2884,9 @@ struct ReplayCapture {
     /// cell-type globs, `DNp01,LPLC2,DA1_lPN,KC*,P1*`; a type may name a
     /// side as `LPLC2@R`). Each pattern takes its most variable matching
     /// cell, so the trace shows an active, identified neuron rather than
-    /// the most variable cell overall (often a newborn one). Empty: the
-    /// three most variable hidden cells, as before.
+    /// the most variable cell overall (often a newborn one). Whole labels
+    /// (`region:type:side:id`) name one cell each and are shown from the
+    /// first picture. Empty: the three most variable hidden cells, as before.
     probe_patterns: Vec<String>,
     /// The replayed network's 3D topology has been handed to the renderer.
     /// The idle sim thread publishes topology only while it steps a growing
@@ -2895,6 +2902,14 @@ struct ReplayCapture {
     graded_hz: f64,
     /// Spike-equivalent graded events delivered (log).
     graded_events: f64,
+    /// The encoder's random floor (`NM_UI_REPLAY_SEED`).
+    rng: fastrand::Rng,
+    /// Output spikes per 2 ms frame, as the closed loop records them.
+    out_spikes: Option<std::fs::File>,
+    /// Checkpoints of this capture (`NM_UI_REPLAY_CHECKPOINT_DIR`).
+    store: Option<replay_checkpoint::Store>,
+    /// The newest checkpoint has been taken up, or there was none.
+    resumed: bool,
 }
 
 #[cfg(feature = "ui_screenshot")]
@@ -2986,6 +3001,15 @@ impl ReplayCapture {
                 graded_hz
             );
         }
+        let store =
+            replay_checkpoint::Store::from_env(&input, env_u64("NM_UI_REPLAY_EVERY", 10).max(1));
+        // the resume cuts it at its checkpoint
+        let out_spikes = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("out_spikes.jsonl"))
+            .map_err(|e| nm_err!("[ui.replay] no output spike log: {e}"))
+            .ok();
         Some(Self {
             rows,
             cursor: 0,
@@ -3040,7 +3064,27 @@ impl ReplayCapture {
                         .collect()
                 })
                 .unwrap_or_default(),
+            rng: fastrand::Rng::with_seed(replay_checkpoint::seed()),
+            out_spikes,
+            store,
+            resumed: false,
         })
+    }
+
+    /// Append the output cells that fired in the frame at `t_ms`.
+    fn log_out_spikes(&mut self, t_ms: f64, fired: &[bool]) {
+        use std::io::Write;
+        let Some(f) = self.out_spikes.as_mut() else {
+            return;
+        };
+        let cells: Vec<usize> = (0..fired.len()).filter(|&k| fired[k]).collect();
+        if !cells.is_empty() {
+            let row = format!("{{\"time_s\":{:.3},\"mn\":{cells:?}}}\n", t_ms * 1e-3);
+            if let Err(e) = f.write_all(row.as_bytes()) {
+                nm_err!("[ui.replay] output spikes not logged: {e}");
+                self.out_spikes = None;
+            }
+        }
     }
 
     fn values_at(&mut self, t_ms: f64) -> Vec<f64> {
@@ -4554,6 +4598,13 @@ impl App {
                     nm_err!("{note}");
                 }
             }
+        }
+
+        #[cfg(feature = "ui_screenshot")]
+        if let Err(e) = replay_checkpoint::load_network(&mut runner) {
+            // a capture of some other network would look like a good one
+            nm_err!("[ui.replay] {e:#}");
+            std::process::exit(2);
         }
 
         let video_preview = new_video_preview_store();
@@ -11115,13 +11166,21 @@ impl App {
                     rgba.extend_from_slice(&pixel.to_array());
                 }
                 let path = rp.dir.join(format!("frame_{:06}.png", rp.index));
-                if let Err(error) = image::save_buffer(
-                    &path,
+                // complete or absent under its final name, whatever happens
+                let tmp = rp.dir.join(".frame.tmp.png");
+                let saved = image::save_buffer(
+                    &tmp,
                     &rgba,
                     image.size[0] as u32,
                     image.size[1] as u32,
                     image::ColorType::Rgba8,
-                ) {
+                )
+                .map_err(anyhow::Error::from)
+                .and_then(|_| {
+                    std::fs::File::open(&tmp)?.sync_all()?;
+                    Ok(std::fs::rename(&tmp, &path)?)
+                });
+                if let Err(error) = saved {
                     nm_err!(
                         "[ui.replay] frame save failed for {}: {}",
                         path.display(),
@@ -11132,6 +11191,14 @@ impl App {
                 rp.awaiting = false;
             }
             return true;
+        }
+        if !rp.resumed {
+            rp.resumed = true;
+            if let Err(e) = self.resume_replay(rp) {
+                nm_err!("[ui.replay] cannot go on: {e:#}");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return false;
+            }
         }
         #[cfg(feature = "growth3d")]
         if !rp.topology_published {
@@ -11176,6 +11243,11 @@ impl App {
             let Ok(mut r) = runner.try_write() else {
                 return true;
             };
+            if rp.store.as_ref().is_some_and(|s| s.due(rp.frame))
+                && let Err(e) = self.store_replay(&r, rp)
+            {
+                nm_err!("[ui.replay] checkpoint at frame {} failed: {e:#}", rp.frame);
+            }
             if rp.pass_through.is_none() {
                 rp.pass_through = Some(matches!(
                     r.net.spike_io.input_strategy,
@@ -11267,13 +11339,14 @@ impl App {
                     let silent = !graded_active && frame.iter().all(|x| *x == 0);
                     let floor = if silent { 0.08 } else { 0.01 };
                     for (i, x) in frame.iter_mut().enumerate() {
-                        if *x == 0 && !graded_at(i) && rand::random::<f64>() < floor {
+                        if *x == 0 && !graded_at(i) && rp.rng.f64() < floor {
                             *x = 1;
                         }
                     }
                 }
                 let zero = vec![0i8; n_s];
                 let out = r.step_sync(1.0, Some(&frame));
+                let mut fired: Vec<bool> = out.spk_o.iter().map(|x| *x != 0).collect();
                 tally(&out, &mut cnt_h, &mut cnt_o);
                 self.update_probes_from_standalone(&r);
                 for (i, x) in frame.iter().enumerate() {
@@ -11291,6 +11364,10 @@ impl App {
                         .collect(),
                 ));
                 let out = r.step_sync(1.0, Some(&zero));
+                for (f, x) in fired.iter_mut().zip(&out.spk_o) {
+                    *f |= *x != 0;
+                }
+                rp.log_out_spikes(t_ms, &fired);
                 tally(&out, &mut cnt_h, &mut cnt_o);
                 self.update_probes_from_standalone(&r);
                 if !rp.probes_final {
@@ -11375,11 +11452,14 @@ impl App {
             // After 1.5 s, put the most variable cells on the oscilloscope
             // (membrane potential, sampled every 1 ms sub-step); re-pick once
             // at `reselect_at`, keeping the traces of cells still chosen.
-            let first = !rp.probes_added && rp.index >= 75 && self.probes.is_empty();
+            // Cells given by their whole labels need no such choice.
+            let fixed =
+                !rp.probe_patterns.is_empty() && rp.probe_patterns.iter().all(|p| p.contains(':'));
+            let first = !rp.probes_added && (fixed || rp.index >= 75) && self.probes.is_empty();
             let second = rp.probes_added && !rp.probes_final && rp.index >= rp.reselect_at;
             if first || second {
                 rp.probes_added = true;
-                rp.probes_final = second || rp.reselect_at <= 75;
+                rp.probes_final = fixed || second || rp.reselect_at <= 75;
                 let n = rp.v_samples.max(1.0);
                 let var = |(s, q): (f64, f64)| (q / n - (s / n) * (s / n)).max(0.0) as f32;
                 let mut hs: Vec<(f32, usize, usize)> = Vec::new();
@@ -12465,6 +12545,8 @@ mod replay_probe_name_tests {
         assert!(replay_label_matches("LPLC2@R", "optic:LPLC2:R:9"));
         assert!(!replay_label_matches("LPLC2@L", "optic:LPLC2:R:9"));
         assert!(!replay_label_matches("P1*", "central_brain:pC1a:R:3"));
+        assert!(replay_label_matches("optic:LPLC2:R:9", "optic:LPLC2:R:9"));
+        assert!(!replay_label_matches("optic:LPLC2:R:9", "optic:LPLC2:R:91"));
         assert_eq!(replay_probe_name("optic:LPLC2:R:9"), "LPLC2 R");
         assert_eq!(replay_probe_name("vnc:DNp01::4"), "DNp01");
     }

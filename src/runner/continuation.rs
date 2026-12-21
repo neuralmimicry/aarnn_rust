@@ -268,10 +268,16 @@ mod tests {
         for t in 0..warm {
             a.step(Some(&input(t)));
         }
-        let mut json = Vec::new();
-        a.write_network_json(&mut json, SnapshotJsonStyle::Compact)
-            .expect("snapshot");
-        let side = a.continuation().to_json().expect("continuation");
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aarnn-checkpoint-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let (tmp, dir) = (dir.with_extension("tmp"), dir);
+        let size = a.write_checkpoint(&tmp).expect("checkpoint");
+        assert!(size.stored > 0 && size.stored < size.json, "{size:?}");
+        publish_dir(&tmp, &dir).expect("publish");
 
         let mut b = Runner::new(
             LIFParams::default(),
@@ -282,11 +288,8 @@ mod tests {
         );
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         b.set_morpho_async(false);
-        b.import_network_json(std::str::from_utf8(&json).expect("utf-8"))
-            .expect("import");
-        b.set_dt(1.0);
-        b.restore_continuation(&Continuation::from_json(&side).expect("continuation"))
-            .expect("restore");
+        b.read_checkpoint(&dir, 1.0).expect("restore");
+        std::fs::remove_dir_all(&dir).expect("remove the checkpoint");
         assert_eq!(state(&a), state(&b), "{what}: restored state");
         for t in warm..warm + after {
             a.step(Some(&input(t)));
