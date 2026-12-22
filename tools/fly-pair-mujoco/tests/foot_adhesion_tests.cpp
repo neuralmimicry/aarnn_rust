@@ -23,6 +23,7 @@
 
 #include <chrono>
 #include <functional>
+#include <map>
 #include <sstream>
 #include <sys/stat.h>
 
@@ -902,6 +903,173 @@ void test_senses(Bench &b, const std::string &out) {
   }
 }
 
+// The pads' shear S under a prescribed pull (diagnostic, no check; round 10, 4a). A leg in
+// tension pulls its foot along the leg towards the coxa, so S > 0 unless the leg stands at 90
+// degrees to the surface. The fly is set down as in the hold test (140 ms, gravity pressing
+// it on, the tone case's drive), then gravity is off and the thorax is pushed and pulled along
+// the surface's normal: the force starts at FOOT_DIAG_SHEAR_PRESS_BW body weights into the
+// surface (1, the weight it stood on, so the legs' compression is not released at once) and
+// is ramped to FOOT_DIAG_SHEAR_PULL_BW away from it (1.5) over FOOT_DIAG_SHEAR_RAMP_MS real
+// (500), then held 100 ms. With the press at 0 the legs' compression is released in one step
+// (the first version, which pulled the pad-only feet off in 3-4 ms). The thorax is welded but
+// for its rise: each step its rotation and its motion in the surface plane are set to zero.
+// Every 2 ms real, per foot: touching, the attached fraction c, S, the S the law reads
+// (shear_held), the load, the pad force and the leg's angle to the surface (coxa from the
+// pad, degrees above the surface plane). FOOT_DIAG_ONLY: <sex>_<pose> (floor, wall_head_up,
+// lid_inverted).
+void test_shear_probe(Bench &b, const std::string &out) {
+  std::ofstream o(out + "/shear_probe.jsonl");
+  const char *e = std::getenv("FOOT_DIAG_SHEAR_PULL_BW");
+  const double pull_bw = e ? std::atof(e) : 1.5;
+  const char *ep = std::getenv("FOOT_DIAG_SHEAR_PRESS_BW");
+  const double press_bw = ep ? std::atof(ep) : 1.0;
+  const char *er = std::getenv("FOOT_DIAG_SHEAR_RAMP_MS");
+  const double ramp_ms = er ? std::atof(er) : 500.0;
+  for (int s = 0; s < 2; ++s)
+    for (const Pose &p : poses()) {
+      if (p.name != "floor" && p.name != "wall_head_up" && p.name != "lid_inverted")
+        continue;
+      if (!diag_only(std::string(sex(s)) + "_" + p.name))
+        continue;
+      b.reset(s, p, true);
+      const char *et = std::getenv("FOOT_DIAG_SHEAR_TONE_HZ");
+      b.ltm_hz = b.flexor_hz = et ? std::atof(et) : 10.0;
+      // clearance of the body's colliders (head, thorax, abdomen) from the pose's surface,
+      // real mm (< 0: in it), at the reset (the model's rest posture) and after the set-down
+      const auto clearance = [&](const char *when) {
+        std::string line;
+        for (const char *part : {"head", "thorax", "abdomen"}) {
+          const std::string gname = std::string(b.fly().prefix) + part + "_col0";
+          const int g = mj_name2id(b.w.m, mjOBJ_GEOM, gname.c_str());
+          double best = 1e9;
+          for (int h = 0; g >= 0 && h < b.w.m->ngeom; ++h)
+            if (on_pose_surface(b.w.m, h, p.name))
+              best = std::min(best, static_cast<double>(mj_geomDistance(b.w.m, b.w.d, g, h, 0.05, nullptr)));
+          char one[96];
+          std::snprintf(one, sizeof one, " %s %.3f mm", part, best / kBodyScale * 1e3);
+          line += one;
+        }
+        std::printf("     shear probe %s %s clearance %s (tone %g Hz):%s, thorax rise %.3f mm\n", sex(s),
+                    p.name.c_str(), when, b.ltm_hz, line.c_str(), dot(b.thorax() + p.at * -1.0, p.normal) / kBodyScale * 1e3);
+      };
+      mj_forward(b.w.m, b.w.d);
+      clearance("at rest");
+      b.run(140.0);
+      clearance("after the set-down");
+      b.gravity({0, 0, 0});
+      const int qv = b.fly().free_qvel, root = b.fly().root;
+      const V n = p.normal;
+      const double hold_ms = 100.0, t0 = b.w.now_ms;
+      double next = 0.0;
+      // per foot at its last step on the surface: S, the S the law reads, the pull, the angle
+      std::array<double, 6> s_end{}, held_end{}, pull_end{}, angle_end{}, held_max{};
+      std::array<int, 6> pos_steps{}, neg_steps{}, on_steps{}, tension_steps{}, tension_pos{};
+      b.run(ramp_ms + hold_ms, [&] {
+        const double real = (b.w.now_ms - t0) / time_stretch();
+        const double F = (-press_bw + (pull_bw + press_bw) * std::min(1.0, real / ramp_ms)) * b.weight;
+        mjtNum *x = b.w.d->xfrc_applied + 6 * root;
+        for (int k = 0; k < 3; ++k) {
+          x[k] = F * n[static_cast<std::size_t>(k)];
+          x[3 + k] = 0.0;
+        }
+        mjtNum *v = b.w.d->qvel + qv;
+        const double vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+        for (int k = 0; k < 3; ++k) {
+          v[k] = vn * n[static_cast<std::size_t>(k)];
+          v[3 + k] = 0.0;
+        }
+        const auto &feet = b.fly().feet.feet();
+        const bool log = real >= next;
+        if (log) {
+          next += 2.0;
+          // what else of the fly bears on a surface: normal force of every contact of a fly
+          // geom other than the six pads with anything not of the fly, by geom
+          const int fly_root = b.w.m->body_rootid[b.fly().root];
+          std::map<std::string, double> other;
+          double other_n = 0.0, pads_n = 0.0;
+          for (int c = 0; c < b.w.d->ncon; ++c) {
+            const mjContact &con = b.w.d->contact[c];
+            if (con.efc_address < 0)
+              continue;
+            int side = -1;
+            for (int s2 = 0; s2 < 2; ++s2)
+              if (b.w.m->body_rootid[b.w.m->geom_bodyid[con.geom[s2]]] == fly_root)
+                side = s2;
+            if (side < 0 || b.w.m->body_rootid[b.w.m->geom_bodyid[con.geom[1 - side]]] == fly_root)
+              continue;
+            mjtNum cf[6];
+            mj_contactForce(b.w.m, b.w.d, c, cf);
+            const bool pad = std::any_of(feet.begin(), feet.end(), [&](const auto &f) { return f.geom == con.geom[side]; });
+            if (pad) {
+              pads_n += cf[0];
+              continue;
+            }
+            other_n += cf[0];
+            const char *gn = mj_id2name(b.w.m, mjOBJ_GEOM, con.geom[side]);
+            other[gn ? gn : std::to_string(con.geom[side])] += cf[0] / b.weight;
+          }
+          o << "{\"fly\":\"" << sex(s) << "\",\"pose\":\"" << p.name << "\",\"t_ms\":" << real
+            << ",\"pull_bw\":" << F / b.weight << ",\"rise_mm\":"
+            << dot(b.thorax(), n) / kBodyScale * 1e3 << ",\"pads_normal_bw\":" << pads_n / b.weight
+            << ",\"other_normal_bw\":" << other_n / b.weight << ",\"other\":{";
+          bool first = true;
+          for (const auto &[g, v] : other) {
+            o << (first ? "" : ",") << "\"" << g << "\":" << v;
+            first = false;
+          }
+          o << "},\"feet\":[";
+        }
+        for (std::size_t i = 0; i < feet.size(); ++i) {
+          const auto &f = feet[i];
+          const V coxa = Bench::point(b.w.d->xpos + 3 * f.coxa), pad = Bench::point(b.w.d->geom_xpos + 3 * f.geom);
+          const V to = coxa + pad * -1.0;
+          const double angle = std::asin(std::clamp(dot(to, n) / std::max(norm(to), 1e-12), -1.0, 1.0)) * 180.0 / M_PI;
+          if (f.touching) {
+            ++on_steps[i];
+            pos_steps[i] += f.shear > 0.0;
+            neg_steps[i] += f.shear < 0.0;
+            // the leg in tension: the surface pulls the pad (load below zero)
+            if (f.load < 0.0) {
+              ++tension_steps[i];
+              tension_pos[i] += f.shear > 0.0;
+            }
+            s_end[i] = f.shear / b.weight;
+            held_end[i] = f.shear_held / b.weight;
+            held_max[i] = std::max(held_max[i], f.shear_held / b.weight);
+            pull_end[i] = F / b.weight;
+            angle_end[i] = angle;
+          }
+          if (log) {
+            char row[320];
+            std::snprintf(row, sizeof row,
+                          "%s{\"on\":%d,\"c\":%.4g,\"S_bw\":%.5g,\"S_held_bw\":%.5g,\"load_bw\":%.5g,\"applied_bw\":%.5g,"
+                          "\"force_bw\":%.5g,\"leg_angle_deg\":%.2f}",
+                          i ? "," : "", static_cast<int>(f.touching), f.contact, f.shear / b.weight,
+                          f.shear_held / b.weight, f.load / b.weight, f.applied / b.weight, f.force / b.weight, angle);
+            o << row;
+          }
+        }
+        if (log)
+          o << "]}\n";
+      });
+      std::fill(b.w.d->xfrc_applied + 6 * root, b.w.d->xfrc_applied + 6 * root + 6, 0.0);
+      std::string sum;
+      for (int l = 0; l < 6; ++l) {
+        const auto k = static_cast<std::size_t>(l);
+        char one[256];
+        std::snprintf(one, sizeof one,
+                      " %s last on at pull %+.3f bw (%.0f deg): S %+.4f, held %.4f (max %.4f) bw; S>0 in %d/%d steps on"
+                      " (S<0 %d), in %d/%d in tension;",
+                      kLegPrefix[l], pull_end[k], angle_end[k], s_end[k], held_end[k], held_max[k], pos_steps[k],
+                      on_steps[k], neg_steps[k], tension_pos[k], tension_steps[k]);
+        sum += one;
+      }
+      std::printf("     shear probe %s %s, pressed %.2f then pulled to %.2f bw over %.0f ms:%s\n", sex(s),
+                  p.name.c_str(), press_bw, pull_bw, ramp_ms, sum.c_str());
+      o.flush();
+    }
+}
+
 // Time series of one case, for finding out why a check fails (no check): every real ms the
 // thorax, the body's up axis, the speed, and per foot touching, attached fraction, peel,
 // holding force and load (body weights), LTM activation and the TiTa angle and torque.
@@ -1614,6 +1782,8 @@ int main(int argc, char **argv) {
       test_walk(b, out);
     else if (t == "tension")
       test_tension(b, out);
+    else if (t == "shear_probe")
+      test_shear_probe(b, out);
     else if (t.rfind("diag:", 0) == 0)
       test_diag(b, out, t);
     else {
