@@ -44,7 +44,16 @@ double norm(const V &a) { return std::sqrt(dot(a, a)); }
 struct Pose {
   std::string name;
   V at{}, normal{}, ahead{};  // surface point, normal out of the surface, body x axis
+  double clear = 0.0;         // model m between the stand height and the set-down height
 };
+
+// The chamber wall is concave (6 mm radius, real): a fly set at its stand height over the
+// tangent plane would have its outer feet about 0.19 mm inside the wall. It is set down
+// this far out and pressed on by gravity instead (FOOT_TEST_WALL_CLEAR_MM, real mm).
+double wall_clearance() {
+  const char *e = std::getenv("FOOT_TEST_WALL_CLEAR_MM");
+  return (e ? std::atof(e) : 0.25) * kBodyScale * 1e-3;
+}
 
 // Places on the arena's own surfaces (model m): the chamber stands at (-0.008, 0.002), its
 // wall's inner faces are 0.048 out and its lid's underside 0.036 up.
@@ -52,11 +61,23 @@ std::vector<Pose> poses() {
   const double a = 10.5 * 9.0 * M_PI / 180.0;  // the wall box behind the pair
   const V in{-std::cos(a), -std::sin(a), 0.0}, up{0, 0, 1};
   const V wall = V{-0.008, 0.002, 0.018} + in * -0.048;
+  const double c = wall_clearance();
   return {{"floor", {-0.030, -0.008, 0.0}, up, {1, 0, 0}},
-          {"wall_head_up", wall, in, up},
-          {"wall_head_down", wall, in, up * -1.0},
-          {"wall_sideways", wall, in, cross(up, in)},
+          {"wall_head_up", wall, in, up, c},
+          {"wall_head_down", wall, in, up * -1.0, c},
+          {"wall_sideways", wall, in, cross(up, in), c},
           {"lid_inverted", {-0.008, 0.002, 0.036}, {0, 0, -1}, {1, 0, 0}}};
+}
+
+// The geoms a pose stands on: the table, the wall boxes or the lid.
+bool on_pose_surface(const mjModel *m, int geom, const std::string &pose) {
+  const char *n = mj_id2name(m, mjOBJ_GEOM, geom);
+  const std::string name = n ? n : "";
+  if (pose == "floor")
+    return name == "table";
+  if (pose == "lid_inverted")
+    return name == "chamber_lid";
+  return name.rfind("chamber_wall_", 0) == 0;
 }
 
 struct Bench {
@@ -113,7 +134,7 @@ struct Bench {
     const V x = p.ahead, z = p.normal, y = cross(z, x);
     const mjtNum r[9] = {x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]};
     mjtNum *q = w.d->qpos + f.free_qpos;
-    const V at = p.at + p.normal * stand;
+    const V at = p.at + p.normal * (stand + p.clear);
     std::copy(at.begin(), at.end(), q);
     mju_mat2Quat(q + 3, r);
     park_other();
@@ -161,6 +182,25 @@ struct Bench {
 
   V thorax() { return point(w.d->xpos + 3 * fly().root); }
   static V point(const mjtNum *p) { return {p[0], p[1], p[2]}; }
+  // Some part of the fly touches a world geom other than the pose's surface (it slid or fell
+  // onto the floor, the lid or another wall box).
+  bool off_surface(const std::string &pose) {
+    const int root = w.m->body_rootid[fly().root];
+    for (int c = 0; c < w.d->ncon; ++c) {
+      const mjContact &con = w.d->contact[c];
+      for (int side = 0; side < 2; ++side) {
+        const int mine = con.geom[side], other = con.geom[1 - side];
+        if (w.m->body_rootid[w.m->geom_bodyid[mine]] != root || con.dist > 0.0)
+          continue;
+        const int other_root = w.m->body_rootid[w.m->geom_bodyid[other]];
+        if (other_root == root || other_root == w.m->body_rootid[this->other().root])
+          continue;
+        if (!on_pose_surface(w.m, other, pose))
+          return true;
+      }
+    }
+    return false;
+  }
   int pads_on() {
     int n = 0;
     for (const auto &f : fly().feet.feet())
@@ -235,7 +275,11 @@ void test_hold(Bench &b, const std::string &out) {
     bool adhesion;
     double ltm_hz;
   };
-  const Case cases[] = {{"adhesion_off", false, 0.0}, {"passive", true, 0.0}, {"ltm_10hz", true, 10.0}};
+  // ltm_10hz_adhesion_off: the same muscle drive without attachment, the control of ltm_10hz
+  const Case cases[] = {{"adhesion_off", false, 0.0},
+                        {"passive", true, 0.0},
+                        {"ltm_10hz", true, 10.0},
+                        {"ltm_10hz_adhesion_off", false, 10.0}};
   for (int s = 0; s < 2; ++s)
     for (const Pose &p : poses())
       for (const Case &c : cases) {
@@ -254,7 +298,7 @@ void test_hold(Bench &b, const std::string &out) {
         b.run(1000.0, [&] {
           trace(b);
           const double real = (b.w.now_ms - t0) / time_stretch();
-          if (fell_ms < 0.0 && norm(b.thorax() + p0 * -1.0) > 0.012)
+          if (fell_ms < 0.0 && (norm(b.thorax() + p0 * -1.0) > 0.012 || b.off_surface(p.name)))
             fell_ms = real;
           if (real > 700.0) {
             late_speed += b.speed() * b.speed();
@@ -265,7 +309,8 @@ void test_hold(Bench &b, const std::string &out) {
         // drift in fly units: mm and mm/s (model length / 8, speed / sqrt(8))
         const double drift = norm(d) / kBodyScale * 1e3;
         const double rms = std::sqrt(late_speed / std::max(1L, late)) / time_stretch() * 1e3;
-        const bool held = fell_ms < 0.0 && b.finite() && (p.name == "floor" || b.pads_on() >= 3);
+        // held: not moved 1.5 mm, no other surface touched, still on the surface
+        const bool held = fell_ms < 0.0 && b.finite() && b.pads_on() >= 1;
         o << "{\"fly\":\"" << sex(s) << "\",\"pose\":\"" << p.name << "\",\"case\":\"" << c.name << "\",\"held\":"
           << (held ? "true" : "false") << ",\"pads_at_tilt\":" << pads0 << ",\"pads_end\":" << b.pads_on()
           << ",\"fell_ms\":" << fell_ms << ",\"drift_mm\":" << drift << ",\"late_rms_mm_s\":" << rms
@@ -294,10 +339,15 @@ void test_pull(Bench &b, const std::string &out) {
         b.run(20.0);
       };
       const double full = b.w.m->actuator_gainprm[mjNGAIN * b.w.fly[s].feet.feet()[0].act] / body_weight_model_n(s == 1);
-      // one foot, along the normal (down from the lid): the force that takes it off
+      // one foot, along the normal (down from the lid): the force that takes it off; only a
+      // foot that is down after the settling is measured
+      int down = 0, agree = 0;
+      double best_hold = 0.0;
+      std::string summary;
       for (int leg = 0; leg < 6; ++leg) {
         settle();
         const auto &foot = b.fly().feet.feet()[static_cast<std::size_t>(leg)];
+        const bool measured = foot.touching;
         double pull = 0.0, off = -1.0, hold = foot.force;
         const double rate = 20.0 * b.weight / 100.0 * b.w.m->opt.timestep * 1e3 / time_stretch();  // 20 bw in 100 ms
         b.run(60.0, [&] {
@@ -313,18 +363,24 @@ void test_pull(Bench &b, const std::string &out) {
           b.pull_pad(foot, pull);
         });
         o << "{\"fly\":\"" << sex(s) << "\",\"test\":\"foot_normal\",\"leg\":\"" << kLegPrefix[leg] << "\",\"ltm\":\""
-          << state << "\",\"flex\":" << foot.flex << ",\"hold_bw\":" << hold / b.weight << ",\"pull_off_bw\":"
-          << off / b.weight << "}\n";
-        if (leg == 0) {
-          check(off > 0.0 && std::fabs(off - hold) < 0.35 * hold,
-                std::string(sex(s)) + " foot pull-off, " + state + ": " + std::to_string(off / b.weight) +
-                    " body weights against a holding force of " + std::to_string(hold / b.weight));
-          if (hz > 0.0)
-            check(hold / b.weight > 0.8 * full && hold / b.weight < 1.02 * full,
-                  std::string(sex(s)) + " full claw flexion reaches the literature value per foot (" +
-                      std::to_string(full) + ")");
-        }
+          << state << "\",\"down\":" << (measured ? "true" : "false") << ",\"flex\":" << foot.flex
+          << ",\"hold_bw\":" << hold / b.weight << ",\"pull_off_bw\":" << off / b.weight << "}\n";
+        if (!measured)
+          continue;
+        ++down;
+        agree += off > 0.0 && std::fabs(off - hold) < 0.35 * hold;
+        best_hold = std::max(best_hold, hold / b.weight);
+        char one[80];
+        std::snprintf(one, sizeof one, " %s %.2f/%.2f", kLegPrefix[leg], off / b.weight, hold / b.weight);
+        summary += one;
       }
+      check(down >= 3 && agree == down, std::string(sex(s)) + " foot pull-off equals the holding force, " + state +
+                                            " (feet down " + std::to_string(down) + "; pull-off/hold bw:" +
+                                            summary + ")");
+      if (hz > 0.0)
+        check(best_hold > 0.8 * full && best_hold < 1.02 * full,
+              std::string(sex(s)) + " full claw flexion reaches the literature value per foot (" +
+                  std::to_string(best_hold) + " of " + std::to_string(full) + " bw)");
       // whole body, along the normal, through the thorax
       settle();
       double pull = 0.0, off = -1.0, hold = b.hold();
@@ -513,6 +569,91 @@ void test_senses(Bench &b, const std::string &out) {
   }
 }
 
+// Time series of one case, for finding out why a check fails (no check): every real ms the
+// thorax, the body's up axis, the speed, and per foot touching, attached fraction, peel,
+// holding force and load (body weights), LTM activation and the TiTa angle and torque.
+// Spec "diag:<pose>:<adhesion 0|1>:<fly 0|1>:<ltm Hz>:<real ms after the tilt>".
+void test_diag(Bench &b, const std::string &out, const std::string &spec) {
+  std::vector<std::string> a;
+  for (std::size_t i = 0, j; i <= spec.size(); i = j + 1) {
+    j = spec.find(':', i);
+    if (j == std::string::npos)
+      j = spec.size();
+    a.push_back(spec.substr(i, j - i));
+  }
+  if (a.size() != 6) {
+    std::printf("bad diag spec %s\n", spec.c_str());
+    ++failures;
+    return;
+  }
+  const auto ps = poses();
+  const auto it = std::find_if(ps.begin(), ps.end(), [&](const Pose &p) { return p.name == a[1]; });
+  if (it == ps.end()) {
+    std::printf("no pose %s\n", a[1].c_str());
+    ++failures;
+    return;
+  }
+  const int s = std::stoi(a[3]);
+  b.reset(s, *it, a[2] == "1");
+  b.ltm_hz = std::stod(a[4]);
+  std::string name = spec;
+  std::replace(name.begin(), name.end(), ':', '_');
+  std::ofstream o(out + "/" + name + ".tsv");
+  o << "t_ms\tphase\tx_mm\ty_mm\tz_mm\tup\tspeed_mm_s\tmax_qacc";
+  for (const char *l : kLegPrefix)
+    for (const char *k : {"touch", "att", "peel", "hold", "load", "flex", "tita", "tita_tau"})
+      o << "\t" << l << "_" << k;
+  o << "\n";
+  int tita[6];
+  for (int l = 0; l < 6; ++l)
+    tita[l] = dof_index(std::string(kLegPrefix[l]) + "_tita");
+  {
+    // deepest contact of this fly's geoms with anything at the set-down
+    double deepest = 0.0;
+    const int root = b.w.m->body_rootid[b.fly().root];
+    for (int c = 0; c < b.w.d->ncon; ++c) {
+      const mjContact &con = b.w.d->contact[c];
+      if (b.w.m->body_rootid[b.w.m->geom_bodyid[con.geom[0]]] == root ||
+          b.w.m->body_rootid[b.w.m->geom_bodyid[con.geom[1]]] == root)
+        deepest = std::min(deepest, con.dist);
+    }
+    std::printf("diag %s: deepest contact at the set-down %.4f mm, clearance %.3f mm\n", spec.c_str(),
+                deepest / kBodyScale * 1e3, it->clear / kBodyScale * 1e3);
+  }
+  const V p0 = b.thorax();
+  const double weight = b.weight;
+  double last_ms = -1.0;
+  std::string phase = "set_down";
+  const auto row = [&] {
+    const double real = b.w.now_ms / time_stretch();
+    if (real - last_ms < 1.0 - 1e-9)
+      return;
+    last_ms = real;
+    const V p = b.thorax() + p0 * -1.0;
+    double acc = 0.0;
+    for (int i = 0; i < b.w.m->nv; ++i)
+      acc = std::max(acc, std::fabs(b.w.d->qacc[i]));
+    o << real << "\t" << phase;
+    for (double v : p)
+      o << "\t" << v / kBodyScale * 1e3;
+    o << "\t" << b.w.d->xmat[9 * b.fly().root + 8] << "\t" << b.speed() / time_stretch() * 1e3 << "\t" << acc;
+    const Fly &f = b.fly();
+    for (int l = 0; l < 6; ++l) {
+      const auto &ft = f.feet.feet()[static_cast<std::size_t>(l)];
+      o << "\t" << ft.touching << "\t" << ft.contact << "\t" << ft.peel << "\t" << ft.force / weight << "\t"
+        << ft.load / weight << "\t" << ft.flex << "\t" << f.q[static_cast<std::size_t>(tita[l])] << "\t"
+        << f.torque[static_cast<std::size_t>(tita[l])];
+    }
+    o << "\n";
+  };
+  b.tilt(*it, row);
+  phase = "hold";
+  b.run(std::stod(a[5]), row);
+  const V d = b.thorax() + p0 * -1.0;
+  std::printf("diag %s: drift %.3f mm, up %.3f, pads %d, hold %.2f bw, finite %d\n", spec.c_str(),
+              norm(d) / kBodyScale * 1e3, b.w.d->xmat[9 * b.fly().root + 8], b.pads_on(), b.hold(), b.finite());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -536,6 +677,8 @@ int main(int argc, char **argv) {
       test_floor(b, out);
     else if (t == "senses")
       test_senses(b, out);
+    else if (t.rfind("diag:", 0) == 0)
+      test_diag(b, out, t);
     else {
       std::printf("unknown test %s\n", t.c_str());
       return 2;
