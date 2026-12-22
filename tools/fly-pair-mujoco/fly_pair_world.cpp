@@ -23,6 +23,31 @@
 // The world writes the senses of frame k, reads the spikes of frame k, steps frame_ms, and
 // writes the senses of frame k + 1.
 //
+// Known gap: the abdomen. The brain-to-body I/O is incomplete for the abdomen. Every abdominal
+// MN is inert (female 168, male 214: no muscle or direction is known for any of them, and
+// those of the abdominal nerve trunk have no side either, vendor/se/fly_body.hpp), so in the
+// closed loop the abdomen hangs on its passive spring (abdomen_pitch, flybody's stiffness),
+// which cannot carry its weight: the abdomen rests on the surface. No arbitrary MN-to-muscle
+// key is used. Sources (according to PubMed, full texts checked 22 Dec 2026):
+//   - Cheong et al. 2026 eLife (MANC), doi:10.7554/eLife.96084: "Abdominal MNs exiting
+//     through AbN2-4 and AbNT, while reconstructed, grouped, and organized into serial sets,
+//     remain unidentified and will require future identification efforts."
+//   - Bates et al. 2026 Nature (BANC), doi:10.1038/s41586-026-10735-w: "The majority of
+//     neurons that leave or enter the abdominal nerves are of unknown peripheral identity";
+//     they are typed against FAbG, an unpublished connectome of the female abdominal ganglion,
+//     and named EFF because motor and visceral neurons were hard to tell apart; the
+//     abdomen-positioning cluster "may be a female-dimorphic abdominal-bending pool".
+//   - A nerve does not give a direction: of the five dHb9-expressing MN axons in the A2 nerve
+//     of a newly eclosed adult, three go to ventral and two to dorsal muscles (Banerjee et al.
+//     2016, doi:10.1002/dneu.22400); the male dsx/vGlut MNs of the abdominal nerve trunk
+//     reach both the ventral and the dorsal A6 longitudinal muscles (Pavlou et al. 2016,
+//     doi:10.7554/eLife.20713).
+//   - Only a muscle group is tied to a movement: blocking the ventral abdominal muscles' MNs
+//     cut abdominal movement by 78 % and abolished the full curl towards the thorax (Pons et
+//     al. 2017, doi:10.3389/fncel.2017.00371; lateral muscles compress the abdomen, dorsal
+//     ones retract the tergites, Miller 1950 as cited there).
+// A muscle map of the abdominal MNs (the FAbG connectome, once published) would close it.
+//
 // usage: fly_pair_world MODEL.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR FRAMES
 //        [--frame-ms 2] [--trace-every 10] [--placement x y yaw x y yaw]
 //        [--foot-adhesion on|off]  (fly_feet.hpp; off is the friction-only control)

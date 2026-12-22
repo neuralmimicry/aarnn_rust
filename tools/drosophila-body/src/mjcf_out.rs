@@ -57,9 +57,12 @@ pub const UTR_TRAVEL_MM: f64 = 0.010;
 /// The resilin return spring's force at full travel over one foot's pull-off force (an
 /// estimate: weak against the claw flexor, whose full tension is over a third of it).
 const UTR_RETURN_SHARE: f64 = 0.005;
-/// Time constant of the pretarsus's travel limits (model s): two steps of the arena's
-/// 0.0625 ms, so its small mass does not run through a limit under the tendon's pull.
-const UTR_LIMIT_TIMECONST: f64 = 0.000125;
+/// Time constant of the pretarsus's travel limits (model s): a numerical-stability setting,
+/// not a biological parameter. Four steps of the arena's 0.0625 ms: at two steps (MuJoCo's
+/// stability edge) the limit rang and the body chattered at over 50 Hz for the first 0.7 s
+/// on the floor (foot tests, round 10, 4d); at four the chatter is gone and the pretarsus
+/// runs at most about 2 um real past its 10 um travel under the tendon's full pull.
+const UTR_LIMIT_TIMECONST: f64 = 0.00025;
 
 use crate::fly::{App, Dof, Geom, Inertial, Joint, Part};
 use crate::math::*;

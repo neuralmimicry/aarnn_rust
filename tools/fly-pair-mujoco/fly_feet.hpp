@@ -100,6 +100,9 @@
 //            Frantsevich and Gorb 2004, PMID 18089024, doi:10.1016/j.asd.2003.10.003), and the
 //            pads' shift towards the body as they make contact was seen in Calliphora
 //            (Niederegger et al. 2002, PMID 11913814, doi:10.1007/s00359-001-0265-7).
+//            The slide's travel limits have a 0.25 ms (model) time constant, four arena
+//            steps: a numerical-stability setting, not a biological value (at two steps the
+//            limit rang and the body chattered above 50 Hz; mjcf_out.rs UTR_LIMIT_TIMECONST).
 //   The earlier law (FootConfig::shear_sensitive false) attached kPassiveFraction whatever
 //   the shear and peeled by tilt (kPeelDeg, 30 degrees, an estimate with no source: the
 //   30 degrees in the literature is the angle of the pull, above).

@@ -326,7 +326,7 @@
                   <site name="f_GUST_LF_TARSOMERE4_TASTE" class="f_gust" pos="3.727331e-5 -6.491700e-5 -0.002513" size="8.000000e-5"/>
                   <site name="f_GUST_LF_TARSOMERE5_TASTE" class="f_gust" pos="2.249052e-4 -9.853983e-5 -0.0032271" size="8.000000e-5"/>
                   <body name="f_lf_pretarsus">
-                    <joint name="f_lf_utr" type="slide" pos="3.971613e-4 9.007503e-5 -0.0035253" axis="-0.1119173 -0.0253825 0.9933933" range="0 8.000000e-5" stiffness="2.0859483" damping="4.783850e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <joint name="f_lf_utr" type="slide" pos="3.971613e-4 9.007503e-5 -0.0035253" axis="-0.1119173 -0.0253825 0.9933933" range="0 8.000000e-5" stiffness="2.0859483" damping="4.783850e-4" solreflimit="2.500000e-4 1" solimplimit="0.99 0.999 1e-06"/>
                     <inertial pos="3.971613e-4 9.007503e-5 -0.0035253" mass="2.742784e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="f_lf_pad" class="f_pad" type="sphere" pos="3.971613e-4 9.007503e-5 -0.0035253" size="2.375874e-4"/>
                   </body>
@@ -379,7 +379,7 @@
                   <site name="f_GUST_LM_TARSOMERE4_TASTE" class="f_gust" pos="-9.705116e-5 1.379669e-4 -0.0023607" size="8.000000e-5"/>
                   <site name="f_GUST_LM_TARSOMERE5_TASTE" class="f_gust" pos="7.635078e-5 5.188097e-5 -0.002952" size="8.000000e-5"/>
                   <body name="f_lm_pretarsus">
-                    <joint name="f_lm_utr" type="slide" pos="1.954008e-4 -1.103681e-4 -0.0033086" axis="-0.0589227 0.0332813 0.9977076" range="0 8.000000e-5" stiffness="2.0859483" damping="4.782510e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <joint name="f_lm_utr" type="slide" pos="1.954008e-4 -1.103681e-4 -0.0033086" axis="-0.0589227 0.0332813 0.9977076" range="0 8.000000e-5" stiffness="2.0859483" damping="4.782510e-4" solreflimit="2.500000e-4 1" solimplimit="0.99 0.999 1e-06"/>
                     <inertial pos="1.954008e-4 -1.103681e-4 -0.0033086" mass="2.741248e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="f_lm_pad" class="f_pad" type="sphere" pos="1.954008e-4 -1.103681e-4 -0.0033086" size="2.400000e-4"/>
                   </body>
@@ -432,7 +432,7 @@
                   <site name="f_GUST_LH_TARSOMERE4_TASTE" class="f_gust" pos="-1.314052e-4 7.695508e-8 -0.0025569" size="8.000000e-5"/>
                   <site name="f_GUST_LH_TARSOMERE5_TASTE" class="f_gust" pos="3.338144e-5 4.269016e-5 -0.0032428" size="8.000000e-5"/>
                   <body name="f_lh_pretarsus">
-                    <joint name="f_lh_utr" type="slide" pos="2.577535e-4 1.003053e-4 -0.0035115" axis="-0.0731763 -0.0284767 0.9969124" range="0 8.000000e-5" stiffness="2.0859483" damping="5.476666e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <joint name="f_lh_utr" type="slide" pos="2.577535e-4 1.003053e-4 -0.0035115" axis="-0.0731763 -0.0284767 0.9969124" range="0 8.000000e-5" stiffness="2.0859483" damping="5.476666e-4" solreflimit="2.500000e-4 1" solimplimit="0.99 0.999 1e-06"/>
                     <inertial pos="2.577535e-4 1.003053e-4 -0.0035115" mass="3.594752e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="f_lh_pad" class="f_pad" type="sphere" pos="2.577535e-4 1.003053e-4 -0.0035115" size="2.400000e-4"/>
                   </body>
@@ -485,7 +485,7 @@
                   <site name="f_GUST_RF_TARSOMERE4_TASTE" class="f_gust" pos="3.727331e-5 6.491700e-5 -0.002513" size="8.000000e-5"/>
                   <site name="f_GUST_RF_TARSOMERE5_TASTE" class="f_gust" pos="2.249052e-4 9.853983e-5 -0.0032271" size="8.000000e-5"/>
                   <body name="f_rf_pretarsus">
-                    <joint name="f_rf_utr" type="slide" pos="3.971613e-4 -9.007503e-5 -0.0035253" axis="-0.1119173 0.0253825 0.9933933" range="0 8.000000e-5" stiffness="2.0859483" damping="4.783850e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <joint name="f_rf_utr" type="slide" pos="3.971613e-4 -9.007503e-5 -0.0035253" axis="-0.1119173 0.0253825 0.9933933" range="0 8.000000e-5" stiffness="2.0859483" damping="4.783850e-4" solreflimit="2.500000e-4 1" solimplimit="0.99 0.999 1e-06"/>
                     <inertial pos="3.971613e-4 -9.007503e-5 -0.0035253" mass="2.742784e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="f_rf_pad" class="f_pad" type="sphere" pos="3.971613e-4 -9.007503e-5 -0.0035253" size="2.375874e-4"/>
                   </body>
@@ -538,7 +538,7 @@
                   <site name="f_GUST_RM_TARSOMERE4_TASTE" class="f_gust" pos="-9.705116e-5 -1.379669e-4 -0.0023607" size="8.000000e-5"/>
                   <site name="f_GUST_RM_TARSOMERE5_TASTE" class="f_gust" pos="7.635078e-5 -5.188097e-5 -0.002952" size="8.000000e-5"/>
                   <body name="f_rm_pretarsus">
-                    <joint name="f_rm_utr" type="slide" pos="1.954008e-4 1.103681e-4 -0.0033086" axis="-0.0589227 -0.0332813 0.9977076" range="0 8.000000e-5" stiffness="2.0859483" damping="4.782510e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <joint name="f_rm_utr" type="slide" pos="1.954008e-4 1.103681e-4 -0.0033086" axis="-0.0589227 -0.0332813 0.9977076" range="0 8.000000e-5" stiffness="2.0859483" damping="4.782510e-4" solreflimit="2.500000e-4 1" solimplimit="0.99 0.999 1e-06"/>
                     <inertial pos="1.954008e-4 1.103681e-4 -0.0033086" mass="2.741248e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="f_rm_pad" class="f_pad" type="sphere" pos="1.954008e-4 1.103681e-4 -0.0033086" size="2.400000e-4"/>
                   </body>
@@ -591,7 +591,7 @@
                   <site name="f_GUST_RH_TARSOMERE4_TASTE" class="f_gust" pos="-1.314052e-4 -7.695508e-8 -0.0025569" size="8.000000e-5"/>
                   <site name="f_GUST_RH_TARSOMERE5_TASTE" class="f_gust" pos="3.338144e-5 -4.269016e-5 -0.0032428" size="8.000000e-5"/>
                   <body name="f_rh_pretarsus">
-                    <joint name="f_rh_utr" type="slide" pos="2.577535e-4 -1.003053e-4 -0.0035115" axis="-0.0731763 0.0284767 0.9969124" range="0 8.000000e-5" stiffness="2.0859483" damping="5.476666e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <joint name="f_rh_utr" type="slide" pos="2.577535e-4 -1.003053e-4 -0.0035115" axis="-0.0731763 0.0284767 0.9969124" range="0 8.000000e-5" stiffness="2.0859483" damping="5.476666e-4" solreflimit="2.500000e-4 1" solimplimit="0.99 0.999 1e-06"/>
                     <inertial pos="2.577535e-4 -1.003053e-4 -0.0035115" mass="3.594752e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="f_rh_pad" class="f_pad" type="sphere" pos="2.577535e-4 -1.003053e-4 -0.0035115" size="2.400000e-4"/>
                   </body>

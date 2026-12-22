@@ -17,6 +17,13 @@
 // How a fly gets onto a wall: it is set down on the surface with gravity pressing it on, as
 // on a floor; then gravity is turned to its true direction in 0.07 s of fly time. This is
 // the test in which a surface with a standing fly is tilted.
+//
+// Fixtures (test only, never in the closed loop, like the welds): abdomen_pitch is held at
+// its rest angle by a joint equality (FOOT_TEST_ABDOMEN_FREE=1 frees it), so the holds
+// measure the feet alone. Superseded: every hold result up to round 10 (22 Dec 2026) had the
+// abdomen resting on the surface and bearing about 0.6 bw (fly_pair_world.cpp, "Known gap:
+// the abdomen"); 'held' now also requires that no part of the fly but its legs bears more
+// than kBodyBearingBw, and hold.jsonl reports the abdomen's own contact force.
 
 #define FLY_PAIR_WORLD_LIBRARY
 #include "../fly_pair_world.cpp"
@@ -121,6 +128,139 @@ struct Bench {
     }
     return out;
   }
+  // Test fixture (like the welds and the abdomen fixture; never in the closed loop): a
+  // posture drive in the fly's own leg MNs, so the hold tests have a body the legs carry.
+  // Every leg-muscle MN of the fly under test but the claw flexor's (the case keeps its own
+  // LTM drive) spikes at e x its full-excitation rate (MnRateDrive), with e in [0, 1] the
+  // non-negative least-squares fit of the MNs' muscle torques at the current angles (moment
+  // arms and peak forces of FlyLegMuscles; force-length and force-velocity left out) to a PD
+  // torque towards the target pose on every actuated leg DOF: kp = the DOF's maximum torque
+  // over kPostureSatRad, kd = kp x kPostureDampMs. Muscles only pull, so a DOF is moved by
+  // its own antagonists. Replaces the tone's adductor spikes while on (FOOT_TEST_POSTURE:
+  // "neutral", the model's rest pose; a published standing posture is pending).
+  static constexpr double kPostureSatRad = 0.2;   // error at the full PD torque (test setting)
+  static constexpr double kPostureDampMs = 5.0;   // model ms (test setting)
+  static constexpr double kPostureUpdateMs = 1.0; // model ms between fits
+  std::string posture;  // empty: off
+  std::vector<int> posture_dofs, posture_mns;
+  std::vector<double> posture_target, posture_e, posture_next_ms;
+  double posture_next_update_ms = 0.0;
+  void posture_setup() {
+    posture_dofs.clear();
+    posture_mns.clear();
+    if (posture.empty())
+      return;
+    Fly &f = fly();
+    for (int i = 0; i < kDofCount; ++i) {
+      const std::string n = kDofs[i].motor;
+      const bool leg = n.size() > 3 && n[2] == '_' && (n[0] == 'l' || n[0] == 'r') &&
+                       (n[1] == 'f' || n[1] == 'm' || n[1] == 'h');
+      if (leg && f.act[i] >= 0 && !kDofs[i].kinematic)
+        posture_dofs.push_back(i);
+    }
+    std::vector<char> ltm(f.map.outputs.size(), 0);
+    for (const auto &foot : f.feet.feet())
+      for (int o : foot.ltm)
+        ltm[static_cast<std::size_t>(o)] = 1;
+    for (std::size_t o = 0; o < f.map.outputs.size(); ++o)
+      if (f.map.outputs[o].effector == nm_webots::fly::Effector::leg_muscle && !ltm[o] &&
+          f.map.outputs[o].inert.empty())
+        posture_mns.push_back(static_cast<int>(o));
+    posture_target.assign(kDofCount, 0.0);
+    for (int i : posture_dofs)  // "neutral": the rest qpos
+      posture_target[static_cast<std::size_t>(i)] = rest[static_cast<std::size_t>(f.qadr[i])];
+    posture_e.assign(posture_mns.size(), 0.0);
+    posture_next_ms.assign(posture_mns.size(), 0.0);
+    posture_next_update_ms = 0.0;
+  }
+  void posture_fit() {
+    Fly &f = fly();
+    const std::size_t nd = posture_dofs.size(), nm = posture_mns.size();
+    std::vector<int> row(kDofCount, -1), col(f.map.outputs.size(), -1);
+    for (std::size_t r = 0; r < nd; ++r)
+      row[static_cast<std::size_t>(posture_dofs[r])] = static_cast<int>(r);
+    for (std::size_t c = 0; c < nm; ++c)
+      col[static_cast<std::size_t>(posture_mns[c])] = static_cast<int>(c);
+    std::vector<double> G(nd * nm, 0.0), tau(nd, 0.0);
+    const auto &body = nm_webots::fly::motor_body(f.male);
+    for (std::size_t r = 0; r < nd; ++r) {
+      const int i = posture_dofs[r];
+      const double kp = body.dofs[i].max_torque_model / kPostureSatRad;
+      const double q = w.d->qpos[f.qadr[i]], qd = w.d->qvel[f.dadr[i]];
+      tau[r] = kp * (posture_target[static_cast<std::size_t>(i)] - q) - kp * kPostureDampMs * 1e-3 * qd;
+    }
+    for (std::size_t u = 0; u < f.legs.units(); ++u) {
+      const auto &unit = f.legs.unit(u);
+      const int c = col[static_cast<std::size_t>(unit.output)];
+      if (c < 0)
+        continue;
+      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+      for (int d = 0; d < unit.dof_count; ++d) {
+        const int i = unit.dof[d], r = row[static_cast<std::size_t>(i)];
+        if (r < 0)
+          continue;
+        const double qa = w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
+        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
+        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
+        G[static_cast<std::size_t>(r) * nm + static_cast<std::size_t>(c)] +=
+            unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
+            body.muscle_length_ratio * 1e-9 * nm_webots::fly::torque_scale();
+      }
+    }
+    for (const auto &dm : f.legs.direct()) {
+      const int c = col[static_cast<std::size_t>(dm.output)], r = row[static_cast<std::size_t>(dm.dof)];
+      if (c >= 0 && r >= 0)
+        G[static_cast<std::size_t>(r) * nm + static_cast<std::size_t>(c)] += dm.per_unit;
+    }
+    // box-constrained least squares by projected gradient, warm-started
+    double L = 0.0;
+    for (double x : G)
+      L += x * x;
+    if (L <= 0.0)
+      return;
+    std::vector<double> res(nd), grad(nm);
+    for (int it = 0; it < 60; ++it) {
+      for (std::size_t r = 0; r < nd; ++r) {
+        double a = -tau[r];
+        for (std::size_t c = 0; c < nm; ++c)
+          a += G[r * nm + c] * posture_e[c];
+        res[r] = a;
+      }
+      for (std::size_t c = 0; c < nm; ++c) {
+        double a = 0.0;
+        for (std::size_t r = 0; r < nd; ++r)
+          a += G[r * nm + c] * res[r];
+        posture_e[c] = std::clamp(posture_e[c] - a / L, 0.0, 1.0);
+      }
+    }
+  }
+  void posture_step() {
+    if (posture.empty())
+      return;
+    if (w.now_ms >= posture_next_update_ms) {
+      posture_fit();
+      posture_next_update_ms = w.now_ms + kPostureUpdateMs;
+    }
+    for (std::size_t c = 0; c < posture_mns.size(); ++c) {
+      const double hz = posture_e[c] * fly().rate_drive.full_rate_hz(static_cast<std::size_t>(posture_mns[c]));
+      if (hz < 1e-3 || w.now_ms < posture_next_ms[c])
+        continue;
+      fly().rate_drive.spike(static_cast<std::size_t>(posture_mns[c]), w.now_ms);
+      posture_next_ms[c] = w.now_ms + 1000.0 / hz;
+    }
+  }
+  // Posture error (rad): rms and max over the driven DOFs, against the target.
+  std::pair<double, double> posture_error() const {
+    double s = 0.0, mx = 0.0;
+    const Fly &f = w.fly[who];
+    for (int i : posture_dofs) {
+      const double e = std::fabs(w.d->qpos[f.qadr[i]] - posture_target[static_cast<std::size_t>(i)]);
+      s += e * e;
+      mx = std::max(mx, e);
+    }
+    return {posture_dofs.empty() ? 0.0 : std::sqrt(s / posture_dofs.size()), mx};
+  }
+
   // The wall poses' clearances after set-down (real mm): the fly's lowest geom over the
   // table and its highest under the lid.
   double floor_gap_mm = -1.0, lid_gap_mm = -1.0;
@@ -181,6 +321,15 @@ struct Bench {
     w.setup_fly(w.fly[1], "m_", true, ml);
     diag_overrides();
     rest.assign(w.d->qpos, w.d->qpos + w.m->nq);
+    if (const char *e = std::getenv("FOOT_TEST_POSTURE"); e && *e) {
+      posture = e;
+      if (posture != "neutral") {
+        std::fprintf(stderr, "FOOT_TEST_POSTURE: only \"neutral\" is defined\n");
+        std::exit(2);
+      }
+      std::printf("test fixture: posture drive (%s) in the leg MNs, not a published posture yet; the tone's "
+                  "adductor spikes are off while it runs\n", posture.c_str());
+    }
   }
   int abdomen_held = 0;
 
@@ -287,6 +436,18 @@ struct Bench {
         if (name.find("_tita") != std::string::npos || name.find("_tata") != std::string::npos)
           w.m->dof_armature[w.m->jnt_dofadr[j]] = std::atof(s);
       }
+    if (const char *s = env("FOOT_DIAG_UTR_SOLREF")) {  // the pretarsus slides' limit time constant, s (model)
+      int n = 0;
+      for (int j = 0; j < w.m->njnt; ++j) {
+        const char *nm = mj_id2name(w.m, mjOBJ_JOINT, j);
+        const std::string name = nm ? nm : "";
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, "_utr") == 0) {
+          w.m->jnt_solref[mjNREF * j] = std::atof(s);
+          ++n;
+        }
+      }
+      std::printf("diag: %d pretarsus slide limits at solref %s s\n", n, s);
+    }
     std::printf("diag overrides: solimp %s noslip %d (tol %g, solver tol %g) cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d band_from_contact %d\n",
                 env("FOOT_DIAG_SOLIMP") ? env("FOOT_DIAG_SOLIMP") : "-", w.m->opt.noslip_iterations,
                 w.m->opt.noslip_tolerance, w.m->opt.tolerance, w.m->opt.cone, w.m->opt.impratio, w.foot_cfg.peel_deg, w.foot_cfg.attach_ms,
@@ -330,6 +491,7 @@ struct Bench {
       f.started = false;
     }
     Fly &f = fly();
+    posture_setup();
     weight = body_weight_model_n(f.male);
     stand = rest[static_cast<std::size_t>(f.free_qpos + 2)];
     const V x = p.ahead, z = p.normal, y = cross(z, x);
@@ -368,7 +530,8 @@ struct Bench {
           fly().rate_drive.spike(static_cast<std::size_t>(o), w.now_ms);
       ltm_next_ms = w.now_ms + 1000.0 / ltm_hz;
     }
-    if (flexor_hz > 0.0 && w.now_ms >= flexor_next_ms) {
+    posture_step();
+    if (posture.empty() && flexor_hz > 0.0 && w.now_ms >= flexor_next_ms) {
       for (int o : tone_mns())
         fly().rate_drive.spike(static_cast<std::size_t>(o), w.now_ms);
       flexor_next_ms = w.now_ms + 1000.0 / flexor_hz;
@@ -665,17 +828,22 @@ void test_hold(Bench &b, const std::string &out) {
           << ",\"lid_gap_mm\":" << b.lid_gap_mm << ",\"drift_mm\":" << drift
           << ",\"late_rms_mm_s\":" << rms << ",\"hold_bw\":" << b.hold() << ",\"body_bearing_max_bw\":" << body_max
           << ",\"abdomen_bearing_max_bw\":" << abdomen_max << ",\"body_bearing_geom\":\"" << body_geom
-          << "\",\"abdomen_held\":" << (b.abdomen_held ? "true" : "false") << ",\"feet\":" << feet_json(b.fly())
-          << "}\n";
+          << "\",\"abdomen_held\":" << (b.abdomen_held ? "true" : "false") << ",\"posture\":"
+          << (b.posture.empty() ? "null" : "\"" + b.posture + "\"") << ",\"posture_err_rms_rad\":" << b.posture_error().first
+          << ",\"posture_err_max_rad\":" << b.posture_error().second << ",\"feet\":" << feet_json(b.fly()) << "}\n";
         o.flush();
         const bool expect = c.adhesion || p.name == "floor";
-        char what[420];
+        char what[520];
+        const auto [perr_rms, perr_max] = b.posture_error();
+        char pe[96] = "";
+        if (!b.posture.empty())
+          std::snprintf(pe, sizeof pe, ", posture error rms %.3f max %.3f rad", perr_rms, perr_max);
         std::snprintf(what, sizeof what,
                       ": %s (pads on %d -> %d, foot slip %.3f mm, body drift %.2f mm, rms %.2f mm/s, body bearing "
-                      "max %.4f bw%s%s, abdomen %.4f bw%s%s%s)",
+                      "max %.4f bw%s%s, abdomen %.4f bw%s%s%s%s)",
                       held ? "holds" : "falls", pads0, pads1, slip, drift, rms, body_max, body_geom.empty() ? "" : " on ",
                       body_geom.c_str(), abdomen_max, other ? ", touched " : "", other ? other_geom.c_str() : "",
-                      other ? (" at " + std::to_string(static_cast<int>(std::lround(other_ms))) + " ms").c_str() : "");
+                      other ? (" at " + std::to_string(static_cast<int>(std::lround(other_ms))) + " ms").c_str() : "", pe);
         // Findings, not passes: off the floor, a fly with no motor activity at all (passive) or
         // with its claw flexors only (ltm_10hz) gets almost no shear towards the body from its
         // limp legs, so shear-sensitive pads hold it weakly or not at all; a hanging insect
@@ -684,9 +852,9 @@ void test_hold(Bench &b, const std::string &out) {
         const std::string cn = c.name;
         if (p.name != "floor" && (cn == "passive" || cn == "ltm_10hz")) {
           std::printf("     finding: %s %s %s: %s, pads %d -> %d, the pads slid %.3f mm in 1 s, body drift %.2f mm, "
-                      "late body speed %.2f mm/s, body bearing max %.4f bw, abdomen %.4f bw%s%s\n",
+                      "late body speed %.2f mm/s, body bearing max %.4f bw, abdomen %.4f bw%s%s%s\n",
                       sex(s), p.name.c_str(), c.name, held ? "holds" : "does not hold", pads0, pads1, slip, drift, rms,
-                      body_max, abdomen_max, other ? ", touched " : "", other ? other_geom.c_str() : "");
+                      body_max, abdomen_max, other ? ", touched " : "", other ? other_geom.c_str() : "", pe);
           check(b.finite(), std::string(sex(s)) + " " + p.name + " " + c.name + ": finite");
           continue;
         }
