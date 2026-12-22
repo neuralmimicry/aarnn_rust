@@ -1307,11 +1307,19 @@ void test_tension(Bench &b, const std::string &out) {
       check(false, std::string(sex(s)) + " pad, adhesion or lid not found");
       continue;
     }
-    // the pretarsus's mass: its own, or (a massless pretarsus) a tenth of the distal tarsus's
-    const double mass = am->body_mass[body] > 0.0 ? am->body_mass[body] : 0.1 * am->body_mass[am->body_parentid[body]];
+    // The pad's mass: a sixth of the fly's (the standing fly's share behind each foot), so
+    // the contact is as soft as a loaded foot's. MuJoCo's soft contact sinks in by about
+    // (F / mass) x its compliance: a free claw of the pretarsus's own mass (2.7e-8 model kg)
+    // sinks 47 um (real) into the surface at mu 3.36 and falls through it at the cap, a
+    // property of the free test body, not of the law. FOOT_DIAG_TENSION_MASS=pretarsus
+    // (diagnostics only) uses that mass.
+    const double weight = body_weight_model_n(s == 1);
+    const char *mass_env = std::getenv("FOOT_DIAG_TENSION_MASS");
+    const bool own = mass_env && std::string(mass_env) == "pretarsus";
+    const double mass = own ? (am->body_mass[body] > 0.0 ? am->body_mass[body] : 0.1 * am->body_mass[am->body_parentid[body]])
+                            : weight / 9.81 / 6.0;
     const std::string path = out + "/tension_" + sex(s) + ".xml";
     std::ofstream(path) << unit_pad_model(am, pad, act, mass, lid, b.w.grips.of(lid));
-    const double weight = body_weight_model_n(s == 1);
     for (int control = 0; control < 2; ++control) {
       char err[1000] = "";
       mjModel *um = mj_loadXML(path.c_str(), nullptr, err, sizeof err);
@@ -1362,6 +1370,11 @@ void test_tension(Bench &b, const std::string &out) {
       };
       const long n = std::lround(430.0 / real_per_step);
       bool framed = false;
+      // FOOT_DIAG_TENSION_DUMP (diagnostics only): pads 0, 1 and 5 every real ms
+      std::ofstream dump;
+      if (std::getenv("FOOT_DIAG_TENSION_DUMP"))
+        dump.open(out + "/tension_dump_" + sex(s) + (control ? "_control" : "") + ".jsonl");
+      const long dump_every = std::max(1L, std::lround(1.0 / real_per_step));
       for (long i = 0; i <= n; ++i) {
         const double tr = static_cast<double>(i) * real_per_step;
         feet.step(um, ud, grips, legs, dt_ms);
@@ -1452,6 +1465,33 @@ void test_tension(Bench &b, const std::string &out) {
           if (tr >= 369.0 && q.hold_um < 0.0) {
             q.hold_um = std::hypot(now[0] - q.at_hold[0], now[1] - q.at_hold[1]) / um_real;
             q.hold_fric = law > 0.0 ? tang / law : -1.0;
+          }
+          if (dump.is_open() && (k == 0 || k == 1 || k == 5) && i % dump_every == 0) {
+            const int dof = um->jnt_dofadr[um->body_jntadr[f.body]];
+            dump.precision(6);
+            dump << "{\"t\":" << tr << ",\"pad\":" << k << ",\"applied\":" << f.applied << ",\"load\":" << f.load
+                 << ",\"contact\":" << f.contact << ",\"shear\":" << f.shear << ",\"mu\":" << um->geom_friction[3 * f.geom]
+                 << ",\"act_force\":" << ud->actuator_force[f.act] << ",\"ctrl\":" << ud->ctrl[f.act] << ",\"T\":" << q.T
+                 << ",\"qfrc_act\":[" << ud->qfrc_actuator[dof] << "," << ud->qfrc_actuator[dof + 1] << ","
+                 << ud->qfrc_actuator[dof + 2] << "],\"qfrc_con\":[" << ud->qfrc_constraint[dof] << ","
+                 << ud->qfrc_constraint[dof + 1] << "," << ud->qfrc_constraint[dof + 2] << "],\"v\":["
+                 << ud->qvel[dof] << "," << ud->qvel[dof + 1] << "," << ud->qvel[dof + 2] << "],\"z\":" << now[2]
+                 << ",\"moved_um\":" << moved << ",\"contacts\":[";
+            bool first = true;
+            for (int c = 0; c < ud->ncon; ++c) {
+              const mjContact &con = ud->contact[c];
+              if (con.geom[0] != f.geom && con.geom[1] != f.geom)
+                continue;
+              mjtNum cf[6] = {0, 0, 0, 0, 0, 0};
+              if (con.efc_address >= 0)
+                mj_contactForce(um, ud, c, cf);
+              dump << (first ? "" : ",") << "{\"dist\":" << con.dist << ",\"exclude\":" << con.exclude
+                   << ",\"efc\":" << con.efc_address << ",\"g0\":" << con.geom[0] << ",\"mu\":" << con.friction[0]
+                   << ",\"f\":[" << cf[0] << "," << cf[1] << "," << cf[2] << "],\"n\":[" << con.frame[0] << ","
+                   << con.frame[1] << "," << con.frame[2] << "]}";
+              first = false;
+            }
+            dump << "]}\n";
           }
           if (moved > 50.0) {  // well off: stop pushing it and hold it still
             q.slid = true;
