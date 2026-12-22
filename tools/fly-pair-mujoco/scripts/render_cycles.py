@@ -4,7 +4,8 @@
 
 usage: blender -b --factory-startup -P render_cycles.py -- EXPORT_DIR OUT_DIR
            [--start N] [--end N] [--samples 64] [--size 1920x1080] [--device auto|gpu|cpu]
-           [--threads 4] [--dof-mm 1.5] [--shutter 0.5] [--save-blend PATH]
+           [--threads 4] [--dof-mm 1.5] [--shutter 0.5] [--denoiser oidn|optix]
+           [--save-blend PATH]
 
 Writes OUT_DIR/frame_%06d.png for video frames [start, end). A frame already there is not
 rendered again, and each one is written under a temporary name and renamed when complete, so
@@ -52,6 +53,7 @@ threads = arg("--threads", 4, int)
 dof_mm = arg("--dof-mm", 1.5, float)
 shutter = arg("--shutter", 0.5, float)
 save_blend = arg("--save-blend", None)
+denoiser = arg("--denoiser", "oidn")
 SCALE = 8.0  # model length per real length
 os.makedirs(out, exist_ok=True)
 
@@ -101,7 +103,8 @@ cy.samples = samples
 cy.use_adaptive_sampling = True
 cy.adaptive_threshold = 0.02
 cy.use_denoising = True
-cy.denoiser = "OPENIMAGEDENOISE"
+cy.denoiser = "OPTIX" if denoiser == "optix" and cy.device == "GPU" else "OPENIMAGEDENOISE"
+print(f"[cycles] {samples} samples, denoiser {cy.denoiser}, {W}x{H}", flush=True)
 cy.max_bounces = 12
 cy.transmission_bounces = 12
 cy.transparent_max_bounces = 16
