@@ -339,6 +339,21 @@ impl<'a> W<'a> {
             if dof.c > 0.0 {
                 let _ = write!(s, " damping=\"{}\"", g(self.cfg.c(dof.c)));
             }
+            // A numerical stabiliser, not anatomy. TiTa and TaTa carry the lightest links of
+            // the model (TaTa inertia about 2e-12 kg m^2 at 4.1e-5 N m/rad: omega*dt = 1.15 at
+            // the arena's 0.25 ms step; TiTa 1.2e-11) and the feet's adhesion, several body
+            // weights at a pad with 1/2000 of the fly's mass, made the whole stance shake
+            // (13-82 mm/s under a 10 Hz claw-flexor drive; tools/fly-pair-mujoco foot tests).
+            // 1e-10 kg m^2 of armature takes TaTa to omega*dt = 0.16 (TiTa 0.05); with 1e-11
+            // (TaTa 0.46) a limp fly still slid head down on the wall (0.1-0.7 mm in 1 s).
+            // Both joints stay heavily overdamped (damping ratio 18 at TaTa, 270 at TiTa): their
+            // slow time constant, damping over stiffness, is unchanged, and the added fast one,
+            // armature over damping, is 16 us (TaTa) and 3 us (TiTa) of fly time, against
+            // muscle activation in ms. The muscle-only stepping clip of the foot tests
+            // (walk) compares lift-off, swing and peak joint speeds with and without it.
+            if name.ends_with("_tita") || name.ends_with("_tata") {
+                s.push_str(" armature=\"1e-10\"");
+            }
         } else {
             // posed by the controller every step: no limit fight with the pose it sets, and a
             // small armature so the negligible link inertia does not swing between poses

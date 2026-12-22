@@ -16,13 +16,20 @@
 //
 // Magnitude. No pull-off force of an adult Drosophila was found. The reference is another
 // brachyceran fly with the same feet (two setose pulvilli and two claws per leg),
-// Bactrocera oleae: on glass the whole female resists 39.7 +- 2.0 body weights normal to
-// the surface and 133.4 +- 9.7 along it (Rebora et al. 2020, Insects 11:189,
-// doi:10.3390/insects11030189), so one of six feet carries 6.6 body weights and the
-// shear-to-normal ratio is 3.36. Smaller flies need more acceleration to detach (Gorb et
-// al. 2001, J Exp Biol 204:1421, doi:10.1242/jeb.204.8.1421) and weight-specific adhesion
-// falls with size at isometric pad area (Labonte and Federle 2015, doi:10.1098/
-// rstb.2014.0027), so this is the low side for a ~1 mg fly.
+// Bactrocera oleae (Rebora et al. 2020, Insects 11:189, doi:10.3390/insects11030189,
+// section 3.3, text; methods 2.6): mated females 10-15 days old, wings waxed together, a
+// human hair waxed to the thorax and tied to a FORT-10 load cell; the substrate, plain
+// glass (the control each fly was tested on before and after the olive fruits), moved by
+// a micromanipulator at 200 um/s along the surface (friction) or away from it (pull-off);
+// the peak of the force-time curve over the fly's own weight ("safety factor"), n = 15:
+// pull-off 39.7 +- 2.0 and friction 133.4 +- 9.7 at the start (35.9 +- 2.5 and 162.3 +-
+// 20.2 at the end, not significantly different). So the shear-to-normal ratio is 3.36 and,
+// shared evenly over six feet (an assumption: the whole fly was pulled, its feet were not
+// measured one by one), one foot holds 6.6 body weights; a fly hanging on three feet still
+// has about 20. Smaller flies need more acceleration to detach (Gorb et al. 2001, J Exp Biol
+// 204:1421, doi:10.1242/jeb.204.8.1421) and weight-specific adhesion falls with size at
+// isometric pad area (Labonte and Federle 2015, doi:10.1098/rstb.2014.0027), so this is the
+// low side for a ~1 mg fly.
 //
 // Scale. The model is S = 8 times the fly in length at the real density, so its mass and
 // weight are S^3 times the fly's, and every force in it (muscle force, aerodynamics) is
@@ -43,17 +50,22 @@
 //            and presses the pulvilli on the substrate (Niederegger and Gorb 2003,
 //            doi:10.1016/s0022-1910(03)00048-9): contact area rises to the whole pad with
 //            the activation of that leg's own LTM motor neurons.
-//   contact  the area is built only while the pad is pressed on the surface, with a time
-//            constant, and is lost at once when the pad leaves it.
+//   contact  the area is built only while the pad is pressed on the surface, with the
+//            attachment time constant, and is lost over the same time constant once the pad
+//            is off it (no step in the force: a jump of several body weights on a foot a
+//            thousandth of the fly's mass shakes the whole stance).
 //   release  LTM relaxation drops the active part; leg motion pulls the foot off, and
-//            peels it: rotating the tarsus on the substrate (lifting, twisting: Niederegger
-//            and Gorb 2003) reduces the pad's holding force to zero at kPeelDeg, against a
-//            reference that follows a foot that stays put (the pad re-seats).
+//            peels it: tilting the pad off the substrate (lifting the heel or the toe:
+//            Niederegger and Gorb 2003) reduces its holding force to zero at kPeelDeg,
+//            against the surface normal the pad was seated at, which follows a foot that
+//            stays put (the pad re-seats); turning about the normal does not peel.
 //   claws    on rough surfaces the claw tips interlock (Dai et al. 2002, doi:10.1242/
 //            jeb.205.16.2479), only while the LTM flexes them; on smooth ones they do
 //            nothing (Drosophila without working pulvilli walk on their claws and cannot
 //            climb smooth walls: Huesken et al. 2015, doi:10.1242/jeb.108332). Their
-//            holding force is taken equal to the pads' (an estimate).
+//            holding force is taken equal to the pads' (an estimate). Claws hook only on
+//            the surface the foot stands on, and engage and let go with the attachment
+//            time constant.
 // The surface decides how much of each works (`Grip`, model text "nmfoot:<body or geom>").
 
 #include <mujoco/mujoco.h>
@@ -84,6 +96,7 @@ struct FootConfig {
   double shear_ratio = 3.36;       // shear over normal holding force (Rebora et al. 2020)
   double friction = 1.0;           // Coulomb friction of the load itself (as without pads)
   bool adhesion = true;            // false: control condition, friction only
+  bool band_falloff = true;        // the pull falls to zero across the attachment band
 };
 
 // How much of the pads' and the claws' holding force a surface allows (0..1). Smooth, clean
@@ -151,12 +164,16 @@ class FlyFeet {
     int pool = 0;          // motor neurons sharing the muscle (at least ltm.size())
     // state
     double contact = 0.0;               // attached fraction of the pads, 0..1
-    std::array<double, 4> seat{};       // pad orientation on the substrate it is seated at
+    double claw = 0.0;                  // claw engagement, 0..1 (follows the LTM on a surface)
+    double peel_held = 1.0;             // peel factor, smoothed with the attachment time
+    bool seated = false;                // the pad has a seat (contact or claw hold left)
+    std::array<double, 3> seat{};       // surface normal in the pretarsus frame at the seat
     // last step's readings
     bool touching = false;
     double flex = 0.0;    // LTM activation, 0..1
-    double peel = 1.0;    // 1 = flat, 0 = peeled
-    double force = 0.0;   // holding force F, model N
+    double peel = 1.0;    // 1 = flat, 0 = peeled (instantaneous tilt)
+    double force = 0.0;   // holding force F, model N (0 off the surface)
+    double applied = 0.0; // the pull applied this step: F, less across the band, model N
     double load = 0.0;    // contact normal force less F: the load, model N (< 0: pulled)
   };
 
@@ -207,6 +224,7 @@ class FlyFeet {
     std::array<double, 6> normal{};
     std::array<Grip, 6> grip{};
     std::array<int, 6> best{};
+    std::array<std::array<double, 3>, 6> out{};  // surface normal at the pad, out of the surface
     best.fill(-1);
     std::array<bool, 6> pressed{};
     for (int c = 0; c < d->ncon; ++c) {
@@ -221,6 +239,10 @@ class FlyFeet {
           if (best[i] < 0 || con.dist < d->contact[best[i]].dist) {
             best[i] = c;
             grip[i] = grips.of(con.geom[1 - side]);
+            // the frame's normal points from geom[0] to geom[1]
+            const double sgn = side == 0 ? -1.0 : 1.0;
+            for (int k = 0; k < 3; ++k)
+              out[i][static_cast<std::size_t>(k)] = sgn * con.frame[k];
           }
           if (con.efc_address >= 0) {
             mjtNum f[6];
@@ -232,61 +254,89 @@ class FlyFeet {
       }
     }
     const double real_ms = dt_model_ms / time_stretch();
+    const double ramp = 1.0 - std::exp(-real_ms / cfg_.attach_ms);
     for (std::size_t i = 0; i < feet_.size(); ++i) {
       Foot &f = feet_[i];
       f.flex = 0.0;
       for (int o : f.ltm)
         f.flex += legs.activation(static_cast<std::size_t>(o));
       f.flex = f.pool > 0 ? std::clamp(f.flex / f.pool, 0.0, 1.0) : 0.0;
-      const double before = f.force;
+      const double before = f.applied;
+      const double full = m->actuator_gainprm[mjNGAIN * f.act];
       f.touching = best[i] >= 0;
       if (!f.touching) {
-        f.contact = 0.0;
+        // off the surface: the pads' contact and the claws' hold go with the attachment
+        // time constant (the adhesion acts on contacts only, so nothing pulls meanwhile)
+        f.contact -= f.contact * ramp;
+        f.claw -= f.claw * ramp;
+        if (f.contact < 1e-3 && f.claw < 1e-3)
+          f.seated = false;
         f.peel = 1.0;
-        f.force = f.load = 0.0;
+        f.force = f.load = f.applied = 0.0;
       } else {
-        const mjtNum *q = d->xquat + 4 * f.body;
-        if (f.contact <= 0.0)
-          std::copy(q, q + 4, f.seat.begin());
+        const mjtNum *xm = d->xmat + 9 * f.body;  // pretarsus frame, row major
+        const auto &n = out[i];
+        if (!f.seated) {
+          for (int k = 0; k < 3; ++k)
+            f.seat[static_cast<std::size_t>(k)] = xm[k] * n[0] + xm[3 + k] * n[1] + xm[6 + k] * n[2];
+          f.seated = true;
+          f.peel_held = 1.0;
+        }
         const double target = cfg_.passive_fraction + (1.0 - cfg_.passive_fraction) * f.flex;
         if (target < f.contact || pressed[i])
-          f.contact += (target - f.contact) * (1.0 - std::exp(-real_ms / cfg_.attach_ms));
-        f.peel = peel(f, q, real_ms);
-        const double full = m->actuator_gainprm[mjNGAIN * f.act];
-        const double u = f.contact * f.peel * grip[i].pad + f.flex * grip[i].claw;
+          f.contact += (target - f.contact) * ramp;
+        f.claw += (f.flex - f.claw) * ramp;
+        f.peel = peel(f, xm, n, real_ms);
+        f.peel_held += (f.peel - f.peel_held) * ramp;
+        const double u = f.contact * f.peel_held * grip[i].pad + f.claw * grip[i].claw;
         f.load = normal[i] - before;
         f.force = cfg_.adhesion ? u * full : 0.0;
+        // MuJoCo's adhesion pulls with the whole F anywhere inside the pad's margin and with
+        // nothing beyond it: a step of several body weights on a foot of 1/2000 of the fly's
+        // mass whenever the pad crosses the band's edge. Here the pull falls smoothly from F
+        // on the surface to zero at the band's edge, as a stretched liquid bridge would
+        // (the holding force F, the peak, is unchanged).
+        double band = 1.0;
+        const double margin = m->geom_margin[f.geom];
+        if (cfg_.band_falloff && margin > 0.0) {
+          const double x = std::clamp(1.0 - d->contact[best[i]].dist / margin, 0.0, 1.0);
+          band = x * x * (3.0 - 2.0 * x);
+        }
+        f.applied = f.force * band;
       }
-      const double gain = m->actuator_gainprm[mjNGAIN * f.act];
-      d->ctrl[f.act] = gain > 0.0 ? f.force / gain : 0.0;
+      d->ctrl[f.act] = full > 0.0 ? f.applied / full : 0.0;
       // Shear: the load rubs with the Coulomb coefficient, the attachment force holds
       // shear_ratio times itself. MuJoCo has one coefficient per contact on the whole normal
       // force (load + F), so the pad's coefficient is their mean, weighted by force.
       const double load = std::max(0.0, f.load);
-      const double mu = f.force > 0.0 ? (cfg_.friction * load + cfg_.shear_ratio * f.force) / (load + f.force)
-                                      : cfg_.friction;
+      const double mu = f.applied > 0.0
+                            ? (cfg_.friction * load + cfg_.shear_ratio * f.applied) / (load + f.applied)
+                            : cfg_.friction;
       m->geom_friction[3 * f.geom] = mu;
     }
   }
 
  private:
-  // Holding factor of the pad after rotating on the substrate since it was seated; the
-  // seat follows the foot with the re-seating time constant.
-  double peel(Foot &f, const mjtNum *q, double real_ms) const {
-    double dot = 0.0;
-    for (int k = 0; k < 4; ++k)
-      dot += f.seat[static_cast<std::size_t>(k)] * q[k];
-    const double angle = 2.0 * std::acos(std::clamp(std::fabs(dot), 0.0, 1.0));
-    const double w = 1.0 - std::exp(-real_ms / cfg_.reseat_ms);
-    double n = 0.0;
-    for (int k = 0; k < 4; ++k) {
-      double &s = f.seat[static_cast<std::size_t>(k)];
-      s += w * ((dot < 0.0 ? -q[k] : q[k]) - s);
-      n += s * s;
+  // Holding factor of the pad after tilting off the substrate since it was seated: the angle
+  // between the seat's surface normal (pretarsus frame `xm`, row major) and the surface
+  // normal `n` now; the seat follows the foot with the re-seating time constant.
+  double peel(Foot &f, const mjtNum *xm, const std::array<double, 3> &n, double real_ms) const {
+    std::array<double, 3> was{}, now{};
+    for (int k = 0; k < 3; ++k) {
+      was[static_cast<std::size_t>(k)] = xm[3 * k] * f.seat[0] + xm[3 * k + 1] * f.seat[1] + xm[3 * k + 2] * f.seat[2];
+      now[static_cast<std::size_t>(k)] = xm[k] * n[0] + xm[3 + k] * n[1] + xm[6 + k] * n[2];
     }
-    n = std::sqrt(std::max(1e-12, n));
+    const double c = was[0] * n[0] + was[1] * n[1] + was[2] * n[2];
+    const double angle = std::acos(std::clamp(c, -1.0, 1.0));
+    const double w = 1.0 - std::exp(-real_ms / cfg_.reseat_ms);
+    double len = 0.0;
+    for (std::size_t k = 0; k < 3; ++k) {
+      f.seat[k] += w * (now[k] - f.seat[k]);
+      len += f.seat[k] * f.seat[k];
+    }
+    len = std::sqrt(std::max(1e-12, len));
     for (double &s : f.seat)
-      s /= n;
+      s /= len;
     return std::max(0.0, 1.0 - angle * 180.0 / 3.14159265358979323846 / cfg_.peel_deg);
   }
 

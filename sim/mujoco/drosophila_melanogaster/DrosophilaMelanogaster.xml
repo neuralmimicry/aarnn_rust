@@ -303,14 +303,14 @@
               <geom name="f_lf_tibia_col0" class="f_collider" type="capsule" fromto="8.160320e-5 -3.373540e-5 -0.004151 2.362621e-4 1.524744e-4 -4.455024e-4" size="3.496996e-4"/>
               <site name="f_GUST_LF_TIBIA_TASTE" class="f_gust" pos="-1.918303e-4 3.266327e-5 -0.0033562" size="8.000000e-5"/>
               <body name="f_lf_tarsus1" pos="-1.152000e-6 -7.616000e-6 -0.004144" quat="0.9961947 0 -0.0871557 0">
-                <joint name="f_lf_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.95 0.95" stiffness="4.096000e-6" damping="1.158524e-5"/>
+                <joint name="f_lf_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.95 0.95" stiffness="4.096000e-6" damping="1.158524e-5" armature="1e-10"/>
                 <inertial pos="6.601478e-5 -2.814000e-5 -0.0010982" quat="0.496683 0.0064652 -0.0236013 -0.867587" mass="5.120000e-7" diaginertia="1.484970e-13 1.477552e-13 1.237475e-14"/>
                 <geom name="f_lf_tarsus1_vis0" class="f_visual" mesh="f_mesh_lf_tarsus1" material="f_mat_tarsus"/>
                 <geom name="f_lf_tarsus1_vis1" class="f_visual" mesh="f_mesh_lf_tarsus1_hairs" material="f_mat_leg_hair"/>
                 <geom name="f_lf_tarsus1_col0" class="f_foot" type="capsule" fromto="2.453480e-5 -2.944405e-5 -0.00186 3.916018e-5 3.337155e-6 -3.823688e-4" size="2.284744e-4"/>
                 <site name="f_GUST_LF_TARSOMERE1_TASTE" class="f_gust" pos="-1.270765e-4 -6.792480e-5 -0.0013182" size="8.000000e-5"/>
                 <body name="f_lf_tarsus_distal" pos="1.456000e-5 -7.816000e-6 -0.0018" quat="0.9990482 0 -0.0436194 0">
-                  <joint name="f_lf_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6"/>
+                  <joint name="f_lf_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6" armature="1e-10"/>
                   <inertial pos="1.758020e-4 -3.632350e-5 -0.0018474" quat="0.6351467 0.0369007 -0.0373461 -0.7706051" mass="5.120000e-7" diaginertia="4.986072e-13 4.967626e-13 4.155060e-14"/>
                   <geom name="f_lf_tarsus_distal_vis0" class="f_visual" mesh="f_mesh_lf_tarsus_distal" material="f_mat_tarsus"/>
                   <geom name="f_lf_tarsus_distal_vis1" class="f_visual" mesh="f_mesh_lf_tarsus_distal_hairs" material="f_mat_leg_hair"/>
@@ -354,14 +354,14 @@
               <geom name="f_lm_tibia_col0" class="f_collider" type="capsule" fromto="2.207872e-4 9.285310e-5 -2.779540e-4 2.144586e-5 9.544372e-5 -0.0054552" size="3.598359e-4"/>
               <site name="f_GUST_LM_TIBIA_TASTE" class="f_gust" pos="-1.918506e-4 2.580674e-4 -0.0044379" size="8.000000e-5"/>
               <body name="f_lm_tarsus1" pos="5.264000e-7 -2.960000e-6 -0.005336" quat="0.9848078 0 -0.1736482 0">
-                <joint name="f_lm_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1.4 1.4" stiffness="4.096000e-6" damping="1.158524e-5"/>
+                <joint name="f_lm_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1.4 1.4" stiffness="4.096000e-6" damping="1.158524e-5" armature="1e-10"/>
                 <inertial pos="-9.340412e-5 6.883272e-5 -0.001366" quat="0.6188504 0.0169622 -0.0264731 -0.7848794" mass="5.120000e-7" diaginertia="2.373021e-13 2.362590e-13 1.977518e-14"/>
                 <geom name="f_lm_tarsus1_vis0" class="f_visual" mesh="f_mesh_lm_tarsus1" material="f_mat_tarsus"/>
                 <geom name="f_lm_tarsus1_vis1" class="f_visual" mesh="f_mesh_lm_tarsus1_hairs" material="f_mat_leg_hair"/>
                 <geom name="f_lm_tarsus1_col0" class="f_foot" type="capsule" fromto="-7.819905e-5 4.565136e-5 -0.0023256 -1.583924e-4 8.616054e-5 -4.052959e-4" size="2.282474e-4"/>
                 <site name="f_GUST_LM_TARSOMERE1_TASTE" class="f_gust" pos="-2.553588e-4 7.934932e-5 -0.00163" size="8.000000e-5"/>
                 <body name="f_lm_tarsus_distal" pos="4.096000e-6 -7.840000e-7 -0.002336" quat="0.9990482 0 -0.0436194 0">
-                  <joint name="f_lm_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6"/>
+                  <joint name="f_lm_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6" armature="1e-10"/>
                   <inertial pos="2.755617e-5 7.349764e-5 -0.0016716" quat="0.7117482 0.0408158 -0.0450751 -0.6997977" mass="5.120000e-7" diaginertia="4.560320e-13 4.542677e-13 3.800267e-14"/>
                   <geom name="f_lm_tarsus_distal_vis0" class="f_visual" mesh="f_mesh_lm_tarsus_distal" material="f_mat_tarsus"/>
                   <geom name="f_lm_tarsus_distal_vis1" class="f_visual" mesh="f_mesh_lm_tarsus_distal_hairs" material="f_mat_leg_hair"/>
@@ -405,14 +405,14 @@
               <geom name="f_lh_tibia_col0" class="f_collider" type="capsule" fromto="8.526263e-6 -2.276606e-6 -0.0054264 1.077834e-4 -8.446503e-5 -1.698420e-4" size="4.125763e-4"/>
               <site name="f_GUST_LH_TIBIA_TASTE" class="f_gust" pos="-3.076489e-4 -2.175468e-4 -0.0044826" size="8.000000e-5"/>
               <body name="f_lh_tarsus1" pos="-7.152000e-9 -2.592000e-6 -0.005472" quat="0.9990482 0 -0.0436194 0">
-                <joint name="f_lh_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1 1" stiffness="4.096000e-6" damping="1.158524e-5"/>
+                <joint name="f_lh_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1 1" stiffness="4.096000e-6" damping="1.158524e-5" armature="1e-10"/>
                 <inertial pos="-1.022178e-4 1.006255e-4 -0.0013961" quat="0.9883021 -0.0048676 -0.0045763 0.1523627" mass="5.324800e-7" diaginertia="3.590679e-13 3.561189e-13 2.992233e-14"/>
                 <geom name="f_lh_tarsus1_vis0" class="f_visual" mesh="f_mesh_lh_tarsus1" material="f_mat_tarsus"/>
                 <geom name="f_lh_tarsus1_vis1" class="f_visual" mesh="f_mesh_lh_tarsus1_hairs" material="f_mat_leg_hair"/>
                 <geom name="f_lh_tarsus1_col0" class="f_foot" type="capsule" fromto="-1.677896e-4 1.214006e-4 -2.948258e-4 -1.293010e-4 1.118498e-4 -0.0026945" size="2.939491e-4"/>
                 <site name="f_GUST_LH_TARSOMERE1_TASTE" class="f_gust" pos="-3.221802e-4 -2.085124e-5 -0.0019038" size="8.000000e-5"/>
                 <body name="f_lh_tarsus_distal" pos="7.752000e-7 4.080000e-6 -0.002824" quat="0.9990482 0 -0.0436194 0">
-                  <joint name="f_lh_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6"/>
+                  <joint name="f_lh_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6" armature="1e-10"/>
                   <inertial pos="-2.140658e-5 8.367597e-5 -0.0016544" quat="0.7018717 0.0324069 -0.0342302 -0.710742" mass="5.120000e-7" diaginertia="5.435799e-13 5.412524e-13 4.529833e-14"/>
                   <geom name="f_lh_tarsus_distal_vis0" class="f_visual" mesh="f_mesh_lh_tarsus_distal" material="f_mat_tarsus"/>
                   <geom name="f_lh_tarsus_distal_vis1" class="f_visual" mesh="f_mesh_lh_tarsus_distal_hairs" material="f_mat_leg_hair"/>
@@ -456,14 +456,14 @@
               <geom name="f_rf_tibia_col0" class="f_collider" type="capsule" fromto="8.160320e-5 3.373540e-5 -0.004151 2.362621e-4 -1.524744e-4 -4.455024e-4" size="3.496996e-4"/>
               <site name="f_GUST_RF_TIBIA_TASTE" class="f_gust" pos="-1.918303e-4 -3.266327e-5 -0.0033562" size="8.000000e-5"/>
               <body name="f_rf_tarsus1" pos="-1.152000e-6 7.616000e-6 -0.004144" quat="0.9961947 0 -0.0871557 0">
-                <joint name="f_rf_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.95 0.95" stiffness="4.096000e-6" damping="1.158524e-5"/>
+                <joint name="f_rf_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.95 0.95" stiffness="4.096000e-6" damping="1.158524e-5" armature="1e-10"/>
                 <inertial pos="6.601478e-5 2.814000e-5 -0.0010982" quat="0.867587 0.0236013 -0.0064652 -0.496683" mass="5.120000e-7" diaginertia="1.484970e-13 1.477552e-13 1.237475e-14"/>
                 <geom name="f_rf_tarsus1_vis0" class="f_visual" mesh="f_mesh_rf_tarsus1" material="f_mat_tarsus"/>
                 <geom name="f_rf_tarsus1_vis1" class="f_visual" mesh="f_mesh_rf_tarsus1_hairs" material="f_mat_leg_hair"/>
                 <geom name="f_rf_tarsus1_col0" class="f_foot" type="capsule" fromto="2.453480e-5 2.944405e-5 -0.00186 3.916018e-5 -3.337155e-6 -3.823688e-4" size="2.284744e-4"/>
                 <site name="f_GUST_RF_TARSOMERE1_TASTE" class="f_gust" pos="-1.270765e-4 6.792480e-5 -0.0013182" size="8.000000e-5"/>
                 <body name="f_rf_tarsus_distal" pos="1.456000e-5 7.816000e-6 -0.0018" quat="0.9990482 0 -0.0436194 0">
-                  <joint name="f_rf_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6"/>
+                  <joint name="f_rf_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6" armature="1e-10"/>
                   <inertial pos="1.758020e-4 3.632350e-5 -0.0018474" quat="0.7706051 0.0373461 -0.0369007 -0.6351467" mass="5.120000e-7" diaginertia="4.986072e-13 4.967626e-13 4.155060e-14"/>
                   <geom name="f_rf_tarsus_distal_vis0" class="f_visual" mesh="f_mesh_rf_tarsus_distal" material="f_mat_tarsus"/>
                   <geom name="f_rf_tarsus_distal_vis1" class="f_visual" mesh="f_mesh_rf_tarsus_distal_hairs" material="f_mat_leg_hair"/>
@@ -507,14 +507,14 @@
               <geom name="f_rm_tibia_col0" class="f_collider" type="capsule" fromto="2.207872e-4 -9.285310e-5 -2.779540e-4 2.144586e-5 -9.544372e-5 -0.0054552" size="3.598359e-4"/>
               <site name="f_GUST_RM_TIBIA_TASTE" class="f_gust" pos="-1.918506e-4 -2.580674e-4 -0.0044379" size="8.000000e-5"/>
               <body name="f_rm_tarsus1" pos="5.264000e-7 2.960000e-6 -0.005336" quat="0.9848078 0 -0.1736482 0">
-                <joint name="f_rm_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1.4 1.4" stiffness="4.096000e-6" damping="1.158524e-5"/>
+                <joint name="f_rm_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1.4 1.4" stiffness="4.096000e-6" damping="1.158524e-5" armature="1e-10"/>
                 <inertial pos="-9.340412e-5 -6.883272e-5 -0.001366" quat="0.7848794 0.0264731 -0.0169622 -0.6188504" mass="5.120000e-7" diaginertia="2.373021e-13 2.362590e-13 1.977518e-14"/>
                 <geom name="f_rm_tarsus1_vis0" class="f_visual" mesh="f_mesh_rm_tarsus1" material="f_mat_tarsus"/>
                 <geom name="f_rm_tarsus1_vis1" class="f_visual" mesh="f_mesh_rm_tarsus1_hairs" material="f_mat_leg_hair"/>
                 <geom name="f_rm_tarsus1_col0" class="f_foot" type="capsule" fromto="-7.819905e-5 -4.565136e-5 -0.0023256 -1.583924e-4 -8.616054e-5 -4.052959e-4" size="2.282474e-4"/>
                 <site name="f_GUST_RM_TARSOMERE1_TASTE" class="f_gust" pos="-2.553588e-4 -7.934932e-5 -0.00163" size="8.000000e-5"/>
                 <body name="f_rm_tarsus_distal" pos="4.096000e-6 7.840000e-7 -0.002336" quat="0.9990482 0 -0.0436194 0">
-                  <joint name="f_rm_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6"/>
+                  <joint name="f_rm_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6" armature="1e-10"/>
                   <inertial pos="2.755617e-5 -7.349764e-5 -0.0016716" quat="0.6997977 0.0450751 -0.0408158 -0.7117482" mass="5.120000e-7" diaginertia="4.560320e-13 4.542677e-13 3.800267e-14"/>
                   <geom name="f_rm_tarsus_distal_vis0" class="f_visual" mesh="f_mesh_rm_tarsus_distal" material="f_mat_tarsus"/>
                   <geom name="f_rm_tarsus_distal_vis1" class="f_visual" mesh="f_mesh_rm_tarsus_distal_hairs" material="f_mat_leg_hair"/>
@@ -558,14 +558,14 @@
               <geom name="f_rh_tibia_col0" class="f_collider" type="capsule" fromto="8.526263e-6 2.276606e-6 -0.0054264 1.077834e-4 8.446503e-5 -1.698420e-4" size="4.125763e-4"/>
               <site name="f_GUST_RH_TIBIA_TASTE" class="f_gust" pos="-3.076489e-4 2.175468e-4 -0.0044826" size="8.000000e-5"/>
               <body name="f_rh_tarsus1" pos="-7.152000e-9 2.592000e-6 -0.005472" quat="0.9990482 0 -0.0436194 0">
-                <joint name="f_rh_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1 1" stiffness="4.096000e-6" damping="1.158524e-5"/>
+                <joint name="f_rh_tita" type="hinge" pos="0 0 0" axis="0 1 0" range="-1 1" stiffness="4.096000e-6" damping="1.158524e-5" armature="1e-10"/>
                 <inertial pos="-1.022178e-4 -1.006255e-4 -0.0013961" quat="0.9883021 0.0048676 -0.0045763 -0.1523627" mass="5.324800e-7" diaginertia="3.590679e-13 3.561189e-13 2.992233e-14"/>
                 <geom name="f_rh_tarsus1_vis0" class="f_visual" mesh="f_mesh_rh_tarsus1" material="f_mat_tarsus"/>
                 <geom name="f_rh_tarsus1_vis1" class="f_visual" mesh="f_mesh_rh_tarsus1_hairs" material="f_mat_leg_hair"/>
                 <geom name="f_rh_tarsus1_col0" class="f_foot" type="capsule" fromto="-1.677896e-4 -1.214006e-4 -2.948258e-4 -1.293010e-4 -1.118498e-4 -0.0026945" size="2.939491e-4"/>
                 <site name="f_GUST_RH_TARSOMERE1_TASTE" class="f_gust" pos="-3.221802e-4 2.085124e-5 -0.0019038" size="8.000000e-5"/>
                 <body name="f_rh_tarsus_distal" pos="7.752000e-7 -4.080000e-6 -0.002824" quat="0.9990482 0 -0.0436194 0">
-                  <joint name="f_rh_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6"/>
+                  <joint name="f_rh_tata" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.2727335 0.4472665" stiffness="4.096000e-5" damping="2.317048e-6" armature="1e-10"/>
                   <inertial pos="-2.140658e-5 -8.367597e-5 -0.0016544" quat="0.710742 0.0342302 -0.0324069 -0.7018717" mass="5.120000e-7" diaginertia="5.435799e-13 5.412524e-13 4.529833e-14"/>
                   <geom name="f_rh_tarsus_distal_vis0" class="f_visual" mesh="f_mesh_rh_tarsus_distal" material="f_mat_tarsus"/>
                   <geom name="f_rh_tarsus_distal_vis1" class="f_visual" mesh="f_mesh_rh_tarsus_distal_hairs" material="f_mat_leg_hair"/>
