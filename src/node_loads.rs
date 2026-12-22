@@ -664,11 +664,14 @@ fn import_threads() -> usize {
 /// queue behind a large import again), and on a node with N cores ten loads
 /// at once hold N/2 + 9 threads, not ten pools of N/2.
 ///
-/// An owner import counts only the threads other owner imports hold, so a
-/// warm-copy import that started first never leaves an owner restore with
-/// one thread; while an owner import runs, a warm-copy import that starts
-/// gets at most a quarter of the share (M0d). The threads of an import
-/// already running never change.
+/// Warm-copy imports (M0d):
+/// - While an owner import runs, a warm-copy import that starts gets at most
+///   a quarter of the share.
+/// - An owner import counts the threads warm-copy imports hold up to that
+///   quarter: a warm import that started first, alone, with the whole share
+///   leaves an owner restore three quarters of it, not one thread, and the
+///   threads held stay under 1.75 times the share until it ends.
+/// - The threads of an import already running never change.
 pub struct ImportThreadShare {
     total: usize,
     held: Mutex<HeldThreads>,
@@ -724,12 +727,18 @@ impl ImportThreadShare {
     fn take(&self, want: usize, class: LoadClass) -> ImportThreads<'_> {
         let owner = class != LoadClass::WarmCopy;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let quarter = (self.total / 4).max(1);
         let threads = if owner {
-            want.min(self.total.saturating_sub(held.owners))
+            let warm = held.all.saturating_sub(held.owners);
+            want.min(
+                self.total
+                    .saturating_sub(held.owners)
+                    .saturating_sub(warm.min(quarter)),
+            )
         } else {
             let cap = match held.owner_imports {
                 0 => self.total,
-                _ => (self.total / 4).max(1),
+                _ => quarter,
             };
             want.min(cap).min(self.total.saturating_sub(held.all))
         }
@@ -1706,8 +1715,8 @@ mod tests {
         #[cfg(feature = "parallel")]
         assert_eq!(
             share.run_as(LoadClass::Owner, 8, rayon::current_num_threads),
-            8,
-            "an owner import beside it gets its whole share, not what is left"
+            6,
+            "an owner import beside it gets three quarters of the share, not the one thread left"
         );
         release.wait();
         assert_eq!(

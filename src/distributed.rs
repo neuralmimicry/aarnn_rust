@@ -7588,12 +7588,27 @@ enum LoadAdmission {
     /// running copy's, else refused as the refusal says.
     WithoutImport(crate::node_loads::LoadPermit, proto::LoadRefusal),
     Refused(proto::LoadRefusal),
+    /// A warm-copy load that stopped waiting for the budget: an owner load
+    /// of its network arrived ([`DistributedNode::supersede_waiting_warm_load`]).
+    Superseded,
 }
 
+/// How long a warm-copy load waits for the node's load budget (behind owner
+/// loads, M0d) before its missing redundancy is alerted. It goes on
+/// waiting: a warm copy never starts while an owner load waits or runs.
+const WARM_COPY_WAIT_ALERT: Duration = Duration::from_secs(600);
+
 /// The class a node's load budget and import threads serve a load in
-/// (M0d): an owner load of a protected network
-/// ([`crate::node_sharing::NodeSharing`], from the node's environment), any
-/// other owner load, or a warm copy.
+/// (M0d): an owner load of a protected network, any other owner load, or a
+/// warm copy.
+///
+/// The protected set is the worker's own
+/// [`crate::node_sharing::NodeSharing`] (`NM_PLACEMENT_PROTECTED_NETWORKS`,
+/// default `neuralmimicry-shared-snn` and `shared-brain-gen2`), which the
+/// orchestrator also uses for its placement: the two must be configured
+/// alike (swarmhpc sets neither, so both use the default). A worker that
+/// disagrees only orders its own waiting owner loads differently; owner
+/// against warm copy comes from the command itself.
 fn load_class(command: &NetworkCommand) -> crate::node_loads::LoadClass {
     use crate::node_loads::LoadClass;
     static PROTECTED: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
@@ -14340,6 +14355,10 @@ pub struct DistributedNode {
     spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// Relayed batches refused by a full per-target queue.
     spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
+    /// Worker: warm-copy loads still waiting for the node's load budget, by
+    /// network. An owner load of the network that arrives meanwhile stops
+    /// the wait ([`Self::supersede_waiting_warm_load`]) and takes its place.
+    waiting_warm_loads: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     /// Spike batch bytes this node's network workers sent to peers, and the
     /// counters of their output queues.
     spike_out: Arc<SpikeOutMeter>,
@@ -14920,6 +14939,7 @@ impl DistributedNode {
             load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            waiting_warm_loads: Arc::default(),
             spike_out: Arc::new(SpikeOutMeter::from_env()),
             heartbeat_view: Arc::new(HeartbeatViewCache::from_env()),
             eviction_timer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -23435,6 +23455,7 @@ impl DistributedNode {
                     self.note_load_refusal(refusal).await;
                     return None;
                 }
+                LoadAdmission::Superseded => return None,
             }
         } else {
             (None, None)
@@ -23474,6 +23495,96 @@ impl DistributedNode {
             self.state.write().await.load_refusals.remove(&network_id);
         }
         result
+    }
+
+    /// A warm-copy load's wait for the budget (`wait`), stopped (`None`)
+    /// when an owner load of `network_id` arrives meanwhile
+    /// ([`Self::supersede_waiting_warm_load`]): the network's command lane
+    /// then takes the owner load, which the orchestrator sends again until
+    /// it is applied. A wait past [`WARM_COPY_WAIT_ALERT`] is alerted once
+    /// (the network has no warm copy here meanwhile) and goes on.
+    async fn wait_as_warm_copy<T>(
+        &self,
+        network_id: &str,
+        wait: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let superseded = Arc::new(tokio::sync::Notify::new());
+        self.waiting_warm_loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(network_id.to_owned(), Arc::clone(&superseded));
+        // Unregistered however the wait ends: a started load is no longer
+        // waiting, so nothing supersedes it.
+        struct Waiting<'a> {
+            loads: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+            network_id: &'a str,
+            superseded: &'a Arc<tokio::sync::Notify>,
+        }
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+                if loads
+                    .get(self.network_id)
+                    .is_some_and(|waiting| Arc::ptr_eq(waiting, self.superseded))
+                {
+                    loads.remove(self.network_id);
+                }
+            }
+        }
+        let _waiting = Waiting {
+            loads: &self.waiting_warm_loads,
+            network_id,
+            superseded: &superseded,
+        };
+        let started = std::time::Instant::now();
+        let mut wait = std::pin::pin!(wait);
+        let mut alerted = false;
+        loop {
+            tokio::select! {
+                admitted = &mut wait => return Some(admitted),
+                () = superseded.notified() => {
+                    nm_log!(
+                        "[info] Network {}: its warm-copy load stopped waiting for the load budget after {:.0} s; an owner load of it takes its place",
+                        network_id,
+                        started.elapsed().as_secs_f64()
+                    );
+                    return None;
+                }
+                () = tokio::time::sleep(WARM_COPY_WAIT_ALERT), if !alerted => {
+                    alerted = true;
+                    nm_err!(
+                        "[alert] Network {}: its warm-copy load has waited {} s for this node's load budget behind owner loads; the network has no warm copy here until it starts",
+                        network_id,
+                        started.elapsed().as_secs()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Worker: an owner `LoadNetwork` of a network whose warm-copy load is
+    /// still waiting for the budget (not started) stops that wait, so the
+    /// owner load is not held behind it. Returns whether one was waiting.
+    /// A load that has started is never stopped.
+    pub fn supersede_waiting_warm_load(&self, command: &NetworkCommand) -> bool {
+        if command.r#type != proto::network_command::CommandType::LoadNetwork as i32
+            || !load_makes_owner(command)
+        {
+            return false;
+        }
+        let waiting = self
+            .waiting_warm_loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&command.network_id)
+            .map(Arc::clone);
+        match waiting {
+            Some(superseded) => {
+                superseded.notify_one();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Records a load the node's budget refused, for its heartbeats
@@ -23746,9 +23857,18 @@ impl DistributedNode {
             evicted: false,
             owner_load: owner,
         };
-        let mut admitted = budget
-            .acquire_classed(load, class, bytes, networks_running.clone())
-            .await;
+        let first_wait = budget.acquire_classed(load, class, bytes, networks_running.clone());
+        let mut admitted = if class == crate::node_loads::LoadClass::WarmCopy {
+            match self
+                .wait_as_warm_copy(&command.network_id, first_wait)
+                .await
+            {
+                Some(admitted) => admitted,
+                None => return LoadAdmission::Superseded,
+            }
+        } else {
+            first_wait.await
+        };
         if owner {
             let mut dropped = Vec::new();
             loop {
@@ -42092,6 +42212,65 @@ mod copy_discipline_tests {
         );
         assert!(load_makes_owner(&load(&[], &[])), "a single-target load");
         assert!(!load_makes_owner(&load(&[0, 1], &[0, 1])), "a warm copy");
+    }
+
+    /// An owner load of a network whose warm-copy load is still waiting for
+    /// the budget stops that wait and takes its place: the warm load ends
+    /// unapplied at once, not after the owner loads ahead of it. A warm load
+    /// that is not waiting is not superseded.
+    #[tokio::test]
+    async fn an_owner_load_supersedes_a_waiting_warm_load_of_its_network() {
+        let node = DistributedNode::new("qc04".to_owned(), false);
+        let load = |layers: &[u32], backup: &[u32]| NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "tenant".to_owned(),
+            layers: layers.to_vec(),
+            redundant_layers: backup.to_vec(),
+            ..Default::default()
+        };
+        let owner_load = load(&[0], &[]);
+        assert!(
+            !node.supersede_waiting_warm_load(&owner_load),
+            "no warm load waits"
+        );
+        // A warm load waiting on a budget that never admits it.
+        let waiting = {
+            let node = node.clone();
+            tokio::spawn(async move {
+                node.wait_as_warm_copy("tenant", std::future::pending::<()>())
+                    .await
+            })
+        };
+        let registered = async {
+            while !node
+                .waiting_warm_loads
+                .lock()
+                .unwrap()
+                .contains_key("tenant")
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), registered)
+            .await
+            .expect("the warm load waits");
+        assert!(
+            !node.supersede_waiting_warm_load(&load(&[0], &[0])),
+            "a warm load does not supersede one"
+        );
+        assert!(node.supersede_waiting_warm_load(&owner_load));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the warm load stops waiting at once")
+            .expect("no panic");
+        assert_eq!(outcome, None, "superseded, not admitted");
+        assert!(
+            node.waiting_warm_loads.lock().unwrap().is_empty(),
+            "it no longer waits"
+        );
+        // Admitted first: nothing is left to supersede.
+        assert_eq!(node.wait_as_warm_copy("tenant", async { 7 }).await, Some(7));
+        assert!(!node.supersede_waiting_warm_load(&owner_load));
     }
 
     #[test]
