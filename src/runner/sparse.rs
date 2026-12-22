@@ -364,6 +364,9 @@ impl Runner {
     /// its morphology, only for the import to replace them. The shell loads
     /// the runner that [`Runner::new`] of the snapshot's own configuration
     /// loads (`sparse_tests::shell_import_matches_new`).
+    ///
+    /// Panics where [`Runner::new`] does; a snapshot from outside the
+    /// program is given [`Self::try_for_snapshot_import`].
     pub fn for_snapshot_import(
         lif: LIFParams,
         stdp: STDPParams,
@@ -372,10 +375,27 @@ impl Runner {
         learning: Learning,
         loads_sparse: bool,
     ) -> Self {
+        Self::try_for_snapshot_import(lif, stdp, net, neuron_model, learning, loads_sparse)
+            .unwrap_or_else(|error| panic!("[error] {error}"))
+    }
+
+    /// [`Self::for_snapshot_import`], refusing with an error, not a panic, a
+    /// network whose synaptic reversal potentials this model cannot run
+    /// ([`Runner::try_new`]). An import shell is not refused here: the
+    /// import into it refuses the snapshot's network
+    /// ([`Runner::import_snapshot`]).
+    pub fn try_for_snapshot_import(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+        loads_sparse: bool,
+    ) -> anyhow::Result<Self> {
         if loads_sparse {
-            Self::import_shell(lif, stdp, neuron_model, learning)
+            Ok(Self::import_shell(lif, stdp, neuron_model, learning))
         } else {
-            Self::new(lif, stdp, net, neuron_model, learning)
+            Self::try_new(lif, stdp, net, neuron_model, learning)
         }
     }
 }
@@ -744,7 +764,7 @@ impl Runner {
     /// Graded drive of `events` (`(sensory channel, spike-equivalent
     /// release)`) through `w_in` into `out` (the sensory ingress layer's
     /// cells; on a partition-stored shard `row0` is the first stored row),
-    /// in either storage: the column walk of `add_graded_drive_rows`, or the
+    /// in either storage: the column walk of `add_graded_drive_rows_ei`, or the
     /// same sums from the stored synapses. Whether any synapse carried drive.
     pub fn add_graded_drive_in(
         &self,
@@ -756,7 +776,7 @@ impl Runner {
             Some(m) => {
                 add_graded_drive_sparse_par(m, row0, events, out, None, self.par_cells(m.nrows()))
             }
-            None => Self::add_graded_drive_rows(&self.w_in, row0, events, out),
+            None => Self::add_graded_drive_rows_ei(&self.w_in, row0, events, out, None),
         }
     }
 
