@@ -131,13 +131,19 @@ Already in place:
 
 Rollout state on 22 Dec:
 
-- #194 is on the k8s pods and on qc03, qc02, sm01 and sm00.
-- qc00 is upgrading, and qc04 is last.
+- #194 is rolled out everywhere.
+- **The layer pins are already gone from production.** swarmhpc #452 removed
+  `continuum_tenant_aarnn_layer_pins` and `NM_ORCHESTRATOR_LAYER_PINS` on
+  22 Dec at 17:22Z. Only the orchestrator restarted, and the placement did not
+  change. This happened ahead of M4.
+- `NM_AUTOSCALE` and `NM_AUTOSCALE_PINNED_NETWORKS` are not set anywhere in
+  production, so the M0b handoff bug is latent, not live. It is still fixed,
+  test first, before autoscale or M6 reuse the handoff.
 
 The coordinator owns the deploy side:
 
-- removing `continuum_tenant_aarnn_layer_pins` and `NM_ORCHESTRATOR_LAYER_PINS`;
-- the control plane's `nodeSelector` on qc05;
+- the control plane's `nodeSelector` on qc05, which remains; relocating it is
+  the coordinator's part of M10;
 - every rollout.
 
 This plan's agent changes no production host.
@@ -382,6 +388,19 @@ on smoothed inputs.
    accepted/rejected counts and latency are recorded before and after the
    move.
 
+**The reactive-admission exception (decision 2).** A network may stay
+beside a protected owner and slow it by more than ε only as a last resort:
+when no other eligible node can admit its import peak, as with BANC beside
+layer 0 at −8 %.
+
+- It raises an alert. The alert is deduplicated and repeats only when its
+  inputs change.
+- The policy proposes leaving as soon as any eligible node without a
+  protected owner can admit the peak. In shadow mode this shows as a "would
+  move".
+- This does not weaken rule 1. A *proactive* move that puts a network beside
+  a protected owner and slows it by more than 2 % stays forbidden.
+
 The 22 Dec case, worked through:
 
 - **Today.** No node but qc04 can hold BANC's 46 GB import peak, so the
@@ -450,7 +469,9 @@ restart resumes or rolls back.
        is max(warm, import), the same as any load.
      - The pause is export + transfer + decode + build.
      - v1 is for networks that are not protected, and only when the predicted
-       pause is at most `NM_PLACEMENT_MAX_PAUSE_MS`.
+       pause is at most `NM_PLACEMENT_MAX_PAUSE_MS`. That defaults to 60000
+       (decision 3), and the pause is predicted from the measured warm
+       import. A network over budget, BANC today, waits for M7 or M8.
    - **v2, delta cut (M8):**
      - The cut carries only state that changed since cut A:
        - per-neuron and per-synapse dynamic arrays;
@@ -566,8 +587,20 @@ Plan:
   (`network_drosophila_banc.json`, 692 MB, dense 10 × 2000) is not the
   production checkpoint.
 - **M7.1, measure (read-only, run by the coordinator).**
-  - Run `examples/mem_audit.rs` on the production BANC checkpoint, to get the
-    per-section counts, dense dimensions and morphology synapse count.
+  - `examples/mem_audit.rs` does a full import, about 53 GB for BANC, so it
+    cannot run anywhere safe today.
+  - First, add a streaming `--counts-only` mode to `examples/mem_audit.rs`
+    that holds nothing. It reads the snapshot from a path or `-` (stdin) and
+    prints:
+    - the per-section counts;
+    - the dense dimensions;
+    - the morphology synapse count;
+    - what `estimate_runner_memory` would charge for each section.
+  - The coordinator then runs
+    `ssh qc01 cat <checkpoint> | mem_audit --counts-only -` on the laptop,
+    under a small `MemoryMax`, through cool-run.
+  - The section that the 46 GB charge comes from is the one to explain. The
+    `w_out` × 336 B hypothesis is the first thing to test.
   - Read the worker's `memory.peak` around one import.
   - Reconcile model and measurement to within ±15 %. The admission model is
     corrected in both directions, because an over-estimate keeps BANC off
@@ -692,10 +725,10 @@ means "unknown". Each added signal:
 - native GPU inventory;
 - a `capabilities` bitset, so a worker can say it supports term-fenced
   promotion and the delta cut;
-- Gail demand: the gateway posts its mirror activity summary to the
-  orchestrator over an authenticated call, or the orchestrator polls
-  `/internal/llm-mirror/activity`. The choice is recorded in the Decision
-  Log at implementation time;
+- Gail demand: the orchestrator *polls* the gateway with a read-only
+  `GET /internal/llm-mirror/activity` every 30 s, using a service token. A
+  timeout or error means "unknown", and the protected weight floor then
+  applies (decision 4);
 - web UI session counts.
 
 Demonstration: heartbeat round-trip tests with mixed-version fixtures (an
@@ -745,11 +778,11 @@ old worker with the new orchestrator, and the reverse).
   decision rate must be within the simulator's bounds, there must be no
   shadow flapping, and every proposed move must be explicable.
 
-**M5 — Proactive warm-copy moves, and no pins on the deploy side.**
+**M5 — Proactive warm-copy moves.**
 
 - Warm copies are relocated by cost: load the new copy, then drop the old.
   No owner changes.
-- The coordinator removes the layer pins from swarmhpc.
+- The deploy-side layer pins were already removed on 22 Dec at 17:22Z (swarmhpc #452).
 - Demonstration: orchestrator tests with workers in-process, and in
   production, warm-move decisions with step rates unchanged.
 
@@ -825,8 +858,12 @@ freeze switch remains.
     cool-run's 2 s thermal freezes of the build slice (logged at the same
     time). Run on its own twice, with no freezes, `nonblocking_tests::`
     passed both times: 18 passed, 0 failed, 1 ignored.
-- [ ] M0b, M0c.
-- [ ] Coordinator review of this plan (the gate before M1 coding).
+- [x] `2026-12-22 17:30Z` Coordinator review: the plan is approved, with
+  decisions D8-D13 and the amendments above. #195's code is approved. It
+  stays draft until its CI is green and release run 51076923522 has finished,
+  because main is frozen. The coordinator marks it ready and merges it.
+- [ ] M0b, M0c, `mem_audit --counts-only`, M1, M2, M3: in that order, one
+  small draft PR each.
 - [ ] M1-M11.
 
 ## Validation and acceptance
@@ -865,17 +902,20 @@ freeze switch remains.
 
 Order:
 
-1. **M0** (bug fixes, no flag).
-2. **M1 and M2** (observe only; additive proto).
+0. **Done 22 Dec 17:22Z:** the coordinator removed the layer pins on the
+   deploy side (swarmhpc #452). The placement was unchanged.
+1. **M0** (bug fixes, no flag). Order of work: M0a (#195), M0b (failing test,
+   then the fix), M0c, then the `mem_audit --counts-only` tool (M7.1). One
+   small draft PR each.
+2. **M1, then M2** (observe only; additive proto).
 3. **M3** (pure).
 4. **M4**, shadow for at least 48 h.
-5. **The coordinator removes the pins** on the deploy side.
-6. **M5**, warm moves.
-7. **M6**, owner moves: the fleet networks first, then BANC.
-8. **M7**, at any time, as early as possible: it widens every later choice.
-9. **M8**, the shared brain.
-10. **M9 and M10**.
-11. **M11**.
+5. **M5**, warm moves.
+6. **M6**, owner moves: the fleet networks first, then BANC.
+7. **M7**, at any time, as early as possible: it widens every later choice.
+8. **M8**, the shared brain.
+9. **M9 and M10**.
+10. **M11**.
 
 Compatibility:
 
@@ -1000,14 +1040,49 @@ Rollback:
       is held back is not recorded;
     - a load already queued is recorded as before.
   - Persisted format: unchanged.
-- **Open, for the coordinator:**
-  - the default weights and thresholds (15 %, 1800 s residence, 600 s
-    sustain, 4 moves/h, 1 concurrent);
-  - whether BANC may stay beside layer 0 at −8 % as a last resort with an
-    alert. The plan says yes, because no other node can hold it;
-  - the v1 pause budget for networks that are not protected;
-  - push or poll for Gail demand (M2);
-  - the target for BANC's import peak after M7.1.
+- **Coordinator review, 22 Dec:** the plan is approved, and D1-D7 are approved.
+  The open items were settled as follows.
+- **D8, 22 Dec: default thresholds.**
+  - Decision: min_rel 15 %, residence 1800 s, sustain 600 s, 4 moves an hour,
+    1 migration at a time.
+  - Each is environment configuration and is shown in every explanation
+    (`NM_PLACEMENT_MIN_BENEFIT_PCT`, `NM_PLACEMENT_MIN_RESIDENCE_S`,
+    `NM_PLACEMENT_SUSTAIN_S`, `NM_PLACEMENT_MOVES_PER_HOUR`,
+    `NM_PLACEMENT_MAX_CONCURRENT`).
+  - Authority: the coordinator's review.
+- **D9, 22 Dec: BANC beside layer 0 at −8 %.**
+  - Decision: allowed only as a last resort, because no other node can admit
+    BANC's import peak.
+  - It raises an alert, deduplicated, that repeats only when its inputs change.
+  - The policy proposes leaving as soon as any eligible node without a
+    protected owner can admit the peak, and shadow mode must show that "would
+    move".
+  - This is a reactive-admission exception and does not weaken D4: a
+    proactive move that puts a network beside a protected owner and slows it
+    by more than 2 % stays forbidden.
+  - Authority: the coordinator's review.
+- **D10, 22 Dec: v1 pause budget.**
+  - Decision: `NM_PLACEMENT_MAX_PAUSE_MS` defaults to 60000 for networks that
+    are not protected.
+  - The pause is predicted from the measured warm import. If BANC is over
+    budget, it waits for M7 or M8.
+  - Authority: the coordinator's review.
+- **D11, 22 Dec: Gail demand.**
+  - Decision: polled. The orchestrator makes a read-only
+    `GET /internal/llm-mirror/activity` every 30 s with a service token. A
+    timeout or error means "unknown", and the protected weight floor applies.
+  - Reason: no new write surface on the orchestrator, and a failure is safe.
+  - Authority: the coordinator's review.
+- **D12, 22 Dec: BANC import-peak target.**
+  - Decision: BANC must be admissible on at least one node without a
+    protected owner. At today's caps that means within sm00's allocatable
+    budget, about 16 GB (15,960 MB measured on 21 Dec).
+  - To be confirmed or revised once M7.1 has measured.
+  - Authority: the coordinator's review.
+- **D13, 22 Dec: M7.1 runs without an import.**
+  - Decision: `mem_audit --counts-only` streams the snapshot and holds nothing,
+    because a full import (about 53 GB) cannot run anywhere safe today.
+  - Authority: the coordinator's review.
 
 ## Outcomes & Retrospective
 
