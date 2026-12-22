@@ -1,0 +1,1014 @@
+# Place every network continuously across the estate: cost-based moves, live owner migration, no pins
+
+This ExecPlan is a living document maintained under `.agent/PLANS.md`. It is
+the production-path (layer-sharded `Runner`, D7 owner backups) counterpart of
+`intelligent-sharding-and-network-migration.md`, and it does not enable any
+behaviour early: every proactive action ships off or in shadow mode first.
+
+## Purpose and observable outcome
+
+The owner's directive, 22 Dec 2026, verbatim:
+
+> ensure continuous automated intelligent pro-active placement of neural
+> networks and their shards and sub-shards across the entire hardware estate.
+> do not pin services, all should be able to relocate according to demand,
+> resources, and latency
+
+What prompted it (21-22 Dec, the #194 rollout):
+
+- sm00 refused BANC's owner load. The modelled import peak was 46,095 MB; sm00
+  could allocate 15,960 MB inside its 24G/28G cap.
+- BANC then went to qc04, beside the shared brain's layer 0 owner. qc04's
+  import peaked at about 53 GB of worker memory. The steady state is a few GB.
+- Beside BANC, layer 0 slowed from 299 to 275 steps/min (about 8 %). BANC runs
+  about 25 % slower than it did on sm00. Gail was unaffected (0 rejected).
+- That was the right safe outcome, but it was reactive. Nothing will move BANC
+  off layer 0's node when room appears elsewhere: today's placement is sticky
+  (`preserve_sharded_node_assignments_with`), owners move only when a node
+  fails or refuses, and layers can be pinned.
+
+When this plan is complete:
+
+1. **No pins.** No network, layer or warm copy is pinned. The orchestrator
+   places everything, re-evaluates the estate every minute, and moves
+   owners and warm copies when the measured benefit clears hysteresis. The
+   only manual override is an estate-wide (or per-network) *freeze*.
+2. **Proactive, cost-based placement.** Placement follows memory headroom
+   (import peak and steady state), measured step rate and CPU contention,
+   peer latency weighted by spike traffic, and demand (Gail mirror traffic,
+   NAO frames, user sessions). Gail comes first: no decision may slow the
+   shared brain's Gail path to help another network.
+3. **Live owner moves that block nothing else.** An owner moves while it keeps
+   stepping. The target loads a warm copy, catches up, and takes over at a
+   fenced, atomic cutover. Only the moving network pauses, and only for the
+   cut. No worker process restarts. A failed move rolls back to the old
+   owner, which keeps its state until the new owner is verified.
+4. **Sub-shards.** A network or layer that fits no single node is split, and
+   each node holds only its own share of the state (through the Pi 5 plan's
+   streaming load M3 and sub-layer shards M4; see the sub-shard section).
+5. **Import peak is a first-class constraint.** Placement admits a move by
+   its import peak, not its steady state. The model is reconciled with
+   measurement (46 GB modelled vs 53 GB measured on qc04), and the peak is
+   cut.
+6. **Explained decisions.** Every decision (move, stay, refuse, roll back,
+   freeze) is logged once, when it changes, with its inputs and reason. It is
+   also visible in `GetSystemStatus`, the web UI's `/api/status`, `/metrics`
+   and MCP tools, in plain English.
+7. **Proof.** An estate placement simulator, using the real estate's
+   shapes, shows no flapping, no out-of-memory, and Gail's path never
+   degraded, before anything moves in production.
+
+## Specification authority and traceability
+
+Authority: `docs/specifications/distributed-whole-brain-emulator-v1.1.md`.
+
+| Spec | What this plan implements on the production path |
+|---|---|
+| 4.3 | Nodes report measured capacity, current load, GPU, node class and peer latency; decisions use measured effective capacity, not core counts. |
+| 5.3 | Weighted multi-term cost, with hysteresis, minimum residence time, migration cost and a material-benefit threshold. Weights are configuration with safe defaults, and they are shown in the explanations. |
+| 5.4 | Each move is a versioned decision with an owner term; workers and the relay reject a stale term. |
+| 10.5 | During a cutover, inputs and spikes are buffered within a bound or rejected before admission, never dropped silently. |
+| 11.1, 11.2 | A work-conserving policy, fed by per-network and per-node observations. |
+| 11.3 | A deterministic, explainable baseline predictor (EWMA mean and variance) behind a trait. |
+| 11.5 | Decision records hold their inputs, reason, old and new values, policy version and rollback condition. |
+| 11.6 | Gail first: the protected class is a constraint, not a weight. |
+| 11.7 | GPU-aware placement where a kernel has a validated GPU path. |
+| 15.1 | An owner term for each (network, layer) acts as the fencing token on this path. |
+| 15.8 | Live migration: reserve, cut, transfer, catch up, fence, cut over, verify, then release or retain. Migrations are rate-limited. |
+| 15.9 | Warm copies are anti-affine to their owners, and any unmet redundancy is reported. |
+| 16.8 | Status and live data. |
+| 21.8 | Scheduler validation. |
+| IT-DIST-007, CT-009, CT-010 | Analogues on this path: live repartition; destination failure before cutover; source failure after cutover. |
+
+Invariants:
+
+- **INV-001 and INV-014** (one writer per shard): the owner term, and the
+  source pausing before the target is promoted.
+- **INV-007** (no silent drop): bounded buffering, with counted rejection
+  before admission.
+- **INV-010** (unrelated brains do not wait): only the moving network ever
+  pauses.
+
+Limits recorded rather than hidden:
+
+- The `Runner` path has no causal write-ahead log, so spec 15.8 steps 4-5
+  (stream the log, fast-forward) are not available here.
+- Catch-up is therefore a state cut (v1 full, v2 delta) of the
+  fast-biological kind, not a deterministic-reference replay. This is Decision
+  D5.
+- The stable executor's fenced migration (`placement_controller.rs`,
+  `placement_registry.rs`) stays the reference, and this plan's decision
+  records are shaped so they can map onto it later.
+
+Related plans:
+
+- `rpi5-cluster-viability.md`:
+  - M1, copy discipline;
+  - M3, streaming state and the streaming shard load;
+  - M4, full-biology sub-layer shards;
+  - M5, routed spikes.
+- `intelligent-sharding-and-network-migration.md`: stable-executor planner,
+  controller and registry.
+- `phase-05-multi-brain-scheduler.md` and `phase-06-durability-and-recovery.md`.
+
+## Prerequisites and phase boundary
+
+Already in place:
+
+- **#194**, the oversize-load guard:
+  - a worker refuses a load that will not fit beside the networks it runs, and
+    reports `LoadRefusal`;
+  - no placement is made where a load cannot fit;
+  - an owner load evicts warm copies first;
+  - the estimate floor is 8 times the payload.
+- **#193**: the sparse production load and the size model with morphology
+  terms.
+- **#192**: read speed.
+- **D7**: central owner backups, the restore catalog and load-source records.
+- **The autoscale capacity policy** (`NM_AUTOSCALE`, off by default), with its
+  stop-copy-start handoff.
+- **step_watch**.
+
+Rollout state on 22 Dec:
+
+- #194 is on the k8s pods and on qc03, qc02, sm01 and sm00.
+- qc00 is upgrading, and qc04 is last.
+
+The coordinator owns the deploy side:
+
+- removing `continuum_tenant_aarnn_layer_pins` and `NM_ORCHESTRATOR_LAYER_PINS`;
+- the control plane's `nodeSelector` on qc05;
+- every rollout.
+
+This plan's agent changes no production host.
+
+Phase boundary: this plan ends when proactive placement and live owner moves
+are on in production for every network (the shared brain included), pins are
+removed from the code, sub-shard placement is integrated with the Pi 5 plan's
+M3/M4, and the acceptance evidence below is recorded. Cutting over to the
+stable executor is out of scope.
+
+## Scope
+
+1. Pins become a deprecated compatibility input, logged as deprecated. There
+   is a freeze switch, and no new pin mechanism. Pins are removed from the code
+   after the rollback window.
+2. Proactive rebalancing of owners and warm copies, by cost, with hysteresis,
+   a minimum benefit, minimum residence, cooldowns and a global rate limit.
+   Gail comes first.
+3. A live owner migration protocol on the `Runner` path:
+   - one migration per network at a time, and a global limit;
+   - no worker restarts;
+   - rollback;
+   - crash-safe orchestrator state.
+4. Sub-shards: the audit (below), and placement of sub-shards once the Pi 5
+   plan's M3/M4 provide shard-local state.
+5. Import peak: reconcile the model with measurement, cut the peak, and admit
+   moves by it.
+6. Estate-wide, GPU-aware placement in the compute order qc0x > sm0x > n1sdp >
+   dpslot > rk1, as a preference and never as a pin.
+7. Decision reporting through logs, status, metrics and MCP.
+8. Fix the per-pass log spam. This is M0 and in review now.
+
+## Non-goals
+
+- No new pin or "home node" mechanism, and no hard compute-order rule.
+- No reduction of fidelity, depth, neuron count or kernels to make a network
+  fit or run faster (spec 11.4; biomimicry rule). A network that does not fit
+  gets more nodes.
+- No neuron budgets, sampling or subsets at import.
+- No change to the Gail mirror hold, and no Gail latency traded for anything.
+- No deploys, restarts or production changes by this plan's agent. Production
+  restarts follow the quiet-restart policy and the coordinator.
+- No replacement of the stable executor's migration controller. No
+  multi-tenant quota scheduler beyond the protected (Gail) class; that
+  belongs to phase 5.
+
+## Repository orientation
+
+Discovered on 22 Dec 2026 on origin/main 932348fe.
+
+- **Build.** A single crate `aarnn_rust` (Rust edition 2024), plus `crates/`.
+  The proto is `proto/distributed.proto`, generated by `build.rs`.
+- **Commands.**
+  - Check: `cargo check --locked --all-features --lib --bins --tests`.
+  - Unit tests: `cargo test --locked --all-features --lib -- <filters>`, with
+    `NM_DISABLE_OPENCL=1` on the laptop.
+  - Format: `rustfmt --edition 2024 <file>`.
+  - Laptop builds run one at a time through
+    `~/.cache/aarnn-coordinator/cool-run`. Long suites run on sm01's capped
+    slice (`~/flyc-remote/bin/fly-run`).
+- **Orchestrator placement** (`src/distributed.rs`):
+  - `DistributedNode::rebalance_networks` → `rebalance_networks_locked` runs
+    every 10 s (the orchestrator loop in `src/main.rs`), on heartbeat
+    topology changes (`needs_rebalance`), on joins and on evictions. It is
+    event-driven and not cost-driven.
+  - For each network there are two paths:
+    - single node: pin, IPC owner, `placement_override` or
+      `choose_single_node_target`;
+    - sharded: the sticky `preserve_sharded_node_assignments_with` keeps a
+      complete map while D7 restores are on and `NM_PLACEMENT_REPLAN_ON_GROWTH`
+      is off; otherwise `plan_active_layer_assignments` runs the planner in
+      `src/hierarchical_sharding.rs`.
+  - Warm copies: `ensure_selected_targets_represented`, and
+    `drop_warm_copies_without_room` (#194).
+  - Loads are planned by `plan_backed_node_load` → `plan_load` in
+    `src/central_backup.rs`.
+- **Memory admission.**
+  - `src/node_loads.rs`: the budget is 80 % of the headroom above the memory
+    pacer's Warn band; `Admission {Start, Wait, Refuse}`; `acquire_beside`.
+  - `src/node_sharing.rs`: protected and large networks, `Room`,
+    `Preference`, `refusal_holds`, `fits_alone`.
+  - `src/runner.rs`: `worker_load_peak`, with a floor of 8 times the payload
+    (`NM_LOAD_PEAK_PAYLOAD_MULTIPLE`), and `estimate_runner_bytes`.
+- **Pins and affinities that move nothing.**
+  - `LayerPins` (`NM_ORCHESTRATOR_LAYER_PINS`): `apply_layer_pins`,
+    `pin_refused`, `pin_available`.
+  - Autoscale's own list, `NM_AUTOSCALE_PINNED_NETWORKS`.
+  - The IPC owner affinity (`ipc_owner_id`).
+  - Sticky layer maps.
+- **Autoscale** (`src/autoscale.rs`):
+  - `CapacityPolicy::evaluate` is pure and supports dry-run. Minimum residence
+    is 60 s, there is a cooldown, and recent events (64) appear in status and
+    `/metrics`.
+  - The glue is `DistributedNode::migrate_network`: pause through
+    `StreamNetworkSnapshot{pause_for_handoff}` → validate → held payload →
+    `placement_override` → rebalance → `confirm_handoff_landed`, which rolls
+    back after `NM_HANDOFF_LAND_TIMEOUT_S`, 180 s.
+  - It moves whole single-owner networks only.
+- **Durability** (`src/central_backup.rs`):
+  - `OwnerBackupStore`: owner backups every 900 s, warm copies refreshed every
+    1800 s, 2 generations.
+  - Load-source records, persisted through `dirty_load_sources`.
+  - Forced restores.
+  - Backup jobs: `start_owner_backup` and `finish_owner_backup`, which can be
+    triggered on demand.
+- **Worker** (`src/distributed.rs`, `src/layer_shard.rs`):
+  - `LoadNetwork` carries `layers` and `redundant_layers`. An empty payload is
+    a placement-only change, and that is how a warm copy is promoted.
+  - Warm copies are not stepped; `install_warm_copy_refresh` refreshes them.
+  - A worker owns a contiguous range of whole layers
+    (`layer_range_for_active_layers`, min..max+1).
+  - Cross-layer state comes in through `stage_remote_layer`.
+  - Spikes are relayed through the orchestrator's `stream_spikes`.
+  - The web UI gateway sends Gail mirror input to the orchestrator address
+    (`src/bin/web_ui.rs`, `send_aer_batches`).
+- **Signals today**:
+
+  | Signal | Today | Gap |
+  |---|---|---|
+  | Memory | `Resources` 48-52 (RSS, limit, headroom, pressure), `loads_running`, `load_bytes_running`, `load_refusals` | None. Used. |
+  | CPU | `capacity_score`, `load1`, `cpu_usage`, node `avg_step_time_ms`; per network `compute_ms`, `steps`, `step_gap_p99_ms` | Per-network rates feed autoscale only; steps/min exists only in the step_watch log. |
+  | Latency | Transport EWMAs, local to the orchestrator | No peer RTT probe. Stream timing is enqueue time only. |
+  | Spike traffic | `spike_out_bytes_total` and `spike_out_bytes_per_s` (57, 58) | Never read. No per-layer counter. |
+  | Gail demand | `/internal/llm-mirror/activity` in the gateway (`mirror_activity.rs`) | Never reaches the orchestrator. |
+  | NAO and sensory demand | Worker-local ingress | Not reported. |
+  | Sessions | None | No count. |
+  | GPU | `num_gpus` (4), only through Tracey | No native detection. |
+  | Node class | None | The compute order exists nowhere in code. |
+
+- **Status surfaces**:
+  - `GetSystemStatus` (gRPC);
+  - the web UI's `/api/status`;
+  - management gRPC `PlanPlacement` and `ApplyPlacement` (feature
+    `management_v1`, stable path);
+  - `/metrics` when `NM_AUTOSCALE_METRICS_ADDR` is set.
+
+  **No MCP endpoint exists anywhere in aarnn_rust** (searched 22 Dec).
+- **Stable path, reference only.** `placement.rs`, `placement_controller.rs`
+  (`AutomaticPlacementPolicy`: minimum residence, minimum improvement,
+  maximum concurrent migrations, migration byte budget),
+  `placement_registry.rs`, `placement_automation.rs` and `stable_executor_*`.
+  Its kernel is a reference integer kernel and cannot run the `Runner`
+  biology.
+- **neuron_shard.rs** (`NM_BODY_SHARDS`): env-driven lock-step neuron-range
+  groups, with a star topology and no failover. The orchestrator does not
+  place them.
+- **Test fixtures.** In `distributed.rs` tests: `sharing_orchestrator`,
+  `sharing_worker`, `register_held`, `placed_on` and `queued_moves`. In
+  `central_backup_tests`: `orchestrator_with_backups`, `register_network`,
+  `deliver_load` and `backup_owner`.
+
+## Architecture and safety constraints
+
+### A. Three separate questions
+
+1. **Admission (hard): can this node hold this load now?**
+   - Answered by the #194 budget, the import-peak model and refusals.
+   - Cost never overrides it.
+   - A move is admitted by its *import peak* plus what the node already runs
+     and has queued.
+2. **Objective (soft): where should it run?**
+   - The cost model in B.
+3. **Gate: may it move now?**
+   - Minimum residence, sustained benefit, minimum benefit, cooldowns, the
+     global rate limit, freeze, Gail first, and whether a migration is
+     already in flight.
+
+This is the same split as `placement.rs` / `placement_controller.rs` on the
+stable path: the planner says whether a plan fits, and the controller says
+whether automation may apply it now.
+
+### B. Cost model
+
+The model works per placement unit: a network's layer group today, and a
+sub-shard after M9. Every term is normalised to "milliseconds of a step
+lost, per minute" or something comparable. Weights come from
+`NM_PLACEMENT_WEIGHTS` (JSON), with safe defaults, and appear in every
+explanation.
+
+- **C_mem, memory pressure.** A convex penalty on the node's
+  headroom-after-placement over its limit. It is zero above 30 % headroom and
+  rises steeply towards the #194 budget. Steady bytes count for residence; the
+  import peak counts only for feasibility (admission). Warm copies count at
+  their steady size.
+- **C_cpu, predicted step time.**
+  - Base: the network's measured step time on this node, or, if not yet
+    measured, a node-class factor learned from other networks.
+  - Measurement: an EWMA of `compute_ms` per step and steps/min from
+    step_watch, per (network, node).
+  - Contention: multiplied by a factor learned from the co-resident networks'
+    compute share over the node's cores and `load1`.
+  - The 22 Dec data point: layer 0 runs 8 % slower beside BANC on qc04, and
+    BANC runs 25 % slower on qc04 than on sm00.
+- **C_lat, latency weighted by traffic.**
+  - Inter-layer traffic: the sum over cross-node layer edges of bytes/s
+    times the RTT between the two nodes.
+  - The I/O path: the RTT between the relay (the orchestrator) and the owner
+    of the I/O layers, times the input demand.
+  - Gail's spikes go through the orchestrator, so the orchestrator's host is
+    part of the shared brain's latency.
+- **w_n, demand weight.**
+  - Gail mirror requests per minute, and accepted and rejected counts.
+  - NAO and sensory frames per second.
+  - Web UI viewers.
+  - A protected network keeps a weight floor whatever the demand.
+- **C_class, compute-order bias.**
+  - A small additive tie-break, in the order qc0x < sm0x < n1sdp < dpslot <
+    rk1.
+  - Eligibility: a node class is eligible only when the unit's import peak
+    fits it.
+  - GPU bonus: given only where the unit's kernels have a validated GPU path.
+    A GPU is never required.
+- **C_move, cost of moving.**
+  - The parts: transfer bytes over the measured bandwidth, the predicted
+    import time, the co-resident slowdown during the import, and the
+    expected cutover pause.
+  - Amortised over the residence horizon H (default 6 h).
+
+The proposal rule: move unit u from node a to node b when
+
+    benefit = w_n·(C_cpu + C_lat)(a) + C_mem(a) + C_class(a)
+            − [w_n·(C_cpu + C_lat)(b) + C_mem(b) + C_class(b)]
+            − C_move(a→b)/H
+            − Σ_m Δcost_m(b)      (slowdown of every unit m already on b)
+
+is greater than max(min_abs, min_rel × current), with min_rel = 15 % by
+default, **and** the benefit has held for `NM_PLACEMENT_SUSTAIN_S` (600 s)
+on smoothed inputs.
+
+**Gail first is a constraint, not a weight:**
+
+1. A move of any other network is rejected if it predicts a protected
+   network (`NodeSharing.protected`, the shared brain) will be slower, or its
+   Gail-path latency higher, by more than ε (2 %). The prediction is based on
+   measured contention. This applies to both the import transient and the
+   steady state.
+2. A move that takes load *off* a protected owner's node is preferred. For
+   example, BANC leaving qc04 gives layer 0 back its 8 %.
+3. A protected network moves only for its own benefit. It moves only when a
+   cut it can afford is available (the v2 delta cut, below) and Gail's mirror
+   has been quiet for `NM_PLACEMENT_PROTECTED_QUIET_S`. Gail's
+   accepted/rejected counts and latency are recorded before and after the
+   move.
+
+The 22 Dec case, worked through:
+
+- **Today.** No node but qc04 can hold BANC's 46 GB import peak, so the
+  policy records "BANC stays on qc04: no other node can hold its 46,095 MB
+  import peak; layer 0 is 8 % slower beside it" and does not move it.
+- **Later.** Once the import peak falls (M7), or a node gains room, the
+  same pass proposes the move and the gate lets it through.
+
+### C. Hysteresis and anti-flap rules
+
+- **Minimum residence** per unit after any move:
+  `NM_PLACEMENT_MIN_RESIDENCE_S`, default 1800 s.
+- **No return within 6 h.** A move back to the node a unit left inside 6 h
+  needs twice the benefit threshold.
+- **Backoff after a failure.** A failed or rolled-back move puts the network
+  into an exponential backoff, from 30 min to 6 h.
+- **Concurrency.**
+  - Estate-wide, at most `NM_PLACEMENT_MAX_CONCURRENT` migrations (default 1).
+  - Each node runs one inbound import at a time (`node_loads` already
+    serialises imports).
+  - A token bucket allows `NM_PLACEMENT_MOVES_PER_HOUR` moves (default 4).
+- **Smoothing.** Inputs are EWMAs over at least 5 min. Growth bursts and
+  import transients are excluded from step-time learning: a network that is
+  importing does not count.
+- **Modes.** `NM_PLACEMENT_PROACTIVE=off|shadow|on`, default `shadow` at the
+  first release. `shadow` logs and reports the decisions and acts on none.
+- **Freeze.**
+  - Set by `NM_PLACEMENT_FREEZE=1`, or by a control-level management or MCP
+    operation (estate-wide or per network).
+  - It stops proactive moves only. Failure handling still runs, so a lost
+    node's layers are still restored elsewhere.
+  - It is shown in status with who set it and when.
+
+### D. Live owner migration on the `Runner` path
+
+A migration's states are:
+
+    Planned → Reserving → Warming → CuttingOver → Verifying → Released
+                               ↘ RolledBack ↙
+
+The state is persisted with the load-source records, so an orchestrator
+restart resumes or rolls back.
+
+1. **Reserve.**
+   - Admit the target for the import peak (#194).
+   - Declare the queued peak so other loads see it.
+   - If the target refuses, the migration stops there and nothing has
+     changed.
+2. **Cut A (non-blocking).**
+   - The source takes an on-demand owner backup (`start_owner_backup`) without
+     waiting for the 900 s cadence.
+   - The owner streams its live state without pausing (D7), keeps stepping,
+     and stays the only writer.
+3. **Warm.**
+   - The target loads cut A as a warm copy: redundant layers only, never
+     stepped, never an owner.
+   - It pays the import peak now, beside its other networks and under
+     admission. No other network waits (non-blocking-load directive).
+   - The target's decode and build time is measured, so the cutover pause can
+     be predicted before the gate commits to it.
+4. **Cutover.** One network only, at a step barrier.
+   - **v1, pause and cut:**
+     - The source pauses that network (`pause_for_handoff`) and streams the
+       final cut.
+     - The target drops its warm runner and installs the cut. Its memory peak
+       is max(warm, import), the same as any load.
+     - The pause is export + transfer + decode + build.
+     - v1 is for networks that are not protected, and only when the predicted
+       pause is at most `NM_PLACEMENT_MAX_PAUSE_MS`.
+   - **v2, delta cut (M8):**
+     - The cut carries only state that changed since cut A:
+       - per-neuron and per-synapse dynamic arrays;
+       - plasticity traces;
+       - neuromodulator state;
+       - the step counter;
+       - RNG state;
+       - growth and pruning events since cut A's topology generation, as a
+         topology delta.
+     - It is applied in place to the warm runner, with no static decode and no
+       import peak.
+     - The target pause is at most 2 s for the shared brain. If the topology
+       delta cannot be applied, the migration takes cut A again or rolls back.
+   - **Term fencing, in both versions:**
+     - The orchestrator raises the owner term of the moving layers.
+     - The target is promoted with a placement-only `LoadNetwork` at term T+1.
+     - The relay and ingress accept frames only from the current term's
+       owner, and reject term T (INV-001, INV-014).
+     - Inputs that arrive during the pause are buffered by the relay, up to a
+       bound, and delivered to the new owner. Anything beyond the bound is
+       rejected before admission and counted (INV-007).
+5. **Verify.** The target must report:
+   - the expected load fingerprint;
+   - a step equal to the cut step;
+   - steps advancing within `NM_HANDOFF_LAND_TIMEOUT_S`;
+   - a digest of the cut equal to the one the source sent.
+6. **Release.**
+   - The source unloads, or it stays as the anti-affine warm copy (spec
+     15.9) when the cost model wants one there. That saves a later warm load.
+   - An owner backup from the new owner follows soon after, so the restore
+     point follows the owner.
+
+Rollback:
+
+- **Before the cutover is committed:** the target unloads its warm copy, the
+  source resumes (`Start`), and no term changes.
+- **After the commit, before verification:** the source still holds the
+  paused state, because it is not released until the target is verified. It
+  is re-promoted at term T+2, and the target is unloaded.
+- **Orchestrator restart:** the persisted migration record decides. Before
+  the commit, roll back. After it, verify the target, or roll back to the
+  source while the source still holds the state.
+
+No worker process restarts: every step is a `LoadNetwork`, `Unload`,
+`Start` or `StreamNetworkSnapshot` command. One migration runs per network,
+and the global limit in C applies.
+
+A **warm-copy move** (a new warm copy, then dropping the old) changes no
+owner and needs no cutover. It is the first proactive action to go live
+(M5).
+
+**A bug to fix before reuse (M0b).** Autoscale's `migrate_network` stores
+the final handoff state as the *held payload*. But with D7 restores on,
+`plan_load` prefers the catalog's owner backup to the held payload. A target
+with no record would therefore restore the latest owner backup instead,
+which can be up to 900 s older, losing the learning since then. This is to be
+confirmed by a test. The fix is to register the handoff cut as an owner
+backup of the source (it is a consistent owner cut) rather than calling
+`mark_network_replaced`, which would retire every earlier restore point.
+
+### E. Sub-shards: what the engine supports today, and the plan
+
+Audit (22 Dec):
+
+- **The production unit is a whole layer, owned by one node.**
+  - `layer_shard.rs`: a worker owns a contiguous range of whole layers.
+  - `hierarchical_sharding.rs` plans 32-neuron sub-shard units (#64) but
+    merges them per layer for the compatibility executor.
+  - The proto's sub-shard messages are telemetry only.
+- **Every worker imports the whole network.** A `LoadNetwork` payload is the
+  full snapshot, and the runner then computes only its layer range. So layer
+  sharding saves compute but not memory. BANC's problem is the whole
+  network's import peak, not one layer's size.
+- **`layer_range_for_active_layers` is min..max+1.** A non-contiguous owner
+  set, for example [0, 2], would also make the worker compute layer 1, so
+  layer 1 would have two writers. It needs a guard: either a test that the
+  compatibility planner never emits non-contiguous owner sets, or a worker
+  that refuses them (M0c).
+- **`neuron_shard.rs` (`NM_BODY_SHARDS`):** env-driven lock-step groups of
+  neuron ranges, with a star topology and no failover. The orchestrator does
+  not place them. Its storage partition is blocked by growth, morphology and
+  plasticity (`partition_storage_blocker`).
+- **Stable executor:** shard-owned state and fenced migration, but on a
+  reference integer kernel only.
+
+Plan:
+
+- Real sub-shards need shard-local state and a partial import. Those are the
+  Pi 5 plan's M3 (streaming shard load: each owner receives only its shard's
+  state, and no process holds the whole network) and M4 (sub-layer shards
+  with full biology through topology transactions). This plan does not build
+  a second mechanism (D6).
+- This plan's part (M9):
+  - the cost model and gate treat a sub-shard as the placement unit;
+  - a split is triggered when a unit's import peak or steady state fits no
+    eligible node;
+  - sub-shards migrate through the same protocol (D);
+  - the simulator covers splits and merges.
+- Until then: a load that fits no node is refused with an alert that states
+  the split it would need. It never falls back onto a protected node, which
+  #194 already ensures.
+
+### F. Import peak
+
+- **The discrepancy.** The audit's model, using BANC v888 counts (188,508
+  cells, 13.64 M synapses), gives about 5-9 GB. #194 modelled 46,095 MB, and
+  qc04 measured about 53 GB.
+- **A hypothesis, unverified.** A dense matrix, for example `w_out` at
+  727 × 188,508 = 137 M cells, may be charged per cell at the 336 B
+  morphology-synapse rate, or the production checkpoint really holds dense
+  morphology.
+- **Why the local data cannot settle it.** The only local BANC file
+  (`network_drosophila_banc.json`, 692 MB, dense 10 × 2000) is not the
+  production checkpoint.
+- **M7.1, measure (read-only, run by the coordinator).**
+  - Run `examples/mem_audit.rs` on the production BANC checkpoint, to get the
+    per-section counts, dense dimensions and morphology synapse count.
+  - Read the worker's `memory.peak` around one import.
+  - Reconcile model and measurement to within ±15 %. The admission model is
+    corrected in both directions, because an over-estimate keeps BANC off
+    nodes that could hold it.
+- **M7.2, cut the peak.** Each change must be bit-identical on the load
+  parity tests:
+  - a lean route-map build, with u32 triplets and in-place deduplication
+    (about 10-12 %);
+  - an in-place morphology restore with exact capacity (about 10-12 %);
+  - connection presence built from the decode;
+  - the CSR decoded straight into `SparseRows`, so the CSR and the rows never
+    coexist;
+  - `runtime_state` and the presence CSR dropped as soon as the morphology
+    restore no longer needs them;
+  - decoding from a reader or spool without holding the payload (about 3 %);
+  - a single-pass `from_slice` decode for speed (the #192 follow-up).
+- **M7.3, bound the transient.** The Pi 5 plan's M3 chunked checkpoints bound
+  the transient to +10 % of the shard.
+
+### G. Estate-wide and GPU-aware
+
+- **Node class.**
+  - Declared by the worker through `NM_NODE_CLASS`. The default comes from the
+    hostname prefix: qc, sm, n1sdp, dpslot, rk.
+  - Reported in the heartbeat.
+  - Used only as the C_class bias and for eligibility.
+- **GPU.**
+  - Detected natively on the worker (`nm-gpu`, OpenCL device enumeration,
+    `/dev/nvidia*`, `/dev/dri`), without Tracey.
+  - Reported with device memory.
+  - Preferred only for kernels with a validated GPU path.
+- **Small nodes.** dpslot (CM5, 8-16 GB) and rk1 are eligible for units whose
+  import peak fits them. n1sdp serves the 27B LLM, so it carries a low class
+  bias and its measured contention.
+- **The control plane itself is pinned.**
+  - The orchestrator, web UI and control API are bound to qc05 by a
+    `nodeSelector`, and the owner backups sit on qc05's PVC.
+  - Relocating them is the coordinator's deploy work:
+    - backups on storage any control-plane host can reach;
+    - no `nodeSelector`.
+  - The code side, in M10: an orchestrator that starts beside running workers
+    *adopts* their placement (`AdoptLiveState`). It issues no reloads and no
+    moves during the minimum residence, so the 20 Dec "re-place everything,
+    then OOM cascade" cannot recur.
+
+### H. Decision reporting (agentic and non-blocking)
+
+- **The record.** A `PlacementDecision` holds:
+  - id, time, network, units, from, to;
+  - the action: `stay`, `move`, `warm-move`, `refuse`, `rollback`, `freeze`;
+  - cost terms before and after, the benefit and the threshold;
+  - the gate's verdict and reason;
+  - the policy version and a snapshot of the smoothed inputs;
+  - for a move, the migration state.
+- **Logged once per change.** Logs are deduplicated by signature, as
+  `warm_copy_verdicts` already does. M0 is the first instance.
+- **Where it is exposed.**
+  - `GetSystemStatus`, as an additive proto field.
+  - The web UI's `/api/status`.
+  - `/metrics`: moves, rollbacks, refusals, frozen state, and the pause
+    histogram.
+- **MCP tools** in the web UI gateway, the only HTTP surface:
+  - `placement_status` and `placement_explain(network)`, at observe level;
+  - `placement_freeze`, `placement_unfreeze` and
+    `placement_propose(network, target)`, at control level. A proposal goes
+    through the same gate.
+  - Authorisation uses the shared `service_access` contract
+    (`aarnn:observe`, `aarnn:control`).
+- **Plain English.** Explanations read like: "BANC stays on qc04: no other
+  node can hold its 46 GB import peak; layer 0 is 8 % slower beside it; it
+  moves when sm00 or qc00 has room."
+- **Non-blocking.** The policy is pure and runs on a snapshot taken off the
+  cluster lock. A pass is bounded (O(units × nodes)) and never blocks a
+  heartbeat.
+
+## Milestones
+
+**M0 — Log spam and correctness hygiene (small PRs, no behaviour flag).**
+
+- **M0a, in review.** `plan_backed_node_load` announced and recorded a load
+  on every placement pass, even when the caller then held it back. A load is
+  held back when the node refused it and still lacks room, or when the same
+  load is already queued.
+  - Effects: about 40 "load layers ... [restore]" lines a minute; a
+    load-source record rewritten (with a fresh issue time) and persisted on
+    every pass; and a held-back copy refresh holding the network's single
+    copy-refresh slot.
+  - Fix: the planned load (`PlannedBackedLoad`) changes nothing until it is
+    sent. Sending it announces and records it, and charges the slot. A load
+    that is already queued is recorded as before, but not announced again.
+  - Test: `central_backup_tests::a_planned_load_changes_nothing_until_it_is_sent`.
+  - Rollback: revert. There is no persisted-format change.
+- **M0b.** The autoscale handoff with D7 on (D, above): a failing test first,
+  then the fix (register the cut as an owner backup).
+- **M0c.** Contiguity guard: a test over the compatibility planner's outputs,
+  and a worker-side refusal of a non-contiguous active set.
+
+**M1 — Decisions, deprecations and freeze (observe only).**
+
+- The `PlacementDecision` type and its log deduplication.
+- Status fields in `GetSystemStatus` and `/api/status`, and the `/metrics`
+  counters.
+- Layer pins and `NM_AUTOSCALE_PINNED_NETWORKS` still work, but are logged once
+  at start and on every change as "deprecated: placement is automatic", and
+  shown as such in status.
+- `NM_PLACEMENT_FREEZE` is parsed and reported.
+- Today's reactive decisions (refusals, warm-copy verdicts, the N5 verdicts,
+  pin refusals) are emitted as `PlacementDecision` records.
+- Demonstration: unit tests for record and deduplication, and status-JSON
+  golden tests.
+- Safe because nothing moves.
+
+**M2 — Signals.** Additive proto fields; an old worker reports 0, which
+means "unknown". Each added signal:
+
+- per-network steps/min and the compute EWMA (from step_watch), per node;
+- spike bytes per layer per second;
+- a peer RTT probe: a small ping every 30 s over the existing channels, with
+  EWMA and p95;
+- per-network ingress frames per second;
+- node class;
+- native GPU inventory;
+- a `capabilities` bitset, so a worker can say it supports term-fenced
+  promotion and the delta cut;
+- Gail demand: the gateway posts its mirror activity summary to the
+  orchestrator over an authenticated call, or the orchestrator polls
+  `/internal/llm-mirror/activity`. The choice is recorded in the Decision
+  Log at implementation time;
+- web UI session counts.
+
+Demonstration: heartbeat round-trip tests with mixed-version fixtures (an
+old worker with the new orchestrator, and the reverse).
+
+**M3 — The estate simulator and the cost model (pure, test-only effect).**
+
+- `src/placement_policy.rs`:
+  - a pure `evaluate(&EstateView, &PolicyState, now) -> Vec<PlacementDecision>`;
+  - a `WorkloadPredictor` baseline: EWMA mean and variance per (network,
+    node), with a node-class fallback;
+  - the gate from C.
+- `src/placement_sim.rs` (tests and an example binary):
+  - a deterministic fake clock;
+  - fixtures modelled on the estate: qc00-qc05, sm00 and sm01, n1sdp, dpslot
+    and rk1, with today's caps;
+  - networks: the shared brain (per layer), BANC (a 46 GB import peak and a
+    few GB steady), tenant-aarnn, the fleet networks and a Pi-sized network;
+  - demand traces: Gail bursts, NAO frames;
+  - fault schedules: a node lost or joining, memory pressure, a growth burst,
+    a migration failing at each state.
+- Properties checked over many seeds:
+  - **no flapping:** at most k moves per unit per simulated 24 h, and no
+    return to the old node within residence;
+  - **no OOM:** on every node at every tick, the steady state plus the
+    in-flight import peaks stay within the budget;
+  - **Gail never degraded:** a protected network's predicted step time and
+    I/O RTT are never worse than its baseline + ε because another network
+    moved;
+  - **work-conserving:** an idle eligible node gets work whenever the
+    benefit clears the threshold;
+  - **convergence:** static inputs reach a fixed point within N passes;
+  - **determinism:** the same seed gives the same decision digest.
+- Named scenarios:
+  - `banc_stays_beside_l0_until_a_node_can_hold_its_import_peak`;
+  - `banc_leaves_l0_when_sm00_gains_room`;
+  - `a_node_join_draws_work_without_moving_protected_owners`;
+  - `noisy_step_times_do_not_flap`;
+  - `a_failed_migration_backs_off`.
+- Demonstration: `cargo test --lib placement_policy:: placement_sim::`.
+
+**M4 — Shadow mode in production.**
+
+- `NM_PLACEMENT_PROACTIVE=shadow` runs `evaluate` every 60 s in the
+  orchestrator and records "would move" decisions. It acts on nothing.
+- Gate to M5: the coordinator reviews at least 48 h of shadow decisions. The
+  decision rate must be within the simulator's bounds, there must be no
+  shadow flapping, and every proposed move must be explicable.
+
+**M5 — Proactive warm-copy moves, and no pins on the deploy side.**
+
+- Warm copies are relocated by cost: load the new copy, then drop the old.
+  No owner changes.
+- The coordinator removes the layer pins from swarmhpc.
+- Demonstration: orchestrator tests with workers in-process, and in
+  production, warm-move decisions with step rates unchanged.
+
+**M6 — Live owner migration v1, for networks that are not protected.**
+
+- The protocol in D with pause and cut:
+  - the owner term on `LoadNetwork` and on relay frames;
+  - the persisted migration record;
+  - rollback.
+- Order of use: the fleet networks first, then BANC.
+- Tests, in-process workers and deterministic fault points:
+  - `a_live_owner_move_keeps_one_owner_and_loses_no_steps` (IT-DIST-007
+    analogue);
+  - `a_target_failure_before_cutover_leaves_the_source_running` (CT-009);
+  - `a_source_failure_after_cutover_commit_resumes_on_the_target` (CT-010);
+  - `an_orchestrator_restart_mid_migration_resumes_or_rolls_back`;
+  - `a_stale_term_frame_is_rejected`;
+  - `inputs_during_the_cut_are_buffered_or_counted`;
+  - `no_other_network_pauses_during_a_move`.
+- Long suites run on sm01 through fly-run.
+
+**M7 — Import-peak reconciliation and reduction.**
+
+- Can run in parallel from M0. The steps are F's M7.1 to M7.3.
+- Acceptance:
+  - the model is within ±15 % of the measured peak;
+  - BANC's peak falls by a measured fraction, with the target set after
+    M7.1 (Decision Log);
+  - loads stay bit-identical.
+
+**M8 — Delta cut (v2), and moves for protected networks.**
+
+- The runner exports and applies a "dynamic section", plus the topology delta.
+- Pause at most 2 s for the shared brain.
+- Gail is measured before and after: mirror accepted/rejected and latency.
+- Only then are protected networks movable, and only inside Gail-quiet
+  windows.
+
+**M9 — Sub-shard placement.** After the Pi 5 plan's M3/M4: the placement
+unit becomes the sub-shard, with split and merge triggers, migration through
+D, and simulator coverage.
+
+**M10 — Estate-wide coverage and a relocatable control plane.**
+
+- Small nodes join the eligible set.
+- The adopt-on-start test: `an_orchestrator_start_beside_running_workers_issues_no_loads`.
+- The coordinator does the deploy-side control-plane relocation.
+
+**M11 — Pins removed.** After the rollback window, which ends with M6 stable
+for 14 days, `LayerPins` and `NM_AUTOSCALE_PINNED_NETWORKS` are removed. The
+freeze switch remains.
+
+## Progress
+
+- [x] `2026-12-22 15:30Z` Audits done:
+  - signals and status surfaces;
+  - sub-shard support;
+  - owner-move mechanics;
+  - the import-peak model.
+
+  Findings are in the orientation table and sections B-F. Evidence: code
+  reads on origin/main 932348fe.
+- [~] `2026-12-22 16:35Z` M0a (log spam). Branch `fix/backed-load-log-spam`,
+  commit 38f1689d. It is a draft PR awaiting CI and the coordinator's review.
+  - `cargo check --locked --all-features --lib --bins --tests`: rc 0, with no
+    warnings in the changed lines.
+  - `central_backup node_loads:: node_sharing:: placement
+    distributed::tests::a_refused`: 152 passed.
+  - `distributed:: snapshot_payload_tests migration_log_tests placement
+    autoscale`: 382 passed and 1 failed. The failure was
+    `nonblocking_tests::a_long_import_never_slows_the_networks_already_stepping`.
+    The network "stood still for 2104 ms" on two attempts, which matches
+    cool-run's 2 s thermal freezes of the build slice (logged at the same
+    time). Run on its own twice, with no freezes, `nonblocking_tests::`
+    passed both times: 18 passed, 0 failed, 1 ignored.
+- [ ] M0b, M0c.
+- [ ] Coordinator review of this plan (the gate before M1 coding).
+- [ ] M1-M11.
+
+## Validation and acceptance
+
+- **Unit and property tests.**
+  - The named tests in M0-M10.
+  - Simulator properties over at least 1,000 seeds per scenario, with the
+    failing seeds saved.
+  - The decision digest is stable for a fixed seed.
+- **Orchestrator tests.** In-process workers, using the existing fixtures,
+  with deterministic fault points (no sleeps; fake clock where possible).
+- **Production evidence**, recorded here for each step:
+  - shadow decision logs (M4);
+  - step rates before and after each move: steps/min per network, from
+    step_watch;
+  - memory peaks per node: cgroup `memory.peak` around each import;
+  - cutover pause per move;
+  - rollbacks and their reasons;
+  - Gail mirror accepted/rejected and latency, before and after any move on
+    or beside a protected network.
+- **Acceptance of the whole plan:**
+  - no pins in config or code;
+  - at least one proactive move of each kind in production:
+    - a warm copy;
+    - an unprotected owner;
+    - BANC;
+    - a shared-brain layer, using the delta cut;
+  - each with its recorded benefit, no OOM, and no Gail degradation (no rise
+    in rejections, and p95 latency within 2 %);
+  - no flapping over 7 days, meaning at most the bound of moves per unit;
+  - the import-peak model within ±15 %;
+  - a sub-shard split exercised in the simulator and, after the Pi 5 plan's
+    M4, on the cluster.
+
+## Rollout, compatibility and rollback
+
+Order:
+
+1. **M0** (bug fixes, no flag).
+2. **M1 and M2** (observe only; additive proto).
+3. **M3** (pure).
+4. **M4**, shadow for at least 48 h.
+5. **The coordinator removes the pins** on the deploy side.
+6. **M5**, warm moves.
+7. **M6**, owner moves: the fleet networks first, then BANC.
+8. **M7**, at any time, as early as possible: it widens every later choice.
+9. **M8**, the shared brain.
+10. **M9 and M10**.
+11. **M11**.
+
+Compatibility:
+
+- **Proto fields are additive.** Old workers report zeros, which the policy
+  reads as unknown. It never moves a unit proactively onto or off a node
+  whose capability bits are missing.
+- **Owner term.** A new field. An old worker ignores it, so owner moves need
+  the capability bit on both nodes.
+- **Persisted records gain optional fields.** Old records load with defaults.
+
+Rollback:
+
+- `NM_PLACEMENT_PROACTIVE=off` returns to today's reactive placement.
+- `NM_PLACEMENT_FREEZE=1` stops moves at once.
+- A migration in flight rolls back through its record.
+- Pins are still honoured until M11.
+- No step requires a worker restart. Any restart of the orchestrator or a
+  worker follows the quiet-restart policy and is the coordinator's call.
+
+## Risks and mitigations
+
+- **Flapping, or noisy step times driving moves.**
+  - Mitigation: EWMA, the sustain window, minimum residence, the threshold
+    for a return move, the token bucket, and the simulator's properties.
+- **A move loses learning.**
+  - Mitigation: the source keeps its paused state until the target is
+    verified, v1 cuts the exact state, and M0b closes the handoff/D7 gap.
+- **Two owners for a moment.**
+  - Mitigation: the source pauses before promotion, the term fences the old
+    owner, and relay frames from a stale term are rejected.
+- **The target's import slows the networks already on it**, as layer 0 lost
+  8 % beside BANC's import and residence.
+  - Mitigation: the predicted contention is part of the gate, Gail first
+    vetoes, imports prefer nodes without protected owners, and import
+    threads are limited during the import.
+- **The 46 GB model is wrong in either direction.**
+  - Mitigation: M7.1 measures before M6 moves BANC.
+- **Orchestrator restart, or qc05 loss, mid-migration.**
+  - Mitigation: the persisted record and adopt-on-start (M10). Relocating the
+    control plane is the coordinator's deploy work.
+- **Signal overhead.**
+  - Mitigation: RTT probes are 30 s pings of a few bytes, and demand
+    summaries are aggregated in the gateway.
+- **Warm copies growing on their own** (11 Dec finding).
+  - Mitigation: verify in M5 that warm copies are not stepped (Pi 5 plan
+    M1). A warm copy that has grown is not a valid cut-A base.
+- **Laptop thermal limits.**
+  - Mitigation: heavy suites run on sm01's slice, one job at a time.
+
+## Surprises & Discoveries
+
+- `2026-12-22`, the log spam.
+  - What happened: the "load layers ..." line came from
+    `plan_backed_node_load`, which announced and *recorded* every planned
+    load before the caller decided to hold it back (refused, or already
+    queued).
+  - Side effects:
+    - the record's issue time changed on every pass, so the load-source file
+      was rewritten on every pass for each refusing node;
+    - a held-back copy refresh took the network's single copy-refresh slot,
+      which could starve other nodes' refreshes.
+  - Fixed in M0a.
+- `2026-12-22`, the autoscale handoff (to be confirmed by a test in M0b):
+  `migrate_network` hands its final state to the held payload, but with D7
+  restores on, `plan_load` prefers the catalog's owner backup to the held
+  payload.
+- `2026-12-22`, contiguous layer ranges: the worker's active range is
+  min..max+1 (`layer_range_for_active_layers`), so a non-contiguous owner set
+  would make two writers.
+- `2026-12-22`, the Gail path runs through the orchestrator: mirror input
+  enters through the orchestrator address, and the orchestrator relays spikes
+  (`stream_spikes` excludes the sender). The orchestrator's host is therefore
+  part of the shared brain's latency.
+- `2026-12-22`, a second pin list: autoscale has its own
+  (`NM_AUTOSCALE_PINNED_NETWORKS`).
+- `2026-12-22`, no MCP: aarnn_rust has no MCP endpoint.
+- `2026-12-22`, the import-peak model disagrees with itself:
+  - the audit model gives about 5-9 GB for BANC v888 counts;
+  - #194 modelled 46 GB;
+  - qc04 measured about 53 GB.
+
+  M7.1 resolves this.
+
+## Decision Log
+
+- **D1, 22 Dec: where the policy lives.**
+  - Decision: a new pure module, `placement_policy.rs`, beside autoscale. It
+    shares autoscale's event history, dry-run and metrics glue.
+  - Alternatives considered:
+    - extending `hierarchical_sharding.rs`: rejected, because the planner
+      answers "fits", not "should move";
+    - using `placement_controller.rs`: rejected for now, because its types
+      (`LogicalTag`, `ShardId`, `PlacementPlan`) belong to the stable
+      executor. Its policy fields are mirrored, so the configuration matches
+      when the paths converge.
+  - Approval: pending coordinator review.
+- **D2, 22 Dec: pins.**
+  - Decision: pins remain a deprecated compatibility input. They are honoured,
+    logged as deprecated, and removed in M11. There is no new pin mechanism,
+    and the only override is the freeze switch.
+  - Authority: owner directive of 22 Dec, and the coordinator.
+- **D3, 22 Dec: admission stays hard.**
+  - Decision: admission stays hard and separate (#194). Cost never overrides
+    it.
+  - Authority: the #194 incident.
+- **D4, 22 Dec: Gail first.**
+  - Decision: Gail first is a constraint with ε = 2 %, not a weight.
+  - Authority: the owner's direction of 8 Dec (Gail priority).
+- **D5, 22 Dec: catch-up on the `Runner` path.**
+  - Decision: cuts, not log replay. v1 is pause and cut for networks that are
+    not protected; v2 is the delta cut for protected ones.
+  - Consequence: fast-biological, not deterministic-reference. A causal-log
+    fast-forward waits for the stable executor.
+  - Spec conflict: none. This is spec 15.8 without a write-ahead log, with the
+    limit recorded.
+- **D6, 22 Dec: sub-shards.**
+  - Decision: sub-shard state comes from the Pi 5 plan's M3/M4. There is no
+    parallel mechanism here.
+- **D7, 22 Dec: what M0a records.**
+  - Decision:
+    - a load-source record means "the load last sent", so a planned load that
+      is held back is not recorded;
+    - a load already queued is recorded as before.
+  - Persisted format: unchanged.
+- **Open, for the coordinator:**
+  - the default weights and thresholds (15 %, 1800 s residence, 600 s
+    sustain, 4 moves/h, 1 concurrent);
+  - whether BANC may stay beside layer 0 at −8 % as a last resort with an
+    alert. The plan says yes, because no other node can hold it;
+  - the v1 pause budget for networks that are not protected;
+  - push or poll for Gail demand (M2);
+  - the target for BANC's import peak after M7.1.
+
+## Outcomes & Retrospective
+
+Nothing yet.
