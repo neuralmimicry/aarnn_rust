@@ -1115,6 +1115,9 @@ pub struct SnapshotMetadata {
     /// Whether the snapshot stores a morphology (`runtime_state.morph`),
     /// which the import restores.
     pub stores_morphology: bool,
+    /// Whether it carries its runtime state (`runtime_state`): import
+    /// rewiring, which sparse layers do not run, runs only without it.
+    pub has_runtime_state: bool,
 }
 
 /// Whether a snapshot stores its morphology (`runtime_state.morph`); the
@@ -1759,7 +1762,10 @@ pub fn estimate_runner_memory_breakdown_for(
         );
     let cells_hidden: u64 = sizes.iter().sum();
     let loads_sparse = meta.loads_sparse();
-    let per_cell = match loads_sparse {
+    // The sparse per-cell rate was fitted on complete connectomes (sparse by
+    // their storage); a network sparse only by its density keeps the dense
+    // rate, which covers its cells' morphology.
+    let per_cell = match meta.loads_sparse_by_storage() {
         true => ESTIMATE_BYTES_PER_CELL_SPARSE,
         false => ESTIMATE_BYTES_PER_CELL,
     };
@@ -2160,6 +2166,7 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
             .runtime_state
             .as_ref()
             .is_some_and(|state| state.morph.is_some()),
+        has_runtime_state: raw.runtime_state.is_some(),
     })
 }
 
@@ -12485,12 +12492,15 @@ impl Runner {
         let snapshot_presence_out = snap.p_out.take();
         // Load the weights and check what their storage supports before the
         // runner changes: a refused import leaves it as it was.
-        let (storage, dense_max) = (
-            snap.net.weight_storage,
-            snap.net.weight_storage_dense_max_bytes,
-        );
-        let (w_in, sparse_in) =
-            sparse::load_matrix("w_in", std::mem::take(&mut snap.w_in), storage, dense_max)?;
+        // A matrix loads sparse by the network's storage, or by its density
+        // (`sparse::loads_sparse_under`).
+        let has_runtime_state = snapshot_runtime_state.is_some();
+        let (w_in, sparse_in) = sparse::load_matrix(
+            "w_in",
+            std::mem::take(&mut snap.w_in),
+            &snap.net,
+            has_runtime_state,
+        )?;
         let w_hh_fwd = std::mem::take(&mut snap.w_hh_fwd)
             .into_iter()
             .map(nd_from_mat_owned)
@@ -12501,11 +12511,15 @@ impl Runner {
             .collect::<anyhow::Result<_>>()?;
         let (w_hh_rec, sparse_rec) = sparse::load_recurrent_matrices(
             std::mem::take(&mut snap.w_hh_rec),
-            storage,
-            dense_max,
+            &snap.net,
+            has_runtime_state,
         )?;
-        let (w_out, sparse_out) =
-            sparse::load_matrix("w_out", std::mem::take(&mut snap.w_out), storage, dense_max)?;
+        let (w_out, sparse_out) = sparse::load_matrix(
+            "w_out",
+            std::mem::take(&mut snap.w_out),
+            &snap.net,
+            has_runtime_state,
+        )?;
         let any_sparse =
             sparse_in.is_some() || sparse_out.is_some() || sparse_rec.iter().any(Option::is_some);
         sparse::check_sparse_net(&snap.net, any_sparse)?;

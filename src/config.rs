@@ -854,6 +854,42 @@ fn weight_storage_dense_max_bytes_default() -> u64 {
     WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
 }
 
+/// Default [`NetworkConfig::weight_storage_sparse_density_max`]: 5 %.
+///
+/// Per synapse, a sparse matrix holds 25 bytes once running (12 in its row,
+/// 4 in the presence ledger's track, 9 that running adds: the estimate's
+/// rates), and a dense one 8.125 bytes a cell (the weight and a ledger
+/// bit), so the sparse form is the smaller below about 32 % density. Per
+/// step, the dense recurrent loop reads a spike for every cell and the
+/// sparse one an index and a spike for every synapse, so it is the cheaper
+/// below at least that density too. 5 % keeps a margin of 6.5 times on
+/// both: the sparse form's other costs (a synapse inserted into a row moves
+/// the row's tail, a lookup searches the row, no device kernels) never
+/// outweigh what it saves, and a network denser than that keeps the form it
+/// ran in before.
+pub const WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT: f64 = 0.05;
+
+/// Default [`NetworkConfig::weight_storage_density_min_bytes`]: 64 MiB, a
+/// matrix of 2,896 x 2,896 cells. Smaller matrices (designed networks) keep
+/// their storage: the most density could save on one is 64 MiB.
+pub const WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT: u64 = 64 << 20;
+
+fn weight_storage_sparse_density_max_is_default(v: &f64) -> bool {
+    *v == WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT
+}
+
+fn weight_storage_sparse_density_max_default() -> f64 {
+    WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT
+}
+
+fn weight_storage_density_min_bytes_is_default(v: &u64) -> bool {
+    *v == WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT
+}
+
+fn weight_storage_density_min_bytes_default() -> u64 {
+    WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxonDelayModel {
@@ -4017,6 +4053,28 @@ pub struct NetworkConfig {
         skip_serializing_if = "weight_storage_dense_max_bytes_is_default"
     )]
     pub weight_storage_dense_max_bytes: u64,
+    /// A weight matrix (`w_in`, a recurrent one, `w_out`) of at least
+    /// [`Self::weight_storage_density_min_bytes`] dense whose non-zero cells
+    /// are fewer than this fraction of its cells loads sparse, whatever
+    /// [`Self::weight_storage`] says (default
+    /// [`WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT`], 5 %; 0 turns it off).
+    /// Exact: an absent synapse adds nothing, so either form gives the same
+    /// results. Not for a network that turns on what sparse layers do not
+    /// run (routed morphology, or import rewiring of a network file): it
+    /// loads as its storage says.
+    #[serde(
+        default = "weight_storage_sparse_density_max_default",
+        skip_serializing_if = "weight_storage_sparse_density_max_is_default"
+    )]
+    pub weight_storage_sparse_density_max: f64,
+    /// The dense size (bytes) from which a matrix's density decides its
+    /// storage ([`Self::weight_storage_sparse_density_max`]; default
+    /// [`WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT`], 64 MiB).
+    #[serde(
+        default = "weight_storage_density_min_bytes_default",
+        skip_serializing_if = "weight_storage_density_min_bytes_is_default"
+    )]
+    pub weight_storage_density_min_bytes: u64,
 
     // --- UI Configuration ---
     /// Target frame rate for the visualization engine.
@@ -4261,6 +4319,8 @@ impl Default for NetworkConfig {
             deployment: DeploymentConfig::default(),
             weight_storage: WeightStorage::Dense,
             weight_storage_dense_max_bytes: WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT,
+            weight_storage_sparse_density_max: WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT,
+            weight_storage_density_min_bytes: WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT,
             ui_target_fps: 60.0,
         };
         apply_aarnn_human_biomimicry_defaults(&mut cfg);

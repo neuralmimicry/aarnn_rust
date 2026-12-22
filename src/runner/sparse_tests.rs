@@ -713,6 +713,221 @@ mod growth_parity {
         let changes = assert_runners_match(reference(), io_only, 200, 25);
         assert!(changes >= 1, "dense recurrence, sparse I/O: grew");
     }
+
+    /// M7.2b: dense-stored networks whose matrices load sparse by their
+    /// density grow, prune and learn exactly as their dense forms, step
+    /// for step (spikes, voltages, sizes, weights, presence, long-term
+    /// connections).
+    #[test]
+    fn matrices_sparse_by_density_grow_and_learn_like_dense() {
+        for (name, json, steps) in [
+            ("layer 0 growth", fast_growing_layer_zero(), 300),
+            ("growth and removal", growth_heavy_without_morphology(), 400),
+        ] {
+            let d = density_twin(&json, 0.0, 0);
+            let s = density_twin(&json, EVERY_MATRIX, 0);
+            assert!(
+                s.net.weight_storage.is_dense(),
+                "{name}: the setting is kept"
+            );
+            // Every matrix with cells: an empty one (no sensory channels,
+            // no outputs) has no density and keeps its storage.
+            let layers = s.w_hh_rec.len();
+            let (rows_in, cols_in) = s.in_dim();
+            let (rows_out, cols_out) = s.out_dim();
+            let expected = (
+                rows_in * cols_in > 0,
+                vec![true; layers],
+                rows_out * cols_out > 0,
+            );
+            assert_eq!(storage_of(&s), expected, "{name}");
+            let changes = assert_runners_match(d, s, steps, 25);
+            assert!(
+                changes >= 1,
+                "{name}: the network grew ({changes} size changes)"
+            );
+        }
+    }
+}
+
+// ------------------------------------------------- storage by density (M7.2b)
+
+/// A density threshold above any matrix's (fewer non-zero cells than 101 %
+/// of its cells): every `w_in`, recurrent and `w_out` matrix loads sparse.
+const EVERY_MATRIX: f64 = 1.01;
+
+/// `json` restored under dense storage with the density rule at `max` (0:
+/// off) from `min_bytes` dense.
+fn density_twin(json: &str, max: f64, min_bytes: u64) -> Runner {
+    let mut v: serde_json::Value = serde_json::from_str(json).expect("snapshot json");
+    v["net"]["weight_storage"] = serde_json::to_value(WeightStorage::Dense).expect("storage");
+    v["net"]["weight_storage_sparse_density_max"] = max.into();
+    v["net"]["weight_storage_density_min_bytes"] = min_bytes.into();
+    reimport(&v.to_string())
+}
+
+/// A runner restored from `text` (as `twin`, keeping its storage).
+fn reimport(text: &str) -> Runner {
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    r.import_network_json(text).expect("import");
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    r.set_morpho_async(false);
+    r
+}
+
+/// M7.2b: a dense-stored network whose matrices load sparse by their
+/// density runs exactly as its dense form, step for step (one and two
+/// hidden layers, plasticity on, graded transmission). Growth: see
+/// `growth_parity::matrices_sparse_by_density_grow_and_learn_like_dense`.
+#[test]
+fn a_layer_sparse_by_density_steps_like_its_dense_form() {
+    for (layers, graded) in [(1, false), (2, false), (1, true)] {
+        let json = small_network(layers, false, true, graded);
+        let d = density_twin(&json, 0.0, 0);
+        let s = density_twin(&json, EVERY_MATRIX, 0);
+        assert!(
+            !d.any_sparse_weights(),
+            "the rule off keeps every matrix dense"
+        );
+        assert!(s.net.weight_storage.is_dense(), "the setting is kept");
+        // Every recurrent matrix the network stores (a network without
+        // growth keeps its profile's layers).
+        let stored = s.w_hh_rec.len();
+        assert_eq!(storage_of(&s), (true, vec![true; stored], true));
+        assert_runners_match(d, s, 120, 20);
+    }
+}
+
+/// With the defaults (5 %, from 64 MiB) BANC v888's recurrent matrix
+/// (18,189 x 18,189, no synapse) loads sparse, and so does one at 4 %; one
+/// at 6 %, one of unknown synapses, one under 64 MiB and any under routed
+/// morphology keep their storage.
+#[test]
+fn the_default_density_rule_takes_large_nearly_empty_matrices_only() {
+    let mut net = NetworkConfig::default();
+    net.use_morphology = false;
+    let banc = (18_189, 18_189);
+    let cells = 18_189u64 * 18_189;
+    let by_density = |net: &NetworkConfig, shape, synapses| {
+        sparse::sparse_by_density(net, shape, synapses, true)
+    };
+    assert!(by_density(&net, banc, Some(0)));
+    assert!(by_density(&net, banc, Some(cells * 4 / 100)));
+    assert!(!by_density(&net, banc, Some(cells * 6 / 100)));
+    assert!(!by_density(&net, banc, None), "synapses unknown: as stored");
+    // 64 MiB is 2,896.3 cells square.
+    assert!(!by_density(&net, (2_896, 2_896), Some(0)));
+    assert!(by_density(&net, (2_897, 2_897), Some(0)));
+    let mut morphology = net.clone();
+    morphology.use_morphology = true;
+    assert!(!by_density(&morphology, banc, Some(0)));
+    let mut off = net.clone();
+    off.weight_storage_sparse_density_max = 0.0;
+    assert!(!by_density(&off, banc, Some(0)));
+}
+
+/// The density decides strictly below the threshold, from the minimum
+/// size, and never for a network whose features sparse layers do not run
+/// (its import still succeeds, dense). A network sparse by density
+/// re-imports its own snapshot (CSR, dense storage) sparse; the metadata
+/// knows that one, and charges a matrix whose density only the import
+/// counts (dense `data`) as dense, more than the import holds.
+#[test]
+fn density_decides_storage_below_its_threshold_from_its_size() {
+    let json = small_network(1, false, true, false);
+    let d = density_twin(&json, 0.0, 0);
+    let (rows, cols) = d.w_hh_rec[0].dim();
+    let nonzero = d.w_hh_rec[0].iter().filter(|&&w| w != 0.0).count();
+    let density = nonzero as f64 / (rows * cols) as f64;
+    assert!(
+        density > 0.05 && density < 0.95,
+        "fixture density {density}"
+    );
+    let bytes = (rows * cols * 8) as u64;
+    assert!(density_twin(&json, density * 1.001, 0).rec_is_sparse(0));
+    assert!(!density_twin(&json, density * 0.999, 0).rec_is_sparse(0));
+    assert!(density_twin(&json, EVERY_MATRIX, bytes).rec_is_sparse(0));
+    assert!(!density_twin(&json, EVERY_MATRIX, bytes + 1).rec_is_sparse(0));
+
+    let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        edit(&mut v);
+        v.to_string()
+    };
+    let morphology = edited(&|v| v["net"]["use_morphology"] = true.into());
+    let r = density_twin(&morphology, EVERY_MATRIX, 0);
+    assert!(
+        !r.any_sparse_weights() && r.net.use_morphology,
+        "routed morphology: dense"
+    );
+    #[cfg(feature = "growth3d")]
+    {
+        let rewiring = |v: &mut serde_json::Value| {
+            v["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+            v["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.8.into();
+        };
+        let file = edited(&|v| {
+            rewiring(v);
+            v["runtime_state"] = serde_json::Value::Null;
+        });
+        assert!(
+            !density_twin(&file, EVERY_MATRIX, 0).any_sparse_weights(),
+            "import rewiring of a network file: dense"
+        );
+        let stepped = edited(&|v| rewiring(v));
+        assert!(
+            density_twin(&stepped, EVERY_MATRIX, 0).rec_is_sparse(0),
+            "with runtime state, rewiring does not run"
+        );
+    }
+
+    // A configuration turning routed morphology on is refused, as for any
+    // sparse layer, and the network keeps running as it was.
+    let mut s = density_twin(&json, EVERY_MATRIX, 0);
+    let mut cfg = s.net.clone();
+    cfg.use_morphology = true;
+    assert!(!s.apply_config(cfg));
+    assert!(!s.net.use_morphology && s.rec_is_sparse(0));
+
+    // Its own snapshot: CSR under dense storage, re-imported sparse.
+    let text = serde_json::to_string(&s.snapshot()).expect("snapshot json");
+    let back = reimport(&text);
+    assert!(back.rec_is_sparse(0) && back.net.weight_storage.is_dense());
+    assert_eq!(all_weights(&back), all_weights(&s));
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.loads_sparse() && !meta.loads_sparse_by_storage());
+    assert!(!decode(&text).loads_sparse(), "by its storage: dense");
+    let estimate = estimate_runner_memory(&meta, text.len() as u64);
+    assert!(estimate.steady > connection_heap_bytes(&back));
+
+    // Dense `data`: the import counts its synapses, the metadata does not
+    // and charges it as with the rule off.
+    let dense_text = |max: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        v["net"]["weight_storage_sparse_density_max"] = max.into();
+        v["net"]["weight_storage_density_min_bytes"] = 0.into();
+        v.to_string()
+    };
+    let (on, off) = (dense_text(EVERY_MATRIX), dense_text(0.0));
+    let meta_on = decode_snapshot_metadata_from_slice(on.as_bytes()).expect("metadata");
+    let meta_off = decode_snapshot_metadata_from_slice(off.as_bytes()).expect("metadata");
+    assert!(!meta_on.loads_sparse());
+    assert!(meta_on.loads_sparse_by_density(rows, cols, nonzero as u64));
+    assert_eq!(
+        estimate_runner_memory(&meta_on, on.len() as u64),
+        estimate_runner_memory(&meta_off, on.len() as u64)
+    );
+    let loaded = reimport(&on);
+    assert!(loaded.rec_is_sparse(0));
+    assert!(
+        estimate_runner_memory(&meta_on, on.len() as u64).steady > connection_heap_bytes(&loaded)
+    );
 }
 
 /// The step's per-cell passes on Rayon (graded release and the sparse

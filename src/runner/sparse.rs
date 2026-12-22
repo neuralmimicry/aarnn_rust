@@ -292,17 +292,127 @@ pub(super) fn stores_sparse(
     }
 }
 
-/// Load one snapshot matrix under `storage` (see [`load_recurrent_matrices`]):
+/// Why the density of a matrix may not decide its storage under `net`
+/// (`None`: it may, [`sparse_by_density`]): the rule is off, or `net` turns
+/// on what sparse layers do not run (an import would refuse them,
+/// [`check_sparse_net`] and `check_sparse_rewiring`). `has_runtime_state`:
+/// whether the snapshot carries its runtime state (import rewiring runs
+/// only without it).
+pub(super) fn density_rule_blocker(
+    net: &NetworkConfig,
+    has_runtime_state: bool,
+) -> Option<&'static str> {
+    let max = net.weight_storage_sparse_density_max;
+    if max.is_nan() || max <= 0.0 {
+        Some("off (weight_storage_sparse_density_max = 0)")
+    } else if net.use_morphology {
+        Some("routed morphology (use_morphology)")
+    } else if !has_runtime_state && import_rewiring_changes_synapses(net) {
+        Some("import rewiring of a network file")
+    } else {
+        None
+    }
+}
+
+/// Whether the density of a `rows x cols` matrix decides its storage under
+/// `net`: the rule applies ([`density_rule_blocker`]) and the matrix is at
+/// least `weight_storage_density_min_bytes` dense. Only then are its
+/// non-zero values counted.
+fn density_applies(
+    net: &NetworkConfig,
+    (rows, cols): (usize, usize),
+    has_runtime_state: bool,
+) -> bool {
+    rows > 0
+        && cols > 0
+        && SparseRows::dense_bytes(rows, cols) >= u128::from(net.weight_storage_density_min_bytes)
+        && density_rule_blocker(net, has_runtime_state).is_none()
+}
+
+/// Whether a `rows x cols` matrix of `nonzero` synapses (`None`: unknown)
+/// loads sparse by its density, whatever the storage: it holds fewer than
+/// `weight_storage_sparse_density_max` of its cells and its density decides
+/// ([`density_applies`]). Exact: an absent synapse adds nothing to any sum
+/// (`sparse_spike_drive`), so a sparse layer runs as the dense one does
+/// (`sparse_tests::a_layer_sparse_by_density_steps_like_its_dense_form`).
+pub(super) fn sparse_by_density(
+    net: &NetworkConfig,
+    (rows, cols): (usize, usize),
+    nonzero: Option<u64>,
+    has_runtime_state: bool,
+) -> bool {
+    let cells = rows as f64 * cols as f64;
+    density_applies(net, (rows, cols), has_runtime_state)
+        && nonzero.is_some_and(|n| (n as f64) < net.weight_storage_sparse_density_max * cells)
+}
+
+/// Whether a matrix loads sparse under `net`: by its storage
+/// ([`stores_sparse`]) or by its density ([`sparse_by_density`]). The
+/// import ([`load_matrix`]) and the memory estimate decide alike; the
+/// estimate, which does not count the non-zero values of dense `data`,
+/// charges such a matrix dense (more than it holds).
+pub(super) fn loads_sparse_under(
+    net: &NetworkConfig,
+    shape: (usize, usize),
+    csr: bool,
+    nonzero: Option<u64>,
+    has_runtime_state: bool,
+) -> bool {
+    stores_sparse(
+        net.weight_storage,
+        net.weight_storage_dense_max_bytes,
+        shape,
+        csr,
+    ) || sparse_by_density(net, shape, nonzero, has_runtime_state)
+}
+
+/// Synapses of snapshot matrix `m` when its density decides its storage
+/// ([`density_applies`]; `None` otherwise, and for a shape-only matrix): its
+/// CSR entries, or the non-zero values of its dense `data`, counted.
+fn snapshot_matrix_nonzero(
+    net: &NetworkConfig,
+    m: &Matrix2,
+    has_runtime_state: bool,
+) -> Option<u64> {
+    if !density_applies(net, (m.rows, m.cols), has_runtime_state) {
+        return None;
+    }
+    match &m.csr {
+        Some(csr) => Some(csr.indptr.last().copied().unwrap_or(0)),
+        None if m.data.is_empty() => None,
+        None => Some(m.data.iter().filter(|&&w| w != 0.0).count() as u64),
+    }
+}
+
+/// Load one snapshot matrix under `net` (see [`load_recurrent_matrices`]):
 /// its dense array, or a placeholder of its row count and its sparse rows.
+/// `has_runtime_state`: whether the snapshot carries its runtime state.
 pub(super) fn load_matrix(
     name: &str,
     m: Matrix2,
-    storage: WeightStorage,
-    dense_max_bytes: u64,
+    net: &NetworkConfig,
+    has_runtime_state: bool,
 ) -> anyhow::Result<(Array2<f64>, Option<SparseRows>)> {
     let (rows, cols) = (m.rows, m.cols);
-    if !stores_sparse(storage, dense_max_bytes, (rows, cols), m.csr.is_some()) {
+    let nonzero = snapshot_matrix_nonzero(net, &m, has_runtime_state);
+    let csr = m.csr.is_some();
+    if !loads_sparse_under(net, (rows, cols), csr, nonzero, has_runtime_state) {
         return Ok((dense_from_snapshot_matrix(m)?, None));
+    }
+    let by_storage = stores_sparse(
+        net.weight_storage,
+        net.weight_storage_dense_max_bytes,
+        (rows, cols),
+        csr,
+    );
+    if !by_storage && let Some(nonzero) = nonzero {
+        nm_log!(
+            "[weights] {name} ({rows} x {cols}, {nonzero} synapses: {:.3} % of its cells) loads \
+             sparse by its density (below {} %, weight_storage_sparse_density_max); it runs \
+             exactly as dense",
+            100.0 * nonzero as f64 / (rows as f64 * cols as f64),
+            100.0 * net.weight_storage_sparse_density_max
+        );
     }
     let rows_sparse = match m.csr {
         Some(csr) => SparseRows::from_csr(rows, cols, csr)
@@ -314,18 +424,20 @@ pub(super) fn load_matrix(
     Ok((sparse_placeholder(rows_sparse.nrows()), Some(rows_sparse)))
 }
 
-/// Load the snapshot's recurrent matrices under `storage`: CSR is built
+/// Load the snapshot's recurrent matrices under `net`: CSR is built
 /// straight into [`SparseRows`] (never densified) unless the network asks
-/// for dense storage.
+/// for dense storage and the matrix is too dense for its density to decide
+/// ([`loads_sparse_under`]).
 pub(super) fn load_recurrent_matrices(
     matrices: Vec<Matrix2>,
-    storage: WeightStorage,
-    dense_max_bytes: u64,
+    net: &NetworkConfig,
+    has_runtime_state: bool,
 ) -> anyhow::Result<(Vec<Array2<f64>>, Vec<Option<SparseRows>>)> {
     let mut dense = Vec::with_capacity(matrices.len());
     let mut sparse = Vec::with_capacity(matrices.len());
     for (l, m) in matrices.into_iter().enumerate() {
-        let (d, sp) = load_matrix(&format!("w_hh_rec[{l}]"), m, storage, dense_max_bytes)?;
+        let name = format!("w_hh_rec[{l}]");
+        let (d, sp) = load_matrix(&name, m, net, has_runtime_state)?;
         dense.push(d);
         sparse.push(sp);
     }
@@ -338,7 +450,9 @@ impl Snapshot {
     /// Whether any of its weight matrices (`w_in`, `w_hh_rec`, `w_out`)
     /// loads sparse under its network's storage ([`stores_sparse`]). Such a
     /// snapshot is imported into an import shell
-    /// ([`Runner::for_snapshot_import`]).
+    /// ([`Runner::for_snapshot_import`]). A matrix that loads sparse only by
+    /// its density ([`sparse_by_density`]) does not count: it changes how
+    /// the import stores it, not the runner the snapshot is imported into.
     pub fn loads_sparse(&self) -> bool {
         let net = &self.net;
         let sparse = |m: &Matrix2| {
@@ -359,8 +473,8 @@ impl Runner {
     /// [`Runner::new`] of `net` would build its matrices at the configured
     /// size and its morphology, only for the import to replace them.
     ///
-    /// - For a snapshot that loads sparse (`loads_sparse`:
-    ///   [`Snapshot::loads_sparse`] or [`SnapshotMetadata::loads_sparse`]):
+    /// - For a snapshot that loads sparse by its storage (`loads_sparse`:
+    ///   [`Snapshot::loads_sparse`]):
     ///   an [`Runner::import_shell`] (`net` unused), as before. A
     ///   connectome's configuration built dense is BANC's 160,000 cells:
     ///   205 GB. Its import takes the I/O defaults (feedback map, growth
@@ -448,14 +562,37 @@ pub struct SnapshotMatrixMetadata {
 }
 
 impl SnapshotMatrixMetadata {
-    /// Whether it loads sparse under `net`'s storage ([`stores_sparse`]).
-    pub fn loads_sparse(&self, net: &NetworkConfig) -> bool {
+    /// Whether it loads sparse under `net` ([`loads_sparse_under`]), by its
+    /// storage or, when the decoder knows its synapses
+    /// ([`Self::known_synapses`]), by its density. `has_runtime_state`:
+    /// whether the snapshot carries its runtime state.
+    pub fn loads_sparse(&self, net: &NetworkConfig, has_runtime_state: bool) -> bool {
+        loads_sparse_under(
+            net,
+            (self.rows, self.cols),
+            self.csr_entries.is_some(),
+            self.known_synapses(),
+            has_runtime_state,
+        )
+    }
+
+    /// Whether it loads sparse by `net`'s storage alone ([`stores_sparse`]).
+    pub fn stores_sparse(&self, net: &NetworkConfig) -> bool {
         stores_sparse(
             net.weight_storage,
             net.weight_storage_dense_max_bytes,
             (self.rows, self.cols),
             self.csr_entries.is_some(),
         )
+    }
+
+    /// Its synapses, when the decoder knows them: the entries of its CSR
+    /// form. The decoder does not count the non-zero values of dense `data`
+    /// (they would have to be parsed): such a matrix is charged as its
+    /// storage says, dense (more than it holds) when the import loads it
+    /// sparse by its density.
+    pub fn known_synapses(&self) -> Option<u64> {
+        self.csr_entries
     }
 
     /// Synapses it holds stored sparse: its CSR entries, none when
@@ -471,12 +608,46 @@ impl SnapshotMatrixMetadata {
 }
 
 impl SnapshotMetadata {
-    /// [`Snapshot::loads_sparse`] from the metadata alone.
+    /// [`Snapshot::loads_sparse`] from the metadata alone (a matrix that
+    /// loads sparse only by the density of its dense `data` reads dense:
+    /// [`SnapshotMatrixMetadata::known_synapses`]).
     pub fn loads_sparse(&self) -> bool {
+        self.sparse_matrices()
+            .any(|m| m.loads_sparse(&self.net, self.has_runtime_state))
+    }
+
+    /// Whether a matrix loads sparse by the network's storage alone
+    /// ([`stores_sparse`]), not by its density: the networks (complete
+    /// connectomes) whose cells the sparse per-cell charge was fitted on.
+    pub fn loads_sparse_by_storage(&self) -> bool {
+        self.sparse_matrices().any(|m| m.stores_sparse(&self.net))
+    }
+
+    /// Why a matrix's density may not decide its storage for this snapshot
+    /// (`None`: it may), for audits (`examples/mem_audit.rs`).
+    #[allow(dead_code)] // audits only: the binary does not call it
+    pub fn density_rule_blocker(&self) -> Option<&'static str> {
+        density_rule_blocker(&self.net, self.has_runtime_state)
+    }
+
+    /// Whether a `rows x cols` matrix of this snapshot holding `synapses`
+    /// non-zero values loads sparse by its density ([`sparse_by_density`]),
+    /// for audits that counted them (`examples/mem_audit.rs`).
+    #[allow(dead_code)] // audits only: the binary does not call it
+    pub fn loads_sparse_by_density(&self, rows: usize, cols: usize, synapses: u64) -> bool {
+        sparse_by_density(
+            &self.net,
+            (rows, cols),
+            Some(synapses),
+            self.has_runtime_state,
+        )
+    }
+
+    /// The matrices that may load sparse: `w_in`, `w_hh_rec`, `w_out`.
+    fn sparse_matrices(&self) -> impl Iterator<Item = &SnapshotMatrixMetadata> {
         std::iter::once(&self.w_in)
             .chain(&self.w_hh_rec)
             .chain(std::iter::once(&self.w_out))
-            .any(|m| m.loads_sparse(&self.net))
     }
 }
 
@@ -546,10 +717,11 @@ pub(super) fn snapshot_sparse_loads(
 ) -> Vec<Option<SparseLoad>> {
     let layers = layers.max(1);
     let sparse = |m: &SnapshotMatrixMetadata| {
-        m.loads_sparse(&meta.net).then(|| SparseLoad {
-            entries: m.sparse_entries(),
-            csr: m.csr_entries.is_some(),
-        })
+        m.loads_sparse(&meta.net, meta.has_runtime_state)
+            .then(|| SparseLoad {
+                entries: m.sparse_entries(),
+                csr: m.csr_entries.is_some(),
+            })
     };
     let mut out = vec![None; 3 * layers];
     out[0] = sparse(&meta.w_in);
@@ -593,6 +765,15 @@ pub(super) fn decoded_csr_bytes(rows: u64, entries: u64, value_bytes: u64) -> u6
 /// are refused: routed morphology. Checked before an import or a
 /// configuration changes the runner.
 pub(super) fn check_sparse_net(net: &NetworkConfig, any_sparse: bool) -> anyhow::Result<()> {
+    if any_sparse && net.use_morphology && net.weight_storage.is_dense() {
+        // Under dense storage only density makes a layer sparse.
+        anyhow::bail!(
+            "sparse recurrent weights do not support routed morphology yet \
+             (use_morphology = true), and this network's layers loaded sparse by \
+             their density (weight_storage_sparse_density_max); re-import it with \
+             weight_storage_sparse_density_max = 0 to run it with routed morphology"
+        );
+    }
     if any_sparse && net.use_morphology {
         anyhow::bail!(
             "sparse recurrent weights do not support routed morphology yet \
@@ -614,16 +795,10 @@ pub(super) fn check_sparse_rewiring(
     any_sparse: bool,
     has_runtime_state: bool,
 ) -> anyhow::Result<()> {
-    let keep_fraction = net
-        .aarnn_import_topology_rewire_keep_fraction
-        .clamp(0.01, 1.0);
-    let distance_k = net.aarnn_distance_attenuation_per_unit.max(0.0) as f64;
-    let region_bias = net.aarnn_import_topology_rewire_region_bias.clamp(0.0, 1.0) as f64;
-    let identity =
-        keep_fraction >= 0.999 && distance_k <= f64::EPSILON && region_bias <= f64::EPSILON;
-    if has_runtime_state || !any_sparse || !net.aarnn_import_topology_rewire_enabled || identity {
+    if has_runtime_state || !any_sparse || !import_rewiring_changes_synapses(net) {
         return Ok(());
     }
+    let (keep_fraction, distance_k, region_bias) = import_rewiring_parameters(net);
     anyhow::bail!(
         "sparse weight storage does not support import topology rewiring \
          (aarnn_import_topology_rewire_enabled with keep_fraction={keep_fraction}, \
@@ -631,6 +806,35 @@ pub(super) fn check_sparse_rewiring(
          without runtime state); turn the rewiring off (a connectome keeps every \
          synapse), or import with weight_storage = \"dense\" to rewire it"
     )
+}
+
+/// Import rewiring's parameters as `apply_import_topology_sparse_rewiring`
+/// reads them: keep fraction, distance attenuation, region bias.
+#[cfg(feature = "growth3d")]
+fn import_rewiring_parameters(net: &NetworkConfig) -> (f32, f64, f64) {
+    let keep_fraction = net
+        .aarnn_import_topology_rewire_keep_fraction
+        .clamp(0.01, 1.0);
+    let distance_k = net.aarnn_distance_attenuation_per_unit.max(0.0) as f64;
+    let region_bias = net.aarnn_import_topology_rewire_region_bias.clamp(0.0, 1.0) as f64;
+    (keep_fraction, distance_k, region_bias)
+}
+
+/// Whether import rewiring would change the synapses of a network file
+/// (no runtime state) of `net`: the flag on and parameters other than the
+/// identity, as that function's early returns read them.
+#[cfg(feature = "growth3d")]
+fn import_rewiring_changes_synapses(net: &NetworkConfig) -> bool {
+    let (keep_fraction, distance_k, region_bias) = import_rewiring_parameters(net);
+    let identity =
+        keep_fraction >= 0.999 && distance_k <= f64::EPSILON && region_bias <= f64::EPSILON;
+    net.aarnn_import_topology_rewire_enabled && !identity
+}
+
+/// Without `growth3d` there is no import rewiring.
+#[cfg(not(feature = "growth3d"))]
+fn import_rewiring_changes_synapses(_net: &NetworkConfig) -> bool {
+    false
 }
 
 /// A request for sparse or auto storage next to routed morphology is not
