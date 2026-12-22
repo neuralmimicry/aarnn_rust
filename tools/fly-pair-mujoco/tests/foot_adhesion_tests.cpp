@@ -21,6 +21,7 @@
 #define FLY_PAIR_WORLD_LIBRARY
 #include "../fly_pair_world.cpp"
 
+#include <chrono>
 #include <functional>
 #include <sstream>
 #include <sys/stat.h>
@@ -1283,7 +1284,7 @@ std::string unit_pad_model(const mjModel *am, int pad, int act, double mass, int
 // with the pad's own law, relaxed (no LTM: c = the passive contact). Each is set down with a
 // light press, let go smoothly, then pulled off and sheared along the surface at an angle theta from the
 // direction towards the body (90, 60 and 20 degrees), smoothly up to 0.97 of the law's slip
-// shear T* (slip_shear), held 100 ms, and raised to 1.03 T*. The shear runs along the contact
+// shear T* (slip_shear), held 100 ms, raised to 1.03 T*, then to 1.5 T* (where it slips). The shear runs along the contact
 // frame's first tangent, where MuJoCo's pyramidal cone holds mu N; one case runs on the
 // pyramid's diagonal (mu N / sqrt 2: less than the law, never more), one is pulled with 80 %
 // of F so that its coefficient takes the cap (kTensileMuCap). A control without the tension
@@ -1353,13 +1354,19 @@ void test_tension(Bench &b, const std::string &out) {
         V u{}, t1{}, t2{}, start{}, at_hold{};
         double pyramid = 1.0, tstar = 0.0, tpred = 0.0, c = 0.0, T = 0.0;
         double onset = -1.0, onset_ms = -1.0, onset_fric = -1.0;  // T / T*, real ms, friction / (3.36 F)
+        double onset_solver = -1.0;  // friction / (the contact's mu x its normal force) at the slip
+        double peak_solver = 0.0;    // the most friction / (mu N) the contact held before the slip
+        double reg_mu = -1.0;        // MuJoCo's regularised-cone mu / the contact's mu, at the peak
         double hold_um = -1.0, hold_fric = -1.0, end_um = 0.0;
         bool slid = false, holding = false;
       };
       std::array<State, 6> st{};
-      // tangential (on the pad) and normal contact force of a pad, model N
-      const auto pad_forces = [&](int k, double *tang, double *normal) {
-        *tang = *normal = 0.0;
+      // tangential (on the pad) and normal contact force of a pad, and the contacts' friction
+      // limit (mu x normal), model N
+      const auto pad_forces = [&](int k, double *tang, double *normal, double *limit, double *reg = nullptr) {
+        *tang = *normal = *limit = 0.0;
+        if (reg)
+          *reg = 0.0;
         const int g = feet.feet()[static_cast<std::size_t>(k)].geom;
         for (int c = 0; c < ud->ncon; ++c) {
           const mjContact &con = ud->contact[c];
@@ -1369,9 +1376,12 @@ void test_tension(Bench &b, const std::string &out) {
           mj_contactForce(um, ud, c, f);
           *normal += f[0];
           *tang += std::hypot(f[1], f[2]);
+          *limit += con.friction[0] * f[0];
+          if (reg)
+            *reg += con.mu * f[0];
         }
       };
-      const long n = std::lround(430.0 / real_per_step);
+      const long n = std::lround(530.0 / real_per_step);
       bool framed = false;
       // FOOT_DIAG_TENSION_DUMP (diagnostics only): pads 0, 1 and 5 every real ms
       std::ofstream dump;
@@ -1398,7 +1408,13 @@ void test_tension(Bench &b, const std::string &out) {
             State &q = st[static_cast<std::size_t>(k)];
             const Case &cs = cases[k];
             q.u = cs.diagonal ? (q.t1 + q.t2) * (1.0 / std::sqrt(2.0)) : q.t1;
-            q.pyramid = 1.0 / (std::fabs(dot(q.u, q.t1)) + std::fabs(dot(q.u, q.t2)));
+            // the solver's friction limit along u over mu N: elliptic cones 1; pyramidal ones
+            // the diamond |f1| + |f2| <= mu N, and with noslip (which keeps each edge pair's
+            // share of N) the square |f1|, |f2| <= mu N / 2 (measured, round 9)
+            const double a1 = std::fabs(dot(q.u, q.t1)), a2 = std::fabs(dot(q.u, q.t2));
+            q.pyramid = um->opt.cone == mjCONE_ELLIPTIC ? 1.0
+                        : um->opt.noslip_iterations > 0 ? 0.5 / std::max(a1, a2)
+                                                        : 1.0 / (a1 + a2);
             const V up{0, 0, 1}, side = cross(up, q.u);
             const double th = cs.theta_deg * M_PI / 180.0;
             const V prox = q.u * std::cos(th) + side * std::sin(th);
@@ -1430,7 +1446,9 @@ void test_tension(Bench &b, const std::string &out) {
           // the shear, as a share of T*: up to 0.97, held, up to 1.03, held
           double share = 0.0;
           if (tr >= 70.0)
-            share = tr < 370.0 ? 0.97 * smooth((tr - 70.0) / 200.0) : 0.97 + 0.06 * smooth((tr - 370.0) / 10.0);
+            share = tr < 370.0   ? 0.97 * smooth((tr - 70.0) / 200.0)
+                    : tr < 430.0 ? 0.97 + 0.06 * smooth((tr - 370.0) / 10.0)
+                                 : 1.03 + 0.47 * smooth((tr - 430.0) / 100.0);  // where it does slip
           q.T = share * q.tstar;
           double away = 0.0;
           if (tr < 50.0)  // pressed on, then let go smoothly (a sudden release bounces it off)
@@ -1470,7 +1488,7 @@ void test_tension(Bench &b, const std::string &out) {
               if (con.efc_address >= 0)
                 mj_contactForce(um, ud, c, cf);
               dump << (first ? "" : ",") << "{\"dist\":" << con.dist << ",\"inc\":" << con.includemargin
-                   << ",\"exclude\":" << con.exclude
+                   << ",\"exclude\":" << con.exclude << ",\"cmu\":" << con.mu
                    << ",\"efc\":" << con.efc_address << ",\"g0\":" << con.geom[0] << ",\"mu\":" << con.friction[0]
                    << ",\"f\":[" << cf[0] << "," << cf[1] << "," << cf[2] << "],\"n\":[" << con.frame[0] << ","
                    << con.frame[1] << "," << con.frame[2] << "]}";
@@ -1481,13 +1499,21 @@ void test_tension(Bench &b, const std::string &out) {
           if (tr < 70.0 || q.slid)
             continue;
           q.end_um = moved;
-          double tang = 0.0, normal = 0.0;
-          pad_forces(k, &tang, &normal);
+          double tang = 0.0, normal = 0.0, limit = 0.0, reg = 0.0;
+          pad_forces(k, &tang, &normal, &limit, &reg);
           const double law = cfg.shear_ratio * f.applied;
-          if (q.onset < 0.0 && moved > 1.0) {
+          if (q.onset < 0.0 && limit > 0.0 && tang / limit > q.peak_solver) {
+            q.peak_solver = tang / limit;
+            q.reg_mu = reg / limit;
+          }
+          // the slip: 0.005 um (real) from where the shear began (a held pad creeps < 1e-12 um;
+          // a sliding pad at mu 3.4-12 lifts off its contact within ~2 ms, MuJoCo's convex
+          // contact model separating sliding surfaces in proportion to mu)
+          if (q.onset < 0.0 && moved > 0.005) {
             q.onset = q.T / q.tstar;
             q.onset_ms = tr;
             q.onset_fric = law > 0.0 ? tang / law : -1.0;
+            q.onset_solver = limit > 0.0 ? tang / limit : -1.0;
           }
           if (tr >= 270.0 && !q.holding) {
             q.holding = true;
@@ -1514,23 +1540,32 @@ void test_tension(Bench &b, const std::string &out) {
           << ",\"tensile_mu_cap\":" << cfg.tensile_mu_cap << ",\"pyramid\":" << q.pyramid << ",\"contact\":" << q.c
           << ",\"tstar_bw\":" << q.tstar / weight << ",\"expected_slip_of_tstar\":" << expect
           << ",\"slip_of_tstar\":" << q.onset << ",\"slip_ms\":" << q.onset_ms
-          << ",\"friction_at_slip_of_law\":" << q.onset_fric << ",\"hold_moved_um\":" << q.hold_um
+          << ",\"friction_at_slip_of_law\":" << q.onset_fric << ",\"friction_at_slip_of_mu_n\":" << q.onset_solver
+          << ",\"peak_friction_of_mu_n\":" << q.peak_solver << ",\"regularised_mu_of_mu\":" << q.reg_mu
+          << ",\"hold_moved_um\":" << q.hold_um
           << ",\"friction_in_hold_of_law\":" << q.hold_fric << ",\"moved_um\":" << q.end_um
           << ",\"cap_steps\":" << f.capped << "}\n";
         char what[512];
         std::snprintf(what, sizeof what,
                       "%s pad %s%s (shear %g deg from the body, pulled off with %g of F): slips at %.3f T* "
-                      "(expected %.3f; T* %.3f bw, contact %.3f, pyramid %.3f), friction at slip %.3f of 3.36 F, "
-                      "held 0.97 T* moving %.2f um in 100 ms, cap steps %ld",
+                      "(expected %.3f; T* %.3f bw, contact %.3f, pyramid %.3f), friction at slip %.3f of 3.36 F "
+                      "and %.3f of the contact's mu N (peak held %.4f mu N, cone mu %.4f mu), held 0.97 T* moving %.2g um "
+                      "in 100 ms, cap steps %ld",
                       sex(s), control ? "CONTROL (friction on the net normal) " : "", cs.name, cs.theta_deg, cs.pull,
-                      q.onset, expect, q.tstar / weight, q.c, q.pyramid, q.onset_fric, q.hold_um, f.capped);
+                      q.onset, expect, q.tstar / weight, q.c, q.pyramid, q.onset_fric, q.onset_solver, q.peak_solver,
+                      q.reg_mu, q.hold_um,
+                      f.capped);
         if (control) {
           std::printf("info %s\n", what);
           continue;
         }
-        bool ok = q.onset > 0.0 && std::fabs(q.onset / expect - 1.0) <= 0.03 && q.onset <= 1.03;
-        if (!cs.diagonal && expect > 0.999)  // the law itself: holds 0.97 T*, slides by 1.03 T*
-          ok = ok && q.onset > 0.97 && q.hold_um >= 0.0 && q.hold_um < 1.0;
+        // Solver tolerance: MuJoCo's elliptic cone with noslip holds up to 3 % more friction than
+        // mu N at mu 3.4-6.7 and up to 5.4 % at the cap (unit test, round 9)
+        constexpr double kSolverTolerance = 0.05;
+        bool ok = q.onset > 0.0 && q.onset / expect >= 0.97 && q.onset / expect <= 1.0 + kSolverTolerance &&
+                  q.onset <= 1.0 + kSolverTolerance;
+        if (expect > 0.999)  // the law itself: holds 0.97 T*, slides just beyond T*
+          ok = ok && q.hold_um >= 0.0 && q.hold_um < 1.0;
         if (cs.pull >= 0.8)
           ok = ok && f.capped > 0;
         check(ok, what);
@@ -1548,12 +1583,18 @@ int main(int argc, char **argv) {
     std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|step|floor|senses|walk|tension...\n");
     return 2;
   }
+  // Wall-clock cost (diagnostic): MuJoCo's control callback runs once per mj_step and mj_forward,
+  // so the model time it counts is the physics stepped, nothing set here acts on the model.
+  static double model_s = 0.0;
+  mjcb_control = [](const mjModel *m, mjData *) { model_s += m->opt.timestep; };
   Bench b(argv[1], argv[2], argv[3]);
   const std::string out = argv[4];
   mkdir(out.c_str(), 0755);
   for (int i = 5; i < argc; ++i) {
     const std::string t = argv[i];
     std::printf("== %s\n", t.c_str());
+    const auto wall0 = std::chrono::steady_clock::now();
+    const double model0 = model_s;
     if (t == "hold")
       test_hold(b, out);
     else if (t == "pull")
@@ -1574,6 +1615,11 @@ int main(int argc, char **argv) {
       std::printf("unknown test %s\n", t.c_str());
       return 2;
     }
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
+    const double real = (model_s - model0) / time_stretch();
+    std::printf("[timing] %s: %.1f s wall for %.3f s of physics (model) = %.3f s real; %.1f s wall per real s (cone %s)\n",
+                t.c_str(), wall, model_s - model0, real, real > 0.0 ? wall / real : -1.0,
+                b.w.m->opt.cone == mjCONE_ELLIPTIC ? "elliptic" : "pyramidal");
     std::fflush(stdout);
   }
   std::printf("%d failed checks\n", failures);

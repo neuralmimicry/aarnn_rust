@@ -52,6 +52,7 @@
 #include "fly_mn_rate_drive.hpp"
 #include "fly_compound_eye.hpp"
 #include "fly_feet.hpp"
+#include "fly_ltm_units.hpp"
 
 using namespace nm_webots::fly;
 
@@ -284,6 +285,18 @@ class World {
     f.out_labels = read_labels(labels_path, false);
     f.sens_labels = read_labels(labels_path, true);
     f.map = FlyMotorMap::from_labels(f.out_labels);
+    // Claw-flexor (LTM) motor units by size-principle rank (fly_ltm_units.hpp); NM_FLY_LTM_CLASSES=0
+    // keeps every LTM MN on the default kinetics (diagnostic only).
+    const char *ltm_env = std::getenv("NM_FLY_LTM_CLASSES");
+    if (!(ltm_env && std::string(ltm_env) == "0")) {
+      const auto classes = nm_fly_ltm::assign_ltm_kinetics(f.map);
+      std::cerr << "[world] " << prefix << " LTM units slow/intermediate/fast per leg (lf lm lh rf rm rh):";
+      for (const auto &c : classes.per_leg)
+        std::cerr << " " << c[0] << "/" << c[1] << "/" << c[2];
+      std::cerr << ", unranked " << classes.unranked
+                << " (derived: size-principle rank (Lesser 2024) with tibia-flexor kinetics (Azevedo 2020); no LTM twitch data)"
+                << std::endl;
+    }
     f.legs.configure(f.map, male);
     f.proboscis.configure(f.map, male);
     f.wings.set_sex(male);
