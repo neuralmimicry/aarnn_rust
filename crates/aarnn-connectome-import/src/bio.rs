@@ -342,6 +342,16 @@ pub struct SpikingClass {
     pub stp_tau_rec_ms: Option<f64>,
     #[serde(default)]
     pub stp_tau_facil_ms: Option<f64>,
+    /// Mean weight of a connection from a uniglomerular projection neuron onto
+    /// the class's cells (synapses x weight per synapse x input gain, over the
+    /// connected pairs), as `dynamics.unitary_orn_pn_weight` is for ORN -> PN.
+    /// Every input of the class's cells is scaled by the one factor that gives
+    /// it, so each cell keeps its input-resistance gain relative to the
+    /// others. The connectomes count synapses differently (BANC and the male
+    /// CNS differ about 3x per PN -> Kenyon cell connection after the ORN ->
+    /// PN calibration), so a unit set from them alone differs between flies.
+    #[serde(default)]
+    pub unitary_pn_input: Option<f64>,
     /// The measurement the values come from.
     pub why: String,
 }
@@ -374,6 +384,12 @@ impl SpikingClass {
             .is_some_and(|x| !(x.is_finite() && x >= 0.0))
         {
             bail!("spiking class {name}: threshold_offset must be finite and >= 0");
+        }
+        if self
+            .unitary_pn_input
+            .is_some_and(|w| !(w.is_finite() && w > 0.0))
+        {
+            bail!("spiking class {name}: unitary_pn_input must be finite and positive");
         }
         if self.stp_u.is_some_and(|u| !(u > 0.0 && u <= 1.0)) {
             bail!("spiking class {name}: stp_u must be in (0, 1]");
@@ -1434,7 +1450,7 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
     for e in 0..es.len() {
         in_syn[es.post[e] as usize] += es.count[e] as u64;
     }
-    let (gain, gain_report) = input_gains(cfg, ds, lay, &in_syn);
+    let (mut gain, mut gain_report) = input_gains(cfg, ds, lay, &in_syn);
     let (scale, scale_report) = match cfg.dynamics.unitary_orn_pn_weight {
         None => (
             cfg.dynamics.scale,
@@ -1460,6 +1476,10 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
             )
         }
     };
+    let unitary = unitary_class_gains(cfg, ds, es, lay, scale, &mut gain)?;
+    if let Some(r) = gain_report.as_object_mut() {
+        r.insert("unitary_pn_input".into(), unitary);
+    }
     let receptors = Receptors::new(cfg, ds);
     let mut under_rule = vec![Tally::default(); cfg.receptors.len()];
     let mut e_rec: Vec<(u32, u32, f64)> = Vec::with_capacity(es.len());
@@ -1620,6 +1640,65 @@ fn is_uniglomerular_pn(t: &str) -> bool {
         && tag[..tag.len() - 2]
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// Scales the gains of every spiking class with `unitary_pn_input` so that
+/// its mean uniglomerular PN connection (synapses x `scale` x gain, over the
+/// connected pairs) has that weight; returns the report.
+fn unitary_class_gains(
+    cfg: &BioConfig,
+    ds: &Dataset,
+    es: &EdgeStore,
+    lay: &Layout,
+    scale: f64,
+    gain: &mut [f64],
+) -> Result<Value> {
+    let mut report = serde_json::Map::new();
+    let pn: Vec<bool> = ds
+        .neurons
+        .iter()
+        .map(|n| n.cell_type.as_deref().is_some_and(is_uniglomerular_pn))
+        .collect();
+    for c in &cfg.spiking {
+        let Some(w) = c.unitary_pn_input else {
+            continue;
+        };
+        let member: Vec<bool> = (0..ds.neurons.len())
+            .map(|k| lay.type_override.get(&(k as u32)) == Some(&c.name))
+            .collect();
+        let (mut sum, mut pairs) = (0.0, 0u64);
+        for e in 0..es.len() {
+            let (a, b) = (es.pre[e] as usize, es.post[e] as usize);
+            if pn[a] && member[b] && es.count[e] > 0 {
+                sum += es.count[e] as f64 * scale * gain[b];
+                pairs += 1;
+            }
+        }
+        if pairs == 0 || !(sum.is_finite() && sum > 0.0) {
+            bail!(
+                "spiking class {}: unitary_pn_input is set but no uniglomerular PN connects to it",
+                c.name
+            );
+        }
+        let mean = sum / pairs as f64;
+        let factor = w / mean;
+        let cells = member.iter().filter(|m| **m).count();
+        for (g, _) in gain.iter_mut().zip(&member).filter(|(_, m)| **m) {
+            *g *= factor;
+        }
+        eprintln!(
+            "[bio] {}: {pairs} PN connections onto {cells} cells, mean {mean:.3} -> {w} (inputs x {factor:.4})",
+            c.name
+        );
+        report.insert(
+            c.name.clone(),
+            json!({"unitary_weight": w, "pn_connections": pairs, "cells": cells,
+                   "mean_before": mean, "input_factor": factor,
+                   "rule": "every input of the class's cells times the factor that makes the \
+                            mean uniglomerular PN connection the unitary weight"}),
+        );
+    }
+    Ok(Value::Object(report))
 }
 
 /// Per-neuron synaptic gain from input resistance (see

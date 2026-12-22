@@ -530,6 +530,54 @@ fn a_spiking_class_changes_parameters_and_no_synapse() {
     assert_eq!(csr_map(&before["w_in"]), csr_map(&after["w_in"]));
 }
 
+/// A unitary PN input gives the class's mean uniglomerular PN connection that
+/// weight by scaling every input of its cells by one factor; nothing else moves.
+#[test]
+fn a_unitary_pn_input_sets_the_mean_pn_connection_of_its_class() {
+    let idx = |id: &str| cells().iter().position(|c| c.0 == id).unwrap() as u64;
+    let extra = [(PN, IN_GABA, 5)];
+    let mut cfg = config();
+    cfg.spiking.clear();
+    cfg.receptors.clear();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, before) = run(&cfg, dir.path(), &extra).unwrap();
+    cfg.spiking = vec![
+        toml::from_str("name = \"X\"\ntypes = [\"IN02\"]\nwhy = \"test\"\nunitary_pn_input = 2.0")
+            .unwrap(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (out, after) = run(&cfg, dir.path(), &extra).unwrap();
+    let (a, b) = (
+        csr_map(&before["w_hh_rec"][0]),
+        csr_map(&after["w_hh_rec"][0]),
+    );
+    assert_eq!(a.len(), b.len());
+    let pn = (idx(IN_GABA), idx(PN));
+    assert!((b[&pn] - 2.0).abs() < 1e-9, "{}", b[&pn]);
+    let factor = b[&pn] / a[&pn];
+    let other = (idx(IN_GABA), idx(MN_L));
+    assert!((b[&other] / a[&other] - factor).abs() < 1e-9);
+    for (k, v) in &a {
+        if k.0 != idx(IN_GABA) {
+            assert_eq!(b[k], *v, "{k:?}");
+        }
+    }
+    let r = &out.report["input_resistance"]["unitary_pn_input"]["X"];
+    assert_eq!(r["pn_connections"], 1);
+    assert_eq!(r["cells"], 1);
+    // A class no PN reaches is refused.
+    cfg.spiking = vec![
+        toml::from_str("name = \"Y\"\ntypes = [\"IN01\"]\nwhy = \"test\"\nunitary_pn_input = 2.0")
+            .unwrap(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let Err(err) = run(&cfg, dir.path(), &[]) else {
+        panic!("a class without PN input was accepted");
+    };
+    let err = format!("{err:#}");
+    assert!(err.contains("unitary_pn_input"), "{err}");
+}
+
 /// A receptor rule changes the effect of its synapses and nothing else: no
 /// synapse is lost, and a cell of another transmitter keeps its sign.
 #[test]
