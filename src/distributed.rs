@@ -8190,9 +8190,16 @@ fn plan_active_layer_assignments_for_units(
     // layer on the home host, retain a second executable owner. Choose the
     // lowest-latency planner candidate that can hold the moved layer; this is
     // a bounded compatibility projection and does not change biological
-    // ordering or ownership semantics.
+    // ordering or ownership semantics. Only the first or the last layer
+    // moves, so both owners keep one contiguous range (a worker runs every
+    // layer from its lowest to its highest: moving a middle layer gave the
+    // home host [0, 2] and so a second writer of layer 1).
     if nodes.len() > 1 && active_layer_hosts.values().collect::<BTreeSet<_>>().len() == 1 {
         let current_node = active_layer_hosts.values().next().cloned();
+        let end_layers = [
+            active_layer_hosts.keys().next().copied(),
+            active_layer_hosts.keys().next_back().copied(),
+        ];
         let mut target_candidates = nodes
             .iter()
             .filter(|(node_id, _)| Some(node_id) != current_node.as_ref())
@@ -8226,6 +8233,7 @@ fn plan_active_layer_assignments_for_units(
                 .iter()
                 .filter(|(layer, candidates)| {
                     candidates.contains(&target_node)
+                        && end_layers.contains(&Some(**layer))
                         && active_layer_hosts.get(layer) == current_node.as_ref()
                 })
                 .filter_map(|(layer, _)| {
@@ -8239,6 +8247,10 @@ fn plan_active_layer_assignments_for_units(
             }
         }
     }
+    // Latency-first coalescing picks each layer's host on its own, so it can
+    // split one host's layers around another's; regroup them into one range
+    // per host before the backups are chosen.
+    contiguous_layer_owners(&mut active_layer_hosts);
     let mut active_by_node = BTreeMap::<String, Vec<u32>>::new();
     for (layer, node) in &active_layer_hosts {
         active_by_node.entry(node.clone()).or_default().push(*layer);
@@ -8967,6 +8979,106 @@ fn hosted_layers_for_assignment(active_layers: &[u32], backup_layers: &[u32]) ->
     layers.sort_unstable();
     layers.dedup();
     layers
+}
+
+/// Regroup per-layer owners (layer order) so each owner holds one
+/// contiguous run of layers. A worker runs every layer from its lowest to
+/// its highest ([`layer_range_for_active_layers`]), so an owner of [0, 2]
+/// also computes layer 1, which another node owns: two writers of one
+/// layer. Walking the layers in order, each owner keeps its first run; a
+/// layer whose owner's run has already ended goes to the owner of the run
+/// in progress (the layer before it). Returns the moves as
+/// `(layer, previous owner, new owner)`, in layer order.
+fn contiguous_layer_owners(owners: &mut BTreeMap<u32, String>) -> Vec<(u32, String, String)> {
+    let mut moved = Vec::new();
+    let mut ended = HashSet::<String>::new();
+    let mut current: Option<String> = None;
+    for (&layer, owner) in owners.iter_mut() {
+        if current.as_deref() == Some(owner.as_str()) {
+            continue;
+        }
+        if ended.contains(owner.as_str())
+            && let Some(run) = current.clone()
+        {
+            let previous = std::mem::replace(owner, run.clone());
+            moved.push((layer, previous, run));
+            continue;
+        }
+        if let Some(run) = current.replace(owner.clone()) {
+            ended.insert(run);
+        }
+    }
+    moved
+}
+
+/// [`contiguous_layer_owners`] on a sharded assignment
+/// `(node, active layers, warm-copy layers)`: each moved layer leaves its
+/// previous owner's active set for its warm copies, and joins its new
+/// owner's active set (leaving that node's warm copies). Returns the moves.
+fn make_active_ranges_contiguous(
+    assignments: &mut Vec<(String, Vec<u32>, Vec<u32>)>,
+) -> Vec<(u32, String, String)> {
+    let mut owners = BTreeMap::<u32, String>::new();
+    for (node_id, active, _) in assignments.iter() {
+        for &layer in active {
+            owners.entry(layer).or_insert_with(|| node_id.clone());
+        }
+    }
+    let moved = contiguous_layer_owners(&mut owners);
+    for (layer, from, to) in &moved {
+        for (node_id, active, backup) in assignments.iter_mut() {
+            if node_id == from {
+                active.retain(|owned| owned != layer);
+                if !backup.contains(layer) {
+                    backup.push(*layer);
+                }
+            } else if node_id == to {
+                if !active.contains(layer) {
+                    active.push(*layer);
+                }
+                backup.retain(|held| held != layer);
+            }
+        }
+    }
+    if !moved.is_empty() {
+        for (_, active, backup) in assignments.iter_mut() {
+            active.sort_unstable();
+            active.dedup();
+            backup.sort_unstable();
+            backup.dedup();
+        }
+    }
+    moved
+}
+
+/// The layers a worker's active set skips between its lowest and its
+/// highest, which it would nevertheless compute
+/// ([`layer_range_for_active_layers`]); empty when the set is contiguous.
+fn layers_between_active_layers(active_layers: &[u32]) -> Vec<u32> {
+    let Some(range) = layer_range_for_active_layers(active_layers) else {
+        return Vec::new();
+    };
+    range
+        .map(|layer| layer as u32)
+        .filter(|layer| !active_layers.contains(layer))
+        .collect()
+}
+
+/// Worker: say so when a `LoadNetwork` hands this node a split set of
+/// active layers. The worker still runs it (a refusal would only bring the
+/// same command back on the next placement pass); the orchestrator regroups
+/// owners into contiguous ranges (`make_active_ranges_contiguous`), so this
+/// is an older or foreign orchestrator.
+fn alert_split_active_layers(network_id: &str, active_layers: &[u32]) {
+    let between = layers_between_active_layers(active_layers);
+    if !between.is_empty() {
+        nm_err!(
+            "[alert] Network {}: assigned active layers {:?} are not one contiguous range; this worker also computes layer(s) {:?}, which another node may own (two writers)",
+            network_id,
+            active_layers,
+            between
+        );
+    }
 }
 
 /// Return the legacy runner range for the layers this worker actively owns.
@@ -13112,6 +13224,10 @@ pub struct NodeState {
     /// without room for them (`drop_warm_copies_without_room`), logged when
     /// it changes.
     warm_copy_verdicts: HashMap<String, String>,
+    /// Per network, the layers the last placement pass moved to give each
+    /// node one contiguous range (`make_active_ranges_contiguous`), logged
+    /// when it changes.
+    contiguity_verdicts: HashMap<String, String>,
     /// Orchestrator: large networks whose primary keeps its layers past the
     /// load grace while it imports them, rather than moving onto a protected
     /// network's node (N5).
@@ -14839,6 +14955,7 @@ impl DistributedNode {
                 node_sharing: crate::node_sharing::NodeSharing::from_env(),
                 node_sharing_verdicts: HashMap::new(),
                 warm_copy_verdicts: HashMap::new(),
+                contiguity_verdicts: HashMap::new(),
                 node_sharing_held_imports: HashSet::new(),
                 node_idle_load_memory: HashMap::new(),
                 load_refusals: HashMap::new(),
@@ -21731,6 +21848,7 @@ impl DistributedNode {
             .collect();
         let mut sharing_verdicts = std::mem::take(&mut state.node_sharing_verdicts);
         let mut warm_copy_verdicts = std::mem::take(&mut state.warm_copy_verdicts);
+        let mut contiguity_verdicts = std::mem::take(&mut state.contiguity_verdicts);
         let mut held_imports = std::mem::take(&mut state.node_sharing_held_imports);
         let large_import_cap =
             primary_restore_import_cap(primary_load_grace, restore_clock.import_cap);
@@ -22890,6 +23008,25 @@ impl DistributedNode {
                         }
                     }
                 }
+                // One contiguous range of owned layers per node, whatever
+                // produced the assignment (a pin, a kept placement, the
+                // planner): a worker runs every layer from its lowest to its
+                // highest, so a split range is a second writer of the
+                // layers between. Logged when the moves change.
+                let regrouped = make_active_ranges_contiguous(&mut node_assignments);
+                if regrouped.is_empty() {
+                    contiguity_verdicts.remove(net_id.as_str());
+                } else {
+                    let signature = format!("{regrouped:?}");
+                    if contiguity_verdicts.get(net_id.as_str()) != Some(&signature) {
+                        nm_err!(
+                            "[alert] [placement] Network {}: a node's owned layers were not one contiguous range; moved (layer, from, to) {:?} so no layer has two writers (a worker runs every layer from its lowest to its highest); the node a layer left keeps a warm copy of it",
+                            net_id,
+                            regrouped
+                        );
+                        contiguity_verdicts.insert(net_id.clone(), signature);
+                    }
+                }
                 // A warm copy only where a node has room for the whole load
                 // (`drop_warm_copies_without_room`): a node that neither runs
                 // the network nor has a load of it queued, and cannot hold it
@@ -23369,6 +23506,8 @@ impl DistributedNode {
         state.node_sharing_verdicts = sharing_verdicts;
         warm_copy_verdicts.retain(|net_id, _| state.network_registry.contains_key(net_id));
         state.warm_copy_verdicts = warm_copy_verdicts;
+        contiguity_verdicts.retain(|net_id, _| state.network_registry.contains_key(net_id));
+        state.contiguity_verdicts = contiguity_verdicts;
         held_imports.retain(|net_id| state.network_registry.contains_key(net_id));
         state.node_sharing_held_imports = held_imports;
         for (net_id, primary) in new_primaries {
@@ -24078,6 +24217,7 @@ impl DistributedNode {
                     // `cmd.layers` is the hosted union used to transfer a
                     // warm copy. Keep the worker's biological ownership
                     // projection separate from that placement union.
+                    alert_split_active_layers(&cmd.network_id, &active_layers);
                     net.assigned_layers = active_layers;
                     net.redundant_layers = std::mem::take(&mut cmd.redundant_layers);
                     net.desired_aarnn_depth = cmd.desired_aarnn_depth;
@@ -24328,6 +24468,7 @@ impl DistributedNode {
                         .copied()
                         .filter(|layer| !cmd.redundant_layers.contains(layer))
                         .collect::<Vec<_>>();
+                    alert_split_active_layers(&cmd.network_id, &active_layers);
                     // Built off the runtime on the import pool (seconds to
                     // minutes for a connectome): the runtime's workers keep
                     // serving the other networks' steps, heartbeats and RPCs.
@@ -38808,6 +38949,142 @@ mod tests {
         }
     }
 
+    fn is_contiguous(layers: &[u32]) -> bool {
+        let mut sorted = layers.to_vec();
+        sorted.sort_unstable();
+        sorted.windows(2).all(|pair| pair[1] == pair[0] + 1)
+    }
+
+    /// The compatibility worker runs one contiguous range of whole layers
+    /// (`layer_range_for_active_layers` is min..max+1), so a node given
+    /// layers [0, 2] would also compute layer 1: a second writer of it.
+    /// Every owner set the planner hands out is one contiguous range, over
+    /// layouts with a heavy middle, heavy ends and many layers, and hosts of
+    /// equal and unequal capacity.
+    #[test]
+    fn the_compatibility_planner_gives_every_node_one_contiguous_range() {
+        let layouts: [&[u64]; 9] = [
+            &[40, 400, 40],
+            &[100, 100, 100],
+            &[10, 300, 10, 300, 10],
+            &[500, 10, 500],
+            &[50, 60, 400, 60, 50, 40],
+            &[300, 20, 20, 300],
+            &[5, 5, 900, 5, 5, 5, 5],
+            &[200, 1, 200, 1, 200, 1, 200],
+            &[64, 640, 64, 640],
+        ];
+        let host_sets: [&[f32]; 6] = [
+            &[1.0, 1.0],
+            &[1.0, 1.0, 1.0],
+            &[10.0, 1.0],
+            &[1.0, 10.0],
+            &[4.0, 2.0, 1.0],
+            &[1.0; 7],
+        ];
+        let mut planned = 0;
+        for counts in layouts {
+            let known_counts = counts
+                .iter()
+                .enumerate()
+                .map(|(layer, count)| (layer as u32, *count))
+                .collect::<HashMap<_, _>>();
+            for capacities in host_sets {
+                let hosts = capacities
+                    .iter()
+                    .enumerate()
+                    .map(|(index, capacity)| (format!("node-{index}"), *capacity))
+                    .collect::<Vec<_>>();
+                for (home, _) in &hosts {
+                    let Some((assignments, _)) = plan_active_layer_assignments(
+                        "net",
+                        home,
+                        counts.len() as u32,
+                        &[],
+                        &known_counts,
+                        &hosts,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                    ) else {
+                        continue;
+                    };
+                    planned += 1;
+                    for (node, active, _) in &assignments {
+                        assert!(
+                            is_contiguous(active),
+                            "{counts:?} on {capacities:?} from {home}: {node} owns {active:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(planned > 0);
+    }
+
+    fn owners(layout: &[&str]) -> BTreeMap<u32, String> {
+        layout
+            .iter()
+            .enumerate()
+            .map(|(layer, node)| (layer as u32, (*node).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn split_owners_are_regrouped_into_one_range_each() {
+        let mut split = owners(&["a", "b", "a"]);
+        assert_eq!(
+            contiguous_layer_owners(&mut split),
+            vec![(2, "a".to_owned(), "b".to_owned())]
+        );
+        assert_eq!(split, owners(&["a", "b", "b"]));
+        let mut interleaved = owners(&["a", "b", "a", "b", "c", "a"]);
+        contiguous_layer_owners(&mut interleaved);
+        assert_eq!(interleaved, owners(&["a", "b", "b", "b", "c", "c"]));
+        for layout in [
+            &["a"][..],
+            &["a", "a", "b", "b", "c"][..],
+            &["c", "b", "a"][..],
+        ] {
+            let mut kept = owners(layout);
+            assert!(contiguous_layer_owners(&mut kept).is_empty());
+            assert_eq!(kept, owners(layout));
+        }
+    }
+
+    /// A pin can split a range too: layer 1 of [0, 1, 2] pinned elsewhere
+    /// left [0, 2]. The layer after the pinned one follows it, and the node
+    /// it left keeps a warm copy of it.
+    #[test]
+    fn a_pin_that_splits_a_range_is_regrouped_and_keeps_its_warm_copies() {
+        let mut assignments = vec![
+            ("qc02".to_owned(), vec![0, 1, 2], vec![]),
+            ("qc03".to_owned(), vec![], vec![0, 1, 2]),
+        ];
+        apply_layer_pins(
+            &mut assignments,
+            &BTreeMap::from([(1, "qc03".to_owned())]),
+            |_| true,
+            3,
+        );
+        assert_eq!(assignments[0], ("qc02".to_owned(), vec![0, 2], vec![1]));
+        assert_eq!(
+            make_active_ranges_contiguous(&mut assignments),
+            vec![(2, "qc02".to_owned(), "qc03".to_owned())]
+        );
+        assert_eq!(
+            assignments,
+            vec![
+                ("qc02".to_owned(), vec![0], vec![1, 2]),
+                ("qc03".to_owned(), vec![1, 2], vec![0]),
+            ]
+        );
+        assert!(make_active_ranges_contiguous(&mut assignments).is_empty());
+        assert_eq!(layers_between_active_layers(&[0, 2]), vec![1]);
+        assert_eq!(layers_between_active_layers(&[3, 6, 4]), vec![5]);
+        assert!(layers_between_active_layers(&[1, 2]).is_empty());
+        assert!(layers_between_active_layers(&[]).is_empty());
+    }
+
     #[test]
     fn hierarchical_planner_gives_a_single_node_no_local_backup() {
         // Cluster test 28 Nov 2026: a single-layer network placed while one
@@ -44320,6 +44597,54 @@ mod central_backup_tests {
             (hosted, redundant)
         );
         assert_eq!(load.desired_aarnn_depth, 6);
+    }
+
+    /// M0c: whatever produced it (here a pin that splits [0, 1, 2]),
+    /// placement hands every node one contiguous range of owned layers,
+    /// and says so once rather than on every pass.
+    #[tokio::test]
+    async fn placement_never_hands_a_node_a_split_range() {
+        let root = temp_root("contiguous");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        register_network(
+            &orchestrator,
+            "net",
+            &layered_snapshot(3),
+            3,
+            &["qc02", "qc03"],
+            &[("qc02", &[0, 1, 2][..], &[][..]), ("qc03", &[], &[0, 1, 2])],
+        )
+        .await;
+        {
+            let mut state = orchestrator.state.write().await;
+            state.layer_pins = LayerPins::parse(r#"{"net":{"1":"qc03"}}"#).expect("valid pins");
+            state.release_startup_placement_hold(Duration::from_secs(60));
+        }
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        let owned = active_layers(&state, "net");
+        assert!(owned["qc03"].contains(&1), "the pin holds: {owned:?}");
+        for (node, layers) in &owned {
+            assert!(
+                layers.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "{node} owns {layers:?}"
+            );
+        }
+        assert_eq!(owned.values().map(Vec::len).sum::<usize>(), 3);
+        assert_eq!(
+            state.contiguity_verdicts.get("net").map(String::as_str),
+            Some(r#"[(2, "qc02", "qc03")]"#),
+            "the regroup is logged"
+        );
+        drop(state);
+        // The next pass keeps the regrouped owners: nothing to move, so
+        // nothing more is logged.
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        assert_eq!(active_layers(&state, "net"), owned, "stable once regrouped");
+        assert!(!state.contiguity_verdicts.contains_key("net"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn active_layers(state: &NodeState, network_id: &str) -> BTreeMap<String, Vec<u32>> {
