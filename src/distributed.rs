@@ -11220,6 +11220,9 @@ struct OwnerBackupReservation {
     file: String,
     /// The owner's current restore point of these layers: `(seq, step)`.
     previous: Option<(u64, u64)>,
+    /// When the file was reserved: an operator replacement of the network
+    /// since then makes the export the replaced payload's state.
+    reserved_at_ms: u64,
     client: Option<
         proto::distributed_neuromorphic_client::DistributedNeuromorphicClient<
             tonic::transport::Channel,
@@ -11323,6 +11326,45 @@ fn write_held_owner_backup(
         },
         seed.finish(),
     )))
+}
+
+/// Of `layers` that `owner` runs of `network_id`, those an owner backup
+/// from it may restore, and those it may not (`(backed up, excluded)`).
+/// `None` when it holds no live state of them yet.
+///
+/// - Only an owner that runs the load issued to it, with these layers
+///   active, holds their live state. A node that is (re)loading or changing
+///   placement is skipped until it reports that load, so a backup never
+///   comes from a stale copy and never becomes a restore point by mistake.
+/// - Only layers whose live state on the owner continues their
+///   authoritative line (E) are backed up: a copy promoted by an empty
+///   payload, or a replica, never becomes a restore point.
+fn owner_backup_layers(
+    state: &NodeState,
+    store: &crate::central_backup::OwnerBackupStore,
+    network_id: &str,
+    owner: &str,
+    layers: Vec<u32>,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let record = store.record(network_id, owner)?;
+    let active = record.active();
+    let runs_issued_load = layers.iter().all(|layer| active.contains(layer))
+        && state
+            .network_runtime_metrics
+            .get(network_id)
+            .and_then(|metrics| metrics.get(owner))
+            .map(|metrics| metrics.load_fingerprint)
+            == Some(record.fingerprint)
+        && queued_load_fingerprint(&state.pending_commands, owner, network_id).is_none();
+    if !runs_issued_load {
+        return None;
+    }
+    let authoritative = record.authoritative_layers();
+    Some(
+        layers
+            .into_iter()
+            .partition(|layer| authoritative.contains(layer)),
+    )
 }
 
 /// Why a network's owner backups are stale (`None`: they are current).
@@ -16717,34 +16759,11 @@ impl DistributedNode {
             }
             for (owner, mut layers) in groups {
                 layers.sort_unstable();
-                // Only an owner that runs the load issued to it, with these
-                // layers active, holds their live state. A node that is
-                // (re)loading or changing placement is skipped until it
-                // reports that load, so a backup never comes from a stale
-                // copy and never becomes a restore point by mistake.
-                let Some(record) = store.record(network_id, &owner) else {
+                let Some((layers, excluded)) =
+                    owner_backup_layers(&state, store, network_id, &owner, layers)
+                else {
                     continue;
                 };
-                let active = record.active();
-                let runs_issued_load = layers.iter().all(|layer| active.contains(layer))
-                    && state
-                        .network_runtime_metrics
-                        .get(network_id)
-                        .and_then(|metrics| metrics.get(&owner))
-                        .map(|metrics| metrics.load_fingerprint)
-                        == Some(record.fingerprint)
-                    && queued_load_fingerprint(&state.pending_commands, &owner, network_id)
-                        .is_none();
-                if !runs_issued_load {
-                    continue;
-                }
-                // Only layers whose live state on the owner continues their
-                // authoritative line (E): a copy promoted by an empty
-                // payload, or a replica, never becomes a restore point.
-                let authoritative = record.authoritative_layers();
-                let (layers, excluded): (Vec<u32>, Vec<u32>) = layers
-                    .into_iter()
-                    .partition(|layer| authoritative.contains(layer));
                 if !excluded.is_empty()
                     && schedule.provenance_logged.insert((
                         network_id.clone(),
@@ -16911,6 +16930,7 @@ impl DistributedNode {
             seq,
             file,
             previous,
+            reserved_at_ms: now_ms(),
             client,
             addr,
             sender,
@@ -16954,6 +16974,7 @@ impl DistributedNode {
             seq,
             file,
             previous,
+            reserved_at_ms,
             ..
         } = reservation;
         let mut state = self.state.write().await;
@@ -16984,6 +17005,11 @@ impl DistributedNode {
             .catalogs
             .entry(job.network_id.clone())
             .or_insert_with(|| crate::central_backup::BackupCatalog::new(&job.network_id));
+        // An operator replaced the network while the owner exported: the
+        // file holds the replaced payload's state, which must never be
+        // restored. Its `written_at_ms` would be later than the replacement,
+        // so it is not recorded at all.
+        let replaced = reserved_at_ms <= catalog.replaced_at_ms;
         let (dropped, outcome) = match transfer {
             Ok(Some((metadata, load_seed))) => {
                 let layers = job
@@ -17012,7 +17038,17 @@ impl DistributedNode {
                     aarnn_depth,
                     load_memory_bytes,
                 };
-                if layers.is_empty() {
+                if replaced {
+                    nm_err!(
+                        "[warn] Owner backup {} of network {} (layers {:?}) from {} at step {} discarded: an operator replaced the network during the transfer",
+                        seq,
+                        job.network_id,
+                        job.layers,
+                        job.owner,
+                        entry.step
+                    );
+                    (vec![entry], false)
+                } else if layers.is_empty() {
                     nm_err!(
                         "[warn] Owner backup {} of network {} discarded: {} no longer owns layers {:?}",
                         seq,
@@ -20730,39 +20766,9 @@ impl DistributedNode {
                 (Ok(_), Ok(_)) => None,
             };
             if let Some(reason) = refusal {
-                // The final state of a payload an operator replaced is no
-                // restore point.
-                if let Ok(Some(seq)) = handoff_backup
-                    && !unchanged
-                    && let Some(store) = state.owner_backups.as_mut()
-                {
-                    if store
-                        .catalogs
-                        .get_mut(&network)
-                        .is_some_and(|catalog| catalog.invalidate(seq))
-                        && let Some(write) = store.catalog_write(&network)
-                    {
-                        spawn_catalog_write(write);
-                    }
-                }
-                state.capacity.policy.migrating.remove(&network);
-                state.capacity.policy.record(
-                    "error",
-                    &network,
-                    &from,
-                    &format!(
-                        "migration handoff abandoned ({reason}); resuming the network on its node"
-                    ),
-                );
-                enqueue_pending_command(
-                    &mut state.pending_commands,
-                    from.clone(),
-                    NetworkCommand {
-                        r#type: proto::network_command::CommandType::Start as i32,
-                        network_id: network.clone(),
-                        ..Default::default()
-                    },
-                );
+                drop(state);
+                self.abandon_handoff(&network, &from, &reason, handoff_backup.ok().flatten())
+                    .await;
                 return false;
             }
             let held = held.expect("refused above");
@@ -20792,6 +20798,45 @@ impl DistributedNode {
         true
     }
 
+    /// A migration handoff that cannot go on: `from` is told to resume, and
+    /// the final state it exported, if it was recorded as owner backup
+    /// `recorded`, is no restore point. It is invalidated as a damaged file
+    /// is ([`Self::invalidate_owner_backup`]), so loads a placement pass
+    /// queued from it meanwhile are dropped and their records forgotten: an
+    /// operator replacement (or removal) of the network wins.
+    async fn abandon_handoff(
+        &self,
+        network: &str,
+        from: &str,
+        reason: &str,
+        recorded: Option<u64>,
+    ) {
+        {
+            let mut state = self.state.write().await;
+            state.capacity.policy.migrating.remove(network);
+            state.capacity.policy.record(
+                "error",
+                network,
+                from,
+                &format!(
+                    "migration handoff abandoned ({reason}); resuming the network on its node"
+                ),
+            );
+            enqueue_pending_command(
+                &mut state.pending_commands,
+                from.to_owned(),
+                NetworkCommand {
+                    r#type: proto::network_command::CommandType::Start as i32,
+                    network_id: network.to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(seq) = recorded {
+            self.invalidate_owner_backup(network, seq).await;
+        }
+    }
+
     /// D7 for a migration handoff: record the final state `held` that
     /// `from` exported as an owner backup of the layers it owns, when the
     /// owner backups restore. `Ok(None)`: nothing to record (restores off,
@@ -20806,25 +20851,44 @@ impl DistributedNode {
     ) -> Result<Option<u64>, String> {
         let layers = {
             let state = self.state.read().await;
-            if !state
+            let Some(store) = state
                 .owner_backups
                 .as_ref()
-                .is_some_and(|store| store.restores())
-            {
+                .filter(|store| store.restores())
+            else {
                 return Ok(None);
-            }
-            state
+            };
+            let mut owned = state
                 .network_registry
                 .get(network)
-                .and_then(|status| status.distribution.get(from))
-                .map(|range| range.layers.clone())
+                .map(|status| active_layer_owners(&status.distribution, |_| true))
                 .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(layer, owner)| (owner == from).then_some(layer))
+                .collect::<Vec<_>>();
+            owned.sort_unstable();
+            if owned.is_empty() {
+                return Err(format!(
+                    "{from} owns no layers of it, so its final state is no restore point"
+                ));
+            }
+            // The same rules as a scheduled owner backup: a source that is
+            // not running its issued load, or whose layers are not on their
+            // authoritative line, must not overtake a newer restore point.
+            match owner_backup_layers(&state, store, network, from, owned.clone()) {
+                Some((layers, excluded)) if excluded.is_empty() => layers,
+                Some((_, excluded)) => {
+                    return Err(format!(
+                        "{from} runs layers {excluded:?} from a copy, not from their restore point"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{from} is not running the load issued to it for layers {owned:?}"
+                    ));
+                }
+            }
         };
-        if layers.is_empty() {
-            return Err(format!(
-                "{from} owns no layers of it, so its final state is no restore point"
-            ));
-        }
         let Some(metadata) = held.snapshot_metadata() else {
             return Err("the final state is not a checkpoint".to_owned());
         };
@@ -43167,13 +43231,19 @@ mod central_backup_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A handoff abandoned because an operator replaced the network while
-    /// the old owner exported: its final state, recorded as an owner backup,
-    /// is no restore point (it is the replaced payload's state).
-    #[tokio::test]
-    async fn an_abandoned_handoff_leaves_no_restore_point_behind() {
-        use tokio_stream::StreamExt;
-        let root = temp_root("handoff-abandoned");
+    /// A single-node network owned by qc02 with an owner backup taken after
+    /// 30 steps, and 10 steps more run since: (store root, orchestrator,
+    /// owner, all layers, the backup).
+    async fn handoff_from_qc02(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        DistributedNode,
+        DistributedNode,
+        Vec<u32>,
+        crate::central_backup::BackupEntry,
+    ) {
+        let root = temp_root(tag);
         let (json, layers) = single_node_network();
         let all = (0..layers).collect::<Vec<_>>();
         let orchestrator = orchestrator_with_backups(&root).await;
@@ -43210,6 +43280,12 @@ mod central_backup_tests {
                 net.runner.step(None);
             }
         }
+        (root, orchestrator, owner, all, backup)
+    }
+
+    /// The owner pauses and exports its final state, as a handoff asks.
+    async fn export_for_handoff(owner: &DistributedNode) -> String {
+        use tokio_stream::StreamExt;
         let mut stream = owner
             .stream_network_snapshot(Request::new(NetworkSnapshotRequest {
                 network_id: "net".to_owned(),
@@ -43224,7 +43300,54 @@ mod central_backup_tests {
         while let Some(chunk) = stream.next().await {
             assembler.push(chunk.expect("chunk")).expect("frame");
         }
-        let exported = assembler.finish().expect("the export is complete");
+        assembler
+            .finish()
+            .expect("the export is complete")
+            .snapshot_json
+    }
+
+    /// An operator's update of "net", as the update handler applies it: the
+    /// new payload is held and the earlier owner backups stop being restore
+    /// points (`mark_network_replaced`).
+    async fn operator_replaces_net(orchestrator: &DistributedNode) {
+        let (replacement, _) = single_node_network();
+        // A replacement strictly later than anything recorded before it.
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        {
+            let mut guard = orchestrator.state.write().await;
+            let state = &mut *guard;
+            state
+                .network_snapshots
+                .insert("net".to_owned(), replacement);
+            mark_network_replaced(&mut state.owner_backups, "net");
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+
+    /// Loads of "net" queued from backup file `seq`.
+    fn loads_queued_from(state: &NodeState, seq: u64) -> Vec<String> {
+        state
+            .pending_commands
+            .iter()
+            .filter(|(_, commands)| {
+                commands.iter().any(|pending| {
+                    pending.network_id == "net"
+                        && pending.payload_file().is_some_and(|file| file.seq == seq)
+                })
+            })
+            .map(|(node_id, _)| node_id.clone())
+            .collect()
+    }
+
+    /// A handoff abandoned because an operator replaced the network
+    /// (`mark_network_replaced`) while the old owner exported: its final
+    /// state, recorded as an owner backup, is invalidated, so neither a
+    /// placement pass nor a restarted orchestrator restores the replaced
+    /// payload's state from it.
+    #[tokio::test]
+    async fn an_abandoned_handoff_leaves_no_restore_point_behind() {
+        let (root, orchestrator, owner, all, backup) = handoff_from_qc02("handoff-abandoned").await;
+        let exported = export_for_handoff(&owner).await;
         let held_at_start = orchestrator
             .state
             .read()
@@ -43233,36 +43356,206 @@ mod central_backup_tests {
             .held("net")
             .cloned();
         // An operator's update lands during the export.
-        let (replacement, _) = single_node_network();
-        orchestrator
-            .state
-            .write()
-            .await
-            .network_snapshots
-            .insert("net".to_owned(), replacement);
+        operator_replaces_net(&orchestrator).await;
         assert!(
             !orchestrator
                 .publish_handoff_state(
                     "net",
                     "qc02",
                     "qc03",
-                    exported.snapshot_json,
+                    exported,
                     held_at_start,
                     std::time::Instant::now(),
                 )
                 .await,
             "the operator's update wins"
         );
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        let catalog = &state.owner_backups.as_ref().expect("store").catalogs["net"];
+        let later = catalog
+            .entries
+            .iter()
+            .filter(|entry| entry.seq > backup.seq)
+            .collect::<Vec<_>>();
+        assert!(
+            later.iter().all(|entry| entry.invalid),
+            "the handoff's recorded state is invalidated: {later:?}"
+        );
+        assert_eq!(
+            catalog.restore_point_for(&all).map(|entry| entry.seq),
+            None,
+            "after the replacement nothing older restores either"
+        );
+        for entry in &later {
+            assert!(
+                loads_queued_from(&state, entry.seq).is_empty(),
+                "no load is queued from the abandoned state"
+            );
+        }
+        assert!(
+            queued_start(&state, "qc02", "net"),
+            "the old owner is told to resume"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The third guard, for a replacement that lands after the handoff's
+    /// state was recorded: abandoning the handoff invalidates that state and
+    /// drops the loads a placement pass already queued from it.
+    #[tokio::test]
+    async fn an_abandoned_handoff_drops_the_loads_queued_from_its_state() {
+        let (root, orchestrator, owner, all, backup) = handoff_from_qc02("handoff-queued").await;
+        let exported = export_for_handoff(&owner).await;
+        let held = HeldNetworkPayload::validated_off_lock(exported, true)
+            .await
+            .expect("a complete checkpoint");
+        let seq = orchestrator
+            .record_handoff_backup("net", "qc02", &held)
+            .await
+            .expect("recorded")
+            .expect("a new restore point");
+        assert!(seq > backup.seq);
+        // A placement pass in the window queues qc03's load from it.
+        orchestrator
+            .state
+            .write()
+            .await
+            .capacity
+            .placement_override
+            .insert("net".to_owned(), "qc03".to_owned());
+        orchestrator.rebalance_networks().await;
+        assert_eq!(
+            loads_queued_from(&*orchestrator.state.read().await, seq),
+            vec!["qc03".to_owned()]
+        );
+        orchestrator
+            .abandon_handoff("net", "qc02", "replaced", Some(seq))
+            .await;
+        let state = orchestrator.state.read().await;
+        let store = state.owner_backups.as_ref().expect("store");
+        assert!(
+            store.catalogs["net"]
+                .entry(seq)
+                .is_some_and(|entry| entry.invalid)
+        );
+        assert_eq!(
+            store.catalogs["net"]
+                .restore_point_for(&all)
+                .map(|entry| entry.seq),
+            Some(backup.seq)
+        );
+        assert!(loads_queued_from(&state, seq).is_empty());
+        assert!(
+            store.record("net", "qc03").is_none(),
+            "qc03's record is forgotten"
+        );
+        assert!(queued_start(&state, "qc02", "net"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An owner backup whose export an operator replacement overtook (the
+    /// replacement came after the file was reserved) holds the replaced
+    /// payload's state: it is not recorded, though it was written after the
+    /// replacement.
+    #[tokio::test]
+    async fn an_owner_backup_overtaken_by_an_operator_replacement_is_not_recorded() {
+        let (root, orchestrator, _owner, all, _backup) =
+            handoff_from_qc02("backup-overtaken").await;
+        let job = OwnerBackupJob {
+            network_id: "net".to_owned(),
+            owner: "qc02".to_owned(),
+            layers: all.clone(),
+            playing: true,
+        };
+        let OwnerBackupStart::Export(reservation) = orchestrator.start_owner_backup(&job).await
+        else {
+            panic!("an export is due");
+        };
+        let seq = reservation.seq;
+        operator_replaces_net(&orchestrator).await;
+        let transfer = Ok(Some((
+            proto::NetworkSnapshotTransferMetadata {
+                network_id: "net".to_owned(),
+                step: 40,
+                snapshot_bytes: 1,
+                ..Default::default()
+            },
+            0,
+        )));
+        assert!(
+            !orchestrator
+                .finish_owner_backup(&job, reservation, transfer, std::time::Instant::now())
+                .await
+        );
+        let state = orchestrator.state.read().await;
+        let catalog = &state.owner_backups.as_ref().expect("store").catalogs["net"];
+        assert!(catalog.entry(seq).is_none(), "not recorded");
+        assert_eq!(catalog.restore_point_for(&all).map(|entry| entry.seq), None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A handoff from a source whose layers are not on their authoritative
+    /// line (a copy promoted by an empty payload) is refused, as a scheduled
+    /// owner backup from it would be: its final state must not overtake the
+    /// newer restore point.
+    #[tokio::test]
+    async fn a_handoff_from_a_source_off_its_authoritative_line_is_refused() {
+        let (root, orchestrator, owner, all, backup) =
+            handoff_from_qc02("handoff-not-authoritative").await;
+        {
+            let mut state = orchestrator.state.write().await;
+            let store = state.owner_backups.as_mut().expect("store");
+            let record = store
+                .load_sources
+                .get_mut("net")
+                .and_then(|records| records.get_mut("qc02"))
+                .expect("qc02's load-source record");
+            record.authoritative = Some(Vec::new());
+        }
+        let exported = export_for_handoff(&owner).await;
+        let held_at_start = orchestrator
+            .state
+            .read()
+            .await
+            .network_snapshots
+            .held("net")
+            .cloned();
+        assert!(
+            !orchestrator
+                .publish_handoff_state(
+                    "net",
+                    "qc02",
+                    "qc03",
+                    exported,
+                    held_at_start,
+                    std::time::Instant::now(),
+                )
+                .await,
+            "the handoff is refused"
+        );
         let state = orchestrator.state.read().await;
         let catalog = &state.owner_backups.as_ref().expect("store").catalogs["net"];
         assert_eq!(
             catalog.restore_point_for(&all).map(|entry| entry.seq),
             Some(backup.seq),
-            "the abandoned handoff's state is no restore point"
+            "the restore point is unchanged"
         );
         assert!(
             queued_start(&state, "qc02", "net"),
             "the old owner is told to resume"
+        );
+        assert_ne!(
+            state
+                .capacity
+                .placement_override
+                .get("net")
+                .map(String::as_str),
+            Some("qc03"),
+            "the placement is not moved"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(root);
