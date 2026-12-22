@@ -1292,7 +1292,51 @@ fn estimate_fixtures() -> Vec<(&'static str, SnapshotMetadata, u64)> {
     })
     .to_string();
     out.push(("connectome-sized CSR", meta(&text), 3 << 30));
+    let (name, configured, payload) = configured_larger_than_stored();
+    out.push((name, configured, payload));
     out
+}
+
+/// A dense snapshot whose configuration names far larger layers than it
+/// stores, as BANC v888's does (six configured layers of 18,189 cells,
+/// stored as one of 18,189 and five of one), with its payload size.
+fn configured_larger_than_stored() -> (&'static str, SnapshotMetadata, u64) {
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let text = serde_json::to_string(&dense.snapshot()).expect("snapshot json");
+    let mut meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    meta.net.num_hidden_layers = 6;
+    meta.net.num_hidden_per_layer_initial = 18_189;
+    (
+        "dense, configured larger than stored",
+        meta,
+        text.len() as u64,
+    )
+}
+
+/// The import peak of a dense snapshot no longer charges a runner built at
+/// its configured size: every load imports into an import shell
+/// (`Runner::for_snapshot_import`), which holds one cell a layer. Before, a
+/// dense snapshot was charged `Runner::new` of its configuration (39.4 GiB
+/// of BANC v888's 45.6 GiB peak).
+#[test]
+fn the_import_peak_charges_the_import_shell_not_the_configured_runner() {
+    let (name, configured, payload) = configured_larger_than_stored();
+    let mut stored = configured.clone();
+    stored.net.num_hidden_layers = 1;
+    stored.net.num_hidden_per_layer_initial = 1;
+    let shell = |meta: &SnapshotMetadata| {
+        estimate_runner_memory_breakdown(meta, payload)
+            .import_built
+            .iter()
+            .find(|(item, _)| *item == "import shell before the import")
+            .map(|&(_, bytes)| bytes)
+            .unwrap_or_else(|| panic!("{name}: no import shell item"))
+    };
+    // One cell a layer: 6 recurrent and 10 forward and backward matrices.
+    assert_eq!(shell(&configured), 16 * 8, "{name}");
+    assert_eq!(shell(&stored), 8, "{name}");
+    let peak = |meta: &SnapshotMetadata| estimate_runner_memory(meta, payload).import_peak;
+    assert_eq!(peak(&configured), peak(&stored) + 15 * 8, "{name}");
 }
 
 /// Exact sum of a breakdown list: no item may saturate.
@@ -1464,6 +1508,105 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     assert_eq!(estimate_morphology_synapses(&dense), 0);
 }
 
+/// `LoadNetwork` built a dense snapshot's runner from the configuration
+/// (`Runner::try_new` of the snapshot's network with growth forced on, as for
+/// an AARNN network) and imported into it; `Runner::try_for_snapshot_import`
+/// now gives an import shell for it too. Both load the same runner, and run
+/// alike, for:
+/// - a stepped dense snapshot (runtime state restored);
+/// - a dense network file (no runtime state) with growth off, so the I/O
+///   defaults come from the forced configuration, not the file's;
+/// - a sparse snapshot;
+/// - a dense snapshot whose layers are smaller than its configuration says
+///   (BANC v888: six configured layers of 18,189 cells, stored as one of
+///   18,189 and five of one), where the shell holds almost nothing before
+///   the import and the configured runner held every configured cell.
+#[test]
+fn the_import_shell_loads_what_the_configured_runner_loaded() {
+    let text_of = |r: &Runner| serde_json::to_string(&r.snapshot()).expect("snapshot json");
+    let stepped = |json: &str| {
+        let mut r = twin(json, WeightStorage::Dense);
+        let n_in = r.net.num_sensory_neurons;
+        for step in 0..12 {
+            r.step(Some(&input(step, n_in)));
+        }
+        text_of(&r)
+    };
+    let dense = stepped(&small_network(2, true, true, false));
+    let network_file = {
+        let mut snap = decode(&stepped(&small_network(2, false, true, false)));
+        snap.runtime_state = None;
+        serde_json::to_string(&snap).expect("snapshot json")
+    };
+    let (_, sparse) = stepped_sparse_snapshot();
+    let oversized = {
+        let mut snap = decode(&dense);
+        snap.net.num_hidden_per_layer_initial = 200;
+        serde_json::to_string(&snap).expect("snapshot json")
+    };
+    for (name, text) in [
+        ("dense", &dense),
+        ("network file", &network_file),
+        ("sparse", &sparse),
+        ("configured larger than stored", &oversized),
+    ] {
+        let load = |configured: bool| {
+            let snap = decode(text);
+            let mut net = snap.net.clone();
+            net.growth_enabled = true;
+            net.use_morphology = true;
+            net.use_aarnn_delays = true;
+            net.morpho_growth_enabled = true;
+            let loads_sparse = snap.loads_sparse();
+            let (lif, stdp) = (LIFParams::default(), STDPParams::default());
+            let (model, learning) = (NeuronModel::Aarnn, Learning::Aarnn);
+            let mut r = match configured && !loads_sparse {
+                true => Runner::try_new(lif, stdp, net, model, learning).expect("runs"),
+                false => {
+                    Runner::try_for_snapshot_import(lif, stdp, net, model, learning, loads_sparse)
+                        .expect("runs")
+                }
+            };
+            assert_eq!(r.is_import_shell(), !configured || loads_sparse, "{name}");
+            let before = r.resident_weight_bytes();
+            r.import_snapshot(snap).expect("import");
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            r.set_morpho_async(false);
+            (r, before)
+        };
+        let (mut configured, configured_before) = load(true);
+        let (mut shell, shell_before) = load(false);
+        assert!(
+            shell_before < 1 << 20,
+            "{name}: {shell_before} bytes in the shell"
+        );
+        if name == "configured larger than stored" {
+            assert!(
+                configured_before > 50 * shell_before.max(1),
+                "the configured runner held the configured cells: {configured_before} bytes"
+            );
+        }
+        assert_eq!(
+            text_of(&shell),
+            text_of(&configured),
+            "{name} after the import"
+        );
+        let n_in = configured.net.num_sensory_neurons;
+        for r in [&mut configured, &mut shell] {
+            fastrand::seed(7);
+            r.rng = fastrand::Rng::with_seed(7);
+            for step in 0..40 {
+                r.step(Some(&input(step, n_in)));
+            }
+        }
+        assert_eq!(
+            text_of(&shell),
+            text_of(&configured),
+            "{name} after 40 steps"
+        );
+    }
+}
+
 /// A sparse snapshot imported into the runner `Runner::for_snapshot_import`
 /// builds for it (an import shell) gives the runner that importing it into
 /// `Runner::new` of its own configuration (with or without `LoadNetwork`'s
@@ -1477,14 +1620,24 @@ fn shell_import_matches_new() {
         let snap = decode(&text);
         assert!(snap.loads_sparse());
         let net = net.unwrap_or_else(|| snap.net.clone());
-        let mut r = Runner::for_snapshot_import(
-            LIFParams::default(),
-            STDPParams::default(),
-            net,
-            NeuronModel::Aarnn,
-            Learning::Aarnn,
-            shell,
-        );
+        // `shell`: as `LoadNetwork` builds it; otherwise `Runner::new`.
+        let mut r = match shell {
+            true => Runner::for_snapshot_import(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+                true,
+            ),
+            false => Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            ),
+        };
         assert_eq!(r.is_import_shell(), shell);
         if shell {
             assert!(r.resident_weight_bytes() < 1 << 20);

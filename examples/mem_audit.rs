@@ -10,7 +10,7 @@
 //!
 //! 1. streaming decode of the snapshot and `import_snapshot` into the
 //!    runner a node's `LoadNetwork` builds (`Runner::for_snapshot_import`:
-//!    an import shell for a snapshot that loads sparse) (import peak);
+//!    an import shell) (import peak);
 //! 2. the loaded runner (live bytes per copy), with
 //!    `Runner::heap_bytes_breakdown`;
 //! 3. `steps` simulation steps with deterministic sensory input (step time
@@ -1089,8 +1089,8 @@ fn main() -> anyhow::Result<()> {
     let decode_s = t0.elapsed().as_secs_f64();
     report("decoded snapshot");
     let decoded = live() - base;
-    // A snapshot that loads sparse goes into an import shell
-    // (`Runner::for_snapshot_import`), as in LoadNetwork.
+    // A snapshot goes into an import shell (`Runner::for_snapshot_import`),
+    // as in LoadNetwork.
     let loads_sparse = snap.loads_sparse();
     let mut cfg = snap.net.clone();
     cfg.growth_enabled = true;

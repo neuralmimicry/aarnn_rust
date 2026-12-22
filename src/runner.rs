@@ -1727,16 +1727,14 @@ pub fn estimate_runner_memory_breakdown(
     };
     let decoded_presence =
         decoded_dense_presence.saturating_add(if loads_sparse { 0 } else { presence_csr });
-    // The runner `LoadNetwork` builds from the configuration before the
-    // import: dense weights at the configured initial layer size, or an
-    // import shell (the default network: one cell; counted as one cell per
-    // layer) for a snapshot that loads sparse (`Runner::for_snapshot_import`).
+    // The runner a load imports into: an import shell for every snapshot
+    // (`Runner::for_snapshot_import`), the default network of one cell,
+    // counted as one cell per layer. It used to be `Runner::new` of the
+    // configuration for a snapshot that loads dense: dense weights at the
+    // configured initial layer size (BANC v888: six layers of 18,189 cells,
+    // 39.4 GiB), only for the import to replace them.
     let initial = {
-        let n = if meta.loads_sparse() {
-            1
-        } else {
-            meta.net.num_hidden_per_layer_initial as u64
-        };
+        let n = 1u64;
         let layers = meta.net.num_hidden_layers.max(1) as u64;
         let square = n.saturating_mul(n);
         square
@@ -1760,7 +1758,7 @@ pub fn estimate_runner_memory_breakdown(
     });
     let mut import_built = vec![
         ("decoded dense weights and presence", decoded_dense),
-        ("configured runner before the import", initial),
+        ("import shell before the import", initial),
     ];
     import_built.extend(
         steady
@@ -1778,7 +1776,7 @@ pub fn estimate_runner_memory_breakdown(
     let import_decoded = vec![
         ("decoded dense weights and presence", decoded_dense),
         ("decoded CSR matrices and presence", decoded_csr),
-        ("configured runner before the import", initial),
+        ("import shell before the import", initial),
     ];
     // The export: a copy of the weights and presence counters (dense, or
     // CSR for a sparse matrix), and the pretty JSON text in a buffer grown
@@ -4079,6 +4077,10 @@ pub struct Runner {
     morpho_evolve: crate::morphology::EvolveState,
     /// Built by [`Runner::import_shell`] and not yet imported into.
     import_shell: bool,
+    /// The [`NetworkIoDefaults`] an import into this shell sets: those of
+    /// the configuration it stands in for ([`Runner::import_shell_for`]),
+    /// or, when `None`, those of the imported network.
+    import_shell_io: Option<NetworkIoDefaults>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     // Per-step list of released synapses for simple visualization (capped in size)
     /// Per‑frame list of released synapses (capped) for UI flashes.
@@ -11002,6 +11004,7 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_evolve: crate::morphology::EvolveState::default(),
             import_shell: false,
+            import_shell_io: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             released_events: Vec::with_capacity(256),
             #[cfg(any(feature = "ui", feature = "growth3d"))]
@@ -12184,6 +12187,24 @@ impl Runner {
         runner
     }
 
+    /// An [`Runner::import_shell`] that stands in for [`Runner::new`] of
+    /// `net`: an import into it also sets the [`NetworkIoDefaults`] that
+    /// `Runner::new` sets for `net`, which an import keeps from the runner
+    /// it goes into (`net` may differ from the snapshot's own
+    /// configuration: `LoadNetwork` forces growth on for an AARNN network).
+    /// Nothing else of a runner built for `net` survives an import.
+    pub fn import_shell_for(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: &NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+    ) -> Self {
+        let mut runner = Self::import_shell(lif, stdp, neuron_model, learning);
+        runner.import_shell_io = Some(NetworkIoDefaults::for_network(net, neuron_model));
+        runner
+    }
+
     /// Whether this runner is an [`Runner::import_shell`] not yet imported
     /// into.
     pub fn is_import_shell(&self) -> bool {
@@ -12195,12 +12216,16 @@ impl Runner {
     /// of `net` is imported into a runner not built for `net`. An import into
     /// a [`Runner::import_shell`] calls it itself.
     pub fn apply_network_io_defaults(&mut self, net: &NetworkConfig) {
+        self.set_network_io_defaults(NetworkIoDefaults::for_network(net, self.neuron_model));
+    }
+
+    fn set_network_io_defaults(&mut self, defaults: NetworkIoDefaults) {
         #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
         let NetworkIoDefaults {
             feedback_map,
             target_num_sensory,
             target_num_output,
-        } = NetworkIoDefaults::for_network(net, self.neuron_model);
+        } = defaults;
         self.feedback_map = feedback_map;
         #[cfg(feature = "growth3d")]
         {
@@ -12314,9 +12339,13 @@ impl Runner {
         control.enter(ImportPhase::Matrices)?;
         let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
         if self.import_shell {
-            // What a runner built for the snapshot's network holds and a
-            // network file does not restore (see `NetworkIoDefaults`).
-            self.apply_network_io_defaults(&snap.net);
+            // What a runner built for the snapshot's network (or for the
+            // configuration the shell stands in for) holds and a network
+            // file does not restore (see `NetworkIoDefaults`).
+            match self.import_shell_io.take() {
+                Some(defaults) => self.set_network_io_defaults(defaults),
+                None => self.apply_network_io_defaults(&snap.net),
+            }
         }
         snap.net.deployment.migrate_legacy_import();
         // The JSON decoders resolve this; an in-memory snapshot that does not

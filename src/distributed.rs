@@ -24292,9 +24292,9 @@ impl DistributedNode {
                         cfg.aarnn_layer_depth = cmd.desired_aarnn_depth as usize;
                         cfg
                     };
-                    // A snapshot whose weights load sparse is imported into
-                    // an import shell (`Runner::for_snapshot_import`),
-                    // never into dense matrices of its size.
+                    // A snapshot is imported into an import shell
+                    // (`Runner::for_snapshot_import`), never into matrices
+                    // built at its configured size first.
                     let loads_sparse = snapshot.as_ref().is_some_and(|snap| snap.loads_sparse());
                     // Default distributed networks to full AARNN mode if not specified.
                     if cmd.neuron_model.is_empty() || cmd.neuron_model == "aarnn" {
@@ -24342,15 +24342,22 @@ impl DistributedNode {
                             let _importing = crate::node_loads::ImportActivity::begin();
                             // A network this model cannot run is refused
                             // with its reason: here, or for an import shell
-                            // by its import.
-                            let mut runner = match Runner::try_for_snapshot_import(
-                                lif,
-                                stdp,
-                                net_cfg.clone(),
-                                model,
-                                learning,
-                                loads_sparse,
-                            ) {
+                            // by its import. Without a snapshot, the runner
+                            // built from the configuration is the network.
+                            let built = match snapshot.is_some() {
+                                true => Runner::try_for_snapshot_import(
+                                    lif,
+                                    stdp,
+                                    net_cfg.clone(),
+                                    model,
+                                    learning,
+                                    loads_sparse,
+                                ),
+                                false => {
+                                    Runner::try_new(lif, stdp, net_cfg.clone(), model, learning)
+                                }
+                            };
+                            let mut runner = match built {
                                 Ok(runner) => runner,
                                 Err(error) => return Err(error.to_string()),
                             };
