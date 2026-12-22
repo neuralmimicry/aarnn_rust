@@ -1457,6 +1457,126 @@ fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>
     (out, sizes)
 }
 
+/// Synapses of the morphology a network that loads sparse holds once it is
+/// imported, zero if it holds none: the import restores the morphology its
+/// snapshot stores, or builds one (`rebuild_morphology`, whatever
+/// `use_morphology` says) unless the realtime policy skips the build
+/// (`NM_REALTIME_DISABLE_MORPHO`). Counted as the import's upper bound
+/// (`morpho_synapse_upper_bound`): every dense entry and stored sparse
+/// synapse. A dense load is not charged here: its per-cell term covers the
+/// small designed networks it was fitted on. (The estimate itself charges
+/// it per matrix, [`estimate_runner_memory_breakdown`].)
+#[cfg(test)]
+pub(crate) fn estimate_morphology_synapses(meta: &SnapshotMetadata) -> u64 {
+    let (shapes, sizes) = snapshot_weight_shapes(meta);
+    let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
+    morphology_synapses_per_matrix(meta, &shapes, &loads)
+        .into_iter()
+        .fold(0, u64::saturating_add)
+}
+
+/// [`estimate_morphology_synapses`] per matrix of `shapes` (with their
+/// `loads`): a matrix that loads sparse counts its stored entries, one that
+/// loads dense every cell; all zero when nothing is charged.
+#[cfg_attr(
+    not(all(feature = "morpho", feature = "growth3d")),
+    allow(unused_variables)
+)]
+fn morphology_synapses_per_matrix(
+    meta: &SnapshotMetadata,
+    shapes: &[(u64, u64)],
+    loads: &[Option<sparse::SparseLoad>],
+) -> Vec<u64> {
+    let none = vec![0; shapes.len()];
+    if !meta.loads_sparse() {
+        return none;
+    }
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    {
+        let per_matrix: Vec<u64> = shapes
+            .iter()
+            .zip(loads)
+            .map(|(&(r, c), load)| match load {
+                Some(load) => load.entries,
+                None => r.saturating_mul(c),
+            })
+            .collect();
+        let synapses = per_matrix.iter().copied().fold(0, u64::saturating_add);
+        let upper_bound = usize::try_from(synapses).unwrap_or(usize::MAX);
+        if meta.stores_morphology || !realtime_policy_skips_morphology(upper_bound) {
+            return per_matrix;
+        }
+    }
+    none
+}
+
+/// One weight matrix as [`estimate_runner_memory`] charges it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MatrixMemoryCharge {
+    /// `w_in`, `w_hh_fwd[l]`, `w_hh_bwd[l]`, `w_hh_rec[l]`, `w_out`, or
+    /// `w_gap[i]` (electrical synapses, dense).
+    pub name: String,
+    pub rows: u64,
+    pub cols: u64,
+    /// Whether it loads sparse ([`SnapshotMatrixMetadata::loads_sparse`]),
+    /// and whether it is given as CSR (else as dense `data`).
+    pub loads_sparse: bool,
+    pub csr: bool,
+    /// Synapses the model counts for it: its entries when it loads sparse
+    /// ([`SnapshotMatrixMetadata::sparse_entries`]: every cell of dense
+    /// `data`), else every cell.
+    pub synapses: u64,
+    /// Bytes of its weights (dense f64 cells, or sparse rows) and of its
+    /// presence-ledger track.
+    pub weights: u64,
+    pub ledger: u64,
+    /// Morphology synapses charged for it ([`estimate_morphology_synapses`]).
+    pub morph_synapses: u64,
+}
+
+/// [`estimate_runner_memory`] item by item, for audits
+/// (`examples/mem_audit.rs --counts-only`). Each list sums (saturating) to
+/// its part of the estimate ([`RunnerMemoryBreakdown::estimate`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunnerMemoryBreakdown {
+    /// The weight matrices, in the model's order, then the electrical ones.
+    pub matrices: Vec<MatrixMemoryCharge>,
+    /// The loaded runner's live heap.
+    pub steady: Vec<(&'static str, u64)>,
+    /// The import peak is the larger of two moments: once the import has
+    /// built the runner's structures beside the decoded dense buffers
+    /// (`import_built`), and while the whole snapshot is decoded, CSR
+    /// matrices included (`import_decoded`).
+    pub import_built: Vec<(&'static str, u64)>,
+    pub import_decoded: Vec<(&'static str, u64)>,
+    /// The export peak: the steady heap, the snapshot copy and its pretty
+    /// JSON text.
+    pub export: Vec<(&'static str, u64)>,
+}
+
+/// Saturating sum of a breakdown list.
+fn breakdown_sum(items: &[(&'static str, u64)]) -> u64 {
+    items
+        .iter()
+        .map(|&(_, bytes)| bytes)
+        .fold(0, u64::saturating_add)
+}
+
+impl RunnerMemoryBreakdown {
+    pub fn estimate(&self) -> RunnerMemoryEstimate {
+        RunnerMemoryEstimate {
+            steady: breakdown_sum(&self.steady),
+            import_peak: breakdown_sum(&self.import_built).max(breakdown_sum(&self.import_decoded)),
+            export_peak: breakdown_sum(&self.export),
+        }
+    }
+}
+
+/// [`RunnerMemoryBreakdown::steady`] item: the dense weights, which the
+/// import moves out of the decoded snapshot (so `import_built` leaves it
+/// out) and the export copies.
+const BREAKDOWN_DENSE_WEIGHTS: &str = "dense weights (f64 cells, electrical included)";
+
 /// Memory a runner built from this snapshot needs, for admission control
 /// and placement before loading it. The model follows the representation:
 ///
@@ -1485,39 +1605,15 @@ fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>
 /// allocator (`examples/mem_audit.rs`): steady +11.0 %, import peak
 /// +10.8 %, export peak +1.4 %. A snapshot that loads dense has the same
 /// estimate as before sparse storage.
-/// Synapses of the morphology a network that loads sparse holds once it is
-/// imported, zero if it holds none: the import restores the morphology its
-/// snapshot stores, or builds one (`rebuild_morphology`, whatever
-/// `use_morphology` says) unless the realtime policy skips the build
-/// (`NM_REALTIME_DISABLE_MORPHO`). Counted as the import's upper bound
-/// (`morpho_synapse_upper_bound`): every dense entry and stored sparse
-/// synapse. A dense load is not charged here: its per-cell term covers the
-/// small designed networks it was fitted on.
-pub(crate) fn estimate_morphology_synapses(meta: &SnapshotMetadata) -> u64 {
-    if !meta.loads_sparse() {
-        return 0;
-    }
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    {
-        let (shapes, sizes) = snapshot_weight_shapes(meta);
-        let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
-        let synapses: u64 = shapes
-            .iter()
-            .zip(&loads)
-            .map(|(&(r, c), load)| match load {
-                Some(load) => load.entries,
-                None => r.saturating_mul(c),
-            })
-            .sum();
-        let upper_bound = usize::try_from(synapses).unwrap_or(usize::MAX);
-        if meta.stores_morphology || !realtime_policy_skips_morphology(upper_bound) {
-            return synapses;
-        }
-    }
-    0
+pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> RunnerMemoryEstimate {
+    estimate_runner_memory_breakdown(meta, payload_bytes).estimate()
 }
 
-pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> RunnerMemoryEstimate {
+/// [`estimate_runner_memory`] item by item.
+pub fn estimate_runner_memory_breakdown(
+    meta: &SnapshotMetadata,
+    payload_bytes: u64,
+) -> RunnerMemoryBreakdown {
     let (shapes, sizes) = snapshot_weight_shapes(meta);
     // The matrices of `shapes` that load sparse; the others are dense.
     let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
@@ -1547,7 +1643,6 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
     let sparse_weights: u64 = sparse_shapes()
         .map(|((r, _), load)| sparse::sparse_rows_bytes(r, load.entries))
         .sum();
-    let weights = dense_weights.saturating_add(sparse_weights);
     let row_header = std::mem::size_of::<PresenceCounts>() as u64;
     let presence = meta.presence_bytes.unwrap_or_else(|| {
         shapes
@@ -1555,11 +1650,12 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
             .map(|&(r, c)| r.saturating_mul(PresenceCounts::row_bytes(c as usize, 0) as u64))
             .sum::<u64>()
     }) + row_header.saturating_mul(shapes.len() as u64);
+    let dense_ledger = |r: u64, c: u64| {
+        r.saturating_mul(c.div_ceil(64).saturating_add(1))
+            .saturating_mul(8)
+    };
     let ledger: u64 = dense_shapes()
-        .map(|(r, c)| {
-            r.saturating_mul(c.div_ceil(64).saturating_add(1))
-                .saturating_mul(8)
-        })
+        .map(|(r, c)| dense_ledger(r, c))
         .sum::<u64>()
         .saturating_add(
             sparse_shapes()
@@ -1573,14 +1669,27 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
         false => ESTIMATE_BYTES_PER_CELL,
     };
     let sparse_entries: u64 = sparse_shapes().map(|(_, load)| load.entries).sum();
-    let morph_synapses = estimate_morphology_synapses(meta);
-    let steady = weights
-        .saturating_add(presence)
-        .saturating_add(ledger)
-        .saturating_add(cells_hidden.saturating_mul(per_cell))
-        .saturating_add(sparse_entries.saturating_mul(ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING))
-        .saturating_add(morph_synapses.saturating_mul(ESTIMATE_MORPH_BYTES_PER_SYNAPSE))
-        .saturating_add(ESTIMATE_BASE_BYTES);
+    let morph_per_matrix = morphology_synapses_per_matrix(meta, &shapes, &loads);
+    let morph_synapses = morph_per_matrix
+        .iter()
+        .copied()
+        .fold(0, u64::saturating_add);
+    let steady = vec![
+        (BREAKDOWN_DENSE_WEIGHTS, dense_weights),
+        ("sparse weight rows", sparse_weights),
+        ("presence counters", presence),
+        ("presence ledger", ledger),
+        ("per-cell state", cells_hidden.saturating_mul(per_cell)),
+        (
+            "sparse synapses running",
+            sparse_entries.saturating_mul(ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING),
+        ),
+        (
+            "morphology and routing caches",
+            morph_synapses.saturating_mul(ESTIMATE_MORPH_BYTES_PER_SYNAPSE),
+        ),
+        ("runner base", ESTIMATE_BASE_BYTES),
+    ];
 
     // The decoded snapshot: each matrix in a vector grown by doubling (a
     // CSR matrix in three).
@@ -1649,15 +1758,28 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
         true => ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE,
         false => ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE,
     });
-    let import_peak = decoded_dense
-        .saturating_add(initial)
-        .saturating_add(steady.saturating_sub(dense_weights))
-        .saturating_add(morph_transient)
-        .max(
-            decoded_dense
-                .saturating_add(decoded_csr)
-                .saturating_add(initial),
-        );
+    let mut import_built = vec![
+        ("decoded dense weights and presence", decoded_dense),
+        ("configured runner before the import", initial),
+    ];
+    import_built.extend(
+        steady
+            .iter()
+            .copied()
+            .filter(|&(name, _)| name != BREAKDOWN_DENSE_WEIGHTS),
+    );
+    import_built.push((
+        match meta.stores_morphology {
+            true => "decoded stored morphology",
+            false => "morphology build working space",
+        },
+        morph_transient,
+    ));
+    let import_decoded = vec![
+        ("decoded dense weights and presence", decoded_dense),
+        ("decoded CSR matrices and presence", decoded_csr),
+        ("configured runner before the import", initial),
+    ];
     // The export: a copy of the weights and presence counters (dense, or
     // CSR for a sparse matrix), and the pretty JSON text in a buffer grown
     // by doubling. Pretty JSON costs at least 20 bytes a dense cell
@@ -1701,21 +1823,96 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
             .saturating_add(cell_text)
             .saturating_add(morph_text),
     );
-    let export_peak = steady
-        .saturating_add(dense_weights)
-        .saturating_add(sparse_copy)
-        .saturating_add(cell_copy)
-        .saturating_add(morph_copy)
-        .saturating_add(cells.saturating_sub(gap_cells).saturating_mul(4))
-        .saturating_add(pretty_text.next_power_of_two());
-    RunnerMemoryEstimate {
+    let export = vec![
+        ("steady heap", breakdown_sum(&steady)),
+        ("copy of the dense weights", dense_weights),
+        ("copy of the sparse matrices", sparse_copy),
+        ("copy of the cells' runtime state", cell_copy),
+        ("copy of the morphology", morph_copy),
+        (
+            "copy of the dense presence counters",
+            cells.saturating_sub(gap_cells).saturating_mul(4),
+        ),
+        ("pretty JSON text buffer", pretty_text.next_power_of_two()),
+    ];
+
+    let names = snapshot_weight_names(sizes.len());
+    let mut matrices: Vec<MatrixMemoryCharge> = shapes
+        .iter()
+        .zip(&loads)
+        .zip(names)
+        .zip(&morph_per_matrix)
+        .map(|(((&(rows, cols), load), name), &morph_synapses)| {
+            let cells = rows.saturating_mul(cols);
+            match load {
+                Some(load) => MatrixMemoryCharge {
+                    name,
+                    rows,
+                    cols,
+                    loads_sparse: true,
+                    csr: load.csr,
+                    synapses: load.entries,
+                    weights: sparse::sparse_rows_bytes(rows, load.entries),
+                    ledger: sparse::sparse_track_bytes(rows, load.entries),
+                    morph_synapses,
+                },
+                None => MatrixMemoryCharge {
+                    name,
+                    rows,
+                    cols,
+                    loads_sparse: false,
+                    csr: false,
+                    synapses: cells,
+                    weights: cells.saturating_mul(8),
+                    ledger: dense_ledger(rows, cols),
+                    morph_synapses,
+                },
+            }
+        })
+        .collect();
+    matrices.extend(
+        meta.gap_weight_shapes
+            .iter()
+            .enumerate()
+            .map(|(index, &(rows, cols))| {
+                let (rows, cols) = (rows as u64, cols as u64);
+                MatrixMemoryCharge {
+                    name: format!("w_gap[{index}]"),
+                    rows,
+                    cols,
+                    synapses: rows.saturating_mul(cols),
+                    weights: rows.saturating_mul(cols).saturating_mul(8),
+                    ..MatrixMemoryCharge::default()
+                }
+            }),
+    );
+    RunnerMemoryBreakdown {
+        matrices,
         steady,
-        import_peak,
-        export_peak,
+        import_built,
+        import_decoded,
+        export,
     }
 }
 
-pub(crate) fn decode_snapshot_metadata_from_reader<R: Read>(
+/// Names of the matrices [`snapshot_weight_shapes`] lists for `layers`
+/// hidden layers: input, forward and backward between each pair, the
+/// recurrent ones, output.
+fn snapshot_weight_names(layers: usize) -> Vec<String> {
+    let layers = layers.max(1);
+    let mut names = vec!["w_in".to_owned()];
+    for l in 0..layers - 1 {
+        names.push(format!("w_hh_fwd[{l}]"));
+        names.push(format!("w_hh_bwd[{l}]"));
+    }
+    names.extend((0..layers).map(|l| format!("w_hh_rec[{l}]")));
+    names.push("w_out".to_owned());
+    names
+}
+
+/// Stream a snapshot's configuration and matrix dimensions from `reader`
+/// (a file, a pipe) without holding its weight arrays.
+pub fn decode_snapshot_metadata_from_reader<R: Read>(
     reader: R,
 ) -> anyhow::Result<SnapshotMetadata> {
     let mut deserializer = serde_json::Deserializer::from_reader(reader);
