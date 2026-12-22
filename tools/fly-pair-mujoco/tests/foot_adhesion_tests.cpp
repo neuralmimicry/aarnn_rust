@@ -1873,6 +1873,66 @@ std::string unit_pad_model(const mjModel *am, int pad, int act, double mass, int
   return x.str();
 }
 
+// The leg muscles' torque capacity (a body-model check, no physics run): per sex and leg DOF,
+// at the neutral pose, the torque of every leg MN pulling one way at full excitation (Hill
+// units: moment arm x peak force x share, force-length and force-velocity at 1, so an upper
+// bound; tarsal MNs: their direct unit), both ways, in real N m and over the DOF's maximum
+// torque (max_torque_model), with the number of MNs whose net torque on the DOF is each way.
+// Writes capacity.csv.
+void test_capacity(Bench &b, const std::string &out) {
+  std::ofstream o(out + "/capacity.csv");
+  o << "sex,dof,pos_real_Nm,neg_real_Nm,pos_of_max,neg_of_max,max_torque_real_Nm,mns_pos,mns_neg\n";
+  for (int s = 0; s < 2; ++s) {
+    b.reset(s, poses()[0], true);
+    Fly &f = b.fly();
+    const auto &body = nm_webots::fly::motor_body(f.male);
+    const double scale = nm_webots::fly::torque_scale();
+    std::vector<double> pos(kDofCount, 0.0), neg(kDofCount, 0.0);
+    // Each MN's net torque per DOF (its units summed), so it counts once, by its net sign.
+    std::vector<std::vector<double>> per_mn(f.map.outputs.size(), std::vector<double>(kDofCount, 0.0));
+    for (std::size_t u = 0; u < f.legs.units(); ++u) {
+      const auto &unit = f.legs.unit(u);
+      if (!f.map.outputs[static_cast<std::size_t>(unit.output)].inert.empty())
+        continue;
+      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+      for (int d = 0; d < unit.dof_count; ++d) {
+        const int i = unit.dof[d];
+        const double qa = b.w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
+        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
+        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
+        const double tq = unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
+                          body.muscle_length_ratio * 1e-9 * scale;
+        (tq > 0.0 ? pos : neg)[static_cast<std::size_t>(i)] += tq;
+        per_mn[static_cast<std::size_t>(unit.output)][static_cast<std::size_t>(i)] += tq;
+      }
+    }
+    for (const auto &dm : f.legs.direct()) {
+      if (!f.map.outputs[static_cast<std::size_t>(dm.output)].inert.empty())
+        continue;
+      (dm.per_unit > 0.0 ? pos : neg)[static_cast<std::size_t>(dm.dof)] += dm.per_unit;
+      per_mn[static_cast<std::size_t>(dm.output)][static_cast<std::size_t>(dm.dof)] += dm.per_unit;
+    }
+    for (int i = 0; i < kDofCount; ++i) {
+      const std::string n = kDofs[i].motor;
+      const bool leg = n.size() > 3 && n[2] == '_' && (n[0] == 'l' || n[0] == 'r') &&
+                       (n[1] == 'f' || n[1] == 'm' || n[1] == 'h');
+      if (!leg || f.act[i] < 0 || kDofs[i].kinematic)
+        continue;
+      int np = 0, nn = 0;
+      for (const auto &row : per_mn) {
+        np += row[static_cast<std::size_t>(i)] > 0.0;
+        nn += row[static_cast<std::size_t>(i)] < 0.0;
+      }
+      const double mx = body.dofs[i].max_torque_model;
+      const auto k = static_cast<std::size_t>(i);
+      std::printf("capacity %s %-13s +%.3e / %.3e N m real (%+.3f / %+.3f of max %.2e), MNs %d / %d\n", sex(s), n.c_str(),
+                  pos[k] / scale, neg[k] / scale, pos[k] / mx, neg[k] / mx, mx / scale, np, nn);
+      o << sex(s) << "," << n << "," << pos[k] / scale << "," << neg[k] / scale << "," << pos[k] / mx << ","
+        << neg[k] / mx << "," << mx / scale << "," << np << "," << nn << "\n";
+    }
+  }
+}
+
 // The pad law under tension (fly_feet.hpp "tension"): a pad pulled off its surface with a
 // share of its own holding force F (so the net normal force is F less the pull) holds the
 // law's shear, 3.36 F, and slides just beyond it. No fly here: single pads (unit_pad_model)
@@ -2206,6 +2266,8 @@ int main(int argc, char **argv) {
       test_tension(b, out);
     else if (t == "shear_probe")
       test_shear_probe(b, out);
+    else if (t == "capacity")
+      test_capacity(b, out);
     else if (t.rfind("diag:", 0) == 0)
       test_diag(b, out, t);
     else {

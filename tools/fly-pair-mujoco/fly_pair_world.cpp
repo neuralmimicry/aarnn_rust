@@ -48,6 +48,85 @@
 //     ones retract the tergites, Miller 1950 as cited there).
 // A muscle map of the abdominal MNs (the FAbG connectome, once published) would close it.
 //
+// Known gap: leg musculoskeletal coverage. The leg muscles (vendor/se/fly_muscles.hpp) are the
+// front-leg musculoskeletal model of Ozdil et al. 2026 (peak forces, tendon paths, moment
+// arms). The middle and hind legs reuse the left front leg's muscles, mirrored onto each leg's
+// own neutral pose, because there are no T2/T3 musculoskeletal data. The brain can move a DOF
+// only as hard as the muscles of its mapped MNs pull, and several directions have almost
+// nothing. Capacity per leg DOF (foot_adhesion_tests "capacity", 22 Dec 2026): every non-inert
+// MN of the DOF fully excited at the neutral pose, force-length and force-velocity at 1 (an
+// upper bound), as a fraction of the DOF's torque clamp, each way (+ / - = the joint's
+// positive / negative qpos direction; FTi + is flexion), with the number of MNs whose net
+// torque on the DOF is each way:
+//   Clamps (uN mm real, female / male): ThC and CTr 30.0 / 18.0, FTi 20.0 / 12.0, TiTa 5.0 / 3.0.
+//   DOF              female +     -   MNs + / -  |  male +     -   MNs + / -
+//   lf_thc_yaw          0.038  0.239    2 / 11   |       0.038  0.239    2 / 11
+//   lf_thc_pitch        0.265  0.076    7 / 6    |       0.265  0.076    7 / 6
+//   lf_thc_roll         0.212  0.076    4 / 9    |       0.212  0.076    4 / 9
+//   lf_ctr_pitch        0.273  0.154    8 / 11   |       0.273  0.154    8 / 11
+//   lf_ctr_roll         0.180  0.009   17 / 2    |       0.180  0.009   17 / 2
+//   lf_fti              0.047  0.522   17 / 2    |       0.047  0.522   15 / 2
+//   lf_tita             0.418  0.209   11 / 1    |       0.418  0.209   13 / 2
+//   lm_thc_yaw          0.038  0.155    1 / 6    |       0.038  0.195    4 / 7
+//   lm_thc_pitch        0.232  0.004    5 / 2    |       0.265  0.004    9 / 2
+//   lm_thc_roll         0.212  0.006    4 / 3    |       0.212  0.035    4 / 7
+//   lm_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    8 / 9
+//   lm_ctr_roll         0.180  0.009   16 / 2    |       0.180  0.009   15 / 2
+//   lm_fti              0.047  0.522   16 / 2    |       0.047  0.522   15 / 2
+//   lm_tita             0.616  0.308   13 / 1    |       0.616  0.308   11 / 1
+//   lh_thc_yaw          0.038  0.195    1 / 7    |       0.038  0.195    2 / 8
+//   lh_thc_pitch        0.265  0.004    6 / 2    |       0.265  0.004    8 / 2
+//   lh_thc_roll         0.212  0.035    4 / 4    |       0.212  0.035    4 / 6
+//   lh_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    5 / 9
+//   lh_ctr_roll         0.180  0.009   16 / 2    |       0.180  0.009   13 / 1
+//   lh_fti              0.047  0.522   17 / 2    |       0.047  0.522   19 / 2
+//   lh_tita             0.440  0.220   12 / 1    |       0.440  0.220   10 / 2
+//   rf_thc_yaw          0.038  0.239    2 / 11   |       0.038  0.239    2 / 9
+//   rf_thc_pitch        0.265  0.076    7 / 6    |       0.265  0.076    5 / 6
+//   rf_thc_roll         0.212  0.076    4 / 9    |       0.212  0.076    2 / 9
+//   rf_ctr_pitch        0.273  0.154    8 / 11   |       0.273  0.154    8 / 10
+//   rf_ctr_roll         0.180  0.009   17 / 2    |       0.180  0.009   16 / 2
+//   rf_fti              0.047  0.522   16 / 2    |       0.047  0.522   14 / 2
+//   rf_tita             0.418  0.209   13 / 1    |       0.418  0.209   11 / 3
+//   rm_thc_yaw          0.000  0.195    0 / 7    |       0.038  0.195    4 / 7
+//   rm_thc_pitch        0.223  0.004    5 / 2    |       0.265  0.004    9 / 2
+//   rm_thc_roll         0.212  0.035    4 / 3    |       0.212  0.035    4 / 7
+//   rm_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    8 / 9
+//   rm_ctr_roll         0.180  0.009   16 / 2    |       0.180  0.009   15 / 2
+//   rm_fti              0.047  0.522   17 / 2    |       0.047  0.522   15 / 2
+//   rm_tita             0.616  0.308   11 / 2    |       0.616  0.308    9 / 1
+//   rh_thc_yaw          0.038  0.195    1 / 7    |       0.038  0.195    2 / 8
+//   rh_thc_pitch        0.265  0.004    6 / 2    |       0.265  0.004    8 / 2
+//   rh_thc_roll         0.212  0.035    4 / 4    |       0.212  0.035    4 / 6
+//   rh_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    6 / 9
+//   rh_ctr_roll         0.180  0.009   16 / 2    |       0.180  0.009   13 / 2
+//   rh_fti              0.047  0.522   18 / 2    |       0.047  0.522   18 / 2
+//   rh_tita             0.440  0.220   11 / 1    |       0.440  0.220    9 / 1
+// Where it is short:
+//   - FTi flexion 0.047 against extension 0.522, in every leg: the model's tibia flexor has a
+//     peak force of 68 uN and a 0.014 mm arm at the neutral angle, the extensor 304 uN and
+//     0.034 mm; the accessory tibia flexor MNs have no geometry of their own and share the
+//     flexor's one unit, so 14-19 flexor MNs split 68 uN.
+//   - CTr roll - 0.009 in every leg (2 MNs).
+//   - Middle and hind ThC pitch - 0.004 and ThC roll - 0.006-0.035 (front 0.076 and 0.076):
+//     those legs have no tergopleural promotor MNs, and the T2/T3 connectome has none either
+//     (Cheong et al. 2026 eLife, doi:10.7554/eLife.96084, found no T2/T3 serial homologues
+//     of the T1 tergopleural/pleural promotor MNs). Their own promotor muscles are thoracic
+//     and are not in the front-leg model.
+//   - ThC yaw + 0.038 in every leg. Female rm_thc_yaw + is 0 (no MN pulls that way).
+// The male's fractions equal the female's wherever the MN sets match (his muscles are hers
+// Froude-scaled, D58); where they differ, the MN sets differ.
+// Sources for a fix (according to PubMed): leg MN-to-muscle identity for T1 (Azevedo et al.
+// 2024 Nature, FANC, doi:10.1038/s41586-024-07389-x; Kuan et al. 2020 Nat Neurosci,
+// doi:10.1038/s41593-020-0704-9) and by serial homology for T2/T3 (Cheong et al. 2026: 392
+// leg MNs, 142 T1, 119 T2, 131 T3; all T1 and 198 of the 252 T2/T3 MNs given a target);
+// leg muscle and tendon anatomy, all legs (Soler et al. 2004 Development,
+// doi:10.1242/dev.01527, after Miller 1950); passive joint stiffness of all three legs
+// (Wang et al. 2025 bioRxiv, doi:10.1101/2025.04.29.651225); middle-leg jump-muscle force,
+// 101 uN (Zumstein et al. 2004 J Exp Biol, doi:10.1242/jeb.01181); tibia force by MN class,
+// front leg (Azevedo et al. 2020 eLife, doi:10.7554/eLife.56754). No middle or hind leg
+// musculoskeletal model (forces, arms, tendon paths) was found.
+//
 // usage: fly_pair_world MODEL.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR FRAMES
 //        [--frame-ms 2] [--trace-every 10] [--placement x y yaw x y yaw]
 //        [--foot-adhesion on|off]  (fly_feet.hpp; off is the friction-only control)
