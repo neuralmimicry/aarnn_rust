@@ -12,7 +12,8 @@ PART_S=${PART_S:-10}
 FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 FONTB=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
 box="box=1:boxcolor=black@0.55:boxborderw=8"
-title="Drosophila melanogaster pair in a courtship chamber - AARNN connectome brains in closed loop, MuJoCo, real time"
+# The caption under the robot pane (TITLE overrides it, e.g. to mark a diagnostic preview).
+title=${TITLE:-"Drosophila melanogaster pair in a courtship chamber - AARNN connectome brains in closed loop, MuJoCo, real time"}
 # Brain captions (override for other networks); ':' and ',' need no escaping inside text='...'.
 MALE_LABEL=${MALE_LABEL:-male CNS v1.0 connectome, 12,007 cells}
 FEMALE_LABEL=${FEMALE_LABEL:-BANC v888 connectome, 12,006 cells}
