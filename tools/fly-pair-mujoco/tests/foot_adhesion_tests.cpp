@@ -58,6 +58,10 @@ double wall_clearance() {
   return (e ? std::atof(e) : 0.25) * kBodyScale * 1e-3;
 }
 
+// The most the body (head, thorax, abdomen) may bear on a surface in a hold, body weights:
+// none beyond the solver's numerical floor.
+constexpr double kBodyBearingBw = 1e-4;
+
 // Places on the arena's own surfaces (model m): the chamber stands at (-0.008, 0.002), its
 // wall's inner faces are 0.048 out and its lid's underside 0.036 up.
 constexpr double kLidUnderside = 0.036;
@@ -142,11 +146,80 @@ struct Bench {
 
   Bench(const std::string &model, const std::string &fl, const std::string &ml) {
     w.eye_ms = 0.0;
+    // Test fixture (round 10, like the weld): the abdomen is held at its rest angle by a joint
+    // equality (time constant 0.5 ms model, 8 steps; under its weight it gives about 4e-4
+    // rad), so the tests measure the feet alone. Its MNs drive nothing yet
+    // (abdomen_direction_untabled) and flybody's passive stiffness (7.1e-10 N m/rad real)
+    // cannot carry its weight (about 2.6e-9 N m): free, it sank onto the surface in every
+    // set-down and bore about 0.6 body weights, so every hold result up to round 10 is
+    // superseded. The closed loop has no such fixture. FOOT_TEST_ABDOMEN_FREE=1 (diagnostics
+    // only): the abdomen free as before.
+    const char *af = std::getenv("FOOT_TEST_ABDOMEN_FREE");
+    const bool abdomen_free = af && std::atoi(af) != 0;
+    if (!abdomen_free)
+      w.joint_locks.push_back({"abdomen_pitch", 5e-4, 1.0});
+    // FOOT_DIAG_LOCK_JOINTS (diagnostics only): more joints held, comma-separated name
+    // suffixes ("_utr": the pretarsus slides, 4d chatter diagnostic 1), at the stiffest
+    // reference the step allows (2 steps)
+    if (const char *e = std::getenv("FOOT_DIAG_LOCK_JOINTS")) {
+      const std::string list = std::string(e) + ",";
+      for (std::size_t a = 0, c; (c = list.find(',', a)) != std::string::npos; a = c + 1)
+        if (c > a)
+          w.joint_locks.push_back({list.substr(a, c - a), 1.25e-4, 1.0});
+    }
     w.load(model);
+    int abdomen_locks = 0, other_locks = 0;
+    for (const std::string &j : w.locked_joints)
+      (j.find("abdomen_pitch") != std::string::npos ? abdomen_locks : other_locks)++;
+    abdomen_held = abdomen_locks;
+    std::printf("test fixture: abdomen_pitch %s (%d joints); every hold result up to round 10 had the abdomen "
+                "bearing about 0.6 bw on the surface and is superseded\n",
+                abdomen_free ? "FREE (FOOT_TEST_ABDOMEN_FREE)" : "held at its rest angle", abdomen_locks);
+    if (other_locks)
+      std::printf("diag: %d more joints held (FOOT_DIAG_LOCK_JOINTS %s)\n", other_locks, std::getenv("FOOT_DIAG_LOCK_JOINTS"));
     w.setup_fly(w.fly[0], "f_", false, fl);
     w.setup_fly(w.fly[1], "m_", true, ml);
     diag_overrides();
     rest.assign(w.d->qpos, w.d->qpos + w.m->nq);
+  }
+  int abdomen_held = 0;
+
+  // Normal force on the fly's body from anything not of the fly, body weights: every geom of
+  // it that is not a leg's (head, thorax, abdomen, mouthparts). The abdomen's part goes to
+  // *abdomen and the geom bearing most to *top. "Held" means none of it.
+  double body_bearing_bw(double *abdomen = nullptr, std::string *top = nullptr) {
+    const int root = w.m->body_rootid[fly().root];
+    double sum = 0.0, abd = 0.0, best = 0.0;
+    for (int c = 0; c < w.d->ncon; ++c) {
+      const mjContact &con = w.d->contact[c];
+      if (con.efc_address < 0)
+        continue;
+      for (int side = 0; side < 2; ++side) {
+        const int mine = con.geom[side], other = con.geom[1 - side];
+        if (w.m->body_rootid[w.m->geom_bodyid[mine]] != root || w.m->body_rootid[w.m->geom_bodyid[other]] == root)
+          continue;
+        const char *n = mj_id2name(w.m, mjOBJ_GEOM, mine);
+        const std::string name = n ? n : "";
+        bool leg = false;
+        for (const char *l : kLegPrefix)
+          leg = leg || name.find(std::string("_") + l + "_") != std::string::npos;
+        if (leg)
+          continue;
+        mjtNum f[6];
+        mj_contactForce(w.m, w.d, c, f);
+        const double bw = std::max(0.0, static_cast<double>(f[0])) / weight;
+        sum += bw;
+        if (name.find("abdomen") != std::string::npos)
+          abd += bw;
+        if (top && bw > best) {
+          best = bw;
+          *top = name;
+        }
+      }
+    }
+    if (abdomen)
+      *abdomen = abd;
+    return sum;
   }
 
   // Diagnostic overrides from the environment (FOOT_DIAG_*), for the diag cases only: the
@@ -544,9 +617,21 @@ void test_hold(Bench &b, const std::string &out) {
           pads0 += x;
         double late_speed = 0.0;
         long late = 0;
+        // the body (not the legs) bearing on anything during the hold: the largest normal
+        // force on it and on the abdomen, body weights
+        double body_max = 0.0, abdomen_max = 0.0;
+        std::string body_geom;
         const double t0 = b.w.now_ms;
         b.run(1000.0, [&] {
           each();
+          double abd = 0.0;
+          std::string top;
+          const double body = b.body_bearing_bw(&abd, &top);
+          if (body > body_max) {
+            body_max = body;
+            body_geom = top;
+          }
+          abdomen_max = std::max(abdomen_max, abd);
           const double real = (b.w.now_ms - t0) / time_stretch();
           if (real > 700.0) {
             late_speed += b.speed() * b.speed();
@@ -569,22 +654,27 @@ void test_hold(Bench &b, const std::string &out) {
             slip = std::max(slip, norm(b.pad_at(l) + at0[k] * -1.0) / kBodyScale * 1e3);
         }
         // held: three or more pads still on the surface, none of them slid 0.1 mm (about a
-        // pulvillus' length), and nothing but that surface touched (no other support)
-        const bool held = b.finite() && pads1 >= 3 && slip < 0.1 && !other;
+        // pulvillus' length), nothing but that surface touched (no other support) and the
+        // body (head, thorax, abdomen) bearing on nothing, that surface included
+        const bool body_free = body_max <= kBodyBearingBw;
+        const bool held = b.finite() && pads1 >= 3 && slip < 0.1 && !other && body_free;
         o << "{\"fly\":\"" << sex(s) << "\",\"pose\":\"" << p.name << "\",\"case\":\"" << c.name << "\",\"held\":"
           << (held ? "true" : "false") << ",\"pads_at_tilt\":" << pads0 << ",\"pads_end\":" << pads1
           << ",\"foot_slip_mm\":" << slip << ",\"other_surface_ms\":" << (other ? std::to_string(other_ms) : "null")
           << ",\"other_geom\":\"" << other_geom << "\",\"floor_gap_mm\":" << b.floor_gap_mm
           << ",\"lid_gap_mm\":" << b.lid_gap_mm << ",\"drift_mm\":" << drift
-          << ",\"late_rms_mm_s\":" << rms << ",\"hold_bw\":" << b.hold() << ",\"feet\":" << feet_json(b.fly())
+          << ",\"late_rms_mm_s\":" << rms << ",\"hold_bw\":" << b.hold() << ",\"body_bearing_max_bw\":" << body_max
+          << ",\"abdomen_bearing_max_bw\":" << abdomen_max << ",\"body_bearing_geom\":\"" << body_geom
+          << "\",\"abdomen_held\":" << (b.abdomen_held ? "true" : "false") << ",\"feet\":" << feet_json(b.fly())
           << "}\n";
         o.flush();
         const bool expect = c.adhesion || p.name == "floor";
-        char what[320];
+        char what[420];
         std::snprintf(what, sizeof what,
-                      ": %s (pads on %d -> %d, foot slip %.3f mm, body drift %.2f mm, rms %.2f mm/s%s%s%s)",
-                      held ? "holds" : "falls", pads0, pads1, slip, drift, rms, other ? ", touched " : "",
-                      other ? other_geom.c_str() : "",
+                      ": %s (pads on %d -> %d, foot slip %.3f mm, body drift %.2f mm, rms %.2f mm/s, body bearing "
+                      "max %.4f bw%s%s, abdomen %.4f bw%s%s%s)",
+                      held ? "holds" : "falls", pads0, pads1, slip, drift, rms, body_max, body_geom.empty() ? "" : " on ",
+                      body_geom.c_str(), abdomen_max, other ? ", touched " : "", other ? other_geom.c_str() : "",
                       other ? (" at " + std::to_string(static_cast<int>(std::lround(other_ms))) + " ms").c_str() : "");
         // Findings, not passes: off the floor, a fly with no motor activity at all (passive) or
         // with its claw flexors only (ltm_10hz) gets almost no shear towards the body from its
@@ -594,9 +684,9 @@ void test_hold(Bench &b, const std::string &out) {
         const std::string cn = c.name;
         if (p.name != "floor" && (cn == "passive" || cn == "ltm_10hz")) {
           std::printf("     finding: %s %s %s: %s, pads %d -> %d, the pads slid %.3f mm in 1 s, body drift %.2f mm, "
-                      "late body speed %.2f mm/s%s%s\n",
+                      "late body speed %.2f mm/s, body bearing max %.4f bw, abdomen %.4f bw%s%s\n",
                       sex(s), p.name.c_str(), c.name, held ? "holds" : "does not hold", pads0, pads1, slip, drift, rms,
-                      other ? ", touched " : "", other ? other_geom.c_str() : "");
+                      body_max, abdomen_max, other ? ", touched " : "", other ? other_geom.c_str() : "");
           check(b.finite(), std::string(sex(s)) + " " + p.name + " " + c.name + ": finite");
           continue;
         }
@@ -949,8 +1039,25 @@ void test_shear_probe(Bench &b, const std::string &out) {
           std::snprintf(one, sizeof one, " %s %.3f mm", part, best / kBodyScale * 1e3);
           line += one;
         }
-        std::printf("     shear probe %s %s clearance %s (tone %g Hz):%s, thorax rise %.3f mm\n", sex(s),
-                    p.name.c_str(), when, b.ltm_hz, line.c_str(), dot(b.thorax() + p.at * -1.0, p.normal) / kBodyScale * 1e3);
+        // the whole fly's centre of mass along the body axis against its pads (real mm, ahead
+        // of the thorax), and the body's pitch (degrees, nose up > 0)
+        const int root = b.fly().root;
+        const V com = Bench::point(b.w.d->subtree_com + 3 * b.w.m->body_rootid[root]);
+        const V th = b.thorax();
+        const mjtNum *xm = b.w.d->xmat + 9 * root;
+        const V ax{xm[0], xm[3], xm[6]};  // body x in the world
+        const auto along = [&](const V &q) { return dot(q + th * -1.0, ax) / kBodyScale * 1e3; };
+        std::string pads;
+        for (const auto &f : b.fly().feet.feet()) {
+          char one[24];
+          std::snprintf(one, sizeof one, " %.2f", along(Bench::point(b.w.d->geom_xpos + 3 * f.geom)));
+          pads += one;
+        }
+        const double pitch = std::asin(std::clamp(dot(ax, p.normal), -1.0, 1.0)) * 180.0 / M_PI;
+        std::printf("     shear probe %s %s clearance %s (tone %g Hz):%s, thorax rise %.3f mm, pitch %.1f deg, "
+                    "centre of mass %.2f mm along the body, pads (lf lm lh rf rm rh)%s mm\n",
+                    sex(s), p.name.c_str(), when, b.ltm_hz, line.c_str(),
+                    dot(b.thorax() + p.at * -1.0, p.normal) / kBodyScale * 1e3, pitch, along(com), pads.c_str());
       };
       mj_forward(b.w.m, b.w.d);
       clearance("at rest");

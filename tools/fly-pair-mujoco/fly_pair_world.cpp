@@ -227,12 +227,54 @@ class World {
 
   int body(const std::string &name) const { return mj_name2id(m, mjOBJ_BODY, name.c_str()); }
 
+  // Test fixtures only (the foot tests; empty in the closed loop): every joint whose name ends
+  // with one of these suffixes is held at its reference position by a joint equality
+  // constraint (solver reference: time constant, damping ratio), added when the model loads.
+  struct JointLock {
+    std::string suffix;
+    double timeconst = 0.0, dampratio = 1.0;
+  };
+  std::vector<JointLock> joint_locks;
+  std::vector<std::string> locked_joints;  // the joints held, after load()
+
   void load(const std::string &xml) {
     char err[1000] = "";
     m = mj_loadXML(xml.c_str(), nullptr, err, sizeof(err));
     if (!m) {
       std::cerr << "MuJoCo load error: " << err << std::endl;
       std::exit(2);
+    }
+    if (!joint_locks.empty()) {
+      mjSpec *spec = mj_parseXML(xml.c_str(), nullptr, err, sizeof(err));
+      if (!spec) {
+        std::cerr << "MuJoCo parse error: " << err << std::endl;
+        std::exit(2);
+      }
+      for (int j = 0; j < m->njnt; ++j) {
+        const char *n = mj_id2name(m, mjOBJ_JOINT, j);
+        const std::string name = n ? n : "";
+        for (const JointLock &l : joint_locks) {
+          if (l.suffix.empty() || name.size() < l.suffix.size() ||
+              name.compare(name.size() - l.suffix.size(), l.suffix.size(), l.suffix) != 0)
+            continue;
+          mjsEquality *eq = mjs_addEquality(spec, nullptr);
+          eq->type = mjEQ_JOINT;
+          mjs_setString(eq->name1, name.c_str());
+          for (int k = 0; k < mjNEQDATA; ++k)
+            eq->data[k] = 0.0;  // no second joint: held at its reference position
+          eq->solref[0] = l.timeconst;
+          eq->solref[1] = l.dampratio;
+          locked_joints.push_back(name);
+          break;
+        }
+      }
+      mj_deleteModel(m);
+      m = mj_compile(spec, nullptr);
+      mj_deleteSpec(spec);
+      if (!m) {
+        std::cerr << "MuJoCo compile error with the joint locks" << std::endl;
+        std::exit(2);
+      }
     }
     if (err[0])
       std::cerr << "MuJoCo warning: " << err << std::endl;
