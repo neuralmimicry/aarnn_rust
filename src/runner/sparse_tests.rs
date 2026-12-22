@@ -1855,6 +1855,58 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     assert_eq!(estimate_morphology_synapses(&dense), 0);
 }
 
+/// The morphology estimate counts the synapses the import routes: one per
+/// non-zero weight (a dense row skips its zeros). A network that loads
+/// sparse was charged every cell of a projection stored as dense `data`:
+/// one that loads dense (`Auto`, small) in `estimate_morphology_synapses`,
+/// one that loads sparse (`Sparse`) through `sparse_entries` (M7.1,
+/// 22 Dec 2026).
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn the_morphology_estimate_counts_present_synapses_not_dense_cells() {
+    let built = twin(&small_network(1, true, true, false), WeightStorage::Sparse);
+    for storage in [WeightStorage::Auto, WeightStorage::Sparse] {
+        let mut snap = built.snapshot();
+        snap.net.weight_storage = storage;
+        // No stored morphology: the import builds one.
+        snap.runtime_state = None;
+        let (mut cells, mut nonzero) = (0, 0);
+        for m in [&mut snap.w_in, &mut snap.w_out] {
+            let csr = m.csr.take().expect("stored sparse");
+            let mut data = vec![0.0; m.rows * m.cols];
+            for row in 0..m.rows {
+                for k in csr.indptr[row] as usize..csr.indptr[row + 1] as usize {
+                    data[row * m.cols + csr.indices[k] as usize] = csr.values[k];
+                }
+            }
+            cells += data.len();
+            nonzero += data.iter().filter(|w| **w != 0.0).count();
+            m.data = data;
+        }
+        assert!(nonzero < cells, "the projections hold zeros");
+        let text = serde_json::to_string(&snap).expect("snapshot json");
+        let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+        assert!(meta.loads_sparse(), "{storage:?}");
+        let mut r = Runner::for_snapshot_import(
+            LIFParams::default(),
+            STDPParams::default(),
+            meta.net.clone(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+            true,
+        );
+        r.set_morpho_async(false);
+        r.import_snapshot(decode(&text)).expect("import");
+        let routed = r.morph.synapses.len() as u64;
+        assert!(routed > 0);
+        assert_eq!(
+            estimate_morphology_synapses(&meta),
+            routed,
+            "{storage:?}: {cells} projection cells, {nonzero} non-zero"
+        );
+    }
+}
+
 /// `LoadNetwork` built a dense snapshot's runner from the configuration
 /// (`Runner::try_new` of the snapshot's network with growth forced on, as for
 /// an AARNN network) and imported into it; `Runner::try_for_snapshot_import`
