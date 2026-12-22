@@ -395,21 +395,29 @@ tau_ms = 20.0
 release_max_hz = 50.0
 why = "APL is non-spiking with graded, localised GABA release (Amin et al. 2020); tau and release ceiling assumed"
 
-# The male CNS (FIB-SEM) detects more of a Kenyon cell's synapses from APL and
-# from other Kenyon cells, for the same PN claws, than BANC: per KC, against
-# its PN input, KC -> KC 2.8 times and APL -> KC 4.0 times BANC's (Kenyon cell
-# alpha/beta, the connectome's synapse counts times the input-resistance gain).
-# Both brains keep every synapse; the male's APL -> KC and KC -> KC synapses are
-# scaled by those ratios so that the mushroom body's balance of excitation and
-# inhibition is the one calibrated in BANC. Without that the male's Kenyon cells
-# stayed silent (APL alone silenced them: 0-1 % answering an odour, against
-# 5 % with APL -> KC removed).
+# Compensation, not biology: the male's APL -> KC and KC -> KC synapses are
+# scaled to undo what the importer's input-resistance normalisation does to
+# them. The importer gives every cell a gain of n_ref / max(input synapses, 20)
+# and its PN claw input a fixed unitary weight, so a Kenyon cell's inhibition
+# against its PN drive follows how many of its synapses the connectome counts
+# from APL and from other Kenyon cells. Per Kenyon cell alpha/beta, against its
+# PN input (synapse counts times that gain), the male CNS gives KC -> KC 2.8
+# times and APL -> KC 4.0 times BANC's (male PN 10.0, KC 28.3, APL -3.96;
+# BANC PN 29.9, KC 29.9, APL -2.94). Whether that is reconstruction (FIB-SEM
+# against serial-section TEM detection) or a real difference is not known. The
+# male's rules divide by those ratios so that the balance of excitation and
+# inhibition is the one calibrated in BANC; every neuron and synapse stays.
+# Without the scaling the male's Kenyon cells stayed silent (APL alone did it:
+# 0-1 % answering an odour, 5 % with APL -> KC removed; that variant is a
+# diagnostic only and never ships). Open: with the scaling 2-3 % of the male's
+# Kenyon cells answer an odour, below the 5-10 % measured (Lin et al. 2014);
+# not tuned further.
 [[receptors]]
 name = "APL -> KC (GABA-A, male CNS detection)"
 pre_prefixes = ["APL"]
 post_prefixes = ["KC"]
 effect = -0.25
-why = "male CNS detects about 4 times BANC's APL -> KC synapses per PN claw synapse; scaled to BANC's balance (Lin et al. 2014 sparse odour responses)"
+why = "compensates the importer's input-resistance normalisation: per KC against its PN input the male CNS gives APL -> KC 4.0 times BANC's; scaled to BANC's calibrated balance"
 
 # Spiking cells with measured properties of their own.
 #
@@ -461,6 +469,9 @@ why = "Kenyon cells: spike threshold about 20 mV above rest (Turner et al. 2008)
 # inhibition; the strength of one synapse is ASSUMED (calibrated on 5-10 % of
 # the cells answering an odour). The rule names no transmitter, so
 # it also holds for Kenyon cells whose transmitter the release leaves unknown.
+# -0.035 is BANC's -0.1 divided by 2.8: compensation for the importer's
+# input-resistance normalisation (see the APL -> KC rule above), not a
+# different receptor.
 [[receptors]]
 name = "KC -> KC muscarinic (mAChR-B)"
 pre_prefixes = ["KC"]
