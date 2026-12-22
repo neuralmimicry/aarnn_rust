@@ -78,6 +78,17 @@ monoamine_min_score = 0.8
 # Explorer calibration of the BANC T1 extract (weight = count x 0.05).
 scale = 0.05
 izh_preset = "RS"
+# Excitation and inhibition are separate conductances with their own reversal
+# potentials, in spiking and graded cells: inhibition shunts. The flanking
+# inhibition of T4 (Mi4, Mi9) works by dividing, not subtracting (Borst 2018,
+# doi:10.1371/journal.pcbi.1006240).
+synaptic_integration = "separate"
+# Weight of the mean receptor -> projection neuron connection, which sets the
+# weight per synapse in place of `scale`: 4.6 is a 5 mV unitary EPSP (Kazama &
+# Wilson 2008; Tobin, Wilson & Lee 2017, doi:10.7554/eLife.24838). The two
+# datasets detect different numbers of synapses on the same connection, so
+# each gets its own weight per synapse.
+unitary_orn_pn_weight = 4.6
 use_morphology = false
 # Long-term plasticity of the imported synapses (D54): on, per edge and only
 # at the [plasticity] table's sites. Under the runtime's global bound
@@ -361,6 +372,7 @@ why = "no glia model in AARNN (astrocyte Ca2+ / gliotransmission / K+ buffering)
 [[graded]]
 name = "MB:APL"
 types = ["APL"]
+input_resistance = true
 tonic_current = 0.0
 tau_ms = 20.0
 release_max_hz = 50.0
@@ -376,3 +388,60 @@ tau_ms = 50.0
 release_max_hz = 20.0
 assumed = true
 why = "annotated non-neural bodies: kept, passive graded placeholder, never fire"
+
+# Spiking cells with measured properties of their own.
+#
+# Receptor neuron -> projection neuron synapses release with high probability
+# and depress: PN responses rise steeply at low receptor rates and saturate
+# at high ones, but never fall as the receptors fire more (Kazama & Wilson
+# 2008, doi:10.1016/j.neuron.2008.02.030; Nagel, Hong & Wilson 2015,
+# doi:10.1038/nn.3895; Olsen, Bhandawat & Wilson 2010,
+# doi:10.1016/j.neuron.2010.04.009). U and the recovery time are fitted to
+# the PN rates of Olsen et al. with a 5 mV unitary EPSP; no facilitation.
+# With the runner's default release (U 0.2, 800 ms, facilitating over 200 ms)
+# DA1 PNs fired less at 59 Hz of ORN_DA1 (13 Hz) than at rest (16 Hz).
+[[spiking]]
+name = "Sensory:ORN"
+type_prefixes = ["ORN_"]
+stp_u = 0.09
+stp_tau_rec_ms = 629.0
+stp_tau_facil_ms = 0.001
+why = "ORN -> PN synapses depress without facilitating (Kazama & Wilson 2008); fitted to the PN rates of Olsen et al. 2010"
+
+# Kenyon cells fire only when several of their claws are driven together
+# (Gruntman & Turner 2013, doi:10.1038/nn.3547): their threshold is far from
+# rest, about 20 mV (Turner, Bazhenov & Laurent 2008,
+# doi:10.1152/jn.01283.2007). An offset of 3 puts it 23 mV above rest.
+# The mean uniglomerular PN -> KC connection (a claw) is 6, in the units of
+# unitary_orn_pn_weight (4.6, a 5 mV EPSP). Without it the same claw came out
+# 2.7 times stronger in BANC (38.6) than in the male CNS (14.1): the input
+# resistance gain divides by all of a KC's input synapses, and the male CNS
+# has 3 to 6 times more KC -> KC synapses per KC (120-200 against 33-41).
+# Both datasets' claws now have the same strength (every input of a KC is
+# scaled by the same factor, so their balance stays the connectome's). The value
+# is ASSUMED, calibrated on 5-10 % of the KCs answering an odour of 9 of the 51
+# glomeruli (Lin et al. 2014, doi:10.1038/nn.3660) in the mushroom body alone
+# (tools/flysnap subsim, mb_grid3).
+[[spiking]]
+name = "MB:KC"
+type_prefixes = ["KC"]
+threshold_offset = 3
+unitary_pn_input = 6
+why = "Kenyon cells: spike threshold about 20 mV above rest (Turner et al. 2008), several claws needed (Gruntman & Turner 2013)"
+
+# The connectome shows a synapse's transmitter, not its receptor. Kenyon cells
+# are cholinergic, but their many axo-axonic synapses onto each other act
+# through the muscarinic mAChR-B (Gi/o): Kenyon cell axons are essentially
+# devoid of nicotinic receptors, and activating some of the cells lowers the
+# odour responses of their neighbours (Manoim et al. 2022,
+# doi:10.1016/j.cub.2022.09.007). As excitatory synapses they made every
+# Kenyon cell fire together. All of them stay in the network, as weak
+# inhibition; the strength of one synapse is ASSUMED (calibrated on 5-10 % of
+# the cells answering an odour). The rule names no transmitter, so
+# it also holds for Kenyon cells whose transmitter the release leaves unknown.
+[[receptors]]
+name = "KC -> KC muscarinic (mAChR-B)"
+pre_prefixes = ["KC"]
+post_prefixes = ["KC"]
+effect = -0.1
+why = "axo-axonic KC synapses are mediated by mAChR-B and suppress odour responses of neighbouring KCs (Manoim et al. 2022)"
