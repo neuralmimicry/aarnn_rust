@@ -40,25 +40,46 @@
 // control is a pure number. Times are real-fly times times sqrt(S) (time_stretch).
 //
 // Control (no stick/unstick schedule, no command):
-//   passive  a pad in contact keeps kPassiveFraction of its contact area with no muscle at
-//            all. Pads deploy passively (when the leg is pulled towards the body: Federle et
-//            al. 2002, doi:10.1093/icb/42.6.1100; Endlein and Federle 2013, doi:10.1098/
-//            rspb.2012.2868; ants and stick insects), and a fly at rest hangs from a
-//            ceiling. The value gives 1 body weight per foot, flybody's claw adhesion at
-//            full control; it is an estimate.
-//   active   the long tendon muscle (claw flexor) pulls the unguitractor, flexes the claws
-//            and presses the pulvilli on the substrate (Niederegger and Gorb 2003,
-//            doi:10.1016/s0022-1910(03)00048-9): contact area rises to the whole pad with
-//            the activation of that leg's own LTM motor neurons.
+//   shear    adhesion is shear-sensitive, as in every climbing animal measured: pulling a pad
+//            towards the body attaches it, pushing it away or releasing the pull detaches it
+//            (Federle and Labonte 2019, PMID 31495309, doi:10.1098/rstb.2019.0199; hairy
+//            and smooth pads alike, Bullock et al. 2008, PMID 18840668, doi:10.1242/
+//            jeb.020941). The holding force is the linear law of single stick insect pads
+//            peeled off glass at different angles and shear forces (Labonte and Federle
+//            2016, PMID 27605165, doi:10.1098/rsif.2016.0373, n = 11): adhesion = 0.47 x
+//            the friction force + 0.53 mN, which explained about 95 % of the variation. The
+//            friction force here is the pad's shear towards the leg's coxa (pushing away
+//            counts as none). The shear-free term is stick insect (smooth pad) data scaled
+//            by weight: 0.53 mN of a 618 mg insect is 0.087 of its weight, taken per foot of
+//            the fly at full contact. That is conservative for a fly: pad area scales with
+//            L^2 and weight with L^3, so a smaller insect has more adhesion per unit weight
+//            (Labonte and Federle 2015, doi:10.1098/rstb.2014.0027); no fly value was found.
+//            Hairy pads such as the fly's are at least as direction-dependent as smooth ones
+//            (Bullock et al. 2008). So a foot comes off when the pull on it points more than
+//            about 25 degrees (atan 0.47) from the surface, the 'critical detachment angle'
+//            of about 30 degrees measured for those pads and for gecko setae, and the force
+//            needs no peel rule of its own. Six pads at zero shear hold about 0.5 bw with
+//            the claw flexors in tetanus and 0.08 bw with none: a limp fly falls off a
+//            ceiling, as it should; a hanging insect pulls its legs towards its body.
+//   area     the law is capped by the pad's contact area: kPassiveFraction of it with no
+//            muscle at all (an estimate: 1 body weight per foot, flybody's claw adhesion
+//            at full control), rising to the whole pad as the long tendon muscle (claw
+//            flexor) pulls the unguitractor, flexes the claws and presses the pulvilli on
+//            the substrate (Niederegger and Gorb 2003, PMID 12804721, doi:10.1016/
+//            s0022-1910(03)00048-9), with the activation of that leg's own LTM motor
+//            neurons. The shear-free part (0.087 bw) scales with the area too.
 //   contact  the area is built only while the pad is pressed on the surface, with the
 //            attachment time constant, and is lost over the same time constant once the pad
-//            is off it (no step in the force: a jump of several body weights on a foot a
-//            thousandth of the fly's mass shakes the whole stance).
-//   release  LTM relaxation drops the active part; leg motion pulls the foot off, and
-//            peels it: tilting the pad off the substrate (lifting the heel or the toe:
-//            Niederegger and Gorb 2003) reduces its holding force to zero at kPeelDeg,
-//            against the surface normal the pad was seated at, which follows a foot that
-//            stays put (the pad re-seats); turning about the normal does not peel.
+//            is off it; the shear the law reads follows with the same time constant (no
+//            step in the force: a jump of several body weights on a foot a thousandth of the
+//            fly's mass shakes the whole stance).
+//   release  LTM relaxation lowers the cap, and the leg releases the pull or pushes the pad
+//            away: Niederegger and Gorb 2003 saw flies detach pulvilli by pulling, shifting,
+//            twisting and lifting, only lifting needing the claws. Twisting (turning about
+//            the normal) is not modelled.
+//   The earlier law (FootConfig::shear_sensitive false) attached kPassiveFraction whatever
+//   the shear and peeled by tilt (kPeelDeg, 30 degrees, an estimate with no source: the
+//   30 degrees in the literature is the angle of the pull, above).
 //   claws    on rough surfaces the claw tips interlock (Dai et al. 2002, doi:10.1242/
 //            jeb.205.16.2479), only while the LTM flexes them; on smooth ones they do
 //            nothing (Drosophila without working pulvilli walk on their claws and cannot
@@ -97,7 +118,18 @@ struct FootConfig {
   double friction = 1.0;           // Coulomb friction of the load itself (as without pads)
   bool adhesion = true;            // false: control condition, friction only
   bool band_falloff = true;        // the pull falls to zero across the attachment band
+  bool shear_sensitive = true;     // false: the earlier law (passive area, tilt peel)
+  double shear_slope = 0.47;       // adhesion per proximal shear (Labonte and Federle 2016)
+  double shear_free_bw = 0.087;    // adhesion without shear, bw per foot, full contact (same)
+  // Diagnostic (0: off): the pad's shear capacity shear_ratio x F plus friction x load, held
+  // whatever the tensile pull, by a per-step coefficient on the net contact normal, at most
+  // this value.
+  double tensile_mu_cap = 0.0;
 };
+
+// The adhesion actuator's gain in body weights: Rebora et al. 2020's 39.7 over six feet
+// (tools/drosophila-body FOOT_PULL_OFF_BW).
+inline constexpr double kFootFullBw = 39.7 / 6.0;
 
 // How much of the pads' and the claws' holding force a surface allows (0..1). Smooth, clean
 // surfaces: pads 1, claws 0. The values of the arena are estimates in the measured order:
@@ -160,6 +192,7 @@ class FlyFeet {
  public:
   struct Foot {
     int geom = -1, body = -1, act = -1;
+    int coxa = -1;         // the leg's coxa body: "towards the body" points at it
     std::vector<int> ltm;  // network outputs of this leg's long tendon muscle
     int pool = 0;          // motor neurons sharing the muscle (at least ltm.size())
     // state
@@ -175,6 +208,9 @@ class FlyFeet {
     double force = 0.0;   // holding force F, model N (0 off the surface)
     double applied = 0.0; // the pull applied this step: F, less across the band, model N
     double load = 0.0;    // contact normal force less F: the load, model N (< 0: pulled)
+    double shear = 0.0;   // shear of the pad on the surface towards the coxa, model N (< 0: away)
+    double shear_held = 0.0;     // its positive part, smoothed with the attachment time
+    std::array<double, 3> prox{};  // unit vector in the surface towards the coxa (world)
   };
 
   // Finds the six feet of one fly; false when the model has none (feet without adhesion).
@@ -189,7 +225,8 @@ class FlyFeet {
       f.geom = mj_name2id(m, mjOBJ_GEOM, (p + "_pad").c_str());
       f.body = mj_name2id(m, mjOBJ_BODY, (p + "_pretarsus").c_str());
       f.act = mj_name2id(m, mjOBJ_ACTUATOR, (p + "_adhesion").c_str());
-      if (f.geom < 0 || f.body < 0 || f.act < 0)
+      f.coxa = mj_name2id(m, mjOBJ_BODY, (p + "_coxa").c_str());
+      if (f.geom < 0 || f.body < 0 || f.act < 0 || f.coxa < 0)
         active_ = false;
     }
     if (!active_)
@@ -225,6 +262,7 @@ class FlyFeet {
     std::array<Grip, 6> grip{};
     std::array<int, 6> best{};
     std::array<std::array<double, 3>, 6> out{};  // surface normal at the pad, out of the surface
+    std::array<std::array<double, 3>, 6> rub{};  // tangential force of the surface on the pad (world)
     best.fill(-1);
     std::array<bool, 6> pressed{};
     for (int c = 0; c < d->ncon; ++c) {
@@ -249,6 +287,10 @@ class FlyFeet {
             mj_contactForce(m, d, c, f);
             normal[i] += f[0];
             pressed[i] = pressed[i] || f[0] > 0.0;
+            // f acts on geom[1] in the contact frame (rows: normal, two tangents)
+            const double sgn = side == 0 ? -1.0 : 1.0;
+            for (int k = 0; k < 3; ++k)
+              rub[i][static_cast<std::size_t>(k)] += sgn * (f[1] * con.frame[3 + k] + f[2] * con.frame[6 + k]);
           }
         }
       }
@@ -269,10 +311,11 @@ class FlyFeet {
         // time constant (the adhesion acts on contacts only, so nothing pulls meanwhile)
         f.contact -= f.contact * ramp;
         f.claw -= f.claw * ramp;
+        f.shear_held -= f.shear_held * ramp;
         if (f.contact < 1e-3 && f.claw < 1e-3)
           f.seated = false;
         f.peel = 1.0;
-        f.force = f.load = f.applied = 0.0;
+        f.force = f.load = f.applied = f.shear = 0.0;
       } else {
         const mjtNum *xm = d->xmat + 9 * f.body;  // pretarsus frame, row major
         const auto &n = out[i];
@@ -286,11 +329,35 @@ class FlyFeet {
         if (target < f.contact || pressed[i])
           f.contact += (target - f.contact) * ramp;
         f.claw += (f.flex - f.claw) * ramp;
-        f.peel = peel(f, xm, n, real_ms);
-        f.peel_held += (f.peel - f.peel_held) * ramp;
-        const double u = f.contact * f.peel_held * grip[i].pad + f.claw * grip[i].claw;
         f.load = normal[i] - before;
-        f.force = cfg_.adhesion ? u * full : 0.0;
+        // towards the body: from the contact to the coxa, in the surface
+        const mjtNum *at = d->contact[best[i]].pos;
+        const mjtNum *cx = d->xpos + 3 * f.coxa;
+        std::array<double, 3> to{cx[0] - at[0], cx[1] - at[1], cx[2] - at[2]};
+        const double up = to[0] * n[0] + to[1] * n[1] + to[2] * n[2];
+        double len = 0.0;
+        for (std::size_t k = 0; k < 3; ++k) {
+          to[k] -= up * n[k];
+          len += to[k] * to[k];
+        }
+        len = std::sqrt(len);
+        for (std::size_t k = 0; k < 3; ++k)
+          f.prox[k] = len > 1e-12 ? to[k] / len : 0.0;
+        // the pad pulled towards the body rubs on the surface towards it; the surface's
+        // friction on the pad points away from the body
+        f.shear = -(rub[i][0] * f.prox[0] + rub[i][1] * f.prox[1] + rub[i][2] * f.prox[2]);
+        f.shear_held += (std::max(0.0, f.shear) - f.shear_held) * ramp;
+        double pad = 0.0;
+        if (cfg_.shear_sensitive) {
+          f.peel = f.peel_held = 1.0;
+          const double free = cfg_.shear_free_bw / kFootFullBw * full;
+          pad = std::min(f.contact * full, f.contact * free + cfg_.shear_slope * f.shear_held);
+        } else {
+          f.peel = peel(f, xm, n, real_ms);
+          f.peel_held += (f.peel - f.peel_held) * ramp;
+          pad = f.contact * f.peel_held * full;
+        }
+        f.force = cfg_.adhesion ? pad * grip[i].pad + f.claw * grip[i].claw * full : 0.0;
         // MuJoCo's adhesion pulls with the whole F anywhere inside the pad's margin and with
         // nothing beyond it: a step of several body weights on a foot of 1/2000 of the fly's
         // mass whenever the pad crosses the band's edge. Here the pull falls smoothly from F
@@ -309,9 +376,15 @@ class FlyFeet {
       // shear_ratio times itself. MuJoCo has one coefficient per contact on the whole normal
       // force (load + F), so the pad's coefficient is their mean, weighted by force.
       const double load = std::max(0.0, f.load);
-      const double mu = f.applied > 0.0
-                            ? (cfg_.friction * load + cfg_.shear_ratio * f.applied) / (load + f.applied)
-                            : cfg_.friction;
+      double mu = f.applied > 0.0
+                      ? (cfg_.friction * load + cfg_.shear_ratio * f.applied) / (load + f.applied)
+                      : cfg_.friction;
+      if (cfg_.tensile_mu_cap > 0.0 && f.applied > 0.0) {
+        // pulled (f.load < 0): the net normal is applied + load, less than applied
+        const double net = f.applied + std::min(0.0, f.load);
+        const double want = cfg_.friction * load + cfg_.shear_ratio * f.applied;
+        mu = net > 1e-12 ? std::min(cfg_.tensile_mu_cap, std::max(mu, want / net)) : cfg_.tensile_mu_cap;
+      }
       m->geom_friction[3 * f.geom] = mu;
     }
   }

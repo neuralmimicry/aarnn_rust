@@ -214,16 +214,17 @@ def make_material(info):
     model_um = SCALE * 1e-6  # one real micrometre in model metres
     if kind in ("cuticle", "hair", "pulvillus"):
         colour_in(nt, bsdf, info)
-        setin(bsdf, "Roughness", {"cuticle": 0.38, "hair": 0.3, "pulvillus": 0.55}[kind])
-        setin(bsdf, "Coat Weight", {"cuticle": 0.35, "hair": 0.5, "pulvillus": 0.1}[kind])
-        setin(bsdf, "Coat Roughness", 0.18)
+        setin(bsdf, "Roughness", {"cuticle": 0.32, "hair": 0.3, "pulvillus": 0.55}[kind])
+        setin(bsdf, "Coat Weight", {"cuticle": 0.5, "hair": 0.5, "pulvillus": 0.1}[kind])
+        setin(bsdf, "Coat Roughness", 0.12)
         setin(bsdf, "Sheen Weight", 0.25 if kind == "cuticle" else 0.05)
         setin(bsdf, "Sheen Roughness", 0.4)
         setin(bsdf, "Subsurface Weight", {"cuticle": 0.08, "hair": 0.0, "pulvillus": 0.35}[kind])
         setin(bsdf, "Subsurface Scale", 20 * model_um)
         setin(bsdf, "IOR", 1.56)
-        # microsculpture of a few micrometres
-        bump(nt, bsdf, noise(nt, 1.0 / (4 * model_um)).outputs["Fac"], 0.08, 2 * model_um)
+        # microsculpture of a few micrometres, below a pixel at this framing: a faint bump
+        # (stronger read as lumps on the 2-4 px wide legs)
+        bump(nt, bsdf, noise(nt, 1.0 / (2 * model_um)).outputs["Fac"], 0.02, 0.5 * model_um)
     elif kind == "eye":
         colour_in(nt, bsdf, info)
         setin(bsdf, "Roughness", 0.35)
@@ -245,33 +246,62 @@ def make_material(info):
         setin(bsdf, "IOR", 1.56)
         setin(bsdf, "Thin Film Thickness", 420.0)
         setin(bsdf, "Thin Film IOR", 1.56)
-        if img is not None and "Transmission Weight" in bsdf.inputs:
-            # dark veins stay opaque, the clear membrane transmits
+        # A membrane a few micrometres thick bends no light through it (refraction through
+        # a single-sided sheet rendered it as grey glass): it is see-through by alpha, the
+        # dark veins opaque, and keeps its specular thin-film colours.
+        if img is not None:
             bw = nt.nodes.new("ShaderNodeRGBToBW")
             mr = nt.nodes.new("ShaderNodeMapRange")
             mr.inputs["From Min"].default_value = 0.25
             mr.inputs["From Max"].default_value = 0.6
-            mr.inputs["To Min"].default_value = 0.0
-            mr.inputs["To Max"].default_value = 0.95
+            mr.inputs["To Min"].default_value = 1.0
+            mr.inputs["To Max"].default_value = 0.1
             nt.links.new(img.outputs["Color"], bw.inputs["Color"])
             nt.links.new(bw.outputs["Val"], mr.inputs["Value"])
-            nt.links.new(mr.outputs["Result"], bsdf.inputs["Transmission Weight"])
+            nt.links.new(mr.outputs["Result"], bsdf.inputs["Alpha"])
         else:
-            setin(bsdf, "Transmission Weight", 0.9)
+            setin(bsdf, "Alpha", 0.1)
     elif kind == "ocellus":
         colour_in(nt, bsdf, info)
         setin(bsdf, "Roughness", 0.15)
         setin(bsdf, "Coat Weight", 1.0)
         setin(bsdf, "Coat Roughness", 0.02)
     elif kind == "wood":
-        img = colour_in(nt, bsdf, info)
-        setin(bsdf, "Roughness", 0.5)
-        setin(bsdf, "Coat Weight", 0.25)
-        setin(bsdf, "Coat Roughness", 0.25)
-        if img is not None:
-            bw = nt.nodes.new("ShaderNodeRGBToBW")
-            nt.links.new(img.outputs["Color"], bw.inputs["Color"])
-            bump(nt, bsdf, bw.outputs["Val"], 0.25, 0.0004)
+        # Oak at its real size (the MuJoCo texture is a smeared 25 mm tile): growth rings
+        # about 3 mm apart and pores about 0.1 x 0.6 mm drawn out along the grain, on the
+        # table's own coordinates.
+        model_mm = SCALE * 1e-3
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        rings = nt.nodes.new("ShaderNodeTexWave")
+        rings.wave_type = "BANDS"
+        rings.inputs["Scale"].default_value = 1.0 / (3.0 * model_mm)
+        rings.inputs["Distortion"].default_value = 4.0
+        rings.inputs["Detail"].default_value = 3.0
+        nt.links.new(tc.outputs["Object"], rings.inputs["Vector"])
+        mp = nt.nodes.new("ShaderNodeMapping")
+        mp.inputs["Scale"].default_value = (1.0 / (0.6 * model_mm), 1.0 / (0.1 * model_mm), 1.0)
+        nt.links.new(tc.outputs["Object"], mp.inputs["Vector"])
+        pores = noise(nt, 1.0, 2.0)
+        nt.links.new(mp.outputs["Vector"], pores.inputs["Vector"])
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].color = (0.36, 0.22, 0.12, 1.0)
+        ramp.color_ramp.elements[1].color = (0.62, 0.45, 0.29, 1.0)
+        mix = nt.nodes.new("ShaderNodeMath")
+        mix.operation = "MULTIPLY"
+        nt.links.new(rings.outputs["Fac"], mix.inputs[0])
+        pm = nt.nodes.new("ShaderNodeMapRange")
+        pm.inputs["From Min"].default_value = 0.3
+        pm.inputs["From Max"].default_value = 0.55
+        pm.inputs["To Min"].default_value = 0.7
+        pm.inputs["To Max"].default_value = 1.0
+        nt.links.new(pores.outputs["Fac"], pm.inputs["Value"])
+        nt.links.new(pm.outputs["Result"], mix.inputs[1])
+        nt.links.new(mix.outputs["Value"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+        setin(bsdf, "Roughness", 0.45)
+        setin(bsdf, "Coat Weight", 0.3)
+        setin(bsdf, "Coat Roughness", 0.2)
+        bump(nt, bsdf, pm.outputs["Result"], 0.15, 0.05 * model_mm)
     elif kind == "banana":
         colour_in(nt, bsdf, info)
         setin(bsdf, "Roughness", 0.45)
@@ -286,7 +316,8 @@ def make_material(info):
         r, g, b, a = info["rgba"]
         setin(bsdf, "Base Color", (r, g, b, 1.0))
         setin(bsdf, "Roughness", 0.8)
-        setin(bsdf, "Alpha", a)
+        # out of focus above the flies, MuJoCo's 0.75 alpha read as grey blobs
+        setin(bsdf, "Alpha", 0.35 * a)
     elif kind == "syrup":
         setin(bsdf, "Base Color", (1.0, 0.98, 0.92, 1.0))
         setin(bsdf, "Roughness", 0.0)

@@ -115,6 +115,7 @@ class FlyProboscisMuscles {
     male_ = male;
     units_.clear();
     activation_.assign(map.outputs.size(), 0.0);
+    falling_.assign(map.outputs.size(), 0.0);
     for (std::size_t o = 0; o < map.outputs.size(); ++o) {
       const auto &spec = map.outputs[o];
       if (spec.effector != Effector::proboscis)
@@ -156,7 +157,7 @@ class FlyProboscisMuscles {
     for (const auto &unit : units_) {
       const auto o = static_cast<std::size_t>(unit.output);
       const double u = o < excitation.size() ? excitation[o] : 0.0;
-      activation_[o] = activation_step(activation_[o], u, dt_model_ms, kinetics);
+      activation_[o] = activation_step(activation_[o], u, dt_model_ms, kinetics, &falling_[o]);
       for (const auto &term : unit.terms) {
         torque[term.dof] += term.per_unit * activation_[o];
         touched[term.dof] = true;
@@ -184,6 +185,7 @@ class FlyProboscisMuscles {
   bool male_ = false;
   std::vector<Unit> units_;
   std::vector<double> activation_;
+  std::vector<double> falling_;  // model ms each output's drive has been below its activation
   std::size_t clamped_ = 0;
 };
 

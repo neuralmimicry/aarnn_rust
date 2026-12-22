@@ -42,9 +42,21 @@
 //
 // Activation constants (real fly, before the sqrt(S) stretch):
 //   fast and intermediate units: tau_act = 8.5 ms / ln 2 = 12.3 ms (half-maximal force
-//     8.5 ms after a spike, Azevedo et al. 2020 eLife 9:e56754 Fig. 4H); tau_deact = 4 x
-//     tau_act = 49 ms (no Drosophila value; the 1:4 ratio of the Millard 2013 / MuJoCo
-//     default activation dynamics).
+//     8.5 ms after a spike, Azevedo et al. 2020 eLife 9:e56754 Fig. 4H; in vivo tibia
+//     force, which gives the rise only). Relaxation is "derived: in vitro jump-muscle
+//     myofibril ratio (Fenwick 2026) applied to the in vivo tau_act": the in vitro ratios of
+//     Drosophila jump muscle (TDT, a thoracic leg muscle) myofibrils (Fenwick et al. 2026,
+//     Biophys Rep 6:100268, PMID 42235795, doi:10.1016/j.bpr.2026.100268; 17 C) applied
+//     to the in vivo tau_act. Those myofibrils activate at 8.2 s^-1 and relax in two
+//     phases, a slow linear one of 75.6 ms (tension nearly flat) and then an exponential
+//     at 19.7 s^-1, so the exponential's time constant is 8.2 / 19.7 = 0.42 of the
+//     activation's and the slow phase 0.0756 s x 8.2 s^-1 = 0.62 of it: tau_deact = 5.1 ms
+//     after a hold of 7.6 ms (deact_delay_ms) once the drive falls below the activation.
+//     The absolute in vitro times (122 ms to activate) are ten times a living fly's, so
+//     only the ratios are taken. This replaces 4 x tau_act = 49 ms (no Drosophila value;
+//     the 1:4 ratio of Millard 2013 / MuJoCo's default), about 4-10 times too slow.
+//     Units stepped without a hold timer (the wing steering muscles, fly_wings.hpp) get
+//     the time constant without the hold.
 //   slow units (SETi-like, tonic): tau_act = 170 ms (force rises with no peak within
 //     500 ms when firing is raised, Azevedo et al. 2020; locust SETi reaches tetanus after
 //     ~600 ms, Harischandra et al. 2019); tau_deact = 35 ms (hyperpolarising a slow MN
@@ -61,24 +73,47 @@
 namespace nm_webots::fly {
 
 struct ActivationKinetics {
-  double tau_act_ms;    // real fly
-  double tau_deact_ms;  // real fly
+  double tau_act_ms;            // real fly
+  double tau_deact_ms;          // real fly
+  double deact_delay_ms = 0.0;  // real fly: hold before relaxing (the slow phase)
 };
+
+// Fenwick et al. 2026 (above): activation 8.2 s^-1, slow phase 75.6 ms, then 19.7 s^-1.
+inline constexpr double kRelaxOverActivation = 8.2 / 19.7;
+inline constexpr double kHoldOverActivation = 0.0756 * 8.2;
 
 inline ActivationKinetics activation_kinetics(MnKinetics k) {
   switch (k) {
     case MnKinetics::slow: return {170.0, 35.0};
     case MnKinetics::intermediate:
-    case MnKinetics::fast: return {8.5 / std::log(2.0), 4.0 * 8.5 / std::log(2.0)};
+    case MnKinetics::fast: {
+      const double act = 8.5 / std::log(2.0);
+      return {act, kRelaxOverActivation * act, kHoldOverActivation * act};
+    }
   }
-  return {12.3, 49.0};
+  return {12.3, kRelaxOverActivation * 12.3, kHoldOverActivation * 12.3};
 }
 
 // One activation step of dt_model_ms (model time). Exact for piecewise-constant u.
-inline double activation_step(double a, double u, double dt_model_ms, ActivationKinetics k) {
+// `falling_ms` (model ms the drive has been below the activation; null: no hold) carries
+// the hold before relaxation from step to step.
+inline double activation_step(double a, double u, double dt_model_ms, ActivationKinetics k,
+                              double *falling_ms = nullptr) {
   u = std::isfinite(u) ? std::clamp(u, 0.0, 1.0) : 0.0;
-  const double tau = (u > a ? k.tau_act_ms : k.tau_deact_ms) * time_stretch();
-  return u + (a - u) * std::exp(-std::max(0.0, dt_model_ms) / std::max(1e-6, tau));
+  double dt = std::max(0.0, dt_model_ms);
+  if (u > a) {
+    if (falling_ms)
+      *falling_ms = 0.0;
+    return u + (a - u) * std::exp(-dt / std::max(1e-6, k.tau_act_ms * time_stretch()));
+  }
+  if (falling_ms && k.deact_delay_ms > 0.0) {
+    const double hold = k.deact_delay_ms * time_stretch();
+    *falling_ms += dt;
+    if (*falling_ms <= hold)
+      return a;
+    dt = std::min(dt, *falling_ms - hold);
+  }
+  return u + (a - u) * std::exp(-dt / std::max(1e-6, k.tau_deact_ms * time_stretch()));
 }
 
 // Active force-length curve (MuJoCo mju_muscleGainLength: piecewise quadratic, 1 at L~ = 1).
@@ -200,6 +235,7 @@ class FlyLegMuscles {
       }
     }
     activation_.assign(map.outputs.size(), 0.0);
+    falling_.assign(map.outputs.size(), 0.0);
     clamped_ = 0;
   }
 
@@ -219,7 +255,7 @@ class FlyLegMuscles {
     for (std::size_t o = 0; o < activation_.size(); ++o)
       activation_[o] = activation_step(activation_[o],
                                        o < excitation.size() ? excitation[o] : 0.0,
-                                       dt_model_ms, kinetics_[o]);
+                                       dt_model_ms, kinetics_[o], &falling_[o]);
     for (auto &unit : units_) {
       const auto &g = kMuscles[unit.muscle];
       const double a = activation_[static_cast<std::size_t>(unit.output)];
@@ -269,6 +305,7 @@ class FlyLegMuscles {
   std::vector<Direct> direct_;
   std::vector<ActivationKinetics> kinetics_;
   std::vector<double> activation_;
+  std::vector<double> falling_;  // model ms each output's drive has been below its activation
   std::size_t clamped_ = 0;
 };
 
