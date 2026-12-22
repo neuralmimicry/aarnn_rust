@@ -10,7 +10,7 @@
 //   g++ -std=c++20 -O2 -I.. -I../vendor/se -I$MUJOCO/include foot_adhesion_tests.cpp
 //       -L$MUJOCO/lib -lmujoco -Wl,-rpath,$MUJOCO/lib -o foot_adhesion_tests
 //   ./foot_adhesion_tests ARENA.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR TEST...
-// TEST: hold | pull | step | floor | senses | walk (each writes OUT_DIR/<test>.jsonl; hold also
+// TEST: hold | pull | step | floor | senses | walk | tension (each writes OUT_DIR/<test>.jsonl; hold also
 // writes one physics_trace.jsonl per case for render_trace.py). Exits non-zero on a failed
 // check.
 //
@@ -22,6 +22,7 @@
 #include "../fly_pair_world.cpp"
 
 #include <functional>
+#include <sstream>
 #include <sys/stat.h>
 
 namespace {
@@ -184,8 +185,10 @@ struct Bench {
       w.foot_cfg.peel_deg = std::atof(s);
     if (const char *s = env("FOOT_DIAG_SHEARLAW"))  // 0: the earlier, shear-blind law
       w.foot_cfg.shear_sensitive = std::atoi(s) != 0;
-    if (const char *s = env("FOOT_DIAG_TENSILE_MU_CAP"))
+    if (const char *s = env("FOOT_DIAG_TENSILE_MU_CAP"))  // 0: friction on the net normal only
       w.foot_cfg.tensile_mu_cap = std::atof(s);
+    if (const char *s = env("FOOT_DIAG_LTM_TENDON"))  // 0: no claw flexor pull on the pretarsus
+      w.foot_cfg.ltm_tendon = std::atoi(s) != 0;
     if (const char *s = env("FOOT_DIAG_ATTACH_MS"))
       w.foot_cfg.attach_ms = std::atof(s);
     if (const char *s = env("FOOT_DIAG_SHEAR"))
@@ -203,11 +206,12 @@ struct Bench {
         if (name.find("_tita") != std::string::npos || name.find("_tata") != std::string::npos)
           w.m->dof_armature[w.m->jnt_dofadr[j]] = std::atof(s);
       }
-    std::printf("diag overrides: solimp %s noslip %d cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s\n",
+    std::printf("diag overrides: solimp %s noslip %d cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d\n",
                 env("FOOT_DIAG_SOLIMP") ? env("FOOT_DIAG_SOLIMP") : "-", w.m->opt.noslip_iterations,
                 w.m->opt.cone, w.m->opt.impratio, w.foot_cfg.peel_deg, w.foot_cfg.attach_ms,
                 w.foot_cfg.shear_ratio, ltm_tita_scale, w.foot_cfg.passive_fraction,
-                static_cast<int>(w.foot_cfg.band_falloff), env("FOOT_DIAG_ARMATURE") ? env("FOOT_DIAG_ARMATURE") : "-");
+                static_cast<int>(w.foot_cfg.band_falloff), env("FOOT_DIAG_ARMATURE") ? env("FOOT_DIAG_ARMATURE") : "-",
+                w.foot_cfg.tensile_mu_cap, static_cast<int>(w.foot_cfg.ltm_tendon));
   }
   Fly &fly() { return w.fly[who]; }
   Fly &other() { return w.fly[1 - who]; }
@@ -1204,11 +1208,300 @@ void test_walk(Bench &b, const std::string &out) {
   }
 }
 
+
+// The shear T at which a pad slips: T = k F(T), with F = min(c full, c free + slope S) and
+// S = T cos(theta) its shear towards the body; k is the shear held per newton of F.
+double slip_shear(double k, double cos_t, double cfree, double cfull, double slope) {
+  const double g = k * slope * std::max(0.0, cos_t);
+  if (g < 1.0) {
+    const double t = k * cfree / (1.0 - g);
+    if (cfree + slope * t * std::max(0.0, cos_t) <= cfull)
+      return t;
+  }
+  return k * cfull;  // the adhesion saturates first (or runs away to it)
+}
+
+// One sex's pad, without its fly, in a model of six of them: the arena's pad sphere, its
+// contact parameters and adhesion gain, the pretarsus's mass, sliding on three axes (no
+// rolling) over blocks with the lid's contact parameters and grip. A "coxa" body sets the
+// direction towards the body.
+std::string unit_pad_model(const mjModel *am, int pad, int act, double mass, int surf, const nm_fly_feet::Grip &grip) {
+  std::ostringstream x;
+  x.precision(12);
+  const auto v = [](const mjtNum *p, int n) {
+    std::ostringstream s;
+    s.precision(12);
+    for (int i = 0; i < n; ++i)
+      s << (i ? " " : "") << p[i];
+    return s.str();
+  };
+  const auto contact = [&](int g) {
+    std::ostringstream s;
+    s.precision(12);
+    s << " condim=\"" << am->geom_condim[g] << "\" priority=\"" << am->geom_priority[g] << "\" friction=\""
+      << v(am->geom_friction + 3 * g, 3) << "\" solref=\"" << v(am->geom_solref + mjNREF * g, mjNREF)
+      << "\" solimp=\"" << v(am->geom_solimp + mjNIMP * g, mjNIMP) << "\" solmix=\"" << am->geom_solmix[g]
+      << "\" margin=\"" << am->geom_margin[g] << "\" gap=\"" << am->geom_gap[g] << "\"";
+    return s.str();
+  };
+  const double r = am->geom_size[3 * pad], inertia = std::max(0.4 * mass * r * r, 1e-14);
+  x << "<mujoco model=\"pad_tension_unit\">\n  <option timestep=\"" << am->opt.timestep << "\" cone=\""
+    << (am->opt.cone == mjCONE_PYRAMIDAL ? "pyramidal" : "elliptic") << "\" noslip_iterations=\""
+    << am->opt.noslip_iterations << "\" impratio=\"" << am->opt.impratio << "\" gravity=\"0 0 0\"/>\n  <worldbody>\n";
+  for (int k = 0; k < 6; ++k) {
+    const std::string p = std::string("u_") + nm_webots::fly::kLegPrefix[k];
+    const double cx = 0.05 * k;
+    x << "    <geom name=\"surf_" << k << "\" type=\"box\" size=\"0.02 0.02 0.002\" pos=\"" << cx
+      << " 0 -0.002\" contype=\"1\" conaffinity=\"2\"" << contact(surf) << "/>\n"
+      << "    <body name=\"" << p << "_coxa\" pos=\"" << cx << " 0.01 0.004\"/>\n"
+      << "    <body name=\"" << p << "_pretarsus\" pos=\"" << cx << " 0 " << r << "\">\n";
+    for (const char *ax : {"1 0 0", "0 1 0", "0 0 1"})
+      x << "      <joint type=\"slide\" axis=\"" << ax << "\"/>\n";
+    x << "      <inertial pos=\"0 0 0\" mass=\"" << mass << "\" diaginertia=\"" << inertia << " " << inertia << " "
+      << inertia << "\"/>\n      <geom name=\"" << p << "_pad\" type=\"sphere\" size=\"" << r
+      << "\" contype=\"2\" conaffinity=\"1\" mass=\"0\"" << contact(pad) << "/>\n    </body>\n";
+  }
+  x << "  </worldbody>\n  <actuator>\n";
+  for (int k = 0; k < 6; ++k) {
+    const std::string p = std::string("u_") + nm_webots::fly::kLegPrefix[k];
+    x << "    <adhesion name=\"" << p << "_adhesion\" body=\"" << p << "_pretarsus\" ctrlrange=\""
+      << v(am->actuator_ctrlrange + 2 * act, 2) << "\" gain=\"" << am->actuator_gainprm[mjNGAIN * act] << "\"/>\n";
+  }
+  x << "  </actuator>\n  <custom>\n";
+  for (int k = 0; k < 6; ++k)
+    x << "    <text name=\"nmfoot:surf_" << k << "\" data=\"pad=" << grip.pad << " claw=" << grip.claw << "\"/>\n";
+  x << "  </custom>\n</mujoco>\n";
+  return x.str();
+}
+
+// The pad law under tension (fly_feet.hpp "tension"): a pad pulled off its surface with a
+// share of its own holding force F (so the net normal force is F less the pull) holds the
+// law's shear, 3.36 F, and slides just beyond it. No fly here: single pads (unit_pad_model)
+// with the pad's own law, relaxed (no LTM: c = the passive contact). Each is set down with a
+// light press, then pulled off and sheared along the surface at an angle theta from the
+// direction towards the body (90, 60 and 20 degrees), smoothly up to 0.97 of the law's slip
+// shear T* (slip_shear), held 100 ms, and raised to 1.03 T*. The shear runs along the contact
+// frame's first tangent, where MuJoCo's pyramidal cone holds mu N; one case runs on the
+// pyramid's diagonal (mu N / sqrt 2: less than the law, never more), one is pulled with 80 %
+// of F so that its coefficient takes the cap (kTensileMuCap). A control without the tension
+// rule (tensile_mu_cap 0: friction on the net normal only) runs beside, for comparison.
+void test_tension(Bench &b, const std::string &out) {
+  std::ofstream o(out + "/tension.jsonl");
+  struct Case {
+    const char *name;
+    double theta_deg, pull;
+    bool diagonal;
+  };
+  const Case cases[6] = {{"no_pull_90", 90, 0.0, false},       {"pull50_90", 90, 0.5, false},
+                         {"pull50_60", 60, 0.5, false},        {"pull50_20", 20, 0.5, false},
+                         {"pull50_90_diagonal", 90, 0.5, true}, {"pull80_90_capped", 90, 0.8, false}};
+  const mjModel *am = b.w.m;
+  const int lid = mj_name2id(am, mjOBJ_GEOM, "chamber_lid");
+  const double um_real = kBodyScale * 1e-6;  // model m per real um
+  for (int s = 0; s < 2; ++s) {
+    const std::string pre = s ? "m_lf" : "f_lf";
+    const int pad = mj_name2id(am, mjOBJ_GEOM, (pre + "_pad").c_str());
+    const int act = mj_name2id(am, mjOBJ_ACTUATOR, (pre + "_adhesion").c_str());
+    const int body = mj_name2id(am, mjOBJ_BODY, (pre + "_pretarsus").c_str());
+    if (pad < 0 || act < 0 || body < 0 || lid < 0) {
+      check(false, std::string(sex(s)) + " pad, adhesion or lid not found");
+      continue;
+    }
+    // the pretarsus's mass: its own, or (a massless pretarsus) a tenth of the distal tarsus's
+    const double mass = am->body_mass[body] > 0.0 ? am->body_mass[body] : 0.1 * am->body_mass[am->body_parentid[body]];
+    const std::string path = out + "/tension_" + sex(s) + ".xml";
+    std::ofstream(path) << unit_pad_model(am, pad, act, mass, lid, b.w.grips.of(lid));
+    const double weight = body_weight_model_n(s == 1);
+    for (int control = 0; control < 2; ++control) {
+      char err[1000] = "";
+      mjModel *um = mj_loadXML(path.c_str(), nullptr, err, sizeof err);
+      if (!um) {
+        check(false, std::string(sex(s)) + " unit pad model: " + err);
+        break;
+      }
+      mjData *ud = mj_makeData(um);
+      nm_fly_feet::GripMap grips;
+      grips.configure(um);
+      nm_fly_feet::FootConfig cfg = b.w.foot_cfg;
+      cfg.adhesion = true;
+      if (control)
+        cfg.tensile_mu_cap = 0.0;
+      nm_fly_feet::FlyFeet feet;
+      const nm_webots::fly::FlyMotorMap map;
+      const nm_webots::fly::FlyLegMuscles legs;
+      if (!feet.configure(um, "u_", map, cfg)) {
+        check(false, std::string(sex(s)) + " unit pads not found");
+        mj_deleteData(ud);
+        mj_deleteModel(um);
+        break;
+      }
+      const double dt_ms = um->opt.timestep * 1e3;
+      const double real_per_step = dt_ms / time_stretch();
+      const double press = 0.1 * weight;
+      struct State {
+        V u{}, t1{}, t2{}, start{}, at_hold{};
+        double pyramid = 1.0, tstar = 0.0, tpred = 0.0, c = 0.0, T = 0.0;
+        double onset = -1.0, onset_ms = -1.0, onset_fric = -1.0;  // T / T*, real ms, friction / (3.36 F)
+        double hold_um = -1.0, hold_fric = -1.0, end_um = 0.0;
+        bool slid = false, holding = false;
+      };
+      std::array<State, 6> st{};
+      // tangential (on the pad) and normal contact force of a pad, model N
+      const auto pad_forces = [&](int k, double *tang, double *normal) {
+        *tang = *normal = 0.0;
+        const int g = feet.feet()[static_cast<std::size_t>(k)].geom;
+        for (int c = 0; c < ud->ncon; ++c) {
+          const mjContact &con = ud->contact[c];
+          if ((con.geom[0] != g && con.geom[1] != g) || con.efc_address < 0)
+            continue;
+          mjtNum f[6];
+          mj_contactForce(um, ud, c, f);
+          *normal += f[0];
+          *tang += std::hypot(f[1], f[2]);
+        }
+      };
+      const long n = std::lround(430.0 / real_per_step);
+      bool framed = false;
+      for (long i = 0; i <= n; ++i) {
+        const double tr = static_cast<double>(i) * real_per_step;
+        feet.step(um, ud, grips, legs, dt_ms);
+        if (!framed && tr >= 50.0) {
+          // the contact frames of the seated pads: the shear's direction, and the coxa set at
+          // theta from it, towards the body
+          framed = true;
+          for (int c = 0; c < ud->ncon; ++c)
+            for (int k = 0; k < 6; ++k) {
+              const auto &f = feet.feet()[static_cast<std::size_t>(k)];
+              if (ud->contact[c].geom[0] != f.geom && ud->contact[c].geom[1] != f.geom)
+                continue;
+              State &q = st[static_cast<std::size_t>(k)];
+              q.t1 = Bench::point(ud->contact[c].frame + 3);
+              q.t2 = Bench::point(ud->contact[c].frame + 6);
+            }
+          for (int k = 0; k < 6; ++k) {
+            State &q = st[static_cast<std::size_t>(k)];
+            const Case &cs = cases[k];
+            q.u = cs.diagonal ? (q.t1 + q.t2) * (1.0 / std::sqrt(2.0)) : q.t1;
+            q.pyramid = 1.0 / (std::fabs(dot(q.u, q.t1)) + std::fabs(dot(q.u, q.t2)));
+            const V up{0, 0, 1}, side = cross(up, q.u);
+            const double th = cs.theta_deg * M_PI / 180.0;
+            const V prox = q.u * std::cos(th) + side * std::sin(th);
+            const auto &f = feet.feet()[static_cast<std::size_t>(k)];
+            const V pos = Bench::point(ud->xpos + 3 * f.body) + prox * 0.01 + V{0, 0, 0.004};
+            std::copy(pos.begin(), pos.end(), um->body_pos + 3 * f.coxa);
+          }
+          mj_forward(um, ud);
+        }
+        for (int k = 0; k < 6; ++k) {
+          State &q = st[static_cast<std::size_t>(k)];
+          const Case &cs = cases[k];
+          const auto &f = feet.feet()[static_cast<std::size_t>(k)];
+          if (tr >= 70.0 && q.tstar == 0.0) {
+            // the law's slip shear for this pad's contact now (relaxed: no claws, no LTM)
+            q.c = f.contact;
+            const double full = um->actuator_gainprm[mjNGAIN * f.act];
+            const double cfree = q.c * cfg.shear_free_bw / nm_fly_feet::kFootFullBw * full, cfull = q.c * full;
+            const double cos_t = std::cos(cs.theta_deg * M_PI / 180.0);
+            q.tstar = slip_shear(cfg.shear_ratio, cos_t, cfree, cfull, cfg.shear_slope);
+            double k_held = cfg.shear_ratio;  // shear held per newton of F, as the code holds it
+            if (cs.pull > 0.0)
+              k_held = cfg.tensile_mu_cap > 0.0 ? std::min(cfg.shear_ratio, cfg.tensile_mu_cap * (1.0 - cs.pull))
+                                                : cfg.shear_ratio * (1.0 - cs.pull);
+            q.tpred = slip_shear(q.pyramid * k_held, cos_t, cfree, cfull, cfg.shear_slope);
+            q.start = Bench::point(ud->xpos + 3 * f.body);
+          }
+          // the shear, as a share of T*: up to 0.97, held, up to 1.03, held
+          const auto smooth = [](double x) { return 0.5 - 0.5 * std::cos(M_PI * std::clamp(x, 0.0, 1.0)); };
+          double share = 0.0;
+          if (tr >= 70.0)
+            share = tr < 370.0 ? 0.97 * smooth((tr - 70.0) / 200.0) : 0.97 + 0.06 * smooth((tr - 370.0) / 10.0);
+          q.T = share * q.tstar;
+          double away = 0.0;
+          if (tr < 30.0)
+            away = -press;
+          else if (tr >= 50.0)
+            away = cs.pull * f.applied * smooth((tr - 50.0) / 20.0);
+          mjtNum *x = ud->xfrc_applied + 6 * f.body;
+          std::fill(x, x + 6, 0.0);
+          if (!q.slid) {
+            const V force = q.u * q.T + V{0, 0, away};
+            std::copy(force.begin(), force.end(), x);
+          }
+        }
+        mj_step(um, ud);
+        for (int k = 0; k < 6; ++k) {
+          State &q = st[static_cast<std::size_t>(k)];
+          const auto &f = feet.feet()[static_cast<std::size_t>(k)];
+          if (tr < 70.0 || q.slid)
+            continue;
+          const V now = Bench::point(ud->xpos + 3 * f.body);
+          const double moved = std::hypot(now[0] - q.start[0], now[1] - q.start[1]) / um_real;
+          q.end_um = moved;
+          double tang = 0.0, normal = 0.0;
+          pad_forces(k, &tang, &normal);
+          const double law = cfg.shear_ratio * f.applied;
+          if (q.onset < 0.0 && moved > 1.0) {
+            q.onset = q.T / q.tstar;
+            q.onset_ms = tr;
+            q.onset_fric = law > 0.0 ? tang / law : -1.0;
+          }
+          if (tr >= 270.0 && !q.holding) {
+            q.holding = true;
+            q.at_hold = now;
+          }
+          if (tr >= 369.0 && q.hold_um < 0.0) {
+            q.hold_um = std::hypot(now[0] - q.at_hold[0], now[1] - q.at_hold[1]) / um_real;
+            q.hold_fric = law > 0.0 ? tang / law : -1.0;
+          }
+          if (moved > 50.0) {  // well off: stop pushing it and hold it still
+            q.slid = true;
+            std::fill(ud->qvel + um->jnt_dofadr[um->body_jntadr[f.body]],
+                      ud->qvel + um->jnt_dofadr[um->body_jntadr[f.body]] + 3, 0.0);
+          }
+        }
+      }
+      for (int k = 0; k < 6; ++k) {
+        const State &q = st[static_cast<std::size_t>(k)];
+        const Case &cs = cases[k];
+        const auto &f = feet.feet()[static_cast<std::size_t>(k)];
+        const double expect = q.tpred / q.tstar;
+        o << "{\"fly\":\"" << sex(s) << "\",\"control\":" << (control ? "true" : "false") << ",\"case\":\"" << cs.name
+          << "\",\"theta_deg\":" << cs.theta_deg << ",\"pull_of_F\":" << cs.pull
+          << ",\"tensile_mu_cap\":" << cfg.tensile_mu_cap << ",\"pyramid\":" << q.pyramid << ",\"contact\":" << q.c
+          << ",\"tstar_bw\":" << q.tstar / weight << ",\"expected_slip_of_tstar\":" << expect
+          << ",\"slip_of_tstar\":" << q.onset << ",\"slip_ms\":" << q.onset_ms
+          << ",\"friction_at_slip_of_law\":" << q.onset_fric << ",\"hold_moved_um\":" << q.hold_um
+          << ",\"friction_in_hold_of_law\":" << q.hold_fric << ",\"moved_um\":" << q.end_um
+          << ",\"cap_steps\":" << f.capped << "}\n";
+        char what[512];
+        std::snprintf(what, sizeof what,
+                      "%s pad %s%s (shear %g deg from the body, pulled off with %g of F): slips at %.3f T* "
+                      "(expected %.3f; T* %.3f bw, contact %.3f, pyramid %.3f), friction at slip %.3f of 3.36 F, "
+                      "held 0.97 T* moving %.2f um in 100 ms, cap steps %ld",
+                      sex(s), control ? "CONTROL (friction on the net normal) " : "", cs.name, cs.theta_deg, cs.pull,
+                      q.onset, expect, q.tstar / weight, q.c, q.pyramid, q.onset_fric, q.hold_um, f.capped);
+        if (control) {
+          std::printf("info %s\n", what);
+          continue;
+        }
+        bool ok = q.onset > 0.0 && std::fabs(q.onset / expect - 1.0) <= 0.03 && q.onset <= 1.03;
+        if (!cs.diagonal && expect > 0.999)  // the law itself: holds 0.97 T*, slides by 1.03 T*
+          ok = ok && q.onset > 0.97 && q.hold_um >= 0.0 && q.hold_um < 1.0;
+        if (cs.pull >= 0.8)
+          ok = ok && f.capped > 0;
+        check(ok, what);
+      }
+      mj_deleteData(ud);
+      mj_deleteModel(um);
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   if (argc < 6) {
-    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|step|floor|senses|walk...\n");
+    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|step|floor|senses|walk|tension...\n");
     return 2;
   }
   Bench b(argv[1], argv[2], argv[3]);
@@ -1229,6 +1522,8 @@ int main(int argc, char **argv) {
       test_senses(b, out);
     else if (t == "walk")
       test_walk(b, out);
+    else if (t == "tension")
+      test_tension(b, out);
     else if (t.rfind("diag:", 0) == 0)
       test_diag(b, out, t);
     else {

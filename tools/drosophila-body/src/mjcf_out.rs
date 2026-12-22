@@ -19,13 +19,26 @@
 //! filtering by `contype`/`conaffinity` replaces Webots' `selfCollision FALSE`: a body's
 //! colliders do not touch each other, but touch the world and the other fly.
 //!
-//! Feet: the claw/pulvillus contact sphere of each distal tarsus sits on its own jointless,
-//! massless body `<leg>_pretarsus` with an `<adhesion>` actuator `<leg>_adhesion`, so that
-//! attachment pulls on the pad's contacts alone. The actuator's gain is one foot's pull-off
-//! force at full claw flexion, [`FOOT_PULL_OFF_BW`] body weights of the model (Froude
-//! scaling keeps adhesion over body weight at the real fly's value; tools/fly-pair-mujoco/
-//! fly_feet.hpp has the derivation, the literature and the control). Without a controller
-//! its control is 0: no adhesion.
+//! Feet: the claw/pulvillus contact sphere of each distal tarsus sits on its own body
+//! `<leg>_pretarsus` with an `<adhesion>` actuator `<leg>_adhesion`, so that attachment pulls
+//! on the pad's contacts alone. The actuator's gain is one foot's pull-off force at full claw
+//! flexion, [`FOOT_PULL_OFF_BW`] body weights of the model (Froude scaling keeps adhesion
+//! over body weight at the real fly's value; tools/fly-pair-mujoco/fly_feet.hpp has the
+//! derivation, the literature and the control). Without a controller its control is 0: no
+//! adhesion.
+//!
+//! Claw flexor tendon (a body change of the MuJoCo model only; the Webots PROTO follows
+//! later): the pretarsus slides on its distal tarsus towards the TaTa joint (`<leg>_utr`,
+//! [`UTR_TRAVEL_MM`]), pulled by `<leg>_ltm_pull`, a motor whose control is the long tendon
+//! muscle's TiTa torque and whose gear is one over that tendon's moment arm at TiTa, so the
+//! one muscle pulls the pretarsus with its own tension (torque / moment arm) and has no
+//! second strength. The claw flexor's tendon retracts the unguitractor plate, flexes the
+//! claws and moves the pads (Federle et al. 2001 PNAS 98:6215, doi:10.1073/pnas.111139298;
+//! on pull to the tendon the tarsal chain bends, Frantsevich and Gorb 2004 Arthropod Struct
+//! Dev 33:77, doi:10.1016/j.asd.2003.10.003; flies: Niederegger and Gorb 2003 J Insect
+//! Physiol 49:611, doi:10.1016/s0022-1910(03)00048-9, who pulled the claw flexor tendon of
+//! fly legs and found resilin springs returning the chain). With the pad held on a surface,
+//! the pull is the pad's shear towards the body.
 
 /// One foot's pull-off force over body weight at full claw flexion: Bactrocera oleae females
 /// pull off glass at 39.7 body weights with six feet (Rebora et al. 2020 Insects 11:189).
@@ -33,6 +46,18 @@ pub const FOOT_PULL_OFF_BW: f64 = 39.7 / 6.0;
 /// Reach of the adhesion beyond contact (real mm): the pad's fluid film and hair compliance
 /// (flybody's claws use the same 5 um; an estimate).
 const PAD_REACH_MM: f64 = 0.005;
+/// Pretarsus (claws, pulvilli, unguitractor plate) share of the distal tarsus's mass (an
+/// estimate); the distal tarsus keeps the rest, so the leg's mass is unchanged.
+const PRETARSUS_MASS_SHARE: f64 = 0.1;
+/// Travel of the pretarsus towards the TaTa joint under the claw flexor's pull (real mm; an
+/// estimate, about a third of the pad's radius).
+pub const UTR_TRAVEL_MM: f64 = 0.010;
+/// The resilin return spring's force at full travel over one foot's pull-off force (an
+/// estimate: weak against the claw flexor, whose full tension is over a third of it).
+const UTR_RETURN_SHARE: f64 = 0.005;
+/// Time constant of the pretarsus's travel limits (model s): two steps of the arena's
+/// 0.0625 ms, so its small mass does not run through a limit under the tendon's pull.
+const UTR_LIMIT_TIMECONST: f64 = 0.000125;
 
 use crate::fly::{App, Dof, Geom, Inertial, Joint, Part};
 use crate::math::*;
@@ -89,6 +114,10 @@ struct W<'a> {
     actuators: Vec<String>,
     /// One foot's pull-off force (model N).
     foot_force: f64,
+    /// Per leg ("lf" ...): the tibia collider's radius (model m), the long tendon's moment
+    /// arm at TiTa (the tendon runs along the tibia's wall), and the TiTa motor's limit.
+    tibia_radius: HashMap<String, f64>,
+    tita_limit: HashMap<String, f64>,
 }
 
 /// Mass of a part and its descendants (real units, as the inertials are written).
@@ -99,6 +128,11 @@ fn total_mass(p: &Part) -> f64 {
         0.0
     };
     own + p.children.iter().map(total_mass).sum::<f64>()
+}
+
+/// A distal tarsus with a claw/pulvillus contact sphere carries a pretarsus.
+fn has_pretarsus(p: &Part) -> bool {
+    p.name.ends_with("_tarsus_distal") && p.geoms.iter().any(|g| matches!(g, Geom::Sphere { .. }))
 }
 
 /// Tarsal colliders rest on the substrate: they use the stiff `foot` contact class.
@@ -182,6 +216,12 @@ impl<'a> W<'a> {
     }
 
     fn colliders(&mut self, d: usize, p: &Part) {
+        if let Some(leg) = p.name.strip_suffix("_tibia") {
+            if let Some(Geom::Capsule(c)) = p.geoms.first() {
+                let r = self.cfg.len(c.radius);
+                self.tibia_radius.insert(leg.to_string(), r);
+            }
+        }
         let class = format!(
             "{}{}",
             self.t.prefix,
@@ -231,7 +271,8 @@ impl<'a> W<'a> {
         }
     }
 
-    /// The pretarsus of a distal tarsus: its claw/pulvillus contact sphere and adhesion.
+    /// The pretarsus of a distal tarsus: its claw/pulvillus contact sphere and adhesion, its
+    /// travel towards the TaTa joint and the claw flexor's pull on it.
     fn pretarsus(&mut self, d: usize, p: &Part) {
         let Some(leg) = p.name.strip_suffix("_tarsus_distal") else {
             return;
@@ -240,7 +281,41 @@ impl<'a> W<'a> {
             let Geom::Sphere { c, r } = gm else { continue };
             let body = self.p(&format!("{leg}_pretarsus"));
             let pad = self.p(&format!("{leg}_pad"));
+            let at = self.len3(*c);
+            // towards the TaTa joint (the distal tarsus's origin), along the tarsus
+            let axis = normalize(scale(at, -1.0));
+            let travel = self.cfg.len(UTR_TRAVEL_MM);
+            let mass = PRETARSUS_MASS_SHARE * self.cfg.mass(p.inertial.m);
+            // a sphere of the pad's radius, at least MuJoCo's bound for a moving body (it
+            // only slides on the distal tarsus, so its turning inertia barely matters)
+            let inertia = (0.4 * mass * self.cfg.len(*r).powi(2)).max(1e-14);
+            let k = UTR_RETURN_SHARE * self.foot_force / travel;
+            let damping = 2.0 * (k * mass).sqrt();
             self.ln(d, &format!("<body name=\"{body}\">"));
+            self.ln(
+                d + 1,
+                &format!(
+                    "<joint name=\"{}\" type=\"slide\" pos=\"{}\" axis=\"{}\" range=\"0 {}\" stiffness=\"{}\" damping=\"{}\" solreflimit=\"{} 1\" solimplimit=\"0.99 0.999 1e-06\"/>",
+                    self.p(&format!("{leg}_utr")),
+                    v3(at),
+                    v3(axis),
+                    g(travel),
+                    g(k),
+                    g(damping),
+                    g(UTR_LIMIT_TIMECONST)
+                ),
+            );
+            self.ln(
+                d + 1,
+                &format!(
+                    "<inertial pos=\"{}\" mass=\"{}\" diaginertia=\"{} {} {}\"/>",
+                    v3(at),
+                    g(mass),
+                    g(inertia),
+                    g(inertia),
+                    g(inertia)
+                ),
+            );
             self.ln(
                 d + 1,
                 &format!(
@@ -257,6 +332,19 @@ impl<'a> W<'a> {
                 self.p(&format!("{leg}_adhesion")),
                 g(self.foot_force)
             ));
+            // the control is the long tendon muscle's TiTa torque (model N m); the gear makes
+            // it the tendon's tension
+            let arm = self.tibia_radius.get(leg).copied().unwrap_or(0.0);
+            let limit = self.tita_limit.get(leg).copied().unwrap_or(0.0);
+            if arm > 0.0 && limit > 0.0 {
+                self.actuators.push(format!(
+                    "<motor name=\"{}\" joint=\"{}\" gear=\"{}\" ctrlrange=\"0 {}\"/>",
+                    self.p(&format!("{leg}_ltm_pull")),
+                    self.p(&format!("{leg}_utr")),
+                    g(1.0 / arm),
+                    g(limit)
+                ));
+            }
         }
     }
 
@@ -354,6 +442,10 @@ impl<'a> W<'a> {
         s.push_str("/>");
         self.ln(d, &s);
         if let (Some(m), true) = (&dof.motor, c.physics) {
+            if let Some(leg) = m.strip_suffix("_tita") {
+                self.tita_limit
+                    .insert(leg.to_string(), self.cfg.tau(dof.tau));
+            }
             let t = g(self.cfg.tau(dof.tau));
             self.actuators.push(format!(
                 "<motor name=\"{}\" joint=\"{name}\" ctrlrange=\"-{t} {t}\"/>",
@@ -389,7 +481,18 @@ impl<'a> W<'a> {
     }
 
     fn contents(&mut self, d: usize, p: &Part) {
-        self.inertial(d, &p.inertial, p.physics);
+        if p.physics && has_pretarsus(p) {
+            // the pretarsus takes its share of the distal tarsus's mass (see `pretarsus`)
+            let f = 1.0 - PRETARSUS_MASS_SHARE;
+            let rest = Inertial {
+                m: p.inertial.m * f,
+                c: p.inertial.c,
+                i: mscale(&p.inertial.i, f),
+            };
+            self.inertial(d, &rest, p.physics);
+        } else {
+            self.inertial(d, &p.inertial, p.physics);
+        }
         self.visuals(d, p);
         self.colliders(d, p);
         self.sites(d, p);
@@ -413,6 +516,8 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &MjcfText) -> String {
         used_apps: Vec::new(),
         actuators: Vec::new(),
         foot_force: FOOT_PULL_OFF_BW * cfg.mass(total_mass(root)) * 9.81,
+        tibia_radius: HashMap::new(),
+        tita_limit: HashMap::new(),
     };
     // body first (collects meshes, materials and actuators), then the file around it
     w.ln(
@@ -433,6 +538,15 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &MjcfText) -> String {
     let _ = writeln!(s, "<mujoco model=\"{}\">", t.model);
     for l in t.header.lines() {
         let l = l.replace("--", "- -");
+        let _ = writeln!(s, "  <!-- {l} -->");
+    }
+    // body changes of the MuJoCo model that the PROTO does not have yet
+    for l in [
+        "MuJoCo body change (not yet in the Webots PROTO): each pretarsus slides on its distal",
+        "tarsus towards the TaTa joint (<leg>_utr, 10 um real), pulled by the claw flexor's",
+        "tendon (<leg>_ltm_pull: control = the long tendon muscle's TiTa torque, gear = 1 / its",
+        "moment arm, the tibia's radius), and carries a tenth of the distal tarsus's mass.",
+    ] {
         let _ = writeln!(s, "  <!-- {l} -->");
     }
     s.push_str("  <default>\n");

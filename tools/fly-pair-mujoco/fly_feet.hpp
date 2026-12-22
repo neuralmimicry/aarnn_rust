@@ -77,6 +77,29 @@
 //            away: Niederegger and Gorb 2003 saw flies detach pulvilli by pulling, shifting,
 //            twisting and lifting, only lifting needing the claws. Twisting (turning about
 //            the normal) is not modelled.
+//   tension  the pads' friction is held while they are pulled: adhesive pads do not follow
+//            Coulomb friction on the net normal force; their friction scales with contact
+//            area and shear stress, with a strong static part (ant pads, Federle et al. 2004,
+//            PMID 14638834, doi:10.1242/jeb.00716), and they hold shear while pulled off at an
+//            angle (Labonte and Federle 2016). So a pad holds exactly shear_ratio x F plus the
+//            Coulomb friction of any compressive load, whatever the tensile pull; shear_ratio
+//            3.36 is derived from Rebora et al. 2020 (friction 133.4 over pull-off 39.7 body
+//            weights on glass, above). MuJoCo has one coefficient on the net normal force, so
+//            the pad's coefficient is that capacity over the net normal, at most
+//            kTensileMuCap: under a pull of more than 1 - 3.36 / kTensileMuCap (72 %) of F the
+//            pad holds less shear than the law (never more); a net normal near zero takes the
+//            cap. The first time a run reaches the cap, FlyFeet says so on stderr.
+//   tendon   the claw flexor's tendon pulls the pretarsus towards the TaTa joint: the model
+//            pretarsus slides on its distal tarsus (<leg>_utr) and <leg>_ltm_pull applies the
+//            long tendon muscle's own tension, its TiTa torque over its moment arm (the gear,
+//            tools/drosophila-body mjcf_out.rs), so the muscle has one strength. With the pad
+//            held on the surface the pull is the pad's shear towards the body: the claw
+//            flexor retracts the unguitractor and moves the pads (Federle et al. 2001, PMID
+//            11353847, doi:10.1073/pnas.111139298; fly legs: Niederegger and Gorb 2003, who
+//            pulled the claw flexor tendon; the tarsal chain bends on pull to the tendon,
+//            Frantsevich and Gorb 2004, PMID 18089024, doi:10.1016/j.asd.2003.10.003), and the
+//            pads' shift towards the body as they make contact was seen in Calliphora
+//            (Niederegger et al. 2002, PMID 11913814, doi:10.1007/s00359-001-0265-7).
 //   The earlier law (FootConfig::shear_sensitive false) attached kPassiveFraction whatever
 //   the shear and peeled by tilt (kPeelDeg, 30 degrees, an estimate with no source: the
 //   30 degrees in the literature is the angle of the pull, above).
@@ -121,11 +144,16 @@ struct FootConfig {
   bool shear_sensitive = true;     // false: the earlier law (passive area, tilt peel)
   double shear_slope = 0.47;       // adhesion per proximal shear (Labonte and Federle 2016)
   double shear_free_bw = 0.087;    // adhesion without shear, bw per foot, full contact (same)
-  // Diagnostic (0: off): the pad's shear capacity shear_ratio x F plus friction x load, held
-  // whatever the tensile pull, by a per-step coefficient on the net contact normal, at most
-  // this value.
-  double tensile_mu_cap = 0.0;
+  // The pad's shear capacity shear_ratio x F plus friction x load, held whatever the tensile
+  // pull, by a per-step coefficient on the net contact normal of at most this value (0: the
+  // coefficient on the net normal alone, the earlier behaviour).
+  double tensile_mu_cap = 12.0;  // kTensileMuCap
+  bool ltm_tendon = true;        // the claw flexor's pull on the pretarsus (false: none)
 };
+
+// The largest friction coefficient a pad gets (FootConfig::tensile_mu_cap's default): the law
+// holds exactly down to a net normal of 3.36 / 12 = 28 % of F.
+inline constexpr double kTensileMuCap = 12.0;
 
 // The adhesion actuator's gain in body weights: Rebora et al. 2020's 39.7 over six feet
 // (tools/drosophila-body FOOT_PULL_OFF_BW).
@@ -193,6 +221,7 @@ class FlyFeet {
   struct Foot {
     int geom = -1, body = -1, act = -1;
     int coxa = -1;         // the leg's coxa body: "towards the body" points at it
+    int pull = -1;         // the claw flexor's pull on the pretarsus (actuator; -1: none)
     std::vector<int> ltm;  // network outputs of this leg's long tendon muscle
     int pool = 0;          // motor neurons sharing the muscle (at least ltm.size())
     // state
@@ -211,6 +240,8 @@ class FlyFeet {
     double shear = 0.0;   // shear of the pad on the surface towards the coxa, model N (< 0: away)
     double shear_held = 0.0;     // its positive part, smoothed with the attachment time
     std::array<double, 3> prox{};  // unit vector in the surface towards the coxa (world)
+    double tendon = 0.0;   // the long tendon muscle's TiTa torque, model N m (the pull's control)
+    long capped = 0;       // steps on which its friction took the cap (kTensileMuCap)
   };
 
   // Finds the six feet of one fly; false when the model has none (feet without adhesion).
@@ -226,9 +257,12 @@ class FlyFeet {
       f.body = mj_name2id(m, mjOBJ_BODY, (p + "_pretarsus").c_str());
       f.act = mj_name2id(m, mjOBJ_ACTUATOR, (p + "_adhesion").c_str());
       f.coxa = mj_name2id(m, mjOBJ_BODY, (p + "_coxa").c_str());
+      f.pull = mj_name2id(m, mjOBJ_ACTUATOR, (p + "_ltm_pull").c_str());
       if (f.geom < 0 || f.body < 0 || f.act < 0 || f.coxa < 0)
         active_ = false;
     }
+    cap_hits_ = 0;
+    cap_reported_ = false;
     if (!active_)
       return false;
     for (std::size_t o = 0; o < map.outputs.size(); ++o) {
@@ -249,6 +283,8 @@ class FlyFeet {
   }
 
   bool active() const { return active_; }
+  // how many pad steps took the friction cap (kTensileMuCap) since configure()
+  long cap_hits() const { return cap_hits_; }
   const std::array<Foot, 6> &feet() const { return feet_; }
   std::array<Foot, 6> &feet() { return feet_; }
   FootConfig &config() { return cfg_; }
@@ -303,6 +339,16 @@ class FlyFeet {
       for (int o : f.ltm)
         f.flex += legs.activation(static_cast<std::size_t>(o));
       f.flex = f.pool > 0 ? std::clamp(f.flex / f.pool, 0.0, 1.0) : 0.0;
+      // the claw flexor's tendon: its TiTa torque (the same MNs' direct drive) is the
+      // pull's control; the actuator's gear turns it into the tendon's tension
+      f.tendon = 0.0;
+      if (f.pull >= 0) {
+        for (const auto &dm : legs.direct())
+          if (std::find(f.ltm.begin(), f.ltm.end(), dm.output) != f.ltm.end())
+            f.tendon += std::fabs(dm.per_unit) * legs.activation(static_cast<std::size_t>(dm.output));
+        const double *range = m->actuator_ctrlrange + 2 * f.pull;
+        d->ctrl[f.pull] = cfg_.ltm_tendon ? std::clamp(f.tendon, range[0], range[1]) : 0.0;
+      }
       const double before = f.applied;
       const double full = m->actuator_gainprm[mjNGAIN * f.act];
       f.touching = best[i] >= 0;
@@ -379,11 +425,24 @@ class FlyFeet {
       double mu = f.applied > 0.0
                       ? (cfg_.friction * load + cfg_.shear_ratio * f.applied) / (load + f.applied)
                       : cfg_.friction;
-      if (cfg_.tensile_mu_cap > 0.0 && f.applied > 0.0) {
-        // pulled (f.load < 0): the net normal is applied + load, less than applied
-        const double net = f.applied + std::min(0.0, f.load);
-        const double want = cfg_.friction * load + cfg_.shear_ratio * f.applied;
-        mu = net > 1e-12 ? std::min(cfg_.tensile_mu_cap, std::max(mu, want / net)) : cfg_.tensile_mu_cap;
+      if (cfg_.tensile_mu_cap > 0.0 && f.applied > 0.0 && f.load < 0.0) {
+        // pulled: the net normal (applied + load) is less than F, and the capacity
+        // shear_ratio x F is held on it; near zero or below, the cap (no division)
+        const double net = f.applied + f.load;
+        const double want = cfg_.shear_ratio * f.applied;
+        const bool capped = net * cfg_.tensile_mu_cap <= want;
+        mu = capped ? cfg_.tensile_mu_cap : want / net;
+        if (capped) {
+          ++cap_hits_;
+          ++f.capped;
+          if (!cap_reported_) {
+            cap_reported_ = true;
+            std::fprintf(stderr,
+                         "[feet] pad friction capped at %g (foot %zu: pull %.0f %% of its holding force); "
+                         "the pad holds less shear than the law until the pull eases\n",
+                         cfg_.tensile_mu_cap, i, f.applied > 0.0 ? -100.0 * f.load / f.applied : 0.0);
+          }
+        }
       }
       m->geom_friction[3 * f.geom] = mu;
     }
@@ -416,6 +475,8 @@ class FlyFeet {
   FootConfig cfg_;
   bool active_ = false;
   std::array<Foot, 6> feet_;
+  long cap_hits_ = 0;
+  bool cap_reported_ = false;
 };
 
 }  // namespace nm_fly_feet
