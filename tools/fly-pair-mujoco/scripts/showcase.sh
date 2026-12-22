@@ -74,18 +74,23 @@ if [ ! -e "$D/$name.mp4" ] && [ ! -S "/tmp/.X11-unix/X${DISPLAY_NUM#:}" ]; then
   xvfb=$!; trap 'kill $xvfb 2>/dev/null' EXIT
   sleep 2
 fi
+# A nested systemd-run --scope needs a process of its own: a gate that is itself a scope
+# (fly-run: systemd-run --scope ... nice ionice CMD) execs into CMD with the same PID, and a
+# second scope for that PID is refused ("run-p<pid>-i<n>.scope was already loaded"). bash
+# forks it first (the command is not bash's last).
+fork=(bash -c '"$@"; exit $?' fork)
 # The robot pane: path-traced in Blender Cycles from the recorded physics (ROBOT_RENDER=cycles,
 # the default: export_cycles.py, then robot_cycles.sh with CYCLES_GPU leasing the GPU), or the
 # MuJoCo raster view for a quick look only (ROBOT_RENDER=raster).
 if [ "${ROBOT_RENDER:-cycles}" = cycles ]; then
   [ -e "$D/$name.mp4" ] || stage robot_export "$D/cycles/export/scene.json" \
-    systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
+    "${fork[@]}" systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
     "$PY" -I "$S/export_cycles.py" $model "$run/physics_trace.jsonl" "$D/cycles/export" --fps 50 --size 1920x1080
   [ -e "$D/$name.mp4" ] || stage robot "$D/robot.mp4" bash "$S/robot_cycles.sh" "$D/cycles/export" \
     "$D/cycles/frames" "$D/robot.mp4"
 else
   [ -e "$D/$name.mp4" ] || stage robot "$D/robot.mp4" "${mesa[@]}" \
-    systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
+    "${fork[@]}" systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
     "$PY" "$S/render_trace.py" $model "$run/physics_trace.jsonl" "$D/robot.mp4" --size 1920x1080 \
     --fps 50 --stills "$D/robot_stills" --segments "$D/robot_segments"
 fi
