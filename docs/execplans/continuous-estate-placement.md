@@ -1042,6 +1042,71 @@ freeze switch remains.
     0 failed, 1 ignored.
   - `cargo check --locked --all-features --lib --bins --tests` and the
     default-feature check: rc 0, with no warnings in the changed lines.
+- [x] `2026-12-22 21:55Z` Review fixes, after an independent read-only
+  review of #197, #198 and #200. Each finding was checked in the code
+  first; each branch got one push.
+  - #197 (`1a81c7cb`):
+    - An owner backup that an operator replacement overtook during its
+      transfer is no longer recorded. This covers scheduled backups too.
+    - An abandoned handoff invalidates its backup and drops the loads
+      queued from it.
+    - `record_handoff_backup` applies `next_owner_backup`'s guards: the
+      owner must run the load issued to it, and on its authoritative
+      layers. Otherwise it refuses the migration.
+    - Three new tests failed first. `distributed:: central_backup
+      autoscale`: 391 passed, 0 failed, 1 ignored.
+  - #198 (`d459ca04`):
+    - The regroup moves the fewest layers. It is an exact search over
+      contiguous owner orders, and it prefers a receiver that holds a warm
+      copy.
+    - In the rebalance guard, a regroup that needs a move losing learned
+      state is refused as a whole and alerted. The split is left for a
+      handoff (M2) or an operator (D17).
+    - `distributed:: central_backup hierarchical`: 380 passed, 0 failed,
+      1 ignored.
+  - #200 (`75eff9cb`):
+    - An owner `LoadNetwork` stops a still-waiting warm load of the same
+      network and takes its place on the next heartbeat.
+    - A warm wait over 600 s raises one alert.
+    - An owner import counts warm imports' threads up to a quarter of the
+      share, so threads held stay under 1.75 times the share.
+    - The protected-set agreement between worker and orchestrator is
+      documented.
+    - `node_loads node_sharing distributed:: central_backup`: 412 passed,
+      0 failed, 1 ignored.
+- [x] `2026-12-22 20:38Z` M7.1 measured by the coordinator:
+  `--counts-only` on BANC's production checkpoint (2.03 GB, 385 s,
+  13.5 MiB heap). 39.4 GiB of the 45.6 GiB modelled import peak was the
+  runner built from the configuration before the import (see Surprises).
+- [x] `2026-12-22 22:10Z` M7.2a (every snapshot load imports into an
+  import shell). Draft PR #201, branch `fix/import-shell-dense`, commit
+  `f3f0786f`, stacked on #199.
+  - BANC's modelled import peak drops from 45.61 GiB to 6.17 GiB. Its
+    admission charge becomes the 15.16 GiB payload floor.
+  - Parity: a shell import gives the configured runner's snapshot, after
+    the import and after 40 steps, for four fixtures. Both tests failed
+    first.
+  - `shell import estimate breakdown sparse_tests snapshot_metadata`: 115
+    passed. `distributed:: node_preload central_backup`: 381 passed,
+    0 failed, 3 ignored.
+- [x] `2026-12-22 22:30Z` M7.2b (a nearly empty matrix loads sparse by its
+  density). Draft PR #202, branch `fix/sparse-by-density`, commit
+  `5177c79c`, stacked on M7.2a.
+  - The rule: under 5 % non-zero, at least 64 MiB dense (D16).
+  - Stepping parity holds with growth, removal and plasticity. All four
+    tests failed against a stub.
+- [x] `2026-12-22 23:05Z` Present-synapse correction (D14). Draft PR #203,
+  branch `fix/morph-estimate-present-synapses`, commit `60d0bc0b`, stacked
+  on M7.2b.
+  - The decoder counts the non-zero values of dense `data`. Sparse rows
+    and morphology are charged by present synapses.
+  - d382dc5b's test failed first (415 charged, 211 routed).
+  - A value that is not a number counts as a synapse and is skipped, so a
+    broken checkpoint's metadata still decodes and its full decode still
+    refuses it.
+  - Present-synapse tests: 129 passed. `distributed:: node_preload
+    central_backup placement held_network checkpoint`: 410 passed, 0
+    failed, 3 ignored.
 - [ ] M1, M2, M3: one small draft PR each.
 - [ ] M1-M11.
 
@@ -1177,6 +1242,37 @@ Rollback:
 - `2026-12-22`, the estimate charges every cell of a dense matrix in a
   network that loads sparse, but the import routes one morphology synapse
   per non-zero weight (M7.1).
+- `2026-12-22`, M7.1: BANC's production checkpoint is a placeholder.
+  - Its configuration says six hidden layers of 18,189 initial cells,
+    stored dense.
+  - It stores one layer of 18,189 cells and five of one.
+  - Its recurrent matrix (18,189 square, 2.5 GB) and that matrix's
+    presence counters are all zero.
+  - Its only weights are 1,993 in `w_hh_fwd[0]`, and its stored
+    morphology has no synapses.
+  - `Runner::new` of that configuration, which every dense load built
+    before importing, is 39.4 GiB of the modelled 45.6 GiB import peak.
+    That explains the 46-53 GB measured on qc04. M7.2a removes it.
+- `2026-12-22`, `ControlUpdate::Reset` rebuilds a network with
+  `Runner::new(initial_config)`.
+  - After an import, `initial_config` is the imported network's
+    configuration, so a Reset of BANC would build the 39.4 GiB configured
+    network.
+  - Reset is not admitted through the estimate. Not changed; it needs a
+    decision of its own.
+- `2026-12-22`, two PR runs failed Verify (X64) on tests outside their
+  change. ARM64 passed both.
+  - #199: `node_preload::tests::shell_preload_matches_full_build_preload`
+    differed after 3 steps; it passed 30 of 30 times locally on the
+    M7.2a-M7.2c stack.
+    - The assertion after the import passed, so the import itself
+      matched. The likely cause (not proven) is the stepping.
+    - Its two runners step in turn on one thread. Several step paths
+      draw from the global thread-local `fastrand`, not from
+      `Runner::rng`. Examples are replay, stochastic gating, ambient
+      kicks and migration.
+    - So a rare draw can differ between the two runners.
+  - #197: a web UI `router_access_tests` request timed out.
 - `2026-12-22`, the import-peak model disagrees with itself:
   - the audit model gives about 5-9 GB for BANC v888 counts;
   - #194 modelled 46 GB;
@@ -1277,6 +1373,38 @@ Rollback:
     otherwise.
   - Why: an under-estimate is how the 20 Dec out-of-memory cascade happened.
   - Authority: the coordinator, 22 Dec.
+
+- **D15, 22 Dec: every snapshot load imports into an import shell
+  (M7.2a).**
+  - Decision: a dense snapshot gets `Runner::import_shell_for(&net)`,
+    which records the I/O defaults `Runner::new(net)` would set. The
+    estimate charges one cell a layer before the import.
+  - Why: nothing else of the configured runner survives an import, and
+    the parity test shows it.
+  - Authority: the coordinator's M7.2a brief.
+- **D16, 22 Dec: storage by density (M7.2b).**
+  - Decision: `w_in`, recurrent and `w_out` matrices load sparse under
+    5 % non-zero and from 64 MiB dense, whatever `weight_storage` says.
+  - The rule does not apply with routed morphology, or with import
+    rewiring of a network file.
+  - `Snapshot::loads_sparse` stays by storage, so the runner a load
+    builds is unchanged.
+  - A network sparse only by density keeps the dense per-cell charge.
+  - Why 5 %: sparse holds 25 B a synapse running against 8.125 B a dense
+    cell, a crossover near 32 %. 5 % keeps a 6.5x margin for the sparse
+    form's other costs.
+  - Authority: the coordinator's M7.2b brief; the threshold is my choice,
+    for review.
+- **D17, 22 Dec: a regroup that would lose learned state is refused
+  whole (#198).**
+  - Decision: refuse the whole regroup, rather than move only the safe
+    layers. A partial regroup still leaves two writers and moves state for
+    nothing.
+  - At the planner, capacity and candidacy are not re-checked after the
+    regroup, because they broke the load-grace test. Memory stays gated by
+    the load budget and admission (#194).
+  - Authority: the coordinator's review brief; the choice is mine, for
+    review.
 
 ## Outcomes & Retrospective
 
