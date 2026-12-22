@@ -199,6 +199,8 @@ struct Bench {
       w.foot_cfg.passive_fraction = std::atof(s);
     if (const char *s = env("FOOT_DIAG_BAND"))
       w.foot_cfg.band_falloff = std::atoi(s) != 0;
+    if (const char *s = env("FOOT_DIAG_BAND_REF"))  // "geom": the band from the geometric surface
+      w.foot_cfg.band_from_contact = std::string(s) != "geom";
     if (const char *s = env("FOOT_DIAG_ARMATURE"))  // on every TiTa and TaTa joint
       for (int j = 0; j < w.m->njnt; ++j) {
         const char *n = mj_id2name(w.m, mjOBJ_JOINT, j);
@@ -206,12 +208,13 @@ struct Bench {
         if (name.find("_tita") != std::string::npos || name.find("_tata") != std::string::npos)
           w.m->dof_armature[w.m->jnt_dofadr[j]] = std::atof(s);
       }
-    std::printf("diag overrides: solimp %s noslip %d cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d\n",
+    std::printf("diag overrides: solimp %s noslip %d cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d band_from_contact %d\n",
                 env("FOOT_DIAG_SOLIMP") ? env("FOOT_DIAG_SOLIMP") : "-", w.m->opt.noslip_iterations,
                 w.m->opt.cone, w.m->opt.impratio, w.foot_cfg.peel_deg, w.foot_cfg.attach_ms,
                 w.foot_cfg.shear_ratio, ltm_tita_scale, w.foot_cfg.passive_fraction,
                 static_cast<int>(w.foot_cfg.band_falloff), env("FOOT_DIAG_ARMATURE") ? env("FOOT_DIAG_ARMATURE") : "-",
-                w.foot_cfg.tensile_mu_cap, static_cast<int>(w.foot_cfg.ltm_tendon));
+                w.foot_cfg.tensile_mu_cap, static_cast<int>(w.foot_cfg.ltm_tendon),
+                static_cast<int>(w.foot_cfg.band_from_contact));
   }
   Fly &fly() { return w.fly[who]; }
   Fly &other() { return w.fly[1 - who]; }
@@ -1278,7 +1281,7 @@ std::string unit_pad_model(const mjModel *am, int pad, int act, double mass, int
 // share of its own holding force F (so the net normal force is F less the pull) holds the
 // law's shear, 3.36 F, and slides just beyond it. No fly here: single pads (unit_pad_model)
 // with the pad's own law, relaxed (no LTM: c = the passive contact). Each is set down with a
-// light press, then pulled off and sheared along the surface at an angle theta from the
+// light press, let go smoothly, then pulled off and sheared along the surface at an angle theta from the
 // direction towards the body (90, 60 and 20 degrees), smoothly up to 0.97 of the law's slip
 // shear T* (slip_shear), held 100 ms, and raised to 1.03 T*. The shear runs along the contact
 // frame's first tangent, where MuJoCo's pyramidal cone holds mu N; one case runs on the
@@ -1405,6 +1408,7 @@ void test_tension(Bench &b, const std::string &out) {
           }
           mj_forward(um, ud);
         }
+        const auto smooth = [](double x) { return 0.5 - 0.5 * std::cos(M_PI * std::clamp(x, 0.0, 1.0)); };
         for (int k = 0; k < 6; ++k) {
           State &q = st[static_cast<std::size_t>(k)];
           const Case &cs = cases[k];
@@ -1424,15 +1428,14 @@ void test_tension(Bench &b, const std::string &out) {
             q.start = Bench::point(ud->xpos + 3 * f.body);
           }
           // the shear, as a share of T*: up to 0.97, held, up to 1.03, held
-          const auto smooth = [](double x) { return 0.5 - 0.5 * std::cos(M_PI * std::clamp(x, 0.0, 1.0)); };
           double share = 0.0;
           if (tr >= 70.0)
             share = tr < 370.0 ? 0.97 * smooth((tr - 70.0) / 200.0) : 0.97 + 0.06 * smooth((tr - 370.0) / 10.0);
           q.T = share * q.tstar;
           double away = 0.0;
-          if (tr < 30.0)
-            away = -press;
-          else if (tr >= 50.0)
+          if (tr < 50.0)  // pressed on, then let go smoothly (a sudden release bounces it off)
+            away = -press * (1.0 - smooth((tr - 20.0) / 30.0));
+          else
             away = cs.pull * f.applied * smooth((tr - 50.0) / 20.0);
           mjtNum *x = ud->xfrc_applied + 6 * f.body;
           std::fill(x, x + 6, 0.0);
@@ -1445,27 +1448,8 @@ void test_tension(Bench &b, const std::string &out) {
         for (int k = 0; k < 6; ++k) {
           State &q = st[static_cast<std::size_t>(k)];
           const auto &f = feet.feet()[static_cast<std::size_t>(k)];
-          if (tr < 70.0 || q.slid)
-            continue;
           const V now = Bench::point(ud->xpos + 3 * f.body);
-          const double moved = std::hypot(now[0] - q.start[0], now[1] - q.start[1]) / um_real;
-          q.end_um = moved;
-          double tang = 0.0, normal = 0.0;
-          pad_forces(k, &tang, &normal);
-          const double law = cfg.shear_ratio * f.applied;
-          if (q.onset < 0.0 && moved > 1.0) {
-            q.onset = q.T / q.tstar;
-            q.onset_ms = tr;
-            q.onset_fric = law > 0.0 ? tang / law : -1.0;
-          }
-          if (tr >= 270.0 && !q.holding) {
-            q.holding = true;
-            q.at_hold = now;
-          }
-          if (tr >= 369.0 && q.hold_um < 0.0) {
-            q.hold_um = std::hypot(now[0] - q.at_hold[0], now[1] - q.at_hold[1]) / um_real;
-            q.hold_fric = law > 0.0 ? tang / law : -1.0;
-          }
+          const double moved = tr < 70.0 ? 0.0 : std::hypot(now[0] - q.start[0], now[1] - q.start[1]) / um_real;
           if (dump.is_open() && (k == 0 || k == 1 || k == 5) && i % dump_every == 0) {
             const int dof = um->jnt_dofadr[um->body_jntadr[f.body]];
             dump.precision(6);
@@ -1485,13 +1469,33 @@ void test_tension(Bench &b, const std::string &out) {
               mjtNum cf[6] = {0, 0, 0, 0, 0, 0};
               if (con.efc_address >= 0)
                 mj_contactForce(um, ud, c, cf);
-              dump << (first ? "" : ",") << "{\"dist\":" << con.dist << ",\"exclude\":" << con.exclude
+              dump << (first ? "" : ",") << "{\"dist\":" << con.dist << ",\"inc\":" << con.includemargin
+                   << ",\"exclude\":" << con.exclude
                    << ",\"efc\":" << con.efc_address << ",\"g0\":" << con.geom[0] << ",\"mu\":" << con.friction[0]
                    << ",\"f\":[" << cf[0] << "," << cf[1] << "," << cf[2] << "],\"n\":[" << con.frame[0] << ","
                    << con.frame[1] << "," << con.frame[2] << "]}";
               first = false;
             }
             dump << "]}\n";
+          }
+          if (tr < 70.0 || q.slid)
+            continue;
+          q.end_um = moved;
+          double tang = 0.0, normal = 0.0;
+          pad_forces(k, &tang, &normal);
+          const double law = cfg.shear_ratio * f.applied;
+          if (q.onset < 0.0 && moved > 1.0) {
+            q.onset = q.T / q.tstar;
+            q.onset_ms = tr;
+            q.onset_fric = law > 0.0 ? tang / law : -1.0;
+          }
+          if (tr >= 270.0 && !q.holding) {
+            q.holding = true;
+            q.at_hold = now;
+          }
+          if (tr >= 369.0 && q.hold_um < 0.0) {
+            q.hold_um = std::hypot(now[0] - q.at_hold[0], now[1] - q.at_hold[1]) / um_real;
+            q.hold_fric = law > 0.0 ? tang / law : -1.0;
           }
           if (moved > 50.0) {  // well off: stop pushing it and hold it still
             q.slid = true;

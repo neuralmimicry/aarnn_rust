@@ -41,6 +41,12 @@
   <!-- Eye cameras (NeuroMechFly v2 poses; ommatidium axes in body_spec.json): l_eye_cam r_eye_cam -->
   <!-- Cuticle: the description field is the body's surface chemistry for other flies' -->
   <!-- taste neurons (nm_substances, D45). -->
+  <!-- Volatiles: the description's nm_odours section is the odour the body gives off for -->
+  <!-- other flies' olfactory neurons (the male's cVA, for Or67d/Or65a). -->
+  <!-- MuJoCo body change (not yet in the Webots PROTO): each pretarsus slides on its distal -->
+  <!-- tarsus towards the TaTa joint (<leg>_utr, 10 um real), pulled by the claw flexor's -->
+  <!-- tendon (<leg>_ltm_pull: control = the long tendon muscle's TiTa torque, gear = 1 / its -->
+  <!-- moment arm, the tibia's radius), and carries a tenth of the distal tarsus's mass. -->
   <default>
     <default class="m_fly">
       <default class="m_visual"><geom type="mesh" contype="0" conaffinity="0" group="1" density="0"/></default>
@@ -327,6 +333,8 @@
                   <site name="m_GUST_LF_TARSOMERE4_TASTE" class="m_gust" pos="3.280051e-5 -5.712696e-5 -0.0022114" size="8.000000e-5"/>
                   <site name="m_GUST_LF_TARSOMERE5_TASTE" class="m_gust" pos="1.979166e-4 -8.671505e-5 -0.0028398" size="8.000000e-5"/>
                   <body name="m_lf_pretarsus">
+                    <joint name="m_lf_utr" type="slide" pos="3.495019e-4 7.926603e-5 -0.0031022" axis="-0.1119173 -0.0253825 0.9933933" range="0 8.000000e-5" stiffness="1.4315826" damping="3.271583e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <inertial pos="3.495019e-4 7.926603e-5 -0.0031022" mass="1.869130e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="m_lf_pad" class="m_pad" type="sphere" pos="3.495019e-4 7.926603e-5 -0.0031022" size="2.090769e-4"/>
                   </body>
                 </body>
@@ -378,6 +386,8 @@
                   <site name="m_GUST_LM_TARSOMERE4_TASTE" class="m_gust" pos="-8.540502e-5 1.214109e-4 -0.0020774" size="8.000000e-5"/>
                   <site name="m_GUST_LM_TARSOMERE5_TASTE" class="m_gust" pos="6.718869e-5 4.565526e-5 -0.0025977" size="8.000000e-5"/>
                   <body name="m_lm_pretarsus">
+                    <joint name="m_lm_utr" type="slide" pos="1.719527e-4 -9.712392e-5 -0.0029116" axis="-0.0589227 0.0332813 0.9977076" range="0 8.000000e-5" stiffness="1.4315826" damping="3.270667e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <inertial pos="1.719527e-4 -9.712392e-5 -0.0029116" mass="1.868084e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="m_lm_pad" class="m_pad" type="sphere" pos="1.719527e-4 -9.712392e-5 -0.0029116" size="2.112000e-4"/>
                   </body>
                 </body>
@@ -429,6 +439,8 @@
                   <site name="m_GUST_LH_TARSOMERE4_TASTE" class="m_gust" pos="-1.156366e-4 6.772047e-8 -0.00225" size="8.000000e-5"/>
                   <site name="m_GUST_LH_TARSOMERE5_TASTE" class="m_gust" pos="2.937566e-5 3.756734e-5 -0.0028537" size="8.000000e-5"/>
                   <body name="m_lh_pretarsus">
+                    <joint name="m_lh_utr" type="slide" pos="2.268231e-4 8.826865e-5 -0.0030901" axis="-0.0731763 -0.0284767 0.9969124" range="0 8.000000e-5" stiffness="1.4315826" damping="3.745387e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <inertial pos="2.268231e-4 8.826865e-5 -0.0030901" mass="2.449723e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="m_lh_pad" class="m_pad" type="sphere" pos="2.268231e-4 8.826865e-5 -0.0030901" size="2.112000e-4"/>
                   </body>
                 </body>
@@ -481,6 +493,8 @@
                   <site name="m_GUST_RF_TARSOMERE4_TASTE" class="m_gust" pos="3.280051e-5 5.712696e-5 -0.0022114" size="8.000000e-5"/>
                   <site name="m_GUST_RF_TARSOMERE5_TASTE" class="m_gust" pos="1.979166e-4 8.671505e-5 -0.0028398" size="8.000000e-5"/>
                   <body name="m_rf_pretarsus">
+                    <joint name="m_rf_utr" type="slide" pos="3.495019e-4 -7.926603e-5 -0.0031022" axis="-0.1119173 0.0253825 0.9933933" range="0 8.000000e-5" stiffness="1.4315826" damping="3.271583e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <inertial pos="3.495019e-4 -7.926603e-5 -0.0031022" mass="1.869130e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="m_rf_pad" class="m_pad" type="sphere" pos="3.495019e-4 -7.926603e-5 -0.0031022" size="2.090769e-4"/>
                   </body>
                 </body>
@@ -532,6 +546,8 @@
                   <site name="m_GUST_RM_TARSOMERE4_TASTE" class="m_gust" pos="-8.540502e-5 -1.214109e-4 -0.0020774" size="8.000000e-5"/>
                   <site name="m_GUST_RM_TARSOMERE5_TASTE" class="m_gust" pos="6.718869e-5 -4.565526e-5 -0.0025977" size="8.000000e-5"/>
                   <body name="m_rm_pretarsus">
+                    <joint name="m_rm_utr" type="slide" pos="1.719527e-4 9.712392e-5 -0.0029116" axis="-0.0589227 -0.0332813 0.9977076" range="0 8.000000e-5" stiffness="1.4315826" damping="3.270667e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <inertial pos="1.719527e-4 9.712392e-5 -0.0029116" mass="1.868084e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="m_rm_pad" class="m_pad" type="sphere" pos="1.719527e-4 9.712392e-5 -0.0029116" size="2.112000e-4"/>
                   </body>
                 </body>
@@ -583,6 +599,8 @@
                   <site name="m_GUST_RH_TARSOMERE4_TASTE" class="m_gust" pos="-1.156366e-4 -6.772047e-8 -0.00225" size="8.000000e-5"/>
                   <site name="m_GUST_RH_TARSOMERE5_TASTE" class="m_gust" pos="2.937566e-5 -3.756734e-5 -0.0028537" size="8.000000e-5"/>
                   <body name="m_rh_pretarsus">
+                    <joint name="m_rh_utr" type="slide" pos="2.268231e-4 -8.826865e-5 -0.0030901" axis="-0.0731763 0.0284767 0.9969124" range="0 8.000000e-5" stiffness="1.4315826" damping="3.745387e-4" solreflimit="1.250000e-4 1" solimplimit="0.99 0.999 1e-06"/>
+                    <inertial pos="2.268231e-4 -8.826865e-5 -0.0030901" mass="2.449723e-8" diaginertia="1.000000e-14 1.000000e-14 1.000000e-14"/>
                     <geom name="m_rh_pad" class="m_pad" type="sphere" pos="2.268231e-4 -8.826865e-5 -0.0030901" size="2.112000e-4"/>
                   </body>
                 </body>
@@ -612,6 +630,7 @@
     <motor name="m_lf_fti" joint="m_lf_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_lf_tita" joint="m_lf_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
     <adhesion name="m_lf_adhesion" body="m_lf_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
+    <motor name="m_lf_ltm_pull" joint="m_lf_utr" gear="3249.5420434" ctrlrange="0 1.228176e-5"/>
     <motor name="m_lm_thc_yaw" joint="m_lm_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lm_thc_pitch" joint="m_lm_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lm_thc_roll" joint="m_lm_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -620,6 +639,7 @@
     <motor name="m_lm_fti" joint="m_lm_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_lm_tita" joint="m_lm_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
     <adhesion name="m_lm_adhesion" body="m_lm_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
+    <motor name="m_lm_ltm_pull" joint="m_lm_utr" gear="3158.0051049" ctrlrange="0 1.228176e-5"/>
     <motor name="m_lh_thc_yaw" joint="m_lh_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lh_thc_pitch" joint="m_lh_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_lh_thc_roll" joint="m_lh_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -628,6 +648,7 @@
     <motor name="m_lh_fti" joint="m_lh_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_lh_tita" joint="m_lh_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
     <adhesion name="m_lh_adhesion" body="m_lh_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
+    <motor name="m_lh_ltm_pull" joint="m_lh_utr" gear="2754.3114862" ctrlrange="0 1.228176e-5"/>
     <motor name="m_rf_thc_yaw" joint="m_rf_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rf_thc_pitch" joint="m_rf_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rf_thc_roll" joint="m_rf_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -636,6 +657,7 @@
     <motor name="m_rf_fti" joint="m_rf_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_rf_tita" joint="m_rf_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
     <adhesion name="m_rf_adhesion" body="m_rf_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
+    <motor name="m_rf_ltm_pull" joint="m_rf_utr" gear="3249.5420434" ctrlrange="0 1.228176e-5"/>
     <motor name="m_rm_thc_yaw" joint="m_rm_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rm_thc_pitch" joint="m_rm_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rm_thc_roll" joint="m_rm_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -644,6 +666,7 @@
     <motor name="m_rm_fti" joint="m_rm_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_rm_tita" joint="m_rm_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
     <adhesion name="m_rm_adhesion" body="m_rm_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
+    <motor name="m_rm_ltm_pull" joint="m_rm_utr" gear="3158.0051049" ctrlrange="0 1.228176e-5"/>
     <motor name="m_rh_thc_yaw" joint="m_rh_thc_yaw" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rh_thc_pitch" joint="m_rh_thc_pitch" ctrlrange="-7.369057e-5 7.369057e-5"/>
     <motor name="m_rh_thc_roll" joint="m_rh_thc_roll" ctrlrange="-7.369057e-5 7.369057e-5"/>
@@ -652,6 +675,7 @@
     <motor name="m_rh_fti" joint="m_rh_fti" ctrlrange="-4.912704e-5 4.912704e-5"/>
     <motor name="m_rh_tita" joint="m_rh_tita" ctrlrange="-1.228176e-5 1.228176e-5"/>
     <adhesion name="m_rh_adhesion" body="m_rh_pretarsus" ctrlrange="0 2" gain="0.0229053"/>
+    <motor name="m_rh_ltm_pull" joint="m_rh_utr" gear="2754.3114862" ctrlrange="0 1.228176e-5"/>
   </actuator>
   <custom>
     <text name="nm:m_thorax" data="nm_substances: chc_7t=1"/>

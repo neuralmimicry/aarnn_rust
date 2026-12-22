@@ -141,6 +141,7 @@ struct FootConfig {
   double friction = 1.0;           // Coulomb friction of the load itself (as without pads)
   bool adhesion = true;            // false: control condition, friction only
   bool band_falloff = true;        // the pull falls to zero across the attachment band
+  bool band_from_contact = true;   // the band starts at MuJoCo's contact (false: geometric)
   bool shear_sensitive = true;     // false: the earlier law (passive area, tilt peel)
   double shear_slope = 0.47;       // adhesion per proximal shear (Labonte and Federle 2016)
   double shear_free_bw = 0.087;    // adhesion without shear, bw per foot, full contact (same)
@@ -404,15 +405,23 @@ class FlyFeet {
           pad = f.contact * f.peel_held * full;
         }
         f.force = cfg_.adhesion ? pad * grip[i].pad + f.claw * grip[i].claw * full : 0.0;
-        // MuJoCo's adhesion pulls with the whole F anywhere inside the pad's margin and with
+        // MuJoCo's adhesion pulls with the whole F anywhere it detects the contact and with
         // nothing beyond it: a step of several body weights on a foot of 1/2000 of the fly's
         // mass whenever the pad crosses the band's edge. Here the pull falls smoothly from F
         // on the surface to zero at the band's edge, as a stretched liquid bridge would
-        // (the holding force F, the peak, is unchanged).
+        // (the holding force F, the peak, is unchanged). The surface is where MuJoCo's
+        // contact acts: the margin inflates the pad (a contact pushes at dist < margin, its
+        // includemargin) and the gap is the reach beyond it (contacts are detected out to
+        // margin + gap). Measured from the geometric surface instead (band_from_contact
+        // false, the earlier code), a pad resting on its contact (dist = margin) got no pull.
         double band = 1.0;
-        const double margin = m->geom_margin[f.geom];
-        if (cfg_.band_falloff && margin > 0.0) {
-          const double x = std::clamp(1.0 - d->contact[best[i]].dist / margin, 0.0, 1.0);
+        const double margin = m->geom_margin[f.geom], gap = m->geom_gap[f.geom];
+        const double dist = d->contact[best[i]].dist;
+        if (cfg_.band_falloff && cfg_.band_from_contact && gap > 0.0) {
+          const double x = std::clamp(1.0 - (dist - d->contact[best[i]].includemargin) / gap, 0.0, 1.0);
+          band = x * x * (3.0 - 2.0 * x);
+        } else if (cfg_.band_falloff && !cfg_.band_from_contact && margin > 0.0) {
+          const double x = std::clamp(1.0 - dist / margin, 0.0, 1.0);
           band = x * x * (3.0 - 2.0 * x);
         }
         f.applied = f.force * band;

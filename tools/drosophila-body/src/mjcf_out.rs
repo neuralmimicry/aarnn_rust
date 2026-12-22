@@ -47,7 +47,9 @@ pub const FOOT_PULL_OFF_BW: f64 = 39.7 / 6.0;
 /// (flybody's claws use the same 5 um; an estimate).
 const PAD_REACH_MM: f64 = 0.005;
 /// Pretarsus (claws, pulvilli, unguitractor plate) share of the distal tarsus's mass (an
-/// estimate); the distal tarsus keeps the rest, so the leg's mass is unchanged.
+/// estimate); the distal tarsus keeps the rest. Its written mass is raised to the mass floor
+/// (`bounded`) anyway, so in the XML the leg gains the pretarsus's mass (about 5 % of the
+/// distal tarsus's written mass).
 const PRETARSUS_MASS_SHARE: f64 = 0.1;
 /// Travel of the pretarsus towards the TaTa joint under the claw flexor's pull (real mm; an
 /// estimate, about a third of the pad's radius).
