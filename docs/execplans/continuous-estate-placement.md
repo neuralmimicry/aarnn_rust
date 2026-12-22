@@ -719,6 +719,41 @@ Plan:
   then the fix (register the cut as an owner backup).
 - **M0c.** Contiguity guard: a test over the compatibility planner's outputs,
   and a worker-side refusal of a non-contiguous active set.
+- **M0d. Owner restores take import priority over warm copies on a node.**
+  - **Evidence, 22 Dec** (coordinator):
+    - After qc04's upgrade, the import for the shared brain's layer 0 owner
+      ran from 16:18:55 to 17:10:55, which is 52 minutes.
+    - A tenant-aarnn warm-copy import ran on the same node at the same time.
+      The two imports shared the `nm-import` threads, with 37 cores busy.
+    - BANC's owner load waited 3,050 s for the budget behind them.
+  - **Wanted:**
+    - Import classes in `node_loads`, in this order:
+      1. owner restores of a protected network;
+      2. other owner restores;
+      3. warm copies.
+    - A warm-copy import starts only when no owner restore is queued or
+      running on that node.
+    - Better still, warm copies get a lower share of the import threads.
+    - A running import is never paused or aborted for this. Only the queue
+      order and the thread share change.
+  - **Approach:**
+    - Admission gains a class taken from the load: protected owner, owner,
+      or warm copy (`load_makes_owner` and the protected set).
+    - Waiting loads are admitted by class, then in arrival order.
+    - A warm copy waits while an owner restore is queued or running on the
+      node.
+    - Import parallelism is split by class. Warm copies are capped at a
+      fraction of the import pool, for example a quarter, while an owner
+      restore runs.
+    - The orchestrator issues the owner restore first when it plans both in
+      one pass.
+  - **Tests:**
+    - `an_owner_restore_queued_after_a_warm_copy_starts_first`;
+    - `a_protected_owner_restore_goes_before_other_owner_restores`;
+    - `a_running_warm_import_is_never_paused_or_aborted`;
+    - under a shared pool, the owner restore finishes first
+      (`an_owner_restore_finishes_before_a_warm_copy_sharing_the_pool`).
+  - **Rollback:** revert. Nothing is persisted.
 
 **M1 — Decisions, deprecations and freeze (observe only).**
 
@@ -896,7 +931,7 @@ freeze switch remains.
   decisions D8-D13 and the amendments above. #195's code is approved. It
   stays draft until its CI is green and release run 51076923522 has finished,
   because main is frozen. The coordinator marks it ready and merges it.
-- [ ] M0b, M0c, `mem_audit --counts-only`, M1, M2, M3: in that order, one
+- [ ] M0b, M0c, M0d, `mem_audit --counts-only`, M1, M2, M3: in that order, one
   small draft PR each.
 - [ ] M1-M11.
 
@@ -939,7 +974,8 @@ Order:
 0. **Done 22 Dec 17:22Z:** the coordinator removed the layer pins on the
    deploy side (swarmhpc #452). The placement was unchanged.
 1. **M0** (bug fixes, no flag). Order of work: M0a (#195), M0b (failing test,
-   then the fix), M0c, then the `mem_audit --counts-only` tool (M7.1). One
+   then the fix), M0c, M0d (import priority), then the
+   `mem_audit --counts-only` tool (M7.1). One
    small draft PR each.
 2. **M1, then M2** (observe only; additive proto).
 3. **M3** (pure).
