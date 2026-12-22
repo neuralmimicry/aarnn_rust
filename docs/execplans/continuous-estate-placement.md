@@ -548,9 +548,8 @@ Audit (22 Dec):
   network's import peak, not one layer's size.
 - **`layer_range_for_active_layers` is min..max+1.** A non-contiguous owner
   set, for example [0, 2], would also make the worker compute layer 1, so
-  layer 1 would have two writers. It needs a guard: either a test that the
-  compatibility planner never emits non-contiguous owner sets, or a worker
-  that refuses them (M0c).
+  layer 1 would have two writers. The compatibility planner did emit such
+  sets (M0c found [0, 2]); M0c makes every owner set one contiguous range.
 - **`neuron_shard.rs` (`NM_BODY_SHARDS`):** env-driven lock-step groups of
   neuron ranges, with a star topology and no failover. The orchestrator does
   not place them. Its storage partition is blocked by growth, morphology and
@@ -715,10 +714,55 @@ Plan:
     that is already queued is recorded as before, but not announced again.
   - Test: `central_backup_tests::a_planned_load_changes_nothing_until_it_is_sent`.
   - Rollback: revert. There is no persisted-format change.
-- **M0b.** The autoscale handoff with D7 on (D, above): a failing test first,
-  then the fix (register the cut as an owner backup).
-- **M0c.** Contiguity guard: a test over the compatibility planner's outputs,
-  and a worker-side refusal of a non-contiguous active set.
+- **M0b. The autoscale handoff with D7 on** (D, above). PR #197.
+  - Failing test first: the moved network landed at step 40, the last owner
+    backup, rather than 65, the state cut for the handoff.
+  - Fix: `publish_handoff_state` writes the held cut as an owner backup of
+    the source's layers (`record_handoff_backup`) before it publishes the
+    handoff, so `plan_load`'s preferred restore point is the cut. A failed
+    write refuses the handoff. When the handoff is abandoned because the
+    payload changed under it, the new restore point is invalidated.
+  - Tests: `a_migration_handoff_lands_the_final_state_not_an_older_backup`
+    (failed before the fix) and
+    `an_abandoned_handoff_leaves_no_restore_point_behind`.
+  - Rollback: revert. A restore point it wrote is an ordinary owner backup.
+- **M0c. Every node owns one contiguous range of layers.**
+  - **Finding:** a sweep over the compatibility planner (9 layer layouts, 6
+    host sets, every home) failed at once. With layers [40, 400, 40] on hosts
+    of capacity [10, 1], the home host was given [0, 2], so it also computed
+    layer 1, which the other host owned.
+  - **Cause:** the "retain a second executable owner" step moved the
+    heaviest layer off the home host, and the heaviest layer can be a middle
+    one. Latency-first coalescing, which picks each layer's host on its own,
+    can split a range in the same way, and so can a layer pin or a kept
+    (sticky) placement.
+  - **Fix:**
+    - the retain step moves only the first or the last layer;
+    - `contiguous_layer_owners` regroups the planner's per-layer owners before
+      backups are chosen. Walking the layers in order, each owner keeps its
+      first run, and a layer whose owner's run has already ended goes to the
+      owner of the run in progress;
+    - `make_active_ranges_contiguous` applies the same walk to the final
+      assignment, after the layer pins, whatever produced it. A moved layer
+      leaves its old owner as a warm copy. An `[alert]` names the moves and
+      is logged when they change, not on every pass;
+    - a worker that is handed a split set logs an `[alert]` naming the
+      layers it would also compute.
+  - **Why the worker alerts rather than refuses:** the orchestrator re-sends
+    a refused `LoadNetwork` on its next pass, so a refusal would loop and
+    leave the network unowned. The orchestrator now never sends a split set;
+    the worker alert catches an older or foreign orchestrator.
+  - **Tests:**
+    - `the_compatibility_planner_gives_every_node_one_contiguous_range`
+      (failed before the fix);
+    - `split_owners_are_regrouped_into_one_range_each`;
+    - `a_pin_that_splits_a_range_is_regrouped_and_keeps_its_warm_copies`;
+    - `central_backup_tests::placement_never_hands_a_node_a_split_range`
+      (a pin splits [0, 1, 2]: regrouped, logged once, stable).
+  - **Rollout note:** if a live network has a split owner set when this is
+    deployed, the first pass moves the stray layers once, with the alert.
+    Check the live distribution before the rollout.
+  - **Rollback:** revert. Nothing is persisted.
 - **M0d. Owner restores take import priority over warm copies on a node.**
   - **Evidence, 22 Dec** (coordinator):
     - After qc04's upgrade, the import for the shared brain's layer 0 owner
@@ -931,8 +975,24 @@ freeze switch remains.
   decisions D8-D13 and the amendments above. #195's code is approved. It
   stays draft until its CI is green and release run 51076923522 has finished,
   because main is frozen. The coordinator marks it ready and merges it.
-- [ ] M0b, M0c, M0d, `mem_audit --counts-only`, M1, M2, M3: in that order, one
-  small draft PR each.
+- [x] `2026-12-22 18:35Z` M0b (autoscale handoff with D7 on). Draft PR #197,
+  branch `fix/autoscale-handoff-d7`, commit 19a5bcb8.
+  - The failing test came first: landed at step 40, not 65.
+  - `central_backup autoscale handoff migrat`: 140 passed.
+  - `distributed:: autoscale snapshot_payload_tests`: 364 passed, 0 failed,
+    1 ignored.
+  - `cargo check --locked --all-features --lib --bins --tests`: rc 0, with no
+    warnings in the changed lines.
+- [x] `2026-12-22 19:00Z` M0c (one contiguous range per node). Draft PR
+  #198, branch `fix/contiguous-layer-owners`, commit 5a914c36.
+  - The sweep test failed first: [40, 400, 40] on [10, 1] gave the home host
+    [0, 2].
+  - `distributed:: hierarchical`: 341 passed, 0 failed, 1 ignored.
+  - `contiguous split placement_never pin planner`: 41 passed.
+  - `cargo check --locked --all-features --lib --bins --tests`: rc 0, with no
+    warnings in the changed lines.
+- [ ] M0d, `mem_audit --counts-only`, M1, M2, M3: in that order, one small
+  draft PR each.
 - [ ] M1-M11.
 
 ## Validation and acceptance
@@ -1048,13 +1108,15 @@ Rollback:
     - a held-back copy refresh took the network's single copy-refresh slot,
       which could starve other nodes' refreshes.
   - Fixed in M0a.
-- `2026-12-22`, the autoscale handoff (to be confirmed by a test in M0b):
-  `migrate_network` hands its final state to the held payload, but with D7
-  restores on, `plan_load` prefers the catalog's owner backup to the held
-  payload.
+- `2026-12-22`, the autoscale handoff: `migrate_network` hands its final
+  state to the held payload, but with D7 restores on, `plan_load` prefers the
+  catalog's owner backup to the held payload. Confirmed by M0b's failing
+  test: the moved network landed at step 40 (the last backup), not 65 (the
+  cut).
 - `2026-12-22`, contiguous layer ranges: the worker's active range is
   min..max+1 (`layer_range_for_active_layers`), so a non-contiguous owner set
-  would make two writers.
+  makes two writers. Confirmed by M0c's sweep: the planner's retain step gave
+  the home host [0, 2] for layers [40, 400, 40] on hosts [10, 1].
 - `2026-12-22`, the Gail path runs through the orchestrator: mirror input
   enters through the orchestrator address, and the orchestrator relays spikes
   (`stream_spikes` excludes the sender). The orchestrator's host is therefore
