@@ -348,9 +348,9 @@ pub(super) fn sparse_by_density(
 
 /// Whether a matrix loads sparse under `net`: by its storage
 /// ([`stores_sparse`]) or by its density ([`sparse_by_density`]). The
-/// import ([`load_matrix`]) and the memory estimate decide alike; the
-/// estimate, which does not count the non-zero values of dense `data`,
-/// charges such a matrix dense (more than it holds).
+/// import ([`load_matrix`]) and the memory estimate decide alike: both
+/// count the synapses of dense `data` (the metadata decoder while it reads
+/// them, [`SnapshotMatrixMetadata::known_synapses`]).
 pub(super) fn loads_sparse_under(
     net: &NetworkConfig,
     shape: (usize, usize),
@@ -543,9 +543,9 @@ impl Runner {
     }
 }
 
-/// A snapshot weight matrix as the metadata decoder reads it: its shape
-/// and how many synapses its CSR form holds. Values are skipped, not
-/// stored.
+/// A snapshot weight matrix as the metadata decoder reads it: its shape,
+/// how many synapses its CSR form holds, and how many values of its dense
+/// `data` are not zero. Values are counted, not stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct SnapshotMatrixMetadata {
@@ -555,10 +555,20 @@ pub struct SnapshotMatrixMetadata {
     /// it is given as dense `data`.
     #[serde(rename = "csr", deserialize_with = "csr_entries")]
     pub csr_entries: Option<u64>,
-    /// Whether its dense `data` holds any value (an empty one is a
-    /// shape-only matrix: no synapses).
-    #[serde(rename = "data", deserialize_with = "any_element")]
-    pub has_data: bool,
+    /// Values of its dense `data` and how many are not zero (an empty
+    /// `data` is a shape-only matrix: no synapses).
+    #[serde(rename = "data", deserialize_with = "dense_census")]
+    pub data: DenseCensus,
+}
+
+/// What [`SnapshotMatrixMetadata`] counts of a matrix's dense `data`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DenseCensus {
+    /// Values it holds.
+    pub values: u64,
+    /// Values other than zero (`-0.0` is zero): the synapses an import of
+    /// it holds (`SparseRows::from_dense`) and its morphology routes.
+    pub nonzero: u64,
 }
 
 impl SnapshotMatrixMetadata {
@@ -586,31 +596,36 @@ impl SnapshotMatrixMetadata {
         )
     }
 
-    /// Its synapses, when the decoder knows them: the entries of its CSR
-    /// form. The decoder does not count the non-zero values of dense `data`
-    /// (they would have to be parsed): such a matrix is charged as its
-    /// storage says, dense (more than it holds) when the import loads it
-    /// sparse by its density.
+    /// Its synapses as the decoder counted them: the entries of its CSR
+    /// form, or the non-zero values of its dense `data` (the import counts
+    /// them alike, `snapshot_matrix_nonzero`); `None` for a shape-only
+    /// matrix.
     pub fn known_synapses(&self) -> Option<u64> {
-        self.csr_entries
+        match self.csr_entries {
+            Some(entries) => Some(entries),
+            None if self.has_data() => Some(self.data.nonzero),
+            None => None,
+        }
+    }
+
+    /// Whether its dense `data` holds any value (an empty one is a
+    /// shape-only matrix: no synapses).
+    pub fn has_data(&self) -> bool {
+        self.data.values > 0
     }
 
     /// Synapses it holds stored sparse: its CSR entries, none when
-    /// shape-only, and at most every cell for dense `data` (whose non-zero
-    /// values the decoder does not count: they would have to be parsed).
+    /// shape-only, and the non-zero values of dense `data` (those
+    /// `SparseRows::from_dense` keeps).
     pub fn sparse_entries(&self) -> u64 {
-        match self.csr_entries {
-            Some(entries) => entries,
-            None if !self.has_data => 0,
-            None => (self.rows as u64).saturating_mul(self.cols as u64),
-        }
+        self.known_synapses().unwrap_or(0)
     }
 }
 
 impl SnapshotMetadata {
-    /// [`Snapshot::loads_sparse`] from the metadata alone (a matrix that
-    /// loads sparse only by the density of its dense `data` reads dense:
-    /// [`SnapshotMatrixMetadata::known_synapses`]).
+    /// Whether any matrix loads sparse, by its storage or by its density,
+    /// from the metadata alone. Unlike [`Snapshot::loads_sparse`], which
+    /// picks the runner a snapshot is imported into, density counts.
     pub fn loads_sparse(&self) -> bool {
         self.sparse_matrices()
             .any(|m| m.loads_sparse(&self.net, self.has_runtime_state))
@@ -677,25 +692,94 @@ fn csr_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D:
     Ok(Option::<CsrOffsets>::deserialize(d)?.map(|csr| csr.entries()))
 }
 
-/// Whether a sequence (`null`: none) has an element; the rest is skipped.
-fn any_element<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    struct AnyElement;
-    impl<'de> serde::de::Visitor<'de> for AnyElement {
-        type Value = bool;
+/// The values of a sequence of numbers (`null`: none) and how many are not
+/// zero, read one by one; nothing is stored.
+fn dense_census<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DenseCensus, D::Error> {
+    struct Census;
+    impl<'de> serde::de::Visitor<'de> for Census {
+        type Value = DenseCensus;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a sequence or null")
+            f.write_str("a sequence of numbers or null")
         }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<bool, E> {
-            Ok(false)
+        fn visit_unit<E: serde::de::Error>(self) -> Result<DenseCensus, E> {
+            Ok(DenseCensus::default())
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-            use serde::de::IgnoredAny;
-            let any = seq.next_element::<IgnoredAny>()?.is_some();
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(any)
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<DenseCensus, A::Error> {
+            let mut census = DenseCensus::default();
+            while let Some(NonZero(nonzero)) = seq.next_element::<NonZero>()? {
+                census.values += 1;
+                census.nonzero += u64::from(nonzero);
+            }
+            Ok(census)
         }
     }
-    d.deserialize_any(AnyElement)
+    d.deserialize_any(Census)
+}
+
+/// Whether one value of dense `data` is not zero. Anything but a number
+/// counts as a synapse and is skipped: `null` (how JSON writes a non-finite
+/// weight), or a broken value, which the full decode refuses (the metadata
+/// of a checkpoint whose weights do not decode still reads).
+struct NonZero(bool);
+
+impl<'de> Deserialize<'de> for NonZero {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Value;
+        impl<'de> serde::de::Visitor<'de> for Value {
+            type Value = NonZero;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a number")
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<NonZero, E> {
+                Ok(NonZero(v != 0.0))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<NonZero, E> {
+                Ok(NonZero(v != 0))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<NonZero, E> {
+                Ok(NonZero(v != 0))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<NonZero, E> {
+                Ok(NonZero(true))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<NonZero, E> {
+                Ok(NonZero(true))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<NonZero, E> {
+                Ok(NonZero(true))
+            }
+            fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<NonZero, E> {
+                Ok(NonZero(true))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<NonZero, E> {
+                Ok(NonZero(true))
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<NonZero, D2::Error> {
+                NonZero::deserialize(d)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<NonZero, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(NonZero(true))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<NonZero, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(NonZero(true))
+            }
+        }
+        d.deserialize_any(Value)
+    }
 }
 
 /// A snapshot matrix that loads sparse, for the memory estimate.
@@ -736,6 +820,25 @@ pub(super) fn snapshot_sparse_loads(
         out[2 * layers - 1 + l] = meta.w_hh_rec.get(l).and_then(sparse);
     }
     out[3 * layers - 1] = sparse(&meta.w_out);
+    out
+}
+
+/// For the weight matrices [`snapshot_sparse_loads`] lists, the synapses the
+/// decoder counted ([`SnapshotMatrixMetadata::known_synapses`]) for `w_in`,
+/// the recurrent matrices and `w_out`; `None` for the forward and backward
+/// matrices, whose values it skips. For the morphology charge.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+pub(super) fn snapshot_known_synapses(meta: &SnapshotMetadata, layers: usize) -> Vec<Option<u64>> {
+    let layers = layers.max(1);
+    let mut out = vec![None; 3 * layers];
+    out[0] = meta.w_in.known_synapses();
+    for l in 0..layers {
+        out[2 * layers - 1 + l] = meta
+            .w_hh_rec
+            .get(l)
+            .and_then(SnapshotMatrixMetadata::known_synapses);
+    }
+    out[3 * layers - 1] = meta.w_out.known_synapses();
     out
 }
 

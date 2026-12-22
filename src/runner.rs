@@ -1464,11 +1464,15 @@ fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>
 /// imported, zero if it holds none: the import restores the morphology its
 /// snapshot stores, or builds one (`rebuild_morphology`, whatever
 /// `use_morphology` says) unless the realtime policy skips the build
-/// (`NM_REALTIME_DISABLE_MORPHO`). Counted as the import's upper bound
-/// (`morpho_synapse_upper_bound`): every dense entry and stored sparse
-/// synapse. A dense load is not charged here: its per-cell term covers the
-/// small designed networks it was fitted on. (The estimate itself charges
-/// it per matrix, [`estimate_runner_memory_breakdown`].)
+/// (`NM_REALTIME_DISABLE_MORPHO`). Counted as the build routes them, one per
+/// non-zero weight (a dense row skips its zeros): the stored sparse
+/// synapses and the non-zero values the decoder counted; every cell of a
+/// forward or backward matrix, whose values it skips. The policy compares
+/// the import's upper bound (`morpho_synapse_upper_bound`: every dense
+/// cell and stored sparse synapse). A dense load is not charged here: its
+/// per-cell term covers the small designed networks it was fitted on. (The
+/// estimate itself charges it per matrix,
+/// [`estimate_runner_memory_breakdown`].)
 #[cfg(test)]
 pub(crate) fn estimate_morphology_synapses(meta: &SnapshotMetadata) -> u64 {
     let (shapes, sizes) = snapshot_weight_shapes(meta);
@@ -1497,16 +1501,29 @@ fn morphology_synapses_per_matrix(
     }
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     {
-        let per_matrix: Vec<u64> = shapes
+        // What the import's policy compares: every dense cell and stored
+        // sparse synapse (`morpho_synapse_upper_bound`).
+        let upper_bound = shapes
             .iter()
             .zip(loads)
             .map(|(&(r, c), load)| match load {
                 Some(load) => load.entries,
                 None => r.saturating_mul(c),
             })
+            .fold(0, u64::saturating_add);
+        let upper_bound = usize::try_from(upper_bound).unwrap_or(usize::MAX);
+        // What the build routes: one synapse per non-zero weight. A dense
+        // matrix whose values the decoder skips counts every cell.
+        let known = sparse::snapshot_known_synapses(meta, loads.len() / 3);
+        let per_matrix: Vec<u64> = shapes
+            .iter()
+            .zip(loads)
+            .zip(&known)
+            .map(|((&(r, c), load), known)| match load {
+                Some(load) => load.entries,
+                None => known.unwrap_or(r.saturating_mul(c)),
+            })
             .collect();
-        let synapses = per_matrix.iter().copied().fold(0, u64::saturating_add);
-        let upper_bound = usize::try_from(synapses).unwrap_or(usize::MAX);
         if meta.stores_morphology || !realtime_policy_skips_morphology(upper_bound) {
             return per_matrix;
         }
@@ -1527,8 +1544,8 @@ pub struct MatrixMemoryCharge {
     pub loads_sparse: bool,
     pub csr: bool,
     /// Synapses the model counts for it: its entries when it loads sparse
-    /// ([`SnapshotMatrixMetadata::sparse_entries`]: every cell of dense
-    /// `data`), else every cell.
+    /// ([`SnapshotMatrixMetadata::sparse_entries`]: the non-zero values of
+    /// dense `data`), else every cell.
     pub synapses: u64,
     /// Bytes of its weights (dense f64 cells, or sparse rows) and of its
     /// presence-ledger track.

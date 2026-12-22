@@ -914,7 +914,8 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
             .find(|stored| stored.name == m.name)
             .map(MatrixCensus::present);
         // The import counts the non-zero values of dense `data` and loads a
-        // matrix sparse when they are few enough; the estimate does not.
+        // matrix sparse when they are few enough, and so does the decoder:
+        // `sparse*` (charged dense, loads sparse) would be a disagreement.
         let by_density = present.is_some_and(|p| {
             !m.loads_sparse && meta.loads_sparse_by_density(m.rows as usize, m.cols as usize, p)
         });

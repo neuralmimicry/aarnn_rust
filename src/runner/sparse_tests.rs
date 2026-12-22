@@ -906,8 +906,8 @@ fn density_decides_storage_below_its_threshold_from_its_size() {
     let estimate = estimate_runner_memory(&meta, text.len() as u64);
     assert!(estimate.steady > connection_heap_bytes(&back));
 
-    // Dense `data`: the import counts its synapses, the metadata does not
-    // and charges it as with the rule off.
+    // Dense `data`: the metadata counts its synapses as the import does, and
+    // charges the sparse rows the import holds.
     let dense_text = |max: f64| {
         let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
         v["net"]["weight_storage_sparse_density_max"] = max.into();
@@ -917,12 +917,16 @@ fn density_decides_storage_below_its_threshold_from_its_size() {
     let (on, off) = (dense_text(EVERY_MATRIX), dense_text(0.0));
     let meta_on = decode_snapshot_metadata_from_slice(on.as_bytes()).expect("metadata");
     let meta_off = decode_snapshot_metadata_from_slice(off.as_bytes()).expect("metadata");
-    assert!(!meta_on.loads_sparse());
+    assert!(meta_on.loads_sparse() && !meta_off.loads_sparse());
+    assert_eq!(meta_on.w_hh_rec[0].known_synapses(), Some(nonzero as u64));
     assert!(meta_on.loads_sparse_by_density(rows, cols, nonzero as u64));
-    assert_eq!(
-        estimate_runner_memory(&meta_on, on.len() as u64),
-        estimate_runner_memory(&meta_off, on.len() as u64)
-    );
+    let charge = estimate_runner_memory_breakdown(&meta_on, on.len() as u64)
+        .matrices
+        .into_iter()
+        .find(|m| m.name == "w_hh_rec[0]")
+        .expect("w_hh_rec[0]");
+    assert!(charge.loads_sparse && !charge.csr);
+    assert_eq!(charge.synapses, nonzero as u64);
     let loaded = reimport(&on);
     assert!(loaded.rec_is_sparse(0));
     assert!(
@@ -1436,18 +1440,19 @@ fn snapshot_metadata_reads_csr_matrices() {
         .chain(&meta.w_hh_rec)
         .chain(std::iter::once(&meta.w_out))
     {
-        assert!(m.csr_entries.is_none() && m.has_data);
+        assert!(m.csr_entries.is_none() && m.has_data());
     }
     assert_eq!(meta.presence_csr_decoded_bytes, 0);
-    // Dense data under sparse storage loads sparse; its entries are
-    // bounded by its cells (they are not counted).
+    // Dense data under sparse storage loads sparse; its entries are its
+    // non-zero values, counted by the decoder.
     let mut forced = meta.clone();
     forced.net.weight_storage = WeightStorage::Sparse;
     assert!(forced.loads_sparse());
-    assert_eq!(
-        forced.w_hh_rec[0].sparse_entries(),
-        (forced.w_hh_rec[0].rows * forced.w_hh_rec[0].cols) as u64
-    );
+    let nonzero = dense.w_hh_rec[0].iter().filter(|w| **w != 0.0).count() as u64;
+    let cells = (forced.w_hh_rec[0].rows * forced.w_hh_rec[0].cols) as u64;
+    assert!(nonzero < cells, "the fixture holds zeros");
+    assert_eq!(forced.w_hh_rec[0].sparse_entries(), nonzero);
+    assert_eq!(forced.w_hh_rec[0].data.values, cells);
 }
 
 /// The estimate of a sparse snapshot models its loaded connections (rows,
@@ -1853,6 +1858,46 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     let dense = meta(&serde_json::to_string(&dense.snapshot()).expect("snapshot json"));
     assert!(dense.stores_morphology && !dense.loads_sparse());
     assert_eq!(estimate_morphology_synapses(&dense), 0);
+}
+
+/// The metadata decoder counts a dense matrix's values and the non-zero
+/// ones (`-0.0` is zero), and reads past a value that is not a number,
+/// counting it as a synapse: the metadata of a checkpoint whose weights do
+/// not decode still reads (the full decode refuses it).
+#[test]
+fn the_decoder_counts_dense_values_and_reads_past_broken_ones() {
+    let text = serde_json::json!({
+        "net": NetworkConfig::default(),
+        "w_in": { "rows": 1, "cols": 2, "data": [0.0, 0.25] },
+        "w_hh_fwd": [],
+        "w_hh_rec": [{
+            "rows": 3,
+            "cols": 3,
+            "data": [0.0, -0.0, 1.5, 0, 2, "x", null, [1], { "a": 1 }]
+        }],
+        "w_out": { "rows": 1, "cols": 3, "data": [] },
+    })
+    .to_string();
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert_eq!(
+        meta.w_in.data,
+        sparse::DenseCensus {
+            values: 2,
+            nonzero: 1
+        }
+    );
+    assert_eq!(meta.w_in.known_synapses(), Some(1));
+    let rec = meta.w_hh_rec[0];
+    assert_eq!(
+        rec.data,
+        sparse::DenseCensus {
+            values: 9,
+            nonzero: 6
+        }
+    );
+    assert_eq!(rec.sparse_entries(), 6);
+    assert!(!meta.w_out.has_data() && meta.w_out.known_synapses().is_none());
+    assert!(decode_snapshot_with_profile_backfill(&text).is_err());
 }
 
 /// The morphology estimate counts the synapses the import routes: one per
