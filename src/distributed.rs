@@ -11253,6 +11253,78 @@ where
     .await
 }
 
+/// Write a final state the orchestrator holds into a reserved owner-backup
+/// file, as [`write_owner_backup`] writes a streamed export: through a
+/// temporary file, flushed and renamed into place, and described by the
+/// same transfer metadata and load seed. `None`: the owner's restore point
+/// is already at this step. Blocking.
+fn write_held_owner_backup(
+    path: &std::path::Path,
+    previous_step: Option<u64>,
+    network_id: &str,
+    metadata: &crate::runner::SnapshotMetadata,
+    held: &HeldNetworkPayload,
+) -> Result<Option<(proto::NetworkSnapshotTransferMetadata, u64)>, String> {
+    use std::io::Write;
+    let step = metadata.t as u64;
+    if previous_step == Some(step) {
+        return Ok(None);
+    }
+    let payload = held.payload().as_bytes();
+    if payload.is_empty() {
+        return Err("the final state is empty".to_owned());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("{} is not a file path", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let temp = parent.join(format!(
+        ".{file_name}.partial-{}-{}",
+        std::process::id(),
+        fastrand::u32(..)
+    ));
+    let written = (|| {
+        let mut file = std::fs::File::create(&temp)
+            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        file.write_all(payload)
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, path)
+            .map_err(|error| format!("cannot rename to {}: {error}", path.display()))?;
+        // Make the rename itself durable.
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    let mut seed = crate::central_backup::LoadSeed::new(payload.len() as u64);
+    seed.update(payload);
+    Ok(Some((
+        proto::NetworkSnapshotTransferMetadata {
+            network_id: network_id.to_owned(),
+            step,
+            sim_time_ms_bits: metadata.t_ms.to_bits(),
+            snapshot_bytes: payload.len() as u64,
+            snapshot_sha256: crate::snapshot_transfer::digest(payload),
+            ..Default::default()
+        },
+        seed.finish(),
+    )))
+}
+
 /// Why a network's owner backups are stale (`None`: they are current).
 /// Layers without any backup count only after the startup grace.
 fn owner_backup_health(
@@ -20558,9 +20630,10 @@ impl DistributedNode {
     /// Move a single-target network from `from` to `to` with an exact
     /// stop-copy-start handoff: the source stops the network and exports its
     /// final state, the orchestrator holds that state as the network's
-    /// payload and pins the placement to `to`, and the next placement pass
-    /// loads it there and unloads the source. If the export fails the source
-    /// is told to resume.
+    /// payload (and, with the owner backups restoring, records it as an
+    /// owner backup of `from`) and pins the placement to `to`, and the next
+    /// placement pass loads it there and unloads the source. If the export
+    /// fails the source is told to resume.
     pub async fn migrate_network(&self, network: String, from: String, to: String) {
         let started = std::time::Instant::now();
         // The handoff state is published only over the payload it was
@@ -20601,24 +20674,77 @@ impl DistributedNode {
             );
             return;
         };
+        if !self
+            .publish_handoff_state(&network, &from, &to, snapshot, held_at_start, started)
+            .await
+        {
+            return;
+        }
+        self.rebalance_networks().await;
+        self.confirm_handoff_landed(network, from, to, started)
+            .await;
+    }
+
+    /// Migration handoff: publish the final state `snapshot` that `from`
+    /// exported (paused) as the state `to` starts from, and pin the
+    /// placement to `to`. Returns false, and tells `from` to resume, when the
+    /// state is refused (not a complete checkpoint) or the network's payload
+    /// changed, or it was removed, since the handoff started
+    /// (`held_at_start`).
+    async fn publish_handoff_state(
+        &self,
+        network: &str,
+        from: &str,
+        to: &str,
+        snapshot: String,
+        held_at_start: Option<Arc<HeldNetworkPayload>>,
+        started: std::time::Instant,
+    ) -> bool {
+        let network = network.to_owned();
+        let from = from.to_owned();
+        let to = to.to_owned();
         let bytes = snapshot.len();
         // Decoded in full and checked like an operator's update: a final
         // state that is not a complete checkpoint never replaces the held one.
         let held = HeldNetworkPayload::validated_off_lock(snapshot, true).await;
+        // D7: a load is planned from the owner backups before the held
+        // payload, so with restores on the final state is also recorded as
+        // an owner backup of `from` (it is a consistent cut of its owner):
+        // the new node restores exactly this state, not an older backup.
+        let handoff_backup = match &held {
+            Ok(held) => self.record_handoff_backup(&network, &from, held).await,
+            Err(_) => Ok(None),
+        };
         {
             let mut state = self.state.write().await;
             // An operator's update that landed during the export, or a
             // removal, wins: the handoff is abandoned and the source resumes.
             let unchanged = state.network_registry.contains_key(&network)
                 && held_entry_unchanged(&state, &network, held_at_start.as_ref());
-            let refusal = match &held {
-                Ok(_) if !unchanged => {
+            let refusal = match (&held, &handoff_backup) {
+                (Err(error), _) => Some(error.clone()),
+                (Ok(_), Err(error)) => Some(error.clone()),
+                (Ok(_), Ok(_)) if !unchanged => {
                     Some("the network's payload changed during the handoff".to_owned())
                 }
-                Ok(_) => None,
-                Err(error) => Some(error.clone()),
+                (Ok(_), Ok(_)) => None,
             };
             if let Some(reason) = refusal {
+                // The final state of a payload an operator replaced is no
+                // restore point.
+                if let Ok(Some(seq)) = handoff_backup
+                    && !unchanged
+                    && let Some(store) = state.owner_backups.as_mut()
+                {
+                    if store
+                        .catalogs
+                        .get_mut(&network)
+                        .is_some_and(|catalog| catalog.invalidate(seq))
+                        && let Some(write) = store.catalog_write(&network)
+                    {
+                        spawn_catalog_write(write);
+                    }
+                }
                 state.capacity.policy.migrating.remove(&network);
                 state.capacity.policy.record(
                     "error",
@@ -20637,7 +20763,7 @@ impl DistributedNode {
                         ..Default::default()
                     },
                 );
-                return;
+                return false;
             }
             let held = held.expect("refused above");
             state.network_snapshots.insert_held(network.clone(), held);
@@ -20663,9 +20789,79 @@ impl DistributedNode {
                 ),
             );
         }
-        self.rebalance_networks().await;
-        self.confirm_handoff_landed(network, from, to, started)
-            .await;
+        true
+    }
+
+    /// D7 for a migration handoff: record the final state `held` that
+    /// `from` exported as an owner backup of the layers it owns, when the
+    /// owner backups restore. `Ok(None)`: nothing to record (restores off,
+    /// or `from`'s restore point is already at this step); `Ok(Some(seq))`:
+    /// recorded as backup `seq`; `Err`: it could not be recorded, so the
+    /// handoff must not go on (the new node would restore an older state).
+    async fn record_handoff_backup(
+        &self,
+        network: &str,
+        from: &str,
+        held: &Arc<HeldNetworkPayload>,
+    ) -> Result<Option<u64>, String> {
+        let layers = {
+            let state = self.state.read().await;
+            if !state
+                .owner_backups
+                .as_ref()
+                .is_some_and(|store| store.restores())
+            {
+                return Ok(None);
+            }
+            state
+                .network_registry
+                .get(network)
+                .and_then(|status| status.distribution.get(from))
+                .map(|range| range.layers.clone())
+                .unwrap_or_default()
+        };
+        if layers.is_empty() {
+            return Err(format!(
+                "{from} owns no layers of it, so its final state is no restore point"
+            ));
+        }
+        let Some(metadata) = held.snapshot_metadata() else {
+            return Err("the final state is not a checkpoint".to_owned());
+        };
+        let job = OwnerBackupJob {
+            network_id: network.to_owned(),
+            owner: from.to_owned(),
+            layers,
+            playing: true,
+        };
+        let started = std::time::Instant::now();
+        let reservation = match self.start_owner_backup(&job).await {
+            OwnerBackupStart::Export(reservation) => reservation,
+            OwnerBackupStart::Done(true) => return Ok(None),
+            OwnerBackupStart::Done(false) => {
+                return Err("the owner backups are not open".to_owned());
+            }
+        };
+        let seq = reservation.seq;
+        let path = reservation.path.clone();
+        let previous_step = reservation.previous.map(|(_, step)| step);
+        let held = Arc::clone(held);
+        let network_id = network.to_owned();
+        let transfer = tokio::task::spawn_blocking(move || {
+            write_held_owner_backup(&path, previous_step, &network_id, &metadata, &held)
+        })
+        .await
+        .map_err(|error| format!("the backup write failed: {error}"))
+        .and_then(|written| written);
+        let wrote = matches!(transfer, Ok(Some(_)));
+        if self
+            .finish_owner_backup(&job, reservation, transfer, started)
+            .await
+        {
+            Ok(wrote.then_some(seq))
+        } else {
+            Err("its final state could not be recorded as an owner backup".to_owned())
+        }
     }
 
     /// Cut-over check after a handoff: the network must be reported running
@@ -42842,6 +43038,246 @@ mod central_backup_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("load sources of {nodes:?} were not written");
+    }
+
+    /// A small network that runs on one node (`ExecutionMode::Individual`),
+    /// and its execution layer count.
+    fn single_node_network() -> (String, u32) {
+        let mut cfg = NetworkConfig {
+            num_sensory_neurons: 3,
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 6,
+            num_output_neurons: 2,
+            ..NetworkConfig::default()
+        };
+        cfg.deployment.modes = vec![ExecutionMode::Individual];
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        let layers = configured_execution_layer_count(&runner.net);
+        (
+            runner.export_network_json().expect("single-node network"),
+            layers,
+        )
+    }
+
+    /// A migration handoff (`migrate_network`, autoscale) with the owner
+    /// backups on: the new node starts from the final state the old owner
+    /// exported when it paused, not from that owner's older backup. The
+    /// load planner prefers an owner backup to the held payload, so a
+    /// handoff state published only as the held payload was never loaded,
+    /// and the steps since the backup were lost.
+    #[tokio::test]
+    async fn a_migration_handoff_lands_the_final_state_not_an_older_backup() {
+        use tokio_stream::StreamExt;
+        let root = temp_root("handoff");
+        let (json, layers) = single_node_network();
+        let all = (0..layers).collect::<Vec<_>>();
+        let orchestrator = orchestrator_with_backups(&root).await;
+        register_network(
+            &orchestrator,
+            "net",
+            &json,
+            layers,
+            &["qc02", "qc03"],
+            &[("qc02", &all, &[])],
+        )
+        .await;
+        orchestrator
+            .state
+            .write()
+            .await
+            .capacity
+            .placement_override
+            .insert("net".to_owned(), "qc02".to_owned());
+        orchestrator.rebalance_networks().await;
+        let owner = DistributedNode::new("qc02".to_owned(), false);
+        assert_eq!(
+            deliver_load(&orchestrator, &owner, "qc02", "net").await,
+            None
+        );
+        let owner_net = network(&owner, "net").await;
+        let step_owner = |steps: usize| {
+            let owner_net = Arc::clone(&owner_net);
+            async move {
+                let mut net = owner_net.write().await;
+                for _ in 0..steps {
+                    net.runner.step(None);
+                }
+                net.runner.t as u64
+            }
+        };
+        let backed_up_at = step_owner(40).await;
+        let backup = backup_owner(&orchestrator, &owner, "net", "qc02", &all).await;
+        assert_eq!(backup.step, backed_up_at);
+        let handed_off_at = step_owner(25).await;
+        assert!(handed_off_at > backed_up_at);
+
+        // The old owner pauses and exports its final state, as the handoff
+        // asks it to.
+        let mut stream = owner
+            .stream_network_snapshot(Request::new(NetworkSnapshotRequest {
+                network_id: "net".to_owned(),
+                cut_epoch: 0,
+                compact_json: true,
+                pause_for_handoff: true,
+            }))
+            .await
+            .expect("the owner exports")
+            .into_inner();
+        let mut assembler = crate::snapshot_transfer::SnapshotChunkAssembler::default();
+        while let Some(chunk) = stream.next().await {
+            assembler.push(chunk.expect("chunk")).expect("frame");
+        }
+        let exported = assembler.finish().expect("the export is complete");
+        assert_eq!(exported.step, handed_off_at);
+        assert!(!owner_net.read().await.playing, "paused for the handoff");
+
+        let held_at_start = orchestrator
+            .state
+            .read()
+            .await
+            .network_snapshots
+            .held("net")
+            .cloned();
+        assert!(
+            orchestrator
+                .publish_handoff_state(
+                    "net",
+                    "qc02",
+                    "qc03",
+                    exported.snapshot_json,
+                    held_at_start,
+                    std::time::Instant::now(),
+                )
+                .await
+        );
+        orchestrator.rebalance_networks().await;
+        let target = DistributedNode::new("qc03".to_owned(), false);
+        deliver_load(&orchestrator, &target, "qc03", "net").await;
+        let landed = network(&target, "net").await.read().await.runner.t as u64;
+        assert_eq!(
+            landed, handed_off_at,
+            "the new node resumes where the old owner stopped (backup at step {backed_up_at})"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A handoff abandoned because an operator replaced the network while
+    /// the old owner exported: its final state, recorded as an owner backup,
+    /// is no restore point (it is the replaced payload's state).
+    #[tokio::test]
+    async fn an_abandoned_handoff_leaves_no_restore_point_behind() {
+        use tokio_stream::StreamExt;
+        let root = temp_root("handoff-abandoned");
+        let (json, layers) = single_node_network();
+        let all = (0..layers).collect::<Vec<_>>();
+        let orchestrator = orchestrator_with_backups(&root).await;
+        register_network(
+            &orchestrator,
+            "net",
+            &json,
+            layers,
+            &["qc02", "qc03"],
+            &[("qc02", &all, &[])],
+        )
+        .await;
+        orchestrator
+            .state
+            .write()
+            .await
+            .capacity
+            .placement_override
+            .insert("net".to_owned(), "qc02".to_owned());
+        orchestrator.rebalance_networks().await;
+        let owner = DistributedNode::new("qc02".to_owned(), false);
+        deliver_load(&orchestrator, &owner, "qc02", "net").await;
+        let owner_net = network(&owner, "net").await;
+        {
+            let mut net = owner_net.write().await;
+            for _ in 0..30 {
+                net.runner.step(None);
+            }
+        }
+        let backup = backup_owner(&orchestrator, &owner, "net", "qc02", &all).await;
+        {
+            let mut net = owner_net.write().await;
+            for _ in 0..10 {
+                net.runner.step(None);
+            }
+        }
+        let mut stream = owner
+            .stream_network_snapshot(Request::new(NetworkSnapshotRequest {
+                network_id: "net".to_owned(),
+                cut_epoch: 0,
+                compact_json: true,
+                pause_for_handoff: true,
+            }))
+            .await
+            .expect("the owner exports")
+            .into_inner();
+        let mut assembler = crate::snapshot_transfer::SnapshotChunkAssembler::default();
+        while let Some(chunk) = stream.next().await {
+            assembler.push(chunk.expect("chunk")).expect("frame");
+        }
+        let exported = assembler.finish().expect("the export is complete");
+        let held_at_start = orchestrator
+            .state
+            .read()
+            .await
+            .network_snapshots
+            .held("net")
+            .cloned();
+        // An operator's update lands during the export.
+        let (replacement, _) = single_node_network();
+        orchestrator
+            .state
+            .write()
+            .await
+            .network_snapshots
+            .insert("net".to_owned(), replacement);
+        assert!(
+            !orchestrator
+                .publish_handoff_state(
+                    "net",
+                    "qc02",
+                    "qc03",
+                    exported.snapshot_json,
+                    held_at_start,
+                    std::time::Instant::now(),
+                )
+                .await,
+            "the operator's update wins"
+        );
+        let state = orchestrator.state.read().await;
+        let catalog = &state.owner_backups.as_ref().expect("store").catalogs["net"];
+        assert_eq!(
+            catalog.restore_point_for(&all).map(|entry| entry.seq),
+            Some(backup.seq),
+            "the abandoned handoff's state is no restore point"
+        );
+        assert!(
+            queued_start(&state, "qc02", "net"),
+            "the old owner is told to resume"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn queued_start(state: &NodeState, node_id: &str, network_id: &str) -> bool {
+        state
+            .pending_commands
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .any(|command| {
+                command.network_id == network_id
+                    && command.r#type == proto::network_command::CommandType::Start as i32
+            })
     }
 
     #[cfg(all(feature = "growth3d", feature = "morpho"))]
