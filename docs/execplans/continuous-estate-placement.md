@@ -142,8 +142,9 @@ Rollout state on 22 Dec:
 
 The coordinator owns the deploy side:
 
-- the control plane's `nodeSelector` on qc05, which remains; relocating it is
-  the coordinator's part of M10;
+- the control plane's `nodeSelector` on qc05, which remains. What ties the
+  control plane to qc05 is its advertised host-network address, not storage
+  (see G). Relocating it is the coordinator's part of M10;
 - every rollout.
 
 This plan's agent changes no production host.
@@ -635,16 +636,37 @@ Plan:
 - **Small nodes.** dpslot (CM5, 8-16 GB) and rk1 are eligible for units whose
   import peak fits them. n1sdp serves the 27B LLM, so it carries a low class
   bias and its measured contention.
-- **The control plane itself is pinned.**
-  - The orchestrator, web UI and control API are bound to qc05 by a
-    `nodeSelector`, and the owner backups sit on qc05's PVC.
-  - Relocating them is the coordinator's deploy work:
-    - backups on storage any control-plane host can reach;
-    - no `nodeSelector`.
-  - The code side, in M10: an orchestrator that starts beside running workers
-    *adopts* their placement (`AdoptLiveState`). It issues no reloads and no
-    moves during the minimum residence, so the 20 Dec "re-place everything,
-    then OOM cascade" cannot recur.
+- **The control plane itself is pinned.** These are the coordinator's
+  findings from a read-only look at k3s on 22 Dec.
+  - **Storage is not what ties it to qc05.** The orchestrator's data volume
+    (the owner backups) and the web UI's data use the PVC
+    `aarnn-web-ui-data`. Its storage class is `continuum-shared`, the NFS
+    subdir provisioner that qc01 serves. Any node that can mount it already
+    reaches the backups.
+  - **The network address is.**
+    - The orchestrator runs with `hostNetwork=true` and advertises qc05's LAN
+      address (`continuum_tenant_aarnn_orchestrator_advertise_host`).
+    - The native workers, which run outside the k3s overlay (qc00, qc02-qc04,
+      sm00, sm01), connect to that address.
+    - Gail's mirror input enters there.
+  - **The other two selectors have no storage reason.** The web UI and
+    control API are plain hostname pins to qc05.
+  - **The engine DaemonSet is held on qc01** because its image is the
+    64K-page HWE variant. That should become a capability requirement, a
+    page-size node label, rather than a hostname pin.
+  - **The k3s nodes today** are dpslot1, dpslot3, dpslot4, qc01, qc05 and
+    spirit, all arm64.
+  - **Relocation therefore needs two things before the hostname selector can
+    go:** a stable floating address, and adopt-on-start.
+    - The floating address is either a LAN VIP that follows the orchestrator
+      pod, or worker-side discovery of the current orchestrator. Workers and
+      the Gail gateway must reach the orchestrator wherever it runs.
+    - Adopt-on-start: an orchestrator that starts beside running workers
+      *adopts* their placement (`AdoptLiveState`). It issues no reloads and no
+      moves during the minimum residence, so the 20 Dec "re-place everything,
+      then OOM cascade" cannot recur.
+  - The deploy side is the coordinator's work: the address, the selectors,
+    and the page-size label. The code side is in M10.
 
 ### H. Decision reporting (agentic and non-blocking)
 
@@ -828,8 +850,20 @@ D, and simulator coverage.
 **M10 — Estate-wide coverage and a relocatable control plane.**
 
 - Small nodes join the eligible set.
-- The adopt-on-start test: `an_orchestrator_start_beside_running_workers_issues_no_loads`.
-- The coordinator does the deploy-side control-plane relocation.
+- **Prerequisite: a stable floating orchestrator address.** Either a LAN VIP
+  that follows the orchestrator pod (deploy side), or worker-side discovery
+  of the current orchestrator (code side).
+  - If discovery: workers and the Gail gateway re-resolve the orchestrator
+    when a connection fails, and accept only an authenticated control-plane
+    identity (spec 15.7).
+  - Test: `a_worker_follows_a_relocated_orchestrator`.
+  - Until this exists, the orchestrator stays where it advertises its address.
+- Adopt-on-start. Test:
+  `an_orchestrator_start_beside_running_workers_issues_no_loads`.
+- The engine DaemonSet's hostname pin becomes a page-size capability label.
+  That is deploy-side, and the coordinator's work.
+- The coordinator does the deploy-side control-plane relocation: the
+  address, then the removal of the hostname selectors.
 
 **M11 — Pins removed.** After the rollback window, which ends with M6 stable
 for 14 days, `LayerPins` and `NM_AUTOSCALE_PINNED_NETWORKS` are removed. The
