@@ -601,6 +601,29 @@ Plan:
     under a small `MemoryMax`, through cool-run.
   - The section that the 46 GB charge comes from is the one to explain. The
     `w_out` × 336 B hypothesis is the first thing to test.
+  - **Found in the code (22 Dec), before any measurement:** the morphology
+    build routes one synapse per non-zero weight (a dense row skips its
+    zeros). The estimate charges the morphology for every cell, though, in
+    two cases:
+    - a matrix that loads dense inside a network that loads sparse
+      (`estimate_morphology_synapses`: rows × cols);
+    - a matrix that loads sparse from dense `data`
+      (`SnapshotMatrixMetadata::sparse_entries`: rows × cols, because the
+      metadata decoder does not count non-zero values). This also inflates
+      its sparse rows, ledger and running terms.
+
+    On a synthetic fixture (CSR recurrent layers beside dense projections),
+    `--counts-only` shows 475 synapses charged against 148 present; the
+    stored morphology has 148. Whether this is BANC's 46 GB depends on how
+    its `w_in`, `w_out` and between-layer matrices are stored, which the
+    measurement shows.
+  - **Proposed correction, a separate PR after the measurement:** the
+    metadata decoder counts the non-zero values of dense `data`, and the
+    estimate charges those. A failing fixture test comes first. Admission
+    does not change in the `--counts-only` PR. The corrected model must
+    still cover the 53 GB measured on qc04, unless the measurement explains
+    that peak by something else: an under-estimate is the dangerous
+    direction (the 20 Dec out-of-memory cascade).
   - Read the worker's `memory.peak` around one import.
   - Reconcile model and measurement to within ±15 %. The admission model is
     corrected in both directions, because an over-estimate keeps BANC off
@@ -761,7 +784,10 @@ Plan:
       (a pin splits [0, 1, 2]: regrouped, logged once, stable).
   - **Rollout note:** if a live network has a split owner set when this is
     deployed, the first pass moves the stray layers once, with the alert.
-    Check the live distribution before the rollout.
+    Checked on 22 Dec (read-only, the orchestrator log over 90 minutes): none
+    has one, so the rollout moves nothing. The shared SNN is [0] on qc04 and
+    [1, 2] on qc00; BANC is [0] on qc04; tenant-aarnn and nao_0 are on the
+    qc01 engine; the warm sets are contiguous.
   - **Rollback:** revert. Nothing is persisted.
 - **M0d. Owner restores take import priority over warm copies on a node.**
   - **Evidence, 22 Dec** (coordinator):
@@ -790,13 +816,16 @@ Plan:
       fraction of the import pool, for example a quarter, while an owner
       restore runs.
     - The orchestrator issues the owner restore first when it plans both in
-      one pass.
+      one pass. This part is not in the node-side PR; it follows with M1,
+      because the node now orders what it is given whatever the issue order.
   - **Tests:**
     - `an_owner_restore_queued_after_a_warm_copy_starts_first`;
     - `a_protected_owner_restore_goes_before_other_owner_restores`;
     - `a_running_warm_import_is_never_paused_or_aborted`;
-    - under a shared pool, the owner restore finishes first
-      (`an_owner_restore_finishes_before_a_warm_copy_sharing_the_pool`).
+    - `a_warm_import_beside_an_owner_restore_gets_a_quarter_of_the_threads`
+      (replaces the planned "owner restore finishes first" test: finishing
+      order depends on sizes, the thread share does not);
+    - `a_load_is_classed_as_a_protected_owner_another_owner_or_a_warm_copy`.
   - **Rollback:** revert. Nothing is persisted.
 
 **M1 — Decisions, deprecations and freeze (observe only).**
@@ -991,8 +1020,29 @@ freeze switch remains.
   - `contiguous split placement_never pin planner`: 41 passed.
   - `cargo check --locked --all-features --lib --bins --tests`: rc 0, with no
     warnings in the changed lines.
-- [ ] M0d, `mem_audit --counts-only`, M1, M2, M3: in that order, one small
-  draft PR each.
+- [x] `2026-12-22 19:30Z` `mem_audit --counts-only` (M7.1 tool), done
+  before M0d at the coordinator's request. Draft PR #199, branch
+  `feat/mem-audit-counts-only`, commit 53f90db6.
+  - `estimate_runner_memory` is now `estimate_runner_memory_breakdown(..)
+    .estimate()`. On six fixtures, the breakdown gave the same numbers as the
+    previous code (checked by a temporary copy of it, then removed), and its
+    items sum exactly to the totals
+    (`the_memory_breakdown_sums_exactly_to_the_estimate`).
+  - `estimate breakdown morpholog snapshot_metadata`: 93 passed.
+  - Smoke runs from a path and from stdin give the same counts; the audit
+    holds under 4 MiB of heap.
+- [x] `2026-12-22 20:25Z` M0d (owner restores before warm copies on a
+  node). Draft PR #200, branch `fix/owner-restores-first`, commit 61810f01.
+  - The four `node_loads` tests came first, against a stub: 20 passed and
+    4 failed. An owner restore beside a warm import got 1 thread, not 8; a
+    warm import beside an owner restore got 4 threads, not 2; the warm copy
+    did not wait; the protected restore timed out.
+  - `node_loads::`: 24 passed.
+  - `node_loads node_sharing distributed:: central_backup`: 411 passed,
+    0 failed, 1 ignored.
+  - `cargo check --locked --all-features --lib --bins --tests` and the
+    default-feature check: rc 0, with no warnings in the changed lines.
+- [ ] M1, M2, M3: one small draft PR each.
 - [ ] M1-M11.
 
 ## Validation and acceptance
@@ -1124,6 +1174,9 @@ Rollback:
 - `2026-12-22`, a second pin list: autoscale has its own
   (`NM_AUTOSCALE_PINNED_NETWORKS`).
 - `2026-12-22`, no MCP: aarnn_rust has no MCP endpoint.
+- `2026-12-22`, the estimate charges every cell of a dense matrix in a
+  network that loads sparse, but the import routes one morphology synapse
+  per non-zero weight (M7.1).
 - `2026-12-22`, the import-peak model disagrees with itself:
   - the audit model gives about 5-9 GB for BANC v888 counts;
   - #194 modelled 46 GB;
@@ -1215,6 +1268,15 @@ Rollback:
   - Decision: `mem_audit --counts-only` streams the snapshot and holds nothing,
     because a full import (about 53 GB) cannot run anywhere safe today.
   - Authority: the coordinator's review.
+- **D14, 22 Dec: the morphology estimate is corrected only after the
+  measurement.**
+  - Decision: `--counts-only` changes no admission number. Counting present
+    synapses rather than cells is its own PR, after the coordinator has run
+    the tool on BANC's checkpoint. The corrected model must still cover the
+    53 GB measured on qc04 unless the measurement explains that peak
+    otherwise.
+  - Why: an under-estimate is how the 20 Dec out-of-memory cascade happened.
+  - Authority: the coordinator, 22 Dec.
 
 ## Outcomes & Retrospective
 
