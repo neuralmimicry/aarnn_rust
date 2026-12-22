@@ -7590,6 +7590,24 @@ enum LoadAdmission {
     Refused(proto::LoadRefusal),
 }
 
+/// The class a node's load budget and import threads serve a load in
+/// (M0d): an owner load of a protected network
+/// ([`crate::node_sharing::NodeSharing`], from the node's environment), any
+/// other owner load, or a warm copy.
+fn load_class(command: &NetworkCommand) -> crate::node_loads::LoadClass {
+    use crate::node_loads::LoadClass;
+    static PROTECTED: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    if !load_makes_owner(command) {
+        return LoadClass::WarmCopy;
+    }
+    let protected =
+        PROTECTED.get_or_init(|| crate::node_sharing::NodeSharing::from_env().protected);
+    match protected.contains(&command.network_id) {
+        true => LoadClass::ProtectedOwner,
+        false => LoadClass::Owner,
+    }
+}
+
 /// Whether applying a `LoadNetwork` makes the node an owner of the network:
 /// it hosts a layer that is not a warm backup (`layers` less
 /// `redundant_layers`), or the whole network (no backup layer), as
@@ -11098,14 +11116,19 @@ async fn apply_warm_copy_source<B>(
                 Some(parameters) => {
                     let bytes =
                         crate::node_loads::estimate_load_bytes(snapshot_json.len() as u64, 0);
-                    let permit = budget.acquire(bytes).await;
-                    let built = crate::node_loads::run_background({
-                        let source = source.clone();
-                        move || {
-                            let _importing = crate::node_loads::ImportActivity::begin();
-                            build(parameters, &source, snapshot_json)
-                        }
-                    })
+                    let permit = budget
+                        .acquire_as(crate::node_loads::LoadClass::WarmCopy, bytes)
+                        .await;
+                    let built = crate::node_loads::run_background_as(
+                        crate::node_loads::LoadClass::WarmCopy,
+                        {
+                            let source = source.clone();
+                            move || {
+                                let _importing = crate::node_loads::ImportActivity::begin();
+                                build(parameters, &source, snapshot_json)
+                            }
+                        },
+                    )
                     .await
                     .unwrap_or_else(|error| Err(format!("refresh task failed: {error}")));
                     built.map(|(runner, owner_step)| {
@@ -12183,10 +12206,12 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
 async fn fingerprint_config_payload(
     payload: Vec<u8>,
     recorded: Option<ConfigFingerprint>,
+    class: crate::node_loads::LoadClass,
 ) -> Result<(ConfigFingerprint, Option<ConfigPayload>), String> {
     // On the low-priority import pool: a large decode must not take the
-    // cores the co-hosted networks step on.
-    crate::node_loads::run_background(move || {
+    // cores the co-hosted networks step on. A warm copy's decode takes the
+    // warm copy's share of them.
+    crate::node_loads::run_background_as(class, move || {
         let raw = raw_payload_hash(&payload);
         if let Some(recorded) = recorded.filter(|recorded| recorded.raw == raw) {
             return (recorded, None);
@@ -23660,7 +23685,7 @@ impl DistributedNode {
     /// The budget's answer for a load: no permit for one that is already
     /// applied or small; a permit; or a refusal, when its estimated peak
     /// does not fit in what the node can still allocate beside the networks
-    /// it runs (`LoadBudget::acquire_beside`).
+    /// it runs (`LoadBudget::acquire_classed`).
     ///
     /// - An owner load (one that makes the node own layers of its network,
     ///   [`load_makes_owner`]) makes room first: the node drops its warm
@@ -23698,6 +23723,7 @@ impl DistributedNode {
         let load = (command.load_fingerprint != 0)
             .then_some((command.network_id.as_str(), command.load_fingerprint));
         let owner = load_makes_owner(command);
+        let class = load_class(command);
         // The networks this node runs, asked whenever the load is judged:
         // one that started while the load waited counts. A warm load is
         // judged as if one ran: it never runs alone past the node's room.
@@ -23721,7 +23747,7 @@ impl DistributedNode {
             owner_load: owner,
         };
         let mut admitted = budget
-            .acquire_beside(load, bytes, networks_running.clone())
+            .acquire_classed(load, class, bytes, networks_running.clone())
             .await;
         if owner {
             let mut dropped = Vec::new();
@@ -23736,7 +23762,7 @@ impl DistributedNode {
                 };
                 dropped.push(evicted.0);
                 admitted = budget
-                    .acquire_beside(load, bytes, networks_running.clone())
+                    .acquire_classed(load, class, bytes, networks_running.clone())
                     .await;
             }
             if !dropped.is_empty() {
@@ -23760,7 +23786,7 @@ impl DistributedNode {
             Err(refused) if reload => {
                 let payload_bytes = command.payload_bytes.max(command.config_json.len() as u64);
                 match budget
-                    .acquire_beside(load, payload_bytes, networks_running)
+                    .acquire_classed(load, class, payload_bytes, networks_running)
                     .await
                 {
                     Ok(permit) => {
@@ -23901,6 +23927,7 @@ impl DistributedNode {
                 );
                 drop(state);
                 let mut cmd = cmd;
+                let class = load_class(&cmd);
                 let load_fingerprint = network_load_command_fingerprint(
                     &cmd.config_json,
                     &cmd.layers,
@@ -23973,7 +24000,8 @@ impl DistributedNode {
                     let (incoming_fingerprint, mut decoded) = if payload.is_empty() {
                         (None, None)
                     } else {
-                        match fingerprint_config_payload(payload, recorded_fingerprint).await {
+                        match fingerprint_config_payload(payload, recorded_fingerprint, class).await
+                        {
                             Ok((fingerprint, decoded)) => (Some(fingerprint), decoded),
                             Err(error) => {
                                 nm_err!(
@@ -24040,7 +24068,7 @@ impl DistributedNode {
                         let has_snapshot_topo = snapshot.topo.is_some();
                         #[cfg(not(feature = "growth3d"))]
                         let has_snapshot_topo = false;
-                        let built = crate::node_loads::run_background(move || {
+                        let built = crate::node_loads::run_background_as(class, move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
                             runner_parameters
                                 .new_runner_for(&snapshot)
@@ -24247,7 +24275,7 @@ impl DistributedNode {
                     let mut last_config_fingerprint = None;
                     let mut net_cfg = if !payload.is_empty() {
                         let (fingerprint, decoded) =
-                            match fingerprint_config_payload(payload, None).await {
+                            match fingerprint_config_payload(payload, None, class).await {
                                 Ok((fingerprint, Some(decoded))) => (fingerprint, decoded),
                                 // Without a recorded fingerprint the payload is always decoded.
                                 Ok((fingerprint, None)) => (
@@ -24338,7 +24366,7 @@ impl DistributedNode {
                         let network_id = cmd.network_id.clone();
                         let hosted_layers = cmd.layers.clone();
                         let active_layers = active_layers.clone();
-                        crate::node_loads::run_background(move || {
+                        crate::node_loads::run_background_as(class, move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
                             // A network this model cannot run is refused
                             // with its reason: here, or for an import shell
@@ -42064,6 +42092,34 @@ mod copy_discipline_tests {
         );
         assert!(load_makes_owner(&load(&[], &[])), "a single-target load");
         assert!(!load_makes_owner(&load(&[0, 1], &[0, 1])), "a warm copy");
+    }
+
+    #[test]
+    fn a_load_is_classed_as_a_protected_owner_another_owner_or_a_warm_copy() {
+        use crate::node_loads::LoadClass;
+        let load = |network: &str, layers: &[u32], backup: &[u32]| NetworkCommand {
+            network_id: network.to_owned(),
+            layers: layers.to_vec(),
+            redundant_layers: backup.to_vec(),
+            ..Default::default()
+        };
+        // The protected set is the node's (`NM_PLACEMENT_PROTECTED_NETWORKS`,
+        // which the tests leave at its default).
+        let protected = crate::node_sharing::NodeSharing::from_env().protected;
+        assert!(protected.contains("neuralmimicry-shared-snn"));
+        assert_eq!(
+            load_class(&load("neuralmimicry-shared-snn", &[0], &[])),
+            LoadClass::ProtectedOwner
+        );
+        assert_eq!(
+            load_class(&load("drosophila_banc_0", &[0], &[])),
+            LoadClass::Owner
+        );
+        assert_eq!(
+            load_class(&load("neuralmimicry-shared-snn", &[0, 1, 2], &[0, 1, 2])),
+            LoadClass::WarmCopy,
+            "a warm copy of a protected network is still a warm copy"
+        );
     }
 
     #[test]
