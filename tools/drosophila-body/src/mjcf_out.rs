@@ -60,8 +60,9 @@ const UTR_RETURN_SHARE: f64 = 0.005;
 /// Time constant of the pretarsus's travel limits (model s): a numerical-stability setting,
 /// not a biological parameter. Four steps of the arena's 0.0625 ms: at two steps (MuJoCo's
 /// stability edge) the limit rang and the body chattered at over 50 Hz for the first 0.7 s
-/// on the floor (foot tests, round 10, 4d); at four the chatter is gone and the pretarsus
-/// runs at most about 2 um real past its 10 um travel under the tendon's full pull.
+/// on the floor (foot tests, round 10, 4d); at four the chatter is gone. The softer limit
+/// lets the pretarsus run past its 10 um travel (itself an estimate) under the tendon's pull:
+/// median 0.5-0.6 um real, peak about 2 um (at two steps: about 0.1 and 0.3-1.2 um).
 const UTR_LIMIT_TIMECONST: f64 = 0.00025;
 
 use crate::fly::{App, Dof, Geom, Inertial, Joint, Part};

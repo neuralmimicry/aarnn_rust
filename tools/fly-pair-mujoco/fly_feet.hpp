@@ -102,7 +102,9 @@
 //            (Niederegger et al. 2002, PMID 11913814, doi:10.1007/s00359-001-0265-7).
 //            The slide's travel limits have a 0.25 ms (model) time constant, four arena
 //            steps: a numerical-stability setting, not a biological value (at two steps the
-//            limit rang and the body chattered above 50 Hz; mjcf_out.rs UTR_LIMIT_TIMECONST).
+//            limit rang and the body chattered above 50 Hz; mjcf_out.rs UTR_LIMIT_TIMECONST);
+//            the pretarsus then runs past its 10 um travel by a median 0.5-0.6 um real, at
+//            most about 2 um.
 //   The earlier law (FootConfig::shear_sensitive false) attached kPassiveFraction whatever
 //   the shear and peeled by tilt (kPeelDeg, 30 degrees, an estimate with no source: the
 //   30 degrees in the literature is the angle of the pull, above).
