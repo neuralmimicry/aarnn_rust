@@ -43,7 +43,9 @@ using nm_webots::fly::Effector;
 using nm_webots::fly::FlyMotorMap;
 using nm_webots::fly::MnKinetics;
 
-// slow : intermediate : fast, midpoints of the tibia flexor's 8-9 : 2-5 : 1 (above)
+// slow : intermediate : fast, midpoints of the tibia flexor pool's 8-9 : 2-5 : 1 of ~15 MNs (Azevedo et al.
+// 2020, eLife 9:e56754, PMID 32490810, doi:10.7554/eLife.56754, citing Baek and Mann 2009 and
+// Brierley et al. 2012)
 inline constexpr std::array<double, 3> kClassShares = {8.5, 3.5, 1.0};
 
 // Class counts for a pool of n: largest remainder on kClassShares (ties to the slower class).

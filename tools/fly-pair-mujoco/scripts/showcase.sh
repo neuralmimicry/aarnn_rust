@@ -14,12 +14,14 @@
 #   CARGO_TARGET_DIR  release builds of fly_pair_brains and aarnn_rust (ui_screenshot)
 #   GATE        command every heavy stage is started through (e.g. a temperature gate)
 #   CKPT_S      simulated seconds between checkpoints (5)
+#   ROBOT_RENDER cycles (path-traced, the default) or raster; CYCLES_GPU, CYCLES_SAMPLES,
+#               CYCLES_THREADS: see robot_cycles.sh
 #   MALE_CAM, FEMALE_CAM, STAGE, MALE_LABEL, FEMALE_LABEL   picture settings
 #   PROBE_TYPES oscilloscope cell types, best first; MALE_PROBES/FEMALE_PROBES override the choice
 #   DISPLAY_NUM X display of the captures (:97), started here (-noreset) when absent
 #   MIN_DISK_GB, MIN_RAM_GB   stop before a stage below these (50, 8)
 set -u
-[ $# -eq 3 ] || { sed -n 4,28p "$0"; exit 2; }
+[ $# -eq 3 ] || { sed -n 4,30p "$0"; exit 2; }
 S=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 W=$(cd "$S/../../.." && pwd)
 cd "$W" || exit 1
@@ -72,10 +74,21 @@ if [ ! -e "$D/$name.mp4" ] && [ ! -S "/tmp/.X11-unix/X${DISPLAY_NUM#:}" ]; then
   xvfb=$!; trap 'kill $xvfb 2>/dev/null' EXIT
   sleep 2
 fi
-[ -e "$D/$name.mp4" ] || stage robot "$D/robot.mp4" "${mesa[@]}" \
-  systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
-  "$PY" "$S/render_trace.py" $model "$run/physics_trace.jsonl" "$D/robot.mp4" --size 1920x1080 \
-  --fps 50 --stills "$D/robot_stills" --segments "$D/robot_segments"
+# The robot pane: path-traced in Blender Cycles from the recorded physics (ROBOT_RENDER=cycles,
+# the default: export_cycles.py, then robot_cycles.sh with CYCLES_GPU leasing the GPU), or the
+# MuJoCo raster view for a quick look only (ROBOT_RENDER=raster).
+if [ "${ROBOT_RENDER:-cycles}" = cycles ]; then
+  [ -e "$D/$name.mp4" ] || stage robot_export "$D/cycles/export/scene.json" \
+    systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
+    "$PY" -I "$S/export_cycles.py" $model "$run/physics_trace.jsonl" "$D/cycles/export" --fps 50 --size 1920x1080
+  [ -e "$D/$name.mp4" ] || stage robot "$D/robot.mp4" bash "$S/robot_cycles.sh" "$D/cycles/export" \
+    "$D/cycles/frames" "$D/robot.mp4"
+else
+  [ -e "$D/$name.mp4" ] || stage robot "$D/robot.mp4" "${mesa[@]}" \
+    systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
+    "$PY" "$S/render_trace.py" $model "$run/physics_trace.jsonl" "$D/robot.mp4" --size 1920x1080 \
+    --fps 50 --stills "$D/robot_stills" --segments "$D/robot_segments"
+fi
 
 # UI captures: the recorded run again, one brain after the other (encoder seeds: 7 and 8)
 capture() {

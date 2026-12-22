@@ -182,6 +182,10 @@ struct Bench {
       w.m->opt.cone = std::atoi(s);
     if (const char *s = env("FOOT_DIAG_IMPRATIO"))
       w.m->opt.impratio = std::atof(s);
+    if (const char *s = env("FOOT_DIAG_NOSLIP_TOL"))  // MuJoCo's noslip early-exit tolerance
+      w.m->opt.noslip_tolerance = std::atof(s);
+    if (const char *s = env("FOOT_DIAG_SOLVER_TOL"))  // the main solver's tolerance
+      w.m->opt.tolerance = std::atof(s);
     if (const char *s = env("FOOT_DIAG_PEEL_DEG"))
       w.foot_cfg.peel_deg = std::atof(s);
     if (const char *s = env("FOOT_DIAG_SHEARLAW"))  // 0: the earlier, shear-blind law
@@ -209,9 +213,9 @@ struct Bench {
         if (name.find("_tita") != std::string::npos || name.find("_tata") != std::string::npos)
           w.m->dof_armature[w.m->jnt_dofadr[j]] = std::atof(s);
       }
-    std::printf("diag overrides: solimp %s noslip %d cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d band_from_contact %d\n",
+    std::printf("diag overrides: solimp %s noslip %d (tol %g, solver tol %g) cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d band_from_contact %d\n",
                 env("FOOT_DIAG_SOLIMP") ? env("FOOT_DIAG_SOLIMP") : "-", w.m->opt.noslip_iterations,
-                w.m->opt.cone, w.m->opt.impratio, w.foot_cfg.peel_deg, w.foot_cfg.attach_ms,
+                w.m->opt.noslip_tolerance, w.m->opt.tolerance, w.m->opt.cone, w.m->opt.impratio, w.foot_cfg.peel_deg, w.foot_cfg.attach_ms,
                 w.foot_cfg.shear_ratio, ltm_tita_scale, w.foot_cfg.passive_fraction,
                 static_cast<int>(w.foot_cfg.band_falloff), env("FOOT_DIAG_ARMATURE") ? env("FOOT_DIAG_ARMATURE") : "-",
                 w.foot_cfg.tensile_mu_cap, static_cast<int>(w.foot_cfg.ltm_tendon),
@@ -1251,7 +1255,8 @@ std::string unit_pad_model(const mjModel *am, int pad, int act, double mass, int
   const double r = am->geom_size[3 * pad], inertia = std::max(0.4 * mass * r * r, 1e-14);
   x << "<mujoco model=\"pad_tension_unit\">\n  <option timestep=\"" << am->opt.timestep << "\" cone=\""
     << (am->opt.cone == mjCONE_PYRAMIDAL ? "pyramidal" : "elliptic") << "\" noslip_iterations=\""
-    << am->opt.noslip_iterations << "\" impratio=\"" << am->opt.impratio << "\" gravity=\"0 0 0\"/>\n  <worldbody>\n";
+    << am->opt.noslip_iterations << "\" noslip_tolerance=\"" << am->opt.noslip_tolerance << "\" tolerance=\""
+    << am->opt.tolerance << "\" impratio=\"" << am->opt.impratio << "\" gravity=\"0 0 0\"/>\n  <worldbody>\n";
   for (int k = 0; k < 6; ++k) {
     const std::string p = std::string("u_") + nm_webots::fly::kLegPrefix[k];
     const double cx = 0.05 * k;
