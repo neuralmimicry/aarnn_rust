@@ -136,16 +136,27 @@ struct Bench {
   // arms and peak forces of FlyLegMuscles; force-length and force-velocity left out) to a PD
   // torque towards the target pose on every actuated leg DOF: kp = the DOF's maximum torque
   // over kPostureSatRad, kd = kp x kPostureDampMs. Muscles only pull, so a DOF is moved by
-  // its own antagonists. Replaces the tone's adductor spikes while on (FOOT_TEST_POSTURE:
-  // "neutral", the model's rest pose; a published standing posture is pending).
+  // its own antagonists. A case with tone keeps the tone's train in its adductor MNs, and the
+  // drive takes the others (posture_setup after the case's rates are set). FOOT_TEST_POSTURE:
+  //   "standing" (the hold tests' posture) derived: NeuroMechFly v2 neutral pose (the model's
+  //              rest pose); front FTi measured: the femur-tibia angle set to 75 degrees, the
+  //              most frequent one of flies resting on a ball (Dallmann et al. 2025 Nature,
+  //              PMID 40963018, doi:10.1038/s41586-025-09554-2: tethered, front leg only,
+  //              mode of 480 resting bouts of 11 flies). No wall or ceiling posture data
+  //              exist for any fly, so the same joint angles serve on every surface.
+  //   "neutral"  (diagnostics) the NeuroMechFly v2 neutral pose alone.
+  static constexpr double kRestingFemurTibiaDeg = 75.0;  // Dallmann et al. 2025
   static constexpr double kPostureSatRad = 0.2;   // error at the full PD torque (test setting)
   static constexpr double kPostureDampMs = 5.0;   // model ms (test setting)
   static constexpr double kPostureUpdateMs = 1.0; // model ms between fits
   std::string posture;  // empty: off
   std::vector<int> posture_dofs, posture_mns;
-  std::vector<double> posture_target, posture_e, posture_next_ms;
+  std::vector<double> posture_target, posture_e, posture_last_ms;
   double posture_next_update_ms = 0.0;
+  long posture_spikes = 0;
+  std::vector<double> posture_G;  // the last fit's torques per unit excitation (DOF x MN)
   void posture_setup() {
+    posture_spikes = 0;
     posture_dofs.clear();
     posture_mns.clear();
     if (posture.empty())
@@ -162,15 +173,26 @@ struct Bench {
     for (const auto &foot : f.feet.feet())
       for (int o : foot.ltm)
         ltm[static_cast<std::size_t>(o)] = 1;
+    if (flexor_hz > 0.0)  // the tone's MNs keep its own train
+      for (int o : tone_mns())
+        ltm[static_cast<std::size_t>(o)] = 1;
     for (std::size_t o = 0; o < f.map.outputs.size(); ++o)
       if (f.map.outputs[o].effector == nm_webots::fly::Effector::leg_muscle && !ltm[o] &&
           f.map.outputs[o].inert.empty())
         posture_mns.push_back(static_cast<int>(o));
     posture_target.assign(kDofCount, 0.0);
-    for (int i : posture_dofs)  // "neutral": the rest qpos
+    for (int i : posture_dofs) {  // the rest qpos (NeuroMechFly v2 neutral pose)
       posture_target[static_cast<std::size_t>(i)] = rest[static_cast<std::size_t>(f.qadr[i])];
+      // the model's FTi angle is flexion from a straight leg (anatomical = qpos + joint_zero):
+      // femur-tibia 75 degrees is FTi 105 (measured on the model: 75.4 degrees between the
+      // femur, CTr to FTi, and the tibia, FTi to TiTa)
+      const std::string n = kDofs[i].motor;
+      if (posture == "standing" && (n == "lf_fti" || n == "rf_fti"))
+        posture_target[static_cast<std::size_t>(i)] =
+            M_PI - kRestingFemurTibiaDeg * M_PI / 180.0 - nm_webots::fly::joint_zero(i);
+    }
     posture_e.assign(posture_mns.size(), 0.0);
-    posture_next_ms.assign(posture_mns.size(), 0.0);
+    posture_last_ms.assign(posture_mns.size(), -1e9);
     posture_next_update_ms = 0.0;
   }
   void posture_fit() {
@@ -212,6 +234,7 @@ struct Bench {
       if (c >= 0 && r >= 0)
         G[static_cast<std::size_t>(r) * nm + static_cast<std::size_t>(c)] += dm.per_unit;
     }
+    posture_G = G;
     // box-constrained least squares by projected gradient, warm-started
     double L = 0.0;
     for (double x : G)
@@ -242,12 +265,99 @@ struct Bench {
       posture_next_update_ms = w.now_ms + kPostureUpdateMs;
     }
     for (std::size_t c = 0; c < posture_mns.size(); ++c) {
+      // the interval at the current rate, from the last spike (a rate that rises is followed at
+      // once, not after the long interval of a low one)
       const double hz = posture_e[c] * fly().rate_drive.full_rate_hz(static_cast<std::size_t>(posture_mns[c]));
-      if (hz < 1e-3 || w.now_ms < posture_next_ms[c])
+      if (hz < 1e-3 || w.now_ms - posture_last_ms[c] < 1000.0 / hz)
         continue;
       fly().rate_drive.spike(static_cast<std::size_t>(posture_mns[c]), w.now_ms);
-      posture_next_ms[c] = w.now_ms + 1000.0 / hz;
+      // the MNs of a pool fire asynchronously: a train that starts (again) takes its own
+      // phase (golden-ratio spread over the MNs), so the twitches of a pool do not add up in
+      // step (a test setting)
+      const bool start = w.now_ms - posture_last_ms[c] > 2.0 * 1000.0 / hz;
+      const double phase = std::fmod(0.6180339887 * static_cast<double>(c), 1.0);
+      posture_last_ms[c] = start ? w.now_ms - phase * 1000.0 / hz : w.now_ms;
+      ++posture_spikes;
     }
+  }
+  // Diagnostics: per driven DOF the error (deg), the PD torque asked and the muscles' torque
+  // (both over the DOF's maximum torque), and how many of the MNs are at full excitation.
+  void posture_dump(const char *tag) {
+    if (posture.empty())
+      return;
+    Fly &f = fly();
+    const auto &body = nm_webots::fly::motor_body(f.male);
+    int full = 0;
+    double mean = 0.0;
+    for (double e : posture_e) {
+      full += e > 0.99;
+      mean += e;
+    }
+    std::printf("     posture %s: %zu MNs, mean e %.3f, %d at full, %ld spikes; leg torque clamps %zu steps\n", tag,
+                posture_mns.size(), posture_mns.empty() ? 0.0 : mean / posture_mns.size(), full, posture_spikes,
+                f.legs.clamped_steps());
+    std::string line;
+    for (const int &i : posture_dofs) {
+      const double mx = body.dofs[i].max_torque_model;
+      const double q = w.d->qpos[f.qadr[i]], qd = w.d->qvel[f.dadr[i]];
+      const double kp = mx / kPostureSatRad;
+      const double ask = kp * (posture_target[static_cast<std::size_t>(i)] - q) - kp * kPostureDampMs * 1e-3 * qd;
+      // the drive's capacity on the DOF: every MN pulling one way at full excitation
+      double cp = 0.0, cn = 0.0;
+      const std::size_t r = static_cast<std::size_t>(&i - posture_dofs.data()), nm = posture_mns.size();
+      if (posture_G.size() == posture_dofs.size() * nm)
+        for (std::size_t c = 0; c < nm; ++c) {
+          const double gx = posture_G[r * nm + c];
+          (gx > 0.0 ? cp : cn) += gx;
+        }
+      char b[160];
+      std::snprintf(b, sizeof b, " %s %+.1f deg (ask %+.2f got %+.2f cap %+.2f/%+.2f)", kDofs[i].motor,
+                    (posture_target[static_cast<std::size_t>(i)] - q) * 180.0 / M_PI, ask / mx,
+                    f.torque[static_cast<std::size_t>(i)] / mx, cp / mx, cn / mx);
+      line += b;
+      if (line.size() > 300) {
+        std::printf("      %s\n", line.c_str());
+        line.clear();
+      }
+    }
+    if (!line.empty())
+      std::printf("      %s\n", line.c_str());
+    // one DOF in detail (FOOT_DIAG_POSTURE_DOF, e.g. lh_ctr_pitch): every muscle unit on it
+    const char *one = std::getenv("FOOT_DIAG_POSTURE_DOF");
+    if (!one)
+      return;
+    const int i = nm_webots::fly::dof_index(one);
+    if (i < 0)
+      return;
+    std::vector<int> col(f.map.outputs.size(), -1);
+    for (std::size_t c = 0; c < posture_mns.size(); ++c)
+      col[static_cast<std::size_t>(posture_mns[c])] = static_cast<int>(c);
+    double sum = 0.0;
+    for (std::size_t u = 0; u < f.legs.units(); ++u) {
+      const auto &unit = f.legs.unit(u);
+      for (int d = 0; d < unit.dof_count; ++d) {
+        if (unit.dof[d] != i)
+          continue;
+        const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+        const double qa = w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
+        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
+        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
+        const double tq = unit.mirror[d] * unit.reading.force_uN * arm * body.muscle_length_ratio * 1e-9 *
+                          nm_webots::fly::torque_scale();
+        sum += tq;
+        const int c = col[static_cast<std::size_t>(unit.output)];
+        std::printf("       %s unit %s out %d (%s): e %.2f exc %.2f act %.2f L~ %.3f [%.2f %.2f] V~ %+.3f F %.2f of %.2f uN arm %+.4f mm "
+                    "torque %+.3f of max\n",
+                    one, g.name, unit.output, f.map.outputs[static_cast<std::size_t>(unit.output)].peripheral_target.c_str(),
+                    c >= 0 ? posture_e[static_cast<std::size_t>(c)] : -1.0,
+                    static_cast<std::size_t>(unit.output) < f.exc.size() ? f.exc[static_cast<std::size_t>(unit.output)] : -1.0,
+                    f.legs.activation(static_cast<std::size_t>(unit.output)), unit.reading.length_norm, g.lmin, g.lmax,
+                    unit.reading.velocity_norm, unit.reading.force_uN, unit.share * g.peak_force_uN * body.muscle_force_ratio,
+                    arm, tq / body.dofs[i].max_torque_model);
+      }
+    }
+    std::printf("       %s: muscle torque %+.3f of max (%.3e N m model), max %.3e\n", one,
+                sum / body.dofs[i].max_torque_model, sum, body.dofs[i].max_torque_model);
   }
   // Posture error (rad): rms and max over the driven DOFs, against the target.
   std::pair<double, double> posture_error() const {
@@ -323,12 +433,16 @@ struct Bench {
     rest.assign(w.d->qpos, w.d->qpos + w.m->nq);
     if (const char *e = std::getenv("FOOT_TEST_POSTURE"); e && *e) {
       posture = e;
-      if (posture != "neutral") {
-        std::fprintf(stderr, "FOOT_TEST_POSTURE: only \"neutral\" is defined\n");
+      if (posture != "neutral" && posture != "standing") {
+        std::fprintf(stderr, "FOOT_TEST_POSTURE: \"standing\" or \"neutral\"\n");
         std::exit(2);
       }
-      std::printf("test fixture: posture drive (%s) in the leg MNs, not a published posture yet; the tone's "
-                  "adductor spikes are off while it runs\n", posture.c_str());
+      std::printf("test fixture: posture drive (%s) in the leg MNs%s; a case with tone keeps its adductor train, "
+                  "the drive the other leg MNs\n", posture.c_str(),
+                  posture == "standing" ? ": derived: NeuroMechFly v2 neutral pose; front FTi measured (Dallmann "
+                                          "2025, tethered resting on a ball, PMID 40963018); no wall or ceiling "
+                                          "posture data exist for any fly"
+                                        : " (diagnostic: the NeuroMechFly v2 neutral pose)");
     }
   }
   int abdomen_held = 0;
@@ -531,7 +645,7 @@ struct Bench {
       ltm_next_ms = w.now_ms + 1000.0 / ltm_hz;
     }
     posture_step();
-    if (posture.empty() && flexor_hz > 0.0 && w.now_ms >= flexor_next_ms) {
+    if (flexor_hz > 0.0 && w.now_ms >= flexor_next_ms) {
       for (int o : tone_mns())
         fly().rate_drive.spike(static_cast<std::size_t>(o), w.now_ms);
       flexor_next_ms = w.now_ms + 1000.0 / flexor_hz;
@@ -631,6 +745,12 @@ struct Bench {
     return true;
   }
   // Set down on the pose's surface, then gravity turned to true vertical.
+  // The tilt's duration (real ms): FOOT_TEST_TILT_MS, 70 by default (the stress test); the
+  // slow tilt of the main hold test is 2000.
+  static double tilt_real_ms() {
+    const char *e = std::getenv("FOOT_TEST_TILT_MS");
+    return e ? std::max(1.0, std::atof(e)) : 70.0;
+  }
   void tilt(const Pose &p, const std::function<void()> &each = {}) {
     run(140.0, each);
     const V from = p.normal * -1.0, to{0, 0, -1};
@@ -641,8 +761,9 @@ struct Bench {
     if (norm(axis) < 1e-6)  // over the lid: turn over the fly's side
       axis = p.ahead;
     axis = axis * (1.0 / norm(axis));
-    const double t0 = w.now_ms, dur = 70.0 * time_stretch();
-    run(70.0, [&] {
+    const double tilt_ms = tilt_real_ms();
+    const double t0 = w.now_ms, dur = tilt_ms * time_stretch();
+    run(tilt_ms, [&] {
       const double a = angle * std::min(1.0, (w.now_ms - t0) / dur);
       gravity(from * std::cos(a) + cross(axis, from) * std::sin(a));
       if (each)
@@ -762,6 +883,7 @@ void test_hold(Bench &b, const std::string &out) {
         b.flexor_hz = c.flexor_hz;
         if (const char *th = std::getenv("FOOT_DIAG_TONE_HZ"); th && c.flexor_hz > 0.0)  // diagnostic only
           b.ltm_hz = b.flexor_hz = std::atof(th);
+        b.posture_setup();  // after the case's rates: a case with tone keeps its adductor MNs
         if (c.flexor_hz > 0.0 && p.name == "floor")
           std::printf("     %s tone: %zu leg MNs at %.0f Hz (%s), the claw flexor MNs at %.0f Hz\n", sex(s),
                       b.tone_mns().size(), b.flexor_hz,
@@ -770,6 +892,8 @@ void test_hold(Bench &b, const std::string &out) {
           std::printf("     %s %s: set down %.2f mm over the floor, %.2f mm under the lid (legs and all)\n", sex(s),
                       p.name.c_str(), b.floor_gap_mm, b.lid_gap_mm);
         b.tilt(p, each);
+        if (std::getenv("FOOT_DIAG_POSTURE_DUMP"))
+          b.posture_dump((std::string(sex(s)) + " " + p.name + " " + c.name + " start of hold").c_str());
         const V p0 = b.thorax();
         const auto on0 = b.pads_on_surface(p.name);
         std::array<V, 6> at0{};
@@ -784,9 +908,20 @@ void test_hold(Bench &b, const std::string &out) {
         // force on it and on the abdomen, body weights
         double body_max = 0.0, abdomen_max = 0.0;
         std::string body_geom;
+        // per foot over the hold: the mean contact area c and held shear S (body weights)
+        std::array<double, 6> c_sum{}, s_sum{};
+        long n_feet = 0;
         const double t0 = b.w.now_ms;
         b.run(1000.0, [&] {
           each();
+          {
+            const auto &ff = b.fly().feet.feet();
+            for (std::size_t l = 0; l < ff.size() && l < 6; ++l) {
+              c_sum[l] += ff[l].contact;
+              s_sum[l] += ff[l].shear_held / b.weight;
+            }
+            ++n_feet;
+          }
           double abd = 0.0;
           std::string top;
           const double body = b.body_bearing_bw(&abd, &top);
@@ -801,6 +936,8 @@ void test_hold(Bench &b, const std::string &out) {
             ++late;
           }
         });
+        if (std::getenv("FOOT_DIAG_POSTURE_DUMP"))
+          b.posture_dump((std::string(sex(s)) + " " + p.name + " " + c.name + " end of hold").c_str());
         // drift in fly units: mm and mm/s (model length / 8, speed / sqrt(8))
         const double drift = norm(b.thorax() + p0 * -1.0) / kBodyScale * 1e3;
         const double rms = std::sqrt(late_speed / std::max(1L, late)) / time_stretch() * 1e3;
@@ -830,7 +967,17 @@ void test_hold(Bench &b, const std::string &out) {
           << ",\"abdomen_bearing_max_bw\":" << abdomen_max << ",\"body_bearing_geom\":\"" << body_geom
           << "\",\"abdomen_held\":" << (b.abdomen_held ? "true" : "false") << ",\"posture\":"
           << (b.posture.empty() ? "null" : "\"" + b.posture + "\"") << ",\"posture_err_rms_rad\":" << b.posture_error().first
-          << ",\"posture_err_max_rad\":" << b.posture_error().second << ",\"feet\":" << feet_json(b.fly()) << "}\n";
+          << ",\"posture_err_max_rad\":" << b.posture_error().second << ",\"tilt_ms\":" << Bench::tilt_real_ms() << ",\"feet_hold_mean\":{\"c\":[" << [&] {
+               std::string t;
+               for (int l = 0; l < 6; ++l)
+                 t += (l ? "," : "") + std::to_string(c_sum[static_cast<std::size_t>(l)] / std::max(1L, n_feet));
+               return t;
+             }() << "],\"S_bw\":[" << [&] {
+               std::string t;
+               for (int l = 0; l < 6; ++l)
+                 t += (l ? "," : "") + std::to_string(s_sum[static_cast<std::size_t>(l)] / std::max(1L, n_feet));
+               return t;
+             }() << "]},\"feet\":" << feet_json(b.fly()) << "}\n";
         o.flush();
         const bool expect = c.adhesion || p.name == "floor";
         char what[520];
