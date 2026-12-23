@@ -14,7 +14,9 @@
 #   CARGO_TARGET_DIR  release builds of fly_pair_brains and aarnn_rust (ui_screenshot)
 #   GATE        command every heavy stage is started through (e.g. a temperature gate)
 #   CKPT_S      simulated seconds between checkpoints (5)
-#   ROBOT_RENDER cycles (path-traced, the default) or raster; CYCLES_GPU, CYCLES_SAMPLES,
+#   ROBOT_RENDER cycles (path-traced, the default), raster, or external (path-traced elsewhere
+#               into DIR/robot.mp4, e.g. render_progressive.sh while the loop runs; compose
+#               stops with rc 4 until it is there); CYCLES_GPU, CYCLES_SAMPLES,
 #               CYCLES_THREADS: see robot_cycles.sh
 #   MALE_CAM, FEMALE_CAM, STAGE, MALE_LABEL, FEMALE_LABEL   picture settings
 #   PROBE_TYPES oscilloscope cell types, best first; MALE_PROBES/FEMALE_PROBES override the choice
@@ -82,7 +84,9 @@ fork=(bash -c '"$@"; exit $?' fork)
 # The robot pane: path-traced in Blender Cycles from the recorded physics (ROBOT_RENDER=cycles,
 # the default: export_cycles.py, then robot_cycles.sh with CYCLES_GPU leasing the GPU), or the
 # MuJoCo raster view for a quick look only (ROBOT_RENDER=raster).
-if [ "${ROBOT_RENDER:-cycles}" = cycles ]; then
+if [ "${ROBOT_RENDER:-cycles}" = external ]; then
+  [ -e "$D/$name.mp4" ] || [ -e "$D/robot.mp4" ] || say "robot: rendered elsewhere into $D/robot.mp4, not there yet"
+elif [ "${ROBOT_RENDER:-cycles}" = cycles ]; then
   [ -e "$D/$name.mp4" ] || stage robot_export "$D/cycles/export/scene.json" \
     "${fork[@]}" systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G nice -n 10 \
     "$PY" -I "$S/export_cycles.py" $model "$run/physics_trace.jsonl" "$D/cycles/export" --fps 50 --size 1920x1080
@@ -115,6 +119,9 @@ capture() {
 if [ ! -e "$D/$name.mp4" ]; then
   capture male "$NETS/malecns_v1_complete.snapshot.json" 8 "${MALE_MEM:-26G}" "${MALE_CAM:-}" "${MALE_PROBES:-}"
   capture female "$NETS/banc_v888_complete.snapshot.json" 7 "${FEMALE_MEM:-18G}" "${FEMALE_CAM:-}" "${FEMALE_PROBES:-}"
+fi
+if [ ! -e "$D/$name.mp4" ] && [ ! -e "$D/robot.mp4" ]; then
+  say "compose: waiting for the robot pane $D/robot.mp4"; exit 4
 fi
 MALE_LABEL=${MALE_LABEL:-male CNS v1.0 connectome, complete - 211,577 neurons, 26.0 M connections} \
 FEMALE_LABEL=${FEMALE_LABEL:-BANC v888 connectome, complete - 188,508 neurons, 13.6 M connections} \

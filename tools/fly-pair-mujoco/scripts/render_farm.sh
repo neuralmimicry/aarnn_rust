@@ -27,9 +27,15 @@
 #      2026-12-23 sm01 measurement), SM01_ARGS / SM00_ARGS (render_cycles.py GPU options; default
 #      OptiX with OIDN on the CPU at tile 512, the smallest footprint; the OptiX denoiser only
 #      when the CPU is the bottleneck), FARM_HOSTS ("sm01 sm00"), SM00_PACE_DROP (0.85),
-#      SM00_PACE_FLOOR (0.5), FARM_WAIT_S (60).
+#      SM00_PACE_FLOOR (0.5), FARM_WAIT_S (60),
+#      FARM_NO_FINISH (1: stop once every frame of the export is back, without joining; for an
+#      export that is still growing, render_progressive.sh),
+#      SM01_CPU_FALLBACK (1; 0: sm01 never renders on the CPU either and waits for its GPU like
+#      sm00, e.g. while a closed loop shares flyjobs.slice's CPUs),
+#      SM01_RENDER_GIB (3): sm01 claims frames only while flyjobs.slice's anonymous memory plus
+#      this stays below the slice's MemoryHigh (a closed loop in the slice keeps its room).
 set -u
-[ $# -eq 3 ] || { sed -n 4,26p "$0"; exit 2; }
+[ $# -eq 3 ] || { sed -n 4,32p "$0"; exit 2; }
 exp=$(readlink -f "$1"); frames=$(readlink -f "$2"); out=$(readlink -f "$3")
 mkdir -p "$frames/.claim" || exit 1
 exec 9> "$frames/.farm.lock"
@@ -117,10 +123,21 @@ pace_ok() {  # sm00 only: the world's pace is above the floor and has not droppe
   return 0
 }
 
+sm01_room() {  # flyjobs.slice keeps SM01_RENDER_GIB below its MemoryHigh for a render (anonymous memory)
+  "${SSH[@]}" $SM01 'cg=/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value flyjobs.slice); \
+    hi=$(cat "$cg/memory.high"); [ "$hi" = max ] && exit 0; \
+    an=$(awk "\$1 == \"anon\" {print \$2}" "$cg/memory.stat"); \
+    [ $(( ${an:-0} + '"${SM01_RENDER_GIB:-3}"' * 1073741824 )) -lt "$hi" ]'
+}
+
 worker() {  # HOST
-  local h=$1 ab a b rc k fails=0
+  local h=$1 ab a b rc k fails=0 roomless=0
   while [ "$(missing)" -gt 0 ]; do
     if [ "$h" = sm00 ] && ! pace_ok 120; then say "sm00 STOPPED: $(cat "$frames/farm_sm00_stop.txt")"; return 1; fi
+    if [ "$h" = sm01 ] && ! sm01_room; then
+      [ $(( roomless++ % 30 )) -eq 0 ] && say "sm01: flyjobs.slice has no room for a render, waiting"
+      sleep "$wait_s"; continue
+    fi
     [ $fails -ge 3 ] && { say "$h STOPPED: 3 failed renders in a row (see $(host_dir "$h")/render.log)"; return 1; }
     ab=$(claim) || true
     [ -n "$ab" ] || { sleep 20; continue; }   # everything left is claimed by the other host
@@ -134,7 +151,7 @@ worker() {  # HOST
     # rc 3 / 4: GPU not spare / none; 75: MemAvailable guard; anything else: a release request
     # (the scope killed) or a failed render
     case $rc in 3|4|75) ;; *) [ "$(missing_in $a $b)" -eq $(( b - a )) ] && fails=$(( fails + 1 )) ;; esac
-    if [ "$h" = sm01 ] && [ $rc -ne 75 ]; then
+    if [ "$h" = sm01 ] && [ $rc -ne 75 ] && [ "${SM01_CPU_FALLBACK:-1}" = 1 ]; then
       k=$(first_missing_in $a $b)
       render_on sm01 $k $(( k + 1 )) cpu; rc=$?; fetch sm01 $k $(( k + 1 ))
       say "sm01 frame $k on the CPU: rc $rc"
@@ -167,6 +184,7 @@ pids=()
 for h in $hosts; do worker "$h" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
 [ "$(missing)" -eq 0 ] || { say "frames missing: $(missing)"; exit 1; }
+[ "${FARM_NO_FINISH:-0}" = 1 ] && { say "all $n frames back (FARM_NO_FINISH: not joined)"; exit 0; }
 say "all $n frames back; joining on sm01"
 d=$(host_dir sm01)
 "${RS[@]}" "$frames/" $SM01:$d/frames/ || exit 1
