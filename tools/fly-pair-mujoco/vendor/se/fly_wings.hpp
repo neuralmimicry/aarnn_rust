@@ -11,8 +11,8 @@
 // Power ([M] measured, [E] estimated, [D] derived or a design choice). The indirect flight
 // muscles (DLM, DVM) are asynchronous and stretch-activated: their MNs fire at ~5 Hz against
 // a ~200 Hz beat and set the mechanical power through the muscle's Ca2+ level, not the beat
-// itself. The IFM activation A (power_) follows the mean power-MN excitation with the
-// kinetics of the MECHANICAL POWER that Gordon & Dickinson measured after a step in MN rate:
+// itself. The IFM activation A (power_) follows the mean power-MN RATE with the kinetics of
+// the MECHANICAL POWER that Gordon & Dickinson measured after a step in MN rate:
 // rise tau 0.442 s, fall tau 1.79 s [M] (2006 PNAS 103:4311, Fig. 1d, PMID 16537527,
 // doi:10.1073/pnas.0510109103; they report no Ca2+ time constant, and none is published for
 // the IFM in vivo, so using these as the Ca2+-like integrator is [E]). Raising the MN rate
@@ -21,8 +21,12 @@
 // doi:10.1098/rsif.2012.1050), and aerodynamic power goes as (n * Phi)^3. Excitation u = 1 is
 // 20 Hz and hover 5 Hz (u = 0.25) on the spike drive's scale, which runs in brain (model)
 // time (fly_mn_rate_drive.hpp): 57 and 14 Hz real (an open scale question, LOCAL_CHANGES.md).
-// A rises faster than it falls, so it rectifies the spike ripple of the population trace and
-// settles somewhat above the mean excitation (wing_song_tests measures by how much).
+// The rate is a causal estimate: the mean of the power MNs' spike traces through a first-order
+// low-pass of tau kPowerRateTauMs = 200 ms real [D]. Fed the spike traces directly, A (whose
+// rise is faster than its fall) rectified their ripple and settled up to 30 % above the mean,
+// so the beat started at 1.7 Hz real. With the 200 ms window a regular train settles within
+// 4 % of its mean (the spike drive's own 2 ms sampling gives 2 % of that); the window adds
+// about 0.2 s to the rise, which G&D's 0.442 s step response already contains in part.
 // Thorax drive: the thorax oscillates while A >= u(2.2 Hz) and stops below u(1.2 Hz), real
 // mean power-MN rates (power_on, power_off) [D from M: 2.2 Hz is the lowest individual mean
 // DLM rate in sustained tethered flight, 4.25 +- 0.9 Hz overall (Iyengar & Wu 2014
@@ -492,7 +496,7 @@ class FlyWingMuscles {
     }
     for (auto &side : activation_)
       side.fill(0.0);
-    power_ = 0.0;
+    power_ = power_rate_ = 0.0;
     phase_ = 0.0;
     beat_ = false;
     extension_ = {};
@@ -549,7 +553,7 @@ class FlyWingMuscles {
     activation_[right ? 1 : 0][static_cast<std::size_t>(flight_class)] = value;
   }
   void set_power(double value) {
-    power_ = value;
+    power_ = power_rate_ = value;
     beat_ = power_ >= power_on();
   }
   // Set a wing's unfold state directly (probes and tests): open (latched, E = 1) or folded.
@@ -587,10 +591,12 @@ class FlyWingMuscles {
         drive[side][c] = u;
         activation_[side][c] = activation_step(activation_[side][c], u, dt_model_ms, fast);
       }
-    // IFM activation A: G&D 2006's power kinetics [M] as the Ca2+-like integrator [E],
-    // shared by both wings (one thorax)
+    // IFM activation A: G&D 2006's power kinetics [M] as the Ca2+-like integrator [E], on a
+    // causal rate estimate of the power MNs [D] (top of this file); one thorax, both wings
     const double u_power = power_count ? power_drive / power_count : 0.0;
-    power_ = activation_step(power_, u_power, dt_model_ms, {442.0, 1790.0});
+    const double dt_real_ms = std::max(0.0, dt_model_ms) / time_stretch();
+    power_rate_ = u_power + (power_rate_ - u_power) * std::exp(-dt_real_ms / kPowerRateTauMs);
+    power_ = activation_step(power_, power_rate_, dt_model_ms, {442.0, 1790.0});
     if (!beat_ && power_ >= power_on())
       beat_ = true;
     else if (beat_ && power_ < power_off())
@@ -686,6 +692,9 @@ class FlyWingMuscles {
   static constexpr double kPowerFullModelHz = 20.0;
   static constexpr double kPowerOnRealHz = 2.2;
   static constexpr double kPowerOffRealHz = 1.2;
+  // The power-MN rate estimate's window (real ms) [D]: about ten spikes of the 24 power MNs
+  // at the ON rate, short against the 0.442 s rise it feeds.
+  static constexpr double kPowerRateTauMs = 200.0;
   static double power_on() { return kPowerOnRealHz / time_stretch() / kPowerFullModelHz; }
   static double power_off() { return kPowerOffRealHz / time_stretch() / kPowerFullModelHz; }
   // Unfold state (see the top of this file): engaged at E >= 0.9 [D]; the bistable hinge
@@ -721,6 +730,7 @@ class FlyWingMuscles {
   std::vector<Channel> channels_;
   std::array<std::array<double, kFlightMuscles.size()>, 2> activation_{};
   double power_ = 0.0;
+  double power_rate_ = 0.0;  // causal rate estimate of the power MNs (excitation units)
   double phase_ = 0.0;
   bool beat_ = false;               // thorax drive on (A with hysteresis)
   std::array<bool, 2> open_{};      // the bistable hinge's state per wing

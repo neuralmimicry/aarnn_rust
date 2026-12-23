@@ -5,7 +5,12 @@
 usage: blender -b --factory-startup -P render_cycles.py -- EXPORT_DIR OUT_DIR
            [--start N] [--end N] [--samples 64] [--size 1920x1080] [--device auto|gpu|cpu]
            [--threads 4] [--dof-mm 1.5] [--shutter 0.5] [--denoiser oidn|optix]
+           [--gpu-kind auto|optix|cuda] [--tile N] [--denoise-device auto|cpu|gpu]
            [--save-blend PATH]
+
+GPU memory: --gpu-kind picks the backend (auto: OptiX first), --tile renders in N x N tiles
+(0: Cycles' default), --denoise-device cpu keeps OIDN off the GPU. Persistent data is off. Each
+frame's line gives Cycles' own peak memory (from the render stats) when it reports one.
 
 Writes OUT_DIR/frame_%06d.png for video frames [start, end). A frame already there is not
 rendered again, and each one is written under a temporary name and renamed when complete, so
@@ -54,6 +59,9 @@ dof_mm = arg("--dof-mm", 1.5, float)
 shutter = arg("--shutter", 0.5, float)
 save_blend = arg("--save-blend", None)
 denoiser = arg("--denoiser", "oidn")
+gpu_kind = arg("--gpu-kind", "auto").upper()
+tile = arg("--tile", 0, int)
+denoise_device = arg("--denoise-device", "auto")
 SCALE = 8.0  # model length per real length
 os.makedirs(out, exist_ok=True)
 
@@ -74,7 +82,8 @@ cy = sc.cycles
 if device != "cpu":
     prefs = bpy.context.preferences.addons["cycles"].preferences
     chosen = None
-    for kind in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+    kinds = ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL") if gpu_kind == "AUTO" else (gpu_kind,)
+    for kind in kinds:
         try:
             prefs.compute_device_type = kind
             prefs.get_devices()
@@ -104,7 +113,18 @@ cy.use_adaptive_sampling = True
 cy.adaptive_threshold = 0.02
 cy.use_denoising = True
 cy.denoiser = "OPTIX" if denoiser == "optix" and cy.device == "GPU" else "OPENIMAGEDENOISE"
-print(f"[cycles] {samples} samples, denoiser {cy.denoiser}, {W}x{H}", flush=True)
+if tile > 0:
+    cy.use_auto_tile = True
+    cy.tile_size = tile
+if denoise_device != "auto":
+    try:
+        cy.denoising_use_gpu = denoise_device == "gpu"
+    except (AttributeError, TypeError):
+        pass
+sc.render.use_persistent_data = False
+print(f"[cycles] {samples} samples, denoiser {cy.denoiser}, {W}x{H}, tile "
+      f"{cy.tile_size if cy.use_auto_tile else 'off'}, denoise on "
+      f"{'GPU' if getattr(cy, 'denoising_use_gpu', False) else 'CPU'}", flush=True)
 cy.max_bounces = 12
 cy.transmission_bounces = 12
 cy.transparent_max_bounces = 16
@@ -591,7 +611,21 @@ if save_blend:
     bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(save_blend))
 
 # ---------------------------------------------------------------- frames
+import re
 import time
+
+peak_mib = [0.0]
+
+
+def _stats(*args):  # Cycles' render stats: "... Mem:12.3M, Peak:45.6M ..."
+    for a in args:
+        if isinstance(a, str):
+            for m in re.finditer(r"Peak:?\s*([0-9.]+)\s*([MG])", a):
+                v = float(m.group(1)) * (1024.0 if m.group(2) == "G" else 1.0)
+                peak_mib[0] = max(peak_mib[0], v)
+
+
+bpy.app.handlers.render_stats.append(_stats)
 
 for f in range(start, end):
     path = os.path.join(out, f"frame_{f:06d}.png")
@@ -608,5 +642,6 @@ for f in range(start, end):
     dfd = os.open(out, os.O_RDONLY)
     os.fsync(dfd)
     os.close(dfd)
-    print(f"[cycles] frame {f} {time.time() - t0:.1f} s", flush=True)
+    print(f"[cycles] frame {f} {time.time() - t0:.1f} s, Cycles peak {peak_mib[0]:.0f} MiB",
+          flush=True)
 print(f"[cycles] done {start}..{end} -> {out}", flush=True)

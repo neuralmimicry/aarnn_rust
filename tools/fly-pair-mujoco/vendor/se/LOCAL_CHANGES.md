@@ -656,7 +656,8 @@ the wings). Labels: [M] measured, [E] estimated, [D] derived or a design choice.
 
 | Item | Value | Label and source |
 |---|---|---|
-| IFM activation A: rise / fall tau | 0.442 / 1.79 s real (was 0.44 / 1.79) | [M] as the mechanical-power kinetics after a step in MN rate, Gordon & Dickinson 2006 Fig. 1d, PMID 16537527, doi:10.1073/pnas.0510109103; as the Ca2+-like integrator [E] (no in-vivo IFM Ca2+ tau is published). The old comment called them Ca2+ kinetics: fixed. |
+| Power-MN rate estimate | mean spike trace through a first-order low-pass, tau 200 ms real | [D] about ten spikes of the 24 power MNs at the ON rate; short against the 0.442 s rise it feeds (adds about 0.2 s). Fed the raw spike traces, A rectified their ripple and settled up to 30 % above the mean, so the beat started at 1.70 (male) / 1.85 (female) Hz real; now within 4 % (2 % is the spike drive's own 2 ms sampling) |
+| IFM activation A: rise / fall tau | 0.442 / 1.79 s real (was 0.44 / 1.79), on the rate estimate | [M] as the mechanical-power kinetics after a step in MN rate, Gordon & Dickinson 2006 Fig. 1d, PMID 16537527, doi:10.1073/pnas.0510109103; as the Ca2+-like integrator [E] (no in-vivo IFM Ca2+ tau is published). The old comment called them Ca2+ kinetics: fixed. |
 | Power linear in Ca2+ | A sets power | [M] Lehmann, Skandalis & Berthe 2013, PMID 23486171, doi:10.1098/rsif.2012.1050 |
 | Thorax drive ON | A >= u(2.2 Hz real) = 0.0389 | [D from M] lowest individual mean DLM rate in sustained flight (4.25 +- 0.9 Hz overall), Iyengar & Wu 2014, PMID 25159538, doi:10.3109/01677063.2014.957827 |
 | Thorax drive OFF | A < u(1.2 Hz real) = 0.0212 | [D from M] the top of the grooming-burst DLM rates (mean ISI^-1 0.4-1.2 Hz), Lee, Iyengar & Wu 2019, PMID 30982417, doi:10.1080/01677063.2019.1581188 |
@@ -665,10 +666,10 @@ the wings). Labels: [M] measured, [E] estimated, [D] derived or a design choice.
 | Neither | b1, b3, i2, iii3 (and iii4, hg1) | tonic in flight [M] Lindsay, Sustar & Dickinson 2017, PMID 28132816, doi:10.1016/j.cub.2016.12.018. Song: b1, iii3 and iii4 no longer extend or fold the wing. |
 | Open tau | 4.8 ms real | [D from M] voluntary take-off opens a wing in 10.75-11.5 ms (Card & Dickinson 2008 Table 1) = about 2.3 tau |
 | Fold tau | 50 ms real | [E] (unchanged) |
-| Bistable hinge, latch margin | 0.1 of activation | [D] one isolated spike gives about 0.08, two spikes within about 4 ms real give 0.11-0.13; b2 is phasic in flight, so an open wing must stay open without it |
+| Bistable hinge, latch margin | 0.1 of activation | [D] one isolated spike gives about 0.08, two spikes within about 4 ms real give 0.11-0.13; b2 is phasic in flight, so an open wing must stay open without it. Kept as specified (coordinator); r16 measures the fraction of stance frames with an open wing; if the closed loop opens wings spuriously, a sustained-b2 criterion is next |
 | Engaged | E >= 0.9 while the thorax drive runs | [D]; clutch [M qualitative] Deora, Singh & Sane 2015, PMID 25605915, doi:10.1073/pnas.1412279112 |
 | Sine song power gate | full at A = power_on | [E] the former law's form (full at the beat threshold) |
-| Wingbeat senses (haltere, wing/tegula CS, notum) | follow an engaged wing (`flying()`) | [D] a thorax beat with both wings disengaged is not sensed; no source measures it |
+| Wingbeat senses (haltere, wing/tegula CS, notum) | follow an engaged wing (`flying()`) | [D] a thorax beat with both wings disengaged is not sensed; no source measures it. The halteres are mechanically coupled to the thorax (Deora et al. 2015), so haltere input during a folded-wing thorax beat is an open question |
 
 Unit tests (`tests/wing_song_tests.cpp` test_gate, both sexes; sm01 23 Dec, all checks pass):
 1. Folded wings with flight-level A (power MNs 5 Hz brain, A 0.25): the thorax beat runs, no
@@ -677,14 +678,14 @@ Unit tests (`tests/wing_song_tests.cpp` test_gate, both sexes; sm01 23 Dec, all 
    12.0 ms real after the burst starts.
 3. Power MNs silent: the beat stops when A falls below OFF (after 4.5 s real), not before
    (it runs on between OFF and ON); afterwards no stroke or lift although the right wing stays
-   open.
+   open. A regular 2.0 Hz real power-MN train does not start the beat; 2.4 Hz does.
 4. A stance-like pattern (regular trains: b2 0.7-1.6 Hz real, iii1 11-17 Hz real, b1/b3/i1/i2/iii3
    and the power MNs at the r14 male stance rates): both wings stay folded, no stroke or lift.
 
 Measurements (printed, not checks):
-- A rises faster than it falls, so it rectifies the spike ripple of the population trace and
-  settles above the mean excitation: a regular train starts the beat from 1.70 Hz real
-  (male) and 1.85 Hz real (female), not 2.2.
+- The lowest regular power-MN rate that starts the beat: 2.12 Hz real (male), 2.14 (female)
+  with the rate estimate (1.70 / 1.85 before it); the remaining 2-4 % is the spike drive's
+  2 ms sampling of its trace.
 - Poisson trains at the same stance rates do open wings: chance b2 doublets (two spikes within
   about 4 ms real) switch the latch (60 s real: stroking in 0.03-6.8 % of frames per wing).
   The networks' own r14 trains (open-loop replay, `target/flyc/scripts/unfold_replay.py`) had
@@ -693,4 +694,5 @@ Measurements (printed, not checks):
 Open scale question (not changed here): the spike drive's power scale (u = 1 at 20 Hz, hover
 5 Hz) is in brain (model) time, so hover is 14 Hz real against Gordon & Dickinson's 5 Hz; the
 steering scale (2 x the hover beat) is likewise in model time. The thresholds above are converted
-to model time, so they mean what they say in real Hz.
+to model time, so they mean what they say in real Hz. The hover set point goes to real Hz in r17
+(coordinator), with the JO fix: it matters only in flight, and r16 is about stance.

@@ -691,21 +691,30 @@ void test_gate(bool male) {
   check(on_between, "gate 3: hysteresis, the beat runs on between OFF and ON");
   check(c.flying == 0 && c.lift[0] == 0 && c.lift[1] == 0,
         "gate 3: no beat, no stroke or lift (the open wing stays still)");
-  // 3b. MEASUREMENT (not a check): the lowest regular power-MN rate that starts the beat
-  //     from rest within 6 s brain. A is a first-order lag with rise faster than fall, so it
-  //     rectifies the spike ripple of the population trace and settles above the mean
-  //     excitation: the beat can start below the nominal 2.2 Hz real.
+  // 3b. the thresholds mean real mean rates: A follows a causal rate estimate of the power
+  //     MNs (fly_wings.hpp kPowerRateTauMs), so a regular 2.0 Hz real train does not start
+  //     the beat and a 2.4 Hz one does (15 s brain, 5.3 s real: A is within 1 % of its level)
+  for (const double real_hz : {2.0, 2.4}) {
+    Rig r(male);
+    const GateStats d = gate_run(r, {r.power(real_hz / time_stretch())}, 15000.0, false);
+    std::printf("  3b. regular power-MN train %.1f Hz real: A %.4f (u %.4f), beat frames %ld\n",
+                real_hz, r.wings.power(), real_hz / time_stretch() / 20.0, d.beat);
+    check(real_hz < FlyWingMuscles::kPowerOnRealHz ? d.beat == 0 : d.beat > 0,
+          real_hz < FlyWingMuscles::kPowerOnRealHz
+              ? "gate 3b: a regular 2.0 Hz real train does not start the beat"
+              : "gate 3b: a regular 2.4 Hz real train starts the beat");
+  }
+  // measurement: the lowest regular rate that starts the beat within 15 s brain
   double start_real_hz = -1.0;
-  for (double real_hz = 1.20; real_hz <= 2.30 && start_real_hz < 0.0; real_hz += 0.05) {
+  for (double real_hz = 1.80; real_hz <= 2.40 && start_real_hz < 0.0; real_hz += 0.02) {
     Rig mid(male);
-    const GateStats d = gate_run(mid, {mid.power(real_hz / time_stretch())}, 6000.0, false);
+    const GateStats d = gate_run(mid, {mid.power(real_hz / time_stretch())}, 15000.0, false);
     if (d.beat > 0)
       start_real_hz = real_hz;
   }
-  std::printf(
-      "  3b. measurement: a regular power-MN train starts the beat from %.2f Hz real "
-      "(nominal ON %.1f Hz real; A settles above the mean excitation)\n",
-      start_real_hz, FlyWingMuscles::kPowerOnRealHz);
+  std::printf("  3b. measurement: a regular power-MN train starts the beat from %.2f Hz real "
+              "(nominal ON %.1f Hz real)\n",
+              start_real_hz, FlyWingMuscles::kPowerOnRealHz);
   // 4. a stance-like pattern: b2 0.7-1.6 Hz real, iii1 11-17 Hz real, the tonic steering
   //    classes and the power MNs at the rates the networks fired in stance (r14, male:
   //    power ~6.4 Hz real, b1 <= 6.8, b3 6.1, i1 15.9, i2 14.4, iii3 12.9 Hz real)
