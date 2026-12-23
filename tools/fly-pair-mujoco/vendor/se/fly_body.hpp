@@ -26,10 +26,13 @@
 // logs them once.
 //
 // Population coding (D58): all MNs of one muscle on one leg share that muscle's peak force,
-// equally except the fast/slow tibia extensor pair (FETi 9 : SETi 1, Azevedo et al. 2020),
-// so the force rises with the number of MNs recruited and their rates and never exceeds
-// the muscle's own peak force (fly_muscles.hpp). Proboscis classes divide one side's drive
-// by the MNs of that class on that side in the network.
+// equally except the fast/slow tibia extensor pair (FETi 9 : SETi 1, Azevedo et al. 2020)
+// and the front-leg tibia flexor, whose fast, intermediate and slow classes each get their
+// own share (FlexorClass, local change), so the force rises with the number of MNs
+// recruited and their rates and never exceeds the muscle's own peak force (fly_muscles.hpp;
+// on the front legs the flexor's peak is calibrated to Azevedo et al. 2020's measured
+// tibia force). Proboscis classes divide one side's drive by the MNs of that class on that
+// side in the network.
 //
 // Side mirroring is part of the table: an MN's action is the left-front musculoskeletal
 // muscle moved to the MN's leg, and each DOF carries a mirror sign derived from the body's
@@ -346,6 +349,8 @@ struct MnSpec {
   std::string peripheral_target;
   std::string confidence;
   std::string flags;
+  // Front-leg tibia flexor MNs: their motor-unit class (FlexorClass), -1 for every other MN.
+  int flexor_class = -1;
 };
 
 // ---------------------------------------------------------------------------------------
@@ -497,6 +502,52 @@ inline Leg leg_of(const std::string &side, const std::string &effector) {
 
 inline bool contains(const std::string &text, const char *part) {
   return text.find(part) != std::string::npos;
+}
+
+// ---------------------------------------------------------------------------------------
+// Front-leg tibia flexion by motor-unit class (local change, vendor/se/LOCAL_CHANGES.md
+// "Front-leg tibia flexion calibrated to Azevedo 2020"). Azevedo et al. 2020 (eLife
+// 9:e56754, PMID 32490810, doi:10.7554/eLife.56754) recorded the front-leg tibia flexor's
+// motor units as three classes: one fast MN (R81A07) on the large fibres in the middle of
+// the femur, 2-5 intermediate MNs (R22A08) on the proximal fibres, and a slow MN (R35C09),
+// "one of 8-9 motor neurons" on the fibres at the distal tip of the femur (muscle 41, the
+// "reductor", with its own tendon). The classes here:
+//   fast:          BANC tibia_flexor_Fast (the one BANC annotates as fast);
+//   intermediate:  every other tibia_flexor_muscle MN (male CNS: all of them, since it has
+//                  no fast annotation; their pool then carries the fast class's share too);
+//   slow:          accessory_tibia_flexor_muscle MNs (distal femur). Azevedo identified
+//                  one of them as slow; the others are given the class of the fibre
+//                  region they share (an inference, not a recording).
+enum class FlexorClass : int { fast = 0, intermediate = 1, slow = 2 };
+
+// Each class's share of the flexor's full force: single-spike force at the tibia tip
+// (Azevedo et al. 2020, Results and Fig. 4: fast ~10 uN, intermediate ~1 uN, slow
+// "<0.1 uN", taken at that bound) times the class's MN count (Discussion: 1 fast, 2-5
+// intermediate, 8-9 slow; midpoints 3.5 and 8.5). Derived: it assumes the same
+// twitch-to-tetanus ratio in every class (no Drosophila tetanic force by class was found).
+inline constexpr double kFlexorSpikeForceUN[3] = {10.0, 1.0, 0.1};
+inline constexpr double kFlexorClassCount[3] = {1.0, 3.5, 8.5};
+
+inline double flexor_class_fraction(int c) {
+  double total = 0.0;
+  for (int k = 0; k < 3; ++k)
+    total += kFlexorSpikeForceUN[k] * kFlexorClassCount[k];
+  return c >= 0 && c < 3 ? kFlexorSpikeForceUN[c] * kFlexorClassCount[c] / total : 0.0;
+}
+
+inline bool leg_is_front(Leg leg) { return leg == Leg::lf || leg == Leg::rf; }
+
+// The class of a resolved front-leg MN on the tibia flexor unit, or -1.
+inline int front_tibia_flexor_class(const MnSpec &s) {
+  if (!leg_is_front(s.leg))
+    return -1;
+  if (s.peripheral_target == "tibia_flexor_muscle")
+    return static_cast<int>(contains(s.cell_type, "Fast") || contains(s.cell_type, "fast")
+                                ? FlexorClass::fast
+                                : FlexorClass::intermediate);
+  if (s.peripheral_target == "accessory_tibia_flexor_muscle")
+    return static_cast<int>(FlexorClass::slow);
+  return -1;
 }
 
 inline bool alias_match(const char *aliases, const std::string &token) {
@@ -652,6 +703,13 @@ inline MnSpec resolve_mn_output(int row) {
     else if (contains(spec.cell_type, "SETi"))
       spec.kinetics = MnKinetics::slow;
     if (!spec.muscles.empty()) {
+      // front-leg tibia flexor: its class's kinetics (fly_muscles.hpp) and share (share_pools)
+      spec.flexor_class = front_tibia_flexor_class(spec);
+      if (spec.flexor_class >= 0) {
+        static constexpr MnKinetics kinetics[3] = {MnKinetics::fast, MnKinetics::intermediate,
+                                                   MnKinetics::slow};
+        spec.kinetics = kinetics[spec.flexor_class];
+      }
       spec.effector = Effector::leg_muscle;
       return spec;
     }
@@ -822,12 +880,37 @@ struct FlyMotorMap {
       double total = 0.0;
       for (std::size_t o : members)
         total += weight(outputs[o]);
+      // A front-leg tibia flexor pool whose MNs all have a class: each class gets its share
+      // of the muscle (flexor_class_fraction), split equally among that class's MNs on the
+      // leg. A class with no MN on the leg (the male CNS has no fast annotation) passes its
+      // share to the intermediate class, or without one to the other class present.
+      bool by_class = !members.empty();
+      int count[3] = {0, 0, 0};
+      for (std::size_t o : members) {
+        const int c = outputs[o].flexor_class;
+        by_class = by_class && c >= 0;
+        if (c >= 0)
+          ++count[c];
+      }
+      double frac[3] = {0.0, 0.0, 0.0};
+      if (by_class) {
+        for (int c = 0; c < 3; ++c)
+          frac[c] = flexor_class_fraction(c);
+        for (int c = 0; c < 3; ++c) {
+          if (count[c] > 0)
+            continue;
+          const int to = count[1] > 0 ? 1 : (count[0] > 0 ? 0 : 2);
+          frac[to] += frac[c];
+          frac[c] = 0.0;
+        }
+      }
       for (std::size_t o : members) {
         MnSpec &spec = outputs[o];
         spec.shares.resize(spec.muscles.size(), 0.0);
         for (std::size_t k = 0; k < spec.muscles.size(); ++k)
           if (spec.muscles[k] == key.second)
-            spec.shares[k] = weight(spec) / total;
+            spec.shares[k] = by_class ? frac[spec.flexor_class] / count[spec.flexor_class]
+                                      : weight(spec) / total;
         spec.pool = static_cast<int>(members.size());
         spec.force_share = spec.shares.empty() ? 0.0 : spec.shares[0];
       }

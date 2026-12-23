@@ -14,9 +14,14 @@ FONTB=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
 box="box=1:boxcolor=black@0.55:boxborderw=8"
 # The caption under the robot pane (TITLE overrides it, e.g. to mark a diagnostic preview).
 title=${TITLE:-"Drosophila melanogaster pair in a courtship chamber - AARNN connectome brains in closed loop, MuJoCo, real time"}
-# Brain captions (override for other networks); ':' and ',' need no escaping inside text='...'.
+# Brain captions (override for other networks). Inside text='...' a ',' needs no escaping but
+# a ':' does: the quotes protect it from the filtergraph, not from drawtext's own option
+# parser (a TITLE with "diagnostic: ..." broke the 23 Dec preview's compose), so every ':'
+# and the backslash itself are escaped here; a "'" cannot be quoted at all and is dropped.
 MALE_LABEL=${MALE_LABEL:-male CNS v1.0 connectome, 12,007 cells}
 FEMALE_LABEL=${FEMALE_LABEL:-BANC v888 connectome, 12,006 cells}
+esc() { local s=${1//\\/\\\\}; s=${s//\'/}; printf '%s' "${s//:/\\:}"; }
+title=$(esc "$title"); MALE_LABEL=$(esc "$MALE_LABEL"); FEMALE_LABEL=$(esc "$FEMALE_LABEL")
 publish() { sync "$1"; mv -f "$1" "$2"; sync "$(dirname "$2")"; }
 parts=$OUT.parts
 mkdir -p "$parts"

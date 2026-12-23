@@ -578,6 +578,15 @@ class World {
       f.qadr[i] = j >= 0 ? m->jnt_qposadr[j] : -1;
       f.dadr[i] = j >= 0 ? m->jnt_dofadr[j] : -1;
       f.act[i] = a;
+      // the muscles' torque limit above the motor rating (front FTi, fly_muscles.hpp): the
+      // actuator must pass it
+      if (a >= 0) {
+        const double lim = f.legs.torque_limit(i);
+        if (lim > m->actuator_ctrlrange[2 * a + 1]) {
+          m->actuator_ctrlrange[2 * a] = -lim;
+          m->actuator_ctrlrange[2 * a + 1] = lim;
+        }
+      }
       if (j < 0 || (a < 0 && !kDofs[i].kinematic))
         missing.push_back(jn);
     }

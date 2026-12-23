@@ -488,7 +488,7 @@ struct Bench {
       const auto k = static_cast<std::size_t>(i);
       if (!leg[k] || f.act[k] < 0 || kDofs[i].kinematic)
         continue;
-      const double mx = body.dofs[i].max_torque_model;
+      const double mx = f.legs.torque_limit(i);
       diff = std::max(diff, std::fabs(std::clamp(raw[k], -mx, mx) - f.torque[k]) / mx);
       f.torque[k] = std::clamp(tq[k], -mx, mx);
       w.d->ctrl[f.act[k]] = f.torque[k];
@@ -2344,12 +2344,136 @@ void test_capacity(Bench &b, const std::string &out) {
         np += row[static_cast<std::size_t>(i)] > 0.0;
         nn += row[static_cast<std::size_t>(i)] < 0.0;
       }
-      const double mx = body.dofs[i].max_torque_model;
+      const double mx = f.legs.torque_limit(i);
       const auto k = static_cast<std::size_t>(i);
       std::printf("capacity %s %-13s +%.3e / %.3e N m real (%+.3f / %+.3f of max %.2e), MNs %d / %d\n", sex(s), n.c_str(),
                   pos[k] / scale, neg[k] / scale, pos[k] / mx, neg[k] / mx, mx / scale, np, nn);
       o << sex(s) << "," << n << "," << pos[k] / scale << "," << neg[k] / scale << "," << pos[k] / mx << ","
         << neg[k] / mx << "," << mx / scale << "," << np << "," << nn << "\n";
+    }
+  }
+}
+
+// The front-leg tibia flexor calibration (vendor/se/fly_muscles.hpp, "Front-leg tibia flexion
+// calibrated to Azevedo 2020"; a body-model check, no physics run). Per sex and front leg, at
+// FTi 90 degrees, isometric: each class's MNs, their share sum and their full-activation torque
+// (uN mm real) and tibia-tip force at Azevedo's 0.417 mm lever, the sum against the target
+// (100 uN x 0.417 mm, x r^4 male) and the torque limit; then one MN of each class driven by
+// 1 and 2 spikes 10 ms real apart and by a 500 ms real full drive through the world's own
+// spike decoder (MnRateDrive) and activation, against Azevedo's single-spike forces (fast
+// ~10 uN, intermediate ~1 uN, slow < 0.1 uN; two spikes ~1.6x one). Writes fti_cal.csv.
+void test_fti_cal(Bench &b, const std::string &out) {
+  std::ofstream o(out + "/fti_cal.csv");
+  o << "sex,leg,class,mns,share_sum,full_uNmm,full_tip_uN,one_spike_tip_uN,two_spike_tip_uN,tetanus_tip_uN,"
+       "t_peak_one_real_ms\n";
+  static const char *kClass[3] = {"fast", "intermediate", "slow"};
+  const double lever = nm_webots::fly::kFrontTibiaProbeLeverMm;
+  for (int s = 0; s < 2; ++s) {
+    b.reset(s, poses()[0], true);
+    Fly &f = b.fly();
+    const auto &body = nm_webots::fly::motor_body(f.male);
+    const double r4 = body.muscle_force_ratio * body.muscle_length_ratio;
+    const double target = nm_webots::fly::kFrontTibiaTipForceUN * lever * r4;
+    for (const char *leg : {"lf", "rf"}) {
+      const int dof = dof_index(std::string(leg) + "_fti");
+      // anatomical angles: every DOF at neutral, this FTi at 90 degrees
+      std::vector<double> q(kDofCount), qd(kDofCount, 0.0);
+      for (int i = 0; i < kDofCount; ++i)
+        q[static_cast<std::size_t>(i)] = kDofs[i].neutral_rad;
+      q[static_cast<std::size_t>(dof)] = nm_webots::fly::kFrontTibiaCalibrationRad;
+      const auto torque_of = [&](const FlyLegMuscles &legs, int output) {
+        double t = 0.0;  // uN mm real, one output's units on this DOF
+        for (std::size_t u = 0; u < legs.units(); ++u) {
+          const auto &unit = legs.unit(u);
+          if (output >= 0 && unit.output != output)
+            continue;
+          const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+          for (int d = 0; d < unit.dof_count; ++d) {
+            if (unit.dof[d] != dof)
+              continue;
+            const double ql = kDofs[dof].neutral_rad + unit.lf_offset[d] +
+                              unit.mirror[d] * (q[static_cast<std::size_t>(dof)] - kDofs[dof].neutral_rad);
+            const double arm =
+                nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
+            t += unit.mirror[d] * unit.reading.force_uN * arm * body.muscle_length_ratio;
+          }
+        }
+        return t;
+      };
+      // full activation: the muscles' own step with every output at 1, held 1 s real
+      double sum = 0.0;
+      std::array<std::vector<int>, 3> members;
+      std::array<double, 3> share{0.0, 0.0, 0.0};
+      for (std::size_t o2 = 0; o2 < f.map.outputs.size(); ++o2) {
+        const auto &spec = f.map.outputs[o2];
+        if (spec.flexor_class < 0 || spec.leg != nm_webots::fly::leg_of_motor(std::string(leg) + "_fti"))
+          continue;
+        members[static_cast<std::size_t>(spec.flexor_class)].push_back(static_cast<int>(o2));
+        share[static_cast<std::size_t>(spec.flexor_class)] += spec.shares.empty() ? 0.0 : spec.shares[0];
+      }
+      const double dt = b.w.m->opt.timestep * 1e3;  // model ms
+      const auto run_class = [&](const std::vector<int> &outs, int spikes, double full_ms_real, double *t_peak) {
+        FlyLegMuscles legs(f.map, f.male);
+        MnRateDrive drive;
+        drive.configure(f.map, f.male);
+        std::vector<double> exc(f.map.outputs.size(), 0.0), tq(kDofCount, 0.0);
+        double now = 0.0, peak = 0.0;
+        const double end = (full_ms_real > 0.0 ? full_ms_real : 300.0) * time_stretch();
+        int fired = 0;
+        while (now < end) {
+          if (full_ms_real > 0.0) {
+            std::fill(exc.begin(), exc.end(), 0.0);
+            for (int o3 : outs)
+              exc[static_cast<std::size_t>(o3)] = 1.0;
+          } else {
+            while (fired < spikes && now >= fired * 10.0 * time_stretch()) {
+              for (int o3 : outs)
+                drive.spike(static_cast<std::size_t>(o3), now);
+              ++fired;
+            }
+            drive.excitation(now, exc);
+          }
+          std::fill(tq.begin(), tq.end(), 0.0);
+          legs.step(exc, q.data(), qd.data(), dt, tq.data());
+          double t = 0.0;
+          for (int o3 : outs)
+            t += torque_of(legs, o3);
+          if (t > peak) {
+            peak = t;
+            if (t_peak)
+              *t_peak = now / time_stretch();
+          }
+          now += dt;
+        }
+        return peak;
+      };
+      for (int c = 0; c < 3; ++c) {
+        const auto &outs = members[static_cast<std::size_t>(c)];
+        if (outs.empty()) {
+          std::printf("fti_cal %s %s %-12s no MN\n", sex(s), leg, kClass[c]);
+          o << sex(s) << "," << leg << "," << kClass[c] << ",0,0,0,0,0,0,0,0\n";
+          continue;
+        }
+        const double full = run_class(outs, 0, 1000.0, nullptr);
+        sum += full;
+        double tp = 0.0;
+        const double one = run_class({outs[0]}, 1, 0.0, &tp) / lever;
+        const double two = run_class({outs[0]}, 2, 0.0, nullptr) / lever;
+        const double tet = run_class({outs[0]}, 0, 500.0, nullptr) / lever;
+        std::printf("fti_cal %s %s %-12s %2zu MNs share %.3f: all full %.2f uN mm = %.1f uN at the tip; one MN: 1 spike "
+                    "%.3g uN (peak %.1f ms), 2 spikes %.3g uN (x%.2f), full %.3g uN\n",
+                    sex(s), leg, kClass[c], outs.size(), share[static_cast<std::size_t>(c)], full, full / lever, one, tp,
+                    two, one > 0.0 ? two / one : 0.0, tet);
+        o << sex(s) << "," << leg << "," << kClass[c] << "," << outs.size() << "," << share[static_cast<std::size_t>(c)]
+          << "," << full << "," << full / lever << "," << one << "," << two << "," << tet << "," << tp << "\n";
+      }
+      const double limit = f.legs.torque_limit(dof) / nm_webots::fly::torque_scale() * 1e9;
+      std::printf("fti_cal %s %s total %.2f uN mm (target %.2f) = %.1f uN at the tip; limit %.2f uN mm (rating %.2f)\n",
+                  sex(s), leg, sum, target, sum / lever, limit,
+                  body.dofs[dof].max_torque_model / nm_webots::fly::torque_scale() * 1e9);
+      check(std::fabs(sum / target - 1.0) < 0.02, std::string("fti_cal ") + sex(s) + " " + leg +
+                                                       ": all flexor MNs full give the measured torque (2 %)");
+      check(limit >= sum, std::string("fti_cal ") + sex(s) + " " + leg + ": the limit passes it");
     }
   }
 }
@@ -2691,6 +2815,8 @@ int main(int argc, char **argv) {
       test_shear_probe(b, out);
     else if (t == "capacity")
       test_capacity(b, out);
+    else if (t == "fti_cal")
+      test_fti_cal(b, out);
     else if (t.rfind("diag:", 0) == 0)
       test_diag(b, out, t);
     else {

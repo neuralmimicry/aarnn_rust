@@ -222,3 +222,46 @@ MN for ThC yaw +.
 - The male CNS's own counts are no clean reference either. In lh: TiFlx 9, AccTrFlx 8,
   TrFlx 1.
 - MANC MN types: Cheong et al. 2026 eLife 13, PMID 42474298, doi:10.7554/eLife.96084.
+
+## Front-leg tibia flexion calibrated to Azevedo 2020 (feat/fly-pair-complete, 23 Dec 2026)
+
+**Why.** The musculoskeletal tibia flexor unit (`LFTibia_flex_93434`, Ozdil et al. 2026:
+68 uN peak, a 0.014-0.015 mm arm) gives about 1 uN mm of FTi flexion, and every flexor MN of a
+leg (14-19) split it equally. Azevedo et al. 2020 (eLife 9:e56754, PMID 32490810,
+doi:10.7554/eLife.56754) measured the front leg: "close to 100 uN of force at the tip of the
+tibia" (Results; Fig. 1F one pull of ~85 uN), with the probe "near the end of the tibia,
+giving a lever arm of 417 +- 7 (s.d.) um" (Methods, mechanical stimulation, tibia at about
+90 degrees to the femur). That is 41.7 uN mm, about 40 times the model's, and twice the FTi
+torque clamp (20 uN mm). The Methods tie the 417 um lever to the mechanical-stimulation set-up;
+the active pulls of Fig. 1 state neither lever nor angle, and the text notes their force "may
+be slightly underestimated". The implied range is 85-100 uN at 0.417-0.518 mm (the probe at
+the tip of this body's 0.518 mm front tibia): 35.4-51.8 uN mm.
+
+**What (front legs only; the middle and hind legs are unchanged pending review).**
+- `fly_body.hpp`: front-leg tibia flexor MNs get a motor-unit class (`FlexorClass`,
+  `MnSpec::flexor_class`):
+  - fast: BANC `tibia_flexor_Fast`;
+  - intermediate: every other `tibia_flexor_muscle` MN (male CNS: all, it has no fast
+    annotation);
+  - slow: `accessory_tibia_flexor_muscle` MNs (distal femur, muscle 41). Azevedo identified
+    one of the 8-9 MNs there as slow; the others take the class of the fibre region they
+    share (an inference).
+  Each class gets its own share of the muscle, split equally among that class's MNs on the
+  leg: single-spike tip force x class count (fast 10 uN x 1, intermediate 1 uN x 3.5, slow
+  0.1 uN x 8.5; Azevedo 2020 Results, Fig. 4 and Discussion), 0.697 / 0.244 / 0.059. Derived:
+  it assumes one twitch-to-tetanus ratio for all classes. A class absent on a leg passes its
+  share to the intermediate class (male: the fast share is carried by his 5 Ti flexor MNs).
+  The classes' kinetics follow (`MnKinetics` fast / intermediate / slow).
+- `fly_muscles.hpp`: on the front legs the flexor unit's force is scaled
+  (`front_tibia_flexor_gain`, 41.7x) so that every flexor MN fully active, at FTi 90 degrees,
+  isometric, gives 100 uN x 0.417 mm = 41.7 uN mm (male x r^4 = 25.0). The arm curve and
+  tendon path are the musculoskeletal model's. The muscles' torque limit on front FTi
+  (`leg_muscle_torque_limit`) is raised to the top of the range, 51.8 uN mm (male 31.1); the
+  world widens the MuJoCo actuator's ctrlrange to match. The motor rating
+  (`max_torque_model`, 20 uN mm) is left as it was: it still scales the joint campaniform
+  sensilla and the test bench's posture drive.
+
+**Known gaps.** No tetanic force by class in Drosophila; the male CNS has no fast/intermediate
+annotation (his recruitment order is not represented); the accessory flexor has its own tendon
+in the fly but shares the flexor unit's geometry here; T2/T3 flexors, the extensor and the
+other leg muscles are not calibrated (leg-muscle proposal).

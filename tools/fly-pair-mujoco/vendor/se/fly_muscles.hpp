@@ -163,6 +163,61 @@ inline double sample(const double *xs, const double *ys, int n, double x) {
   return ys[n - 1];
 }
 
+// Front-leg tibia flexion calibrated to a measurement (local change, vendor/se/LOCAL_CHANGES.md
+// "Front-leg tibia flexion calibrated to Azevedo 2020"). The musculoskeletal flexor unit
+// (68 uN peak, a 0.014-0.015 mm arm) gives about 1 uN mm, while Azevedo et al. 2020 (eLife
+// 9:e56754, PMID 32490810, doi:10.7554/eLife.56754) measured "close to 100 uN of force at
+// the tip of the tibia" (Results; Fig. 1F: one pull of ~85 uN) with a probe "near the end
+// of the tibia, giving a lever arm of 417 +- 7 (s.d.) um" (Methods, mechanical stimulation,
+// with the tibia at about 90 degrees to the femur; the active pulls of Fig. 1 do not state
+// their lever or angle, and the text notes that force "may be slightly underestimated").
+// On the front legs the unit's peak force is scaled so that every flexor MN fully active,
+// at FTi 90 degrees, isometric, gives 100 uN x 0.417 mm = 41.7 uN mm (female; the male's
+// is Froude-scaled, x r^4). The tendon path and arm curve stay the musculoskeletal model's:
+// the measurement fixes the torque, not how it divides into force and arm. Implied range:
+// 85-100 uN at 0.417-0.518 mm (the probe at the tip of this body's 0.518 mm front tibia),
+// 35.4-51.8 uN mm. The middle and hind legs keep the uncalibrated unit (not measured; see
+// the leg-muscle proposal).
+inline constexpr double kFrontTibiaTipForceUN = 100.0;
+inline constexpr double kFrontTibiaProbeLeverMm = 0.417;
+inline constexpr double kFrontTibiaCalibrationRad = 1.5707963267948966;  // FTi 90 degrees
+// This body's front tibia, FTi to TiTa (NeuroMechFly v2 rig: 4.144 mm model / S).
+inline constexpr double kFrontTibiaLengthMm = 0.518;
+
+// The flexor unit's force gain on the front legs (female geometry; the male's ratio follows).
+inline double front_tibia_flexor_gain() {
+  static const double gain = [] {
+    const int m = muscle_index("LFTibia_flex_93434");
+    if (m < 0)
+      return 1.0;
+    const MuscleGeometry &g = kMuscles[m];
+    const MuscleDof &md = g.dofs[0];
+    const double q = kFrontTibiaCalibrationRad;
+    const double arm = sample(md.q_rad, md.r_mm, kMuscleSamples, q);
+    const double length = sample(md.q_rad, md.length_mm, kMuscleSamples, q);
+    const double norm = g.range[0] + (length - g.lengthrange_mm[0]) / g.optimal_length_mm;
+    const double fl = force_length(norm, g.lmin, g.lmax);
+    const double unit_torque = g.peak_force_uN * fl * arm;  // uN mm, all MNs fully active
+    return unit_torque > 0.0 ? kFrontTibiaTipForceUN * kFrontTibiaProbeLeverMm / unit_torque : 1.0;
+  }();
+  return gain;
+}
+
+// The leg muscles' torque limit on DOF i (model N m): the DOF's motor rating, except front
+// FTi, whose limit is raised to the top of the measured range (100 uN at the tip of the
+// 0.518 mm tibia = 51.8 uN mm female, x r^4 male) so that the measured torque is not
+// clipped. The rating itself (max_torque_model) still scales the joint campaniform
+// sensilla and the test bench's posture drive, which this change leaves as they were.
+inline double leg_muscle_torque_limit(int i, const MotorBody &body) {
+  const double rating = body.dofs[i].max_torque_model;
+  const std::string motor = kDofs[i].motor;
+  if (motor != "lf_fti" && motor != "rf_fti")
+    return rating;
+  const double measured = kFrontTibiaTipForceUN * kFrontTibiaLengthMm * body.muscle_force_ratio *
+                          body.muscle_length_ratio * 1e-9 * torque_scale();
+  return std::max(rating, measured);
+}
+
 // The state of one muscle unit after a step (real-fly units).
 struct MuscleReading {
   double length_norm = 0.0;
@@ -219,6 +274,9 @@ class FlyLegMuscles {
         unit.muscle = m;
         unit.leg = spec.leg;
         unit.share = k < spec.shares.size() ? spec.shares[k] : spec.force_share;
+        // front-leg tibia flexor MNs: the unit calibrated to the measured torque (above)
+        if (spec.flexor_class >= 0)
+          unit.share *= front_tibia_flexor_gain();
         const auto &geometry = kMuscles[m];
         for (int d = 0; d < geometry.dof_count && d < 3; ++d) {
           const std::string motor = leg_dof(spec.leg, geometry.dofs[d].dof);
@@ -236,6 +294,9 @@ class FlyLegMuscles {
     }
     activation_.assign(map.outputs.size(), 0.0);
     falling_.assign(map.outputs.size(), 0.0);
+    limit_.assign(kDofCount, 0.0);
+    for (int i = 0; i < kDofCount; ++i)
+      limit_[static_cast<std::size_t>(i)] = leg_muscle_torque_limit(i, *body_);
     clamped_ = 0;
   }
 
@@ -247,6 +308,13 @@ class FlyLegMuscles {
     return output < activation_.size() ? activation_[output] : 0.0;
   }
   std::size_t clamped_steps() const { return clamped_; }
+  // The muscles' torque limit on DOF i (model N m; leg_muscle_torque_limit).
+  double torque_limit(int i) const {
+    if (i < 0 || i >= kDofCount)
+      return 0.0;
+    return static_cast<std::size_t>(i) < limit_.size() ? limit_[static_cast<std::size_t>(i)]
+                                                       : body_->dofs[i].max_torque_model;
+  }
 
   // excitation: one value per network output (0..1). q, qdot: per body DOF (kDofs order),
   // model rad and rad/s. torque: per body DOF, model N m; this adds to it.
@@ -289,7 +357,7 @@ class FlyLegMuscles {
       torque[d.dof] += d.per_unit * activation_[static_cast<std::size_t>(d.output)];
     bool any = false;
     for (int i = 0; i < kDofCount; ++i) {
-      const double limit = body_->dofs[i].max_torque_model;
+      const double limit = torque_limit(i);
       if (std::fabs(torque[i]) > limit) {
         torque[i] = std::clamp(torque[i], -limit, limit);
         any = true;
@@ -306,6 +374,7 @@ class FlyLegMuscles {
   std::vector<ActivationKinetics> kinetics_;
   std::vector<double> activation_;
   std::vector<double> falling_;  // model ms each output's drive has been below its activation
+  std::vector<double> limit_;    // per DOF: the torque limit (model N m)
   std::size_t clamped_ = 0;
 };
 
