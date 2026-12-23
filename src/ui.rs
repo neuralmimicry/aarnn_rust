@@ -12676,7 +12676,7 @@ fn snap_pid_vec3(state: &mut UiPid3State, target: [f32; 3]) -> [f32; 3] {
 
 #[cfg(all(test, feature = "ui_screenshot"))]
 mod replay_probe_name_tests {
-    use super::{replay_label_matches, replay_probe_name, replay_row_ms};
+    use super::{ReplayRow, replay_label_matches, replay_probe_name, replay_row_ms};
 
     #[test]
     fn camera_fit_frames_the_robust_extent() {
