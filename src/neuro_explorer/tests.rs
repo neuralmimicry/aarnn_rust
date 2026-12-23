@@ -21,7 +21,12 @@ fn mat(rows: usize, cols: usize, f: impl Fn(usize, usize) -> f64) -> Matrix2 {
             data.push(f(r, c));
         }
     }
-    Matrix2 { rows, cols, data }
+    Matrix2 {
+        rows,
+        cols,
+        data,
+        csr: None,
+    }
 }
 
 /// 2 sensory -> 4 hidden (recurrent, cell 3 inhibitory) -> 1 output.
