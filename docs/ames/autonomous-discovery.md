@@ -101,9 +101,17 @@ These rules come from `discovery/registry.rs`:
 - **Pareto, not a weighted score.** Within a verdict class, the objectives are:
   - the worst ratio (lower is better);
   - instances per chip (higher is better; this is the pack-first rule);
-  - host reads and writes per step (lower is better).
+  - host reads and writes per step (lower is better);
+  - instances in real time on the board's measured host path (higher is better; `host_budget` below).
 
   `rank` is the front number. `functional_front` and `biological_front` mark the non-dominated sets, which are computed separately.
+- **Host budget (PROPOSED).** AMES is meant to accelerate AARNN, and a design the host cannot feed accelerates nothing. `host_budget` (on every ranked candidate and in `/discovery/best`) counts one update frame per per-step host write, at the harnesses' 1 ms step:
+  - `frames_per_bio_s`: frames one instance needs per biological second;
+  - `instances_real_time`: instances one Pi.Ka runs in real time on its measured bus (885 frames/s for the whole board, crowpi2, 5 Dec 2026), at most `per_chip` on each of its 4 chips;
+  - `speed_max`: biological seconds per wall second one instance can reach on that bus (`null` when the host path does not limit it);
+  - `instances_real_time_sequencer` and `speed_max_sequencer`: the same with the ASSUMED timed sequencer (1e5 frames/s per chip). This is for the hardware comparison only, and ranks nothing.
+
+  Comparator reads on IO5 are GPIO samples, not bus frames, so they are not counted. Within a verdict class, a design with `instances_real_time` ≥ 1 ranks before one with none; then the worst ratio, packing and host traffic decide as before. A design with one write per step needs 1000 frames/s, so none runs in real time on today's board. The search should favour designs with no per-step writes.
 - **Borderline.** A candidate is borderline when only some held-out instances pass the functional verdict, or when all pass it and only some pass the biological one. When the best candidate is borderline, its context and device earn another seed.
 
 ## 4. Hardware windows (validation)
