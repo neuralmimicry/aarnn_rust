@@ -805,17 +805,39 @@ written as new files and never replace one already there:
 - Where the filesystem refuses links, `renameat2(RENAME_NOREPLACE)`.
 - Where that flag is unsupported (`EINVAL` on NFS, `ENOSYS`,
   `EOPNOTSUPP`), a check and then a rename, with an `[alert]` once per
-  filesystem that the guarantee is weakened.
+  filesystem that the guarantee is weakened (it names both errnos). Only
+  `NotFound` from the check means the name is free; any other error
+  (`EIO`, `ESTALE`, `EACCES`) fails the placement.
 
 A transfer that fails, times out or is cancelled removes its temporary
 file. A reserved name already on disk is kept, and the next free name is
 reserved. A retired network's catalog is never written again. The rename
-to `catalog.retired.json` is serialised with the store's catalog writes.
+to `catalog.retired.json` is serialised with that network's catalog
+writes, through a per-network I/O lock. The generations map that the
+cluster lock reads is never held across I/O.
+
+Some backup files end up in no catalog: one placed after its transfer was
+abandoned (a timeout or a cancel), and one a scheduled backup wrote while
+its network was being retired (kept even when the retire is then
+refused). Each is logged at `[warn]` with its path and never removed
+automatically.
 
 The web UI remembers the networks the orchestrator runs, is building or
-retired (`_coordination/cluster-networks.json`). Ids only join that set,
-so an empty, partial or unreachable registry never makes a cluster network
-local. Until the set is known, nothing is stepped or saved. An empty
-answer counts only once it has held for two minutes. Only
-`NM_RUNTIME_LOCAL_NETWORKS` (per id) or `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1`
-(every copy) makes a cluster network local again.
+retired (`_coordination/cluster-networks.json`, with a `format` marker).
+Ids only join that set, so an empty, partial or unreachable registry never
+makes a cluster network local.
+- A file without the marker comes from an older release, which replaced
+  the ids on every answer. It seeds the ids but decides nothing.
+- The set is decided by an answer whose `startup_networks_known` is true.
+  From an older orchestrator, which does not send it, the set is decided by
+  an answer that runs a network, or by one running none that has held for
+  two minutes (a failed refresh starts that window again).
+- Until the set is decided, no workspace is stepped or written.
+- Each workspace handle takes its cluster flag from the set when it is
+  built. Every snapshot write checks the set: creation, controls,
+  imports, autosaves and the legacy migration. So no request can write a
+  cluster network's or an undecided copy's `latest.snapshot.json` or
+  baseline.
+- Only `NM_RUNTIME_LOCAL_NETWORKS` (per id) or
+  `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1` (every copy) makes a cluster network
+  local again.

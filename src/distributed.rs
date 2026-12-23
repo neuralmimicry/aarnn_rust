@@ -11334,6 +11334,43 @@ fn retire_backup_timeout() -> Duration {
 }
 
 /// Async mutexes taken by key (a network id, a node id), made on first use.
+/// A retire's mark that its network is being retired
+/// ([`crate::central_backup::OwnerBackupStore::retiring`]), cleared when the
+/// retire is refused, and also when it ends any other way (a panic): a mark
+/// left behind would keep the network's backups skipped for good.
+struct RetiringMark {
+    node: DistributedNode,
+    network_id: String,
+    /// This retire set the mark (or holds the network's gate) and clears it.
+    armed: bool,
+}
+
+impl RetiringMark {
+    /// Clear it now (a refused retire).
+    async fn clear(&mut self) {
+        if std::mem::take(&mut self.armed) {
+            self.node.unmark_retiring(&self.network_id).await;
+        }
+    }
+}
+
+impl Drop for RetiringMark {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        nm_err!(
+            "[alert] The retire of network {} ended without finishing; it is no longer marked as being retired, so its backups go on",
+            self.network_id
+        );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let node = self.node.clone();
+            let network_id = std::mem::take(&mut self.network_id);
+            runtime.spawn(async move { node.unmark_retiring(&network_id).await });
+        }
+    }
+}
+
 type KeyedGates = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// The gate of `key` in `gates`. Gates nobody holds or waits for are
@@ -17232,22 +17269,32 @@ impl DistributedNode {
         };
         // This network's backups only; a scheduled backup of it that is
         // running is waited for, within the same bound.
+        // Cleared whatever happens, a panic included: a mark left behind
+        // would keep the network's backups skipped for good.
+        let mut mark = RetiringMark {
+            node: self.clone(),
+            network_id: network_id.to_owned(),
+            armed: marked,
+        };
         let gate = self.network_backup_gate(network_id);
         let Ok(_gate) = tokio::time::timeout(timeout, gate.lock_owned()).await else {
-            if marked {
-                self.unmark_retiring(network_id).await;
-            }
+            mark.clear().await;
             return Err(Status::unavailable(format!(
                 "network {network_id} is not retired: a backup of it has been running for over {} s; nothing changed, retry later",
                 timeout.as_secs()
             )));
         };
+        // This retire holds the gate: the mark is its own now.
+        mark.armed = true;
         let result = self
             .retire_network_holding_gate(network_id, reason, timeout)
             .await;
         if result.is_err() {
             // Refused: nothing changed, and its backups go on.
-            self.unmark_retiring(network_id).await;
+            mark.clear().await;
+        } else {
+            // Retired: the mark was replaced by the tombstone.
+            mark.armed = false;
         }
         result
     }
@@ -17886,12 +17933,24 @@ impl DistributedNode {
         let mut reservation = reservation;
         for _ in 0..OWNER_BACKUP_NAME_ATTEMPTS {
             let path = reservation.path.clone();
-            let taken =
-                tokio::task::spawn_blocking(move || std::fs::symlink_metadata(path).is_ok())
-                    .await
-                    .unwrap_or(false);
-            if !taken {
-                break;
+            // Only a name that does not exist is free: a check that fails
+            // any other way (EIO, ESTALE, EACCES) fails the backup.
+            let probed = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(path))
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))
+                .and_then(|probed| probed);
+            match probed {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    let transfer = Err(format!(
+                        "cannot check {}: {error}",
+                        reservation.path.display()
+                    ));
+                    return self
+                        .finish_owner_backup(job, reservation, transfer, started)
+                        .await;
+                }
             }
             nm_err!(
                 "[warn] Owner backup {} of network {}: {} already exists and is kept; the next name is taken",
@@ -18116,6 +18175,7 @@ impl DistributedNode {
             }
             _ => (None, None),
         };
+        let written_file = matches!(transfer, Ok(Some(_))).then(|| reservation.path.clone());
         let OwnerBackupReservation {
             root,
             seq,
@@ -18152,12 +18212,23 @@ impl DistributedNode {
         // is recorded, written or removed (its file, if any, is kept).
         let recorded = backs_up(registered, store, job);
         let Some(catalog) = store.catalogs.get_mut(&job.network_id).filter(|_| recorded) else {
-            nm_err!(
-                "[warn] Owner backup {} of network {} from {} not recorded: the network is retired or no longer registered; its file (if written) is kept",
-                seq,
-                job.network_id,
-                job.owner
-            );
+            match &written_file {
+                // An orphan: never removed automatically, so an operator
+                // can find it.
+                Some(path) => nm_err!(
+                    "[warn] Owner backup {} of network {} from {} not recorded: the network is retired, being retired or no longer registered; {} is kept and is in no catalog",
+                    seq,
+                    job.network_id,
+                    job.owner,
+                    path.display()
+                ),
+                None => nm_err!(
+                    "[warn] Owner backup {} of network {} from {} not recorded: the network is retired, being retired or no longer registered",
+                    seq,
+                    job.network_id,
+                    job.owner
+                ),
+            }
             return OwnerBackupOutcome::default();
         };
         let (dropped, outcome) = match transfer {
@@ -28484,6 +28555,11 @@ impl DistributedNeuromorphic for DistributedNode {
                 .collect(),
             control_bearer_configured: self.control_auth.credentials().configured(),
             retired_networks: state.retired_network_ids().into_iter().collect(),
+            // Set once its startup networks are registered or pending (the
+            // start's placement hold is released).
+            startup_networks_known: state
+                .is_orchestrator
+                .then_some(!state.placement_hold.startup),
         }))
     }
 

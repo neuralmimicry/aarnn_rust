@@ -641,7 +641,21 @@ where
             // Never over a file already at `path` (a hard link, or a
             // no-replace rename where the filesystem has none).
             let (from, to) = (temp.clone(), path.to_path_buf());
-            tokio::task::spawn_blocking(move || crate::central_backup::link_new(&from, &to))
+            let (placed_tx, placed_rx) = tokio::sync::oneshot::channel();
+            let placing = Placing {
+                path: Some(path.to_path_buf()),
+                placed: placed_rx,
+            };
+            tokio::task::spawn_blocking(move || {
+                let placed = crate::central_backup::link_new(&from, &to);
+                // The write was abandoned while the file was placed: it
+                // stays, and nothing records it.
+                if let Err(Ok(_)) = placed_tx.send(placed) {
+                    log_orphan(&to);
+                }
+            });
+            placing
+                .wait()
                 .await
                 .map_err(|error| format!("cannot place {}: {error}", path.display()))?
                 .map_err(|error| {
@@ -668,6 +682,45 @@ where
     };
     partial.disarm();
     result
+}
+
+/// A new file being placed under its name on a blocking thread. A write
+/// dropped meanwhile (a timeout, a cancel) cannot stop that: a file placed
+/// then is an orphan nothing records, logged with its path (by whichever
+/// side sees it last) and never removed automatically.
+struct Placing {
+    path: Option<std::path::PathBuf>,
+    placed: tokio::sync::oneshot::Receiver<std::io::Result<crate::central_backup::NewName>>,
+}
+
+impl Placing {
+    async fn wait(
+        mut self,
+    ) -> Result<
+        std::io::Result<crate::central_backup::NewName>,
+        tokio::sync::oneshot::error::RecvError,
+    > {
+        let placed = (&mut self.placed).await;
+        self.path = None;
+        placed
+    }
+}
+
+impl Drop for Placing {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Ok(Ok(_)) = self.placed.try_recv()
+        {
+            log_orphan(&path);
+        }
+    }
+}
+
+fn log_orphan(path: &std::path::Path) {
+    nm_err!(
+        "[warn] snapshot transfer: {} was placed after its write was abandoned (a timeout or a cancel); it is kept and nothing records it",
+        path.display()
+    );
 }
 
 /// A partial transfer file, removed when its write is dropped before it
@@ -859,13 +912,38 @@ mod tests {
         // Two frames, then the owner never sends another.
         let stream =
             tokio_stream::StreamExt::chain(tokio_stream::iter(first), tokio_stream::pending());
-        let write = write_snapshot_stream_to_new_file_seeded(stream, &path, |_| false);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), write)
-                .await
-                .is_err(),
-            "the owner never finished"
+        let mut write = Box::pin(write_snapshot_stream_to_new_file_seeded(
+            stream,
+            &path,
+            |_| false,
+        ));
+        // Run it until its partial file is there, then drop it.
+        let partial_files = || {
+            std::fs::read_dir(&dir)
+                .expect("dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".partial-"))
+                .count()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while partial_files() == 0 {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), write.as_mut())
+                    .await
+                    .is_err(),
+                "the owner never finished"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the partial file is written"
+            );
+        }
+        assert_eq!(
+            partial_files(),
+            1,
+            "the partial file existed before the drop"
         );
+        drop(write);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::fs::read_dir(&dir).expect("dir").count() > 0 {
             assert!(

@@ -1192,6 +1192,48 @@ async fn the_scheduler_passes_a_network_being_retired_by() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A retire that ends without finishing (its task panics) never leaves its
+/// network marked as being retired: the scheduler would skip it for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_panics_leaves_its_network_unmarked() {
+    let root = temp_root("retire-panic");
+    let (orchestrator, _owner, _) = running_network(&root).await;
+    orchestrator
+        .state
+        .write()
+        .await
+        .owner_backups
+        .as_mut()
+        .expect("store")
+        .retiring
+        .insert("net".to_owned(), BTreeSet::new());
+    let mark = RetiringMark {
+        node: orchestrator.clone(),
+        network_id: "net".to_owned(),
+        armed: true,
+    };
+    let panicked = tokio::spawn(async move {
+        let _mark = mark;
+        panic!("the retire task panicked");
+    })
+    .await;
+    assert!(panicked.is_err());
+    eventually("the mark to be cleared", async || {
+        !marked_retiring(&orchestrator).await
+    })
+    .await;
+    let mut schedule = OwnerBackupSchedule::default();
+    let _ = orchestrator.next_owner_backup(&mut schedule).await;
+    due_now(&mut schedule, "net");
+    let job = orchestrator.next_owner_backup(&mut schedule).await;
+    assert_eq!(
+        job.map(|job| job.network_id).as_deref(),
+        Some("net"),
+        "backed up again"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A reserved backup name already taken on disk (a file the catalog does
 /// not list, as a half-done undo leaves) is kept, never replaced: the
 /// backup takes the next free name instead of exporting in vain.

@@ -122,7 +122,9 @@ command again to see the result. The reply then comes from the tombstone.
    - Where that flag is not supported either (`EINVAL`, as NFS answers,
      `ENOSYS` or `EOPNOTSUPP`), the name is checked and then renamed to. A
      file created between the check and the rename would be replaced, so
-     the orchestrator logs an `[alert]` once per filesystem. The production
+     the orchestrator logs an `[alert]` once per filesystem, with both
+     errnos. Only a name that does not exist counts as free. A check that
+     fails any other way (`EIO`, `ESTALE`, `EACCES`) fails the backup. The production
      store on NFS supports hard links, so it does not get this far.
    - A reserved name that is already on disk, for example a file left by
      an undo, is kept, and the backup takes the next free name.
@@ -150,7 +152,10 @@ A scheduled backup never waits behind a retire, because the scheduler
 passes the network by. A scheduled backup that was already running when the
 retire started, or an export that finishes after it, finds the network
 being retired or retired. It records nothing, writes no catalog, and
-removes no file. A file it wrote is kept.
+removes no file. A file it wrote is kept, and nothing records it. The
+orchestrator logs a `[warn]` with the file's path, so you can find it. The
+same is logged for a backup file placed after its transfer was abandoned (a
+timeout or a cancel). Such files are never removed automatically.
 
 Networks on the stable-worker profile are refused, because their workers
 ignore a legacy unload. Retire them through a stable migration.
@@ -184,9 +189,19 @@ ignore a legacy unload. Retire them through a stable migration.
     registry) or cannot be reached never turns a cluster network, the
     shared brain's included, into a local one.
   - A web UI with nothing remembered that cannot reach the orchestrator
-    steps and saves no workspace until the orchestrator answers. An
-    answer with no networks at all is believed only once it has held for
-    two minutes, since a restarting orchestrator gives that at first.
+    steps and writes no workspace until the orchestrator answers. Until
+    then it refuses every step, save, reset, new, repeat, import and
+    workspace creation. A `cluster-networks.json` written by an older
+    release (one without a `format`) only adds its ids: the older release
+    replaced the ids on every answer, so its file may be empty or partial.
+  - The orchestrator's status says when its startup networks are known
+    (`startup_networks_known`). An answer from an orchestrator that is
+    still starting decides nothing, however long its start takes. An
+    older orchestrator does not say so; an answer from one that runs no
+    network is believed only once it has held for two minutes.
+  - A workspace whose network the cluster runs is known as such from the
+    first request after a restart, not from the web UI's next scheduler
+    tick.
   - Only the operator turns a cluster network back into a local one:
     `NM_RUNTIME_LOCAL_NETWORKS=<id>,<id>` for those ids, or
     `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1` for every copy (the rollback to
@@ -255,12 +270,37 @@ The placeholder's spec does not declare the BANC source hashes. When the
 real connectome ships under the same id, its fleet spec must carry
 `source_sha256` and `prepared_sha256`. Without them it stays retired.
 
-Until then, do not roll the orchestrator back past this release. A release
-that predates tombstones does not read `retired.json`. If you must roll
-back, pause the network again afterwards. The rolled-back orchestrator does
-not find `catalog.json`, so it does not restore the placeholder from its
-backups. A worker that still reports the network does register it again
-under the old release, which starts a new catalog in the same directory.
+Until then, do not roll the orchestrator back past this release.
+
+### Rolling back past this release
+
+A release without retire support does not read `retired.json`. A worker
+that still reports a retired network registers it again under that release,
+which starts a new catalog at sequence 1 in the same directory. That
+release places backup files with a plain rename, so its `b<seq>-l<layers>`
+files replace the retired generation's files of the same names, and its
+pruning then deletes them.
+
+So, **before** any rollback to a release without retire support, move each
+retired network's directory into the archive, with the orchestrator
+stopped:
+
+```bash
+cd owner-backups
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p _retired
+mv -n <network> "_retired/<network>-$stamp"
+# mv -n can skip without an error: check that it moved.
+test ! -e <network> && test -d "_retired/<network>-$stamp" && echo moved
+```
+
+Do not roll back until each one prints `moved`. After the rollback, pause the
+network again: a worker that reports it registers it afresh.
+
+When you roll forward again, the network is not retired, because its
+tombstone is in the archive. Retire it again. Alternatively, before the
+first start, move its directory back with the same `mv -n` and check, but
+only if the old release did not create a new directory under that name.
 
 ## Other control actions: audit now, enforcement next
 
@@ -323,14 +363,24 @@ are not counted.
 - To undo a retire, do it by hand. The backups next to the tombstone are
   intact.
   1. Stop the orchestrator.
-  2. Move `retired.json` out of the network's directory. Do this first:
-     an orchestrator that starts with `retired.json` and `catalog.json`
-     side by side renames the catalog again.
-  3. Put the catalog back without replacing one that is there, by linking
-     it and then removing the old name:
+  2. Copy the backups the tombstone names (its `restore_points`)
+     somewhere safe. Once the network is no longer retired, they lose
+     their protection from pruning.
+  3. Rename `retired.json` in place, without replacing a file. Do this
+     before the catalog: an orchestrator that starts with `retired.json`
+     and `catalog.json` side by side renames the catalog again.
 
      ```bash
      cd owner-backups/<network>
+     stamp=$(date -u +%Y%m%dT%H%M%SZ)
+     mv -n retired.json "retired.json.undone-$stamp"
+     test ! -e retired.json && test -e "retired.json.undone-$stamp" && echo moved
+     ```
+
+  4. Put the catalog back without replacing one that is there, by linking
+     it and then removing the old name:
+
+     ```bash
      ln catalog.retired.json catalog.json && rm catalog.retired.json
      ```
 

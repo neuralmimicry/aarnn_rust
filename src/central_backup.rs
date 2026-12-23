@@ -500,23 +500,51 @@ pub enum NewName {
 ///    `renameat2(RENAME_NOREPLACE)`;
 /// 3. where that flag is unsupported (`EINVAL`, as the NFS client answers,
 ///    `ENOSYS`, `ENOTSUP`), a check that `to` is free and a rename, with an
-///    `[alert]` once per filesystem that the guarantee is weakened.
+///    `[alert]` once per filesystem that the guarantee is weakened. Only
+///    `NotFound` means free: any other error of the check (`EIO`,
+///    `ESTALE`, `EACCES`) is returned and nothing is renamed.
 pub fn link_new(from: &Path, to: &Path) -> std::io::Result<NewName> {
+    static WEAKENED: std::sync::OnceLock<std::sync::Mutex<HashSet<u64>>> =
+        std::sync::OnceLock::new();
     link_new_with(
         from,
         to,
-        |from, to| std::fs::hard_link(from, to),
-        rename_noreplace,
+        NewNamePrimitives {
+            link: |from: &Path, to: &Path| std::fs::hard_link(from, to),
+            rename_noreplace,
+            probe: |to: &Path| std::fs::symlink_metadata(to).map(|_| ()),
+            weakened: WEAKENED.get_or_init(Default::default),
+        },
     )
 }
 
-/// [`link_new`] with its two primitives given (tests force each fallback).
-fn link_new_with(
+/// What [`link_new`] does to the filesystem (tests force each fallback).
+struct NewNamePrimitives<'a, L, R, P> {
+    link: L,
+    rename_noreplace: R,
+    /// `Ok` when `to` exists.
+    probe: P,
+    /// The filesystems (devices) already alerted as weakened.
+    weakened: &'a std::sync::Mutex<HashSet<u64>>,
+}
+
+/// [`link_new`] with its primitives given.
+fn link_new_with<L, R, P>(
     from: &Path,
     to: &Path,
-    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-    rename_noreplace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> std::io::Result<NewName> {
+    primitives: NewNamePrimitives<'_, L, R, P>,
+) -> std::io::Result<NewName>
+where
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    R: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    P: FnOnce(&Path) -> std::io::Result<()>,
+{
+    let NewNamePrimitives {
+        link,
+        rename_noreplace,
+        probe,
+        weakened,
+    } = primitives;
     let how = match link(from, to) {
         Ok(()) => {
             if let Err(error) = std::fs::remove_file(from) {
@@ -531,17 +559,26 @@ fn link_new_with(
             }
             NewName::Linked
         }
-        Err(error) if hard_links_refused(&error) => match rename_noreplace(from, to) {
+        Err(link_error) if hard_links_refused(&link_error) => match rename_noreplace(from, to) {
             Ok(()) => NewName::RenamedNoReplace,
-            Err(error) if no_replace_unsupported(&error) => {
-                if weakened_on(to) {
+            Err(rename_error) if no_replace_unsupported(&rename_error) => {
+                if weakened_on(weakened, to) {
                     nm_err!(
-                        "[alert] Owner backups: the filesystem of {} supports neither hard links nor RENAME_NOREPLACE; new files there are placed with a check, then a rename, so the guarantee that no file is ever replaced is weakened (a file created between the two would be replaced)",
-                        to.parent().unwrap_or(to).display()
+                        "[alert] Owner backups: in {} neither a hard link ({}) nor RENAME_NOREPLACE ({}) places a new file; new files there are placed with a check, then a rename, so the guarantee that no file is ever replaced is weakened (a file created between the two would be replaced)",
+                        to.parent().unwrap_or(to).display(),
+                        link_error,
+                        rename_error
                     );
                 }
-                if std::fs::symlink_metadata(to).is_ok() {
-                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                // Only a name that does not exist is free: a check that
+                // fails any other way (EIO, ESTALE, EACCES) says nothing,
+                // and a rename then could replace a file.
+                match probe(to) {
+                    Ok(()) => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
                 }
                 std::fs::rename(from, to)?;
                 NewName::CheckedRename
@@ -559,7 +596,11 @@ fn link_new_with(
 }
 
 /// The filesystem refuses hard links (as opposed to `to` existing or
-/// `from` missing).
+/// `from` missing). `EPERM` is also what `fs.protected_hardlinks` gives
+/// for a file this user does not own, and what an immutable or append-only
+/// file gives: not a filesystem without links, but falling through is
+/// still safe, since neither later step ever replaces a file (the logged
+/// errno tells them apart).
 fn hard_links_refused(error: &std::io::Error) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -625,9 +666,8 @@ fn rename_noreplace(_from: &Path, _to: &Path) -> std::io::Result<()> {
 }
 
 /// Whether the weakened guarantee is news for the filesystem of `to` (its
-/// first check-then-rename there).
-fn weakened_on(to: &Path) -> bool {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<u64>>> = std::sync::OnceLock::new();
+/// first check-then-rename there), as recorded in `seen`.
+fn weakened_on(seen: &std::sync::Mutex<HashSet<u64>>, to: &Path) -> bool {
     #[cfg(unix)]
     let device = {
         use std::os::unix::fs::MetadataExt;
@@ -635,8 +675,7 @@ fn weakened_on(to: &Path) -> bool {
     };
     #[cfg(not(unix))]
     let device = 0;
-    SEEN.get_or_init(Default::default)
-        .lock()
+    seen.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(device)
 }
@@ -2129,14 +2168,31 @@ pub enum ForcedStep {
     Load,
 }
 
+/// One lock per network directory, held across that network's catalog
+/// I/O (writes and the retire's rename). The cluster state lock never
+/// waits on one: what it reads ([`OwnerBackupStore::unwritten_confirmations`])
+/// is the generations map, whose mutex is never held across I/O.
+type CatalogIoLocks = std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>;
+
+/// The I/O lock of the network directory `directory`.
+fn catalog_io_lock(locks: &CatalogIoLocks, directory: &str) -> Arc<std::sync::Mutex<()>> {
+    locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(directory.to_owned())
+        .or_default()
+        .clone()
+}
+
 /// A catalog to write, taken from the store under its lock. Writes of one
-/// store are serialised and an older catalog never replaces a newer one.
+/// network are serialised and an older catalog never replaces a newer one.
 #[derive(Debug)]
 pub struct CatalogWrite {
     root: PathBuf,
     generation: u64,
     catalog: BackupCatalog,
     written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    io: Arc<CatalogIoLocks>,
 }
 
 impl CatalogWrite {
@@ -2144,21 +2200,28 @@ impl CatalogWrite {
     /// network was retired meanwhile: a retired network's catalog is never
     /// written again (its tombstone, even unreadable, says so).
     pub fn write(self) -> Result<(), String> {
+        let network_id = &self.catalog.network_id;
+        let io = catalog_io_lock(&self.io, &safe_name(network_id));
+        let _io = io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newer_written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(network_id)
+            .is_some_and(|generation| *generation >= self.generation);
+        if newer_written {
+            return Ok(());
+        }
+        if std::fs::symlink_metadata(tombstone_path(&self.root, network_id)).is_ok() {
+            return Ok(());
+        }
+        save_catalog(&self.root, &self.catalog)?;
         let mut written = self
             .written
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if written
-            .get(&self.catalog.network_id)
-            .is_some_and(|generation| *generation >= self.generation)
-        {
-            return Ok(());
-        }
-        if std::fs::symlink_metadata(tombstone_path(&self.root, &self.catalog.network_id)).is_ok() {
-            return Ok(());
-        }
-        save_catalog(&self.root, &self.catalog)?;
-        written.insert(self.catalog.network_id.clone(), self.generation);
+        let newest = written.entry(network_id.clone()).or_default();
+        *newest = (*newest).max(self.generation);
         Ok(())
     }
 }
@@ -2169,16 +2232,14 @@ impl CatalogWrite {
 pub struct CatalogRetire {
     root: PathBuf,
     directory: String,
-    written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    io: Arc<CatalogIoLocks>,
 }
 
 impl CatalogRetire {
     /// Rename it (blocking); returns whether a catalog was renamed.
     pub fn rename(self) -> Result<bool, String> {
-        let _writes = self
-            .written
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let io = catalog_io_lock(&self.io, &self.directory);
+        let _io = io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         retire_catalog(&self.root, &self.directory)
     }
 }
@@ -2218,6 +2279,8 @@ pub struct OwnerBackupStore {
     catalog_generation: u64,
     /// Newest catalog generation written per network.
     catalogs_written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Serialises each network's catalog I/O ([`CatalogIoLocks`]).
+    catalog_io: Arc<CatalogIoLocks>,
     load_source_generation: u64,
     /// Newest generation written per network (writes may finish out of
     /// order; an older one never replaces a newer file).
@@ -2335,6 +2398,7 @@ impl OwnerBackupStore {
                 unavailable_alerts: HashSet::new(),
                 catalog_generation: 0,
                 catalogs_written: Arc::default(),
+                catalog_io: Arc::default(),
                 load_source_generation: 0,
                 load_sources_written: Arc::default(),
                 retired,
@@ -2518,14 +2582,14 @@ impl OwnerBackupStore {
     }
 
     /// The rename of a retired network's catalog in `directory` (see
-    /// [`retire_catalog`]), serialised with every [`CatalogWrite`] of this
-    /// store: a write either lands before it (and is renamed with it) or
+    /// [`retire_catalog`]), serialised with every [`CatalogWrite`] of that
+    /// network: a write either lands before it (and is renamed with it) or
     /// after it, when it finds the tombstone and is skipped.
     pub fn catalog_retire(&self, directory: &str) -> CatalogRetire {
         CatalogRetire {
             root: self.config.root.clone(),
             directory: directory.to_owned(),
-            written: Arc::clone(&self.catalogs_written),
+            io: Arc::clone(&self.catalog_io),
         }
     }
 
@@ -2538,6 +2602,7 @@ impl OwnerBackupStore {
             generation: self.catalog_generation,
             catalog,
             written: Arc::clone(&self.catalogs_written),
+            io: Arc::clone(&self.catalog_io),
         })
     }
 
@@ -5716,15 +5781,33 @@ mod tests {
     #[test]
     fn a_new_name_falls_back_when_the_filesystem_lacks_a_feature() {
         let root = temp_root("link-fallback");
-        let refused = |code| move |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(code));
-        let place = |name: &str, link_error: i32, rename_error: Option<i32>| {
-            let (from, to) = (root.join(format!("{name}.partial")), root.join(name));
-            std::fs::write(&from, name).unwrap();
-            let placed = match rename_error {
-                Some(code) => link_new_with(&from, &to, refused(link_error), refused(code)),
-                None => link_new_with(&from, &to, refused(link_error), rename_noreplace),
+        // This test's own record of alerted filesystems.
+        let seen = std::sync::Mutex::new(HashSet::new());
+        let errno = std::io::Error::from_raw_os_error;
+        let place_with =
+            |name: &str, link_error: i32, rename_error: Option<i32>, probe_error: Option<i32>| {
+                let (from, to) = (root.join(format!("{name}.partial")), root.join(name));
+                std::fs::write(&from, name).unwrap();
+                let placed = link_new_with(
+                    &from,
+                    &to,
+                    NewNamePrimitives {
+                        link: |_: &Path, _: &Path| Err(errno(link_error)),
+                        rename_noreplace: |from: &Path, to: &Path| match rename_error {
+                            Some(code) => Err(errno(code)),
+                            None => rename_noreplace(from, to),
+                        },
+                        probe: |to: &Path| match probe_error {
+                            Some(code) => Err(errno(code)),
+                            None => std::fs::symlink_metadata(to).map(|_| ()),
+                        },
+                        weakened: &seen,
+                    },
+                );
+                (placed, from, to)
             };
-            (placed, from, to)
+        let place = |name: &str, link_error: i32, rename_error: Option<i32>| {
+            place_with(name, link_error, rename_error, None)
         };
         // No hard links (EPERM, EXDEV, EOPNOTSUPP): the no-replace rename.
         for (name, code) in [
@@ -5737,6 +5820,7 @@ mod tests {
             assert_eq!(std::fs::read(&to).unwrap(), name.as_bytes());
             assert!(!from.exists());
         }
+        assert!(seen.lock().unwrap().is_empty(), "nothing weakened yet");
         // Nor RENAME_NOREPLACE (EINVAL on NFS, ENOSYS, EOPNOTSUPP): a check
         // and a rename.
         for (name, code) in [
@@ -5762,6 +5846,16 @@ mod tests {
             assert!(from.exists(), "the new file is left for its writer");
             std::fs::remove_file(from).unwrap();
         }
+        // A check that fails other than with NotFound says nothing: the
+        // error is returned and nothing is renamed over the file there.
+        for code in [libc::EIO, libc::ESTALE, libc::EACCES] {
+            let (placed, from, to) =
+                place_with("taken", libc::EPERM, Some(libc::EINVAL), Some(code));
+            assert_eq!(placed.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(std::fs::read(&to).unwrap(), b"kept", "errno {code}");
+            assert!(from.exists());
+            std::fs::remove_file(from).unwrap();
+        }
         // Other errors are not a missing feature: no fallback.
         let (placed, from, to) = place("enoent", libc::ENOENT, Some(libc::EINVAL));
         assert_eq!(placed.unwrap_err().raw_os_error(), Some(libc::ENOENT));
@@ -5769,8 +5863,10 @@ mod tests {
         let (placed, _, to) = place("eacces", libc::EXDEV, Some(libc::EACCES));
         assert_eq!(placed.unwrap_err().raw_os_error(), Some(libc::EACCES));
         assert!(!to.exists());
-        // The weakened guarantee is logged once per filesystem.
-        assert!(!weakened_on(&root.join("any")), "already logged above");
+        // The weakened guarantee is logged once per filesystem: all of the
+        // above were on one.
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(!weakened_on(&seen, &root.join("any")), "already logged");
         let _ = std::fs::remove_dir_all(root);
     }
 
