@@ -1516,7 +1516,13 @@ void test_rebora(Bench &b, const std::string &out) {
         << ",\"pads_min\":" << pads_min << ",\"hold_bw_at_peak\":" << hold_at_peak << ",\"max_hold_bw\":" << max_hold
         << ",\"first_pad_off_real_ms\":" << first_off_ms << ",\"force_bw_at_first_off\":" << first_off_bw << ",\"end\":\"" << why
         << "\",\"feet\":\"lf lm lh rf rm rh\",\"force_bw\":" << arr(f_at) << ",\"contact\":" << arr(c_at)
-        << ",\"shear_held_bw\":" << arr(s_at) << ",\"load_bw\":" << arr(l_at) << "}\n";
+        << ",\"shear_held_bw\":" << arr(s_at) << ",\"load_bw\":" << arr(l_at);
+      // steps on which a pad's friction took kTensileMuCap (pulled near its F: it holds less
+      // shear than the law), per foot, and the cap in force (FOOT_DIAG_TENSILE_MU_CAP)
+      std::array<double, 6> capped{};
+      for (std::size_t j = 0; j < 6; ++j)
+        capped[j] = static_cast<double>(b.fly().feet.feet()[j].capped);
+      o << ",\"capped_steps\":" << arr(capped) << ",\"tensile_mu_cap\":" << b.w.foot_cfg.tensile_mu_cap << "}\n";
       o.flush();
       std::printf("%s %s (posture %s): peak %.3f bw (literature %.1f) at %.0f ms real, moved %.3f mm, pads %d; "
                   "first pad off at %.0f ms (%.3f bw); max summed F %.3f bw; end: %s\n",
