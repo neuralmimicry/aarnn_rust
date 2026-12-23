@@ -185,8 +185,9 @@ impl ControlAuth {
         }
     }
 
-    /// Replace the credentials (tests; a rotated bearer).
-    pub fn set_credentials(&self, credentials: ControlCredentials) {
+    /// Replace the credentials, whatever the environment holds (tests).
+    #[cfg(test)]
+    pub(crate) fn set_credentials(&self, credentials: ControlCredentials) {
         *self
             .credentials
             .write()
