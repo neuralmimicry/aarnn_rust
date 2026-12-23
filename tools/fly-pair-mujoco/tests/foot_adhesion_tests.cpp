@@ -705,6 +705,10 @@ struct Bench {
       w.foot_cfg.shear_sensitive = std::atoi(s) != 0;
     if (const char *s = env("FOOT_DIAG_TENSILE_MU_CAP"))  // 0: friction on the net normal only
       w.foot_cfg.tensile_mu_cap = std::atof(s);
+    if (const char *s = env("FOOT_DIAG_UNFOLD_GAIN"))  // 1: no passive unfolding (before 4b)
+      w.foot_cfg.unfold_gain = std::atof(s);
+    if (const char *s = env("FOOT_DIAG_UNFOLD_REF_BW"))
+      w.foot_cfg.unfold_ref_bw = std::atof(s);
     if (const char *s = env("FOOT_DIAG_LTM_TENDON"))  // 0: no claw flexor pull on the pretarsus
       w.foot_cfg.ltm_tendon = std::atoi(s) != 0;
     if (const char *s = env("FOOT_DIAG_ATTACH_MS"))
@@ -738,13 +742,13 @@ struct Bench {
       }
       std::printf("diag: %d pretarsus slide limits at solref %s s\n", n, s);
     }
-    std::printf("diag overrides: solimp %s noslip %d (tol %g, solver tol %g) cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d band_from_contact %d\n",
+    std::printf("diag overrides: solimp %s noslip %d (tol %g, solver tol %g) cone %d impratio %g peel %g attach %g shear %g ltm_tita %g passive %g band %d armature %s tensile_mu_cap %g ltm_tendon %d band_from_contact %d unfold %g/%g bw\n",
                 env("FOOT_DIAG_SOLIMP") ? env("FOOT_DIAG_SOLIMP") : "-", w.m->opt.noslip_iterations,
                 w.m->opt.noslip_tolerance, w.m->opt.tolerance, w.m->opt.cone, w.m->opt.impratio, w.foot_cfg.peel_deg, w.foot_cfg.attach_ms,
                 w.foot_cfg.shear_ratio, ltm_tita_scale, w.foot_cfg.passive_fraction,
                 static_cast<int>(w.foot_cfg.band_falloff), env("FOOT_DIAG_ARMATURE") ? env("FOOT_DIAG_ARMATURE") : "-",
                 w.foot_cfg.tensile_mu_cap, static_cast<int>(w.foot_cfg.ltm_tendon),
-                static_cast<int>(w.foot_cfg.band_from_contact));
+                static_cast<int>(w.foot_cfg.band_from_contact), w.foot_cfg.unfold_gain, w.foot_cfg.unfold_ref_bw);
   }
   Fly &fly() { return w.fly[who]; }
   Fly &other() { return w.fly[1 - who]; }

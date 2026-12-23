@@ -61,13 +61,27 @@
 //            needs no peel rule of its own. Six pads at zero shear hold about 0.5 bw with
 //            the claw flexors in tetanus and 0.08 bw with none: a limp fly falls off a
 //            ceiling, as it should; a hanging insect pulls its legs towards its body.
-//   area     the law is capped by the pad's contact area: kPassiveFraction of it with no
-//            muscle at all (an estimate: 1 body weight per foot, flybody's claw adhesion
-//            at full control), rising to the whole pad as the long tendon muscle (claw
-//            flexor) pulls the unguitractor, flexes the claws and presses the pulvilli on
-//            the substrate (Niederegger and Gorb 2003, PMID 12804721, doi:10.1016/
-//            s0022-1910(03)00048-9), with the activation of that leg's own LTM motor
-//            neurons. The shear-free part (0.087 bw) scales with the area too.
+//   area     the law is capped by the pad's contact area: a passive part with no muscle at
+//            all, rising to the whole pad as the long tendon muscle (claw flexor) pulls the
+//            unguitractor, flexes the claws and presses the pulvilli on the substrate
+//            (Niederegger and Gorb 2003, PMID 12804721, doi:10.1016/s0022-1910(03)00048-9),
+//            with the activation of that leg's own LTM motor neurons. The shear-free part
+//            (0.087 bw) scales with the area too.
+//            The passive part (4b) is derived from the ant arolium (Federle and Endlein
+//            2004, PMID 18089023, doi:10.1016/j.asd.2003.11.001); fly data are qualitative
+//            only. Weaver ants walking upside down used about 14 % of their pads' greatest
+//            contact area (passive_fraction 0.14). Loaded with about 6 body weights they used
+//            about 60 %, and with the claw flexion corrected for, the area still differed
+//            2.1-fold: pads unfold passively when the leg pulls them towards the body
+//            (Federle et al. 2001, PMID 11353847, doi:10.1073/pnas.111139298). So the passive
+//            part rises with the pad's shear towards the body, from 0.14 to 2.1 x 0.14 at
+//            unfold_ref_bw per pad, linearly, and no further. unfold_ref_bw is the ants' 7
+//            body weights (their own and the load) shared by a tripod of three stance pads
+//            (derived; the abstract gives neither the stance count nor the load per pad).
+//            Flies' pulvilli are pressed and shifted towards the body as they make contact
+//            (Niederegger et al. 2002, PMID 11913814, doi:10.1007/s00359-001-0265-7), the
+//            qualitative fly evidence. Earlier the passive part was a flat 0.15 (an
+//            estimate: 1 body weight per foot, flybody's claw adhesion at full control).
 //   contact  the area is built only while the pad is pressed on the surface, with the
 //            attachment time constant, and is lost over the same time constant once the pad
 //            is off it; the shear the law reads follows with the same time constant (no
@@ -138,7 +152,12 @@ using nm_webots::fly::kLegPrefix;
 using nm_webots::fly::time_stretch;
 
 struct FootConfig {
-  double passive_fraction = 0.15;  // of the pad's full contact, without the LTM (estimate)
+  double passive_fraction = 0.14;  // of the pad's full contact, without the LTM or a pull
+                                   // (ants inverted, Federle and Endlein 2004)
+  double unfold_gain = 2.1;        // passive area at unfold_ref_bw over passive_fraction
+                                   // (same; 1: no passive unfolding, the earlier law)
+  double unfold_ref_bw = 7.0 / 3.0;  // shear towards the body for the full unfolding, bw per
+                                     // pad (derived: 7 bw over a tripod)
   double attach_ms = 5.0;          // real ms, contact area growth under load (estimate)
   double peel_deg = 30.0;          // rotation on the substrate that peels the pad (estimate)
   double reseat_ms = 100.0;        // real ms, the pad re-seats at a held angle (estimate)
@@ -377,7 +396,15 @@ class FlyFeet {
           f.seated = true;
           f.peel_held = 1.0;
         }
-        const double target = cfg_.passive_fraction + (1.0 - cfg_.passive_fraction) * f.flex;
+        // the passive area unfolds with the pull towards the body (4b: the shear held up to
+        // the last step), then the LTM flexes the claws and presses the rest of the pad
+        double passive = cfg_.passive_fraction;
+        if (cfg_.unfold_gain > 1.0 && cfg_.unfold_ref_bw > 0.0 && full > 0.0) {
+          const double ref = cfg_.unfold_ref_bw * full / kFootFullBw;
+          passive *= 1.0 + (cfg_.unfold_gain - 1.0) * std::min(1.0, f.shear_held / ref);
+        }
+        passive = std::min(1.0, passive);
+        const double target = passive + (1.0 - passive) * f.flex;
         if (target < f.contact || pressed[i])
           f.contact += (target - f.contact) * ramp;
         f.claw += (f.flex - f.claw) * ramp;
