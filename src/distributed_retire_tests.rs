@@ -914,6 +914,7 @@ async fn exports_are_serialised_per_owner_node_and_parallel_across_nodes() {
         owner: owner.to_owned(),
         layers: vec![0],
         playing: true,
+        neuron_model: String::new(),
         prune: false,
         for_retire: false,
     };
@@ -1009,6 +1010,7 @@ async fn scheduled_job(orchestrator: &DistributedNode) -> OwnerBackupJob {
         owner: "qc02".to_owned(),
         layers: owned_layers(orchestrator, "qc02").await,
         playing: true,
+        neuron_model: String::new(),
         prune: true,
         for_retire: false,
     }

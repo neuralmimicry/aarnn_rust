@@ -2545,6 +2545,8 @@ fn merge_cluster_snapshot_projection(
     merged.w_out = owner_snapshot(output_layer).w_out.clone();
     merged.p_out = owner_snapshot(output_layer).p_out.clone();
     merged.layer_range = None;
+    // The synapse counts of the matrices merged from the owners.
+    merged.present_synapses = Some(crate::runner::PresentSynapses::of_snapshot(&merged));
 
     #[cfg(feature = "growth3d")]
     {

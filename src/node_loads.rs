@@ -61,6 +61,28 @@ pub fn estimate_load_bytes(payload_bytes: u64, declared_peak_bytes: u64) -> u64 
     }
 }
 
+/// Admits building `Runner::new(net)` (a Reset, a preload's fallback) into
+/// the node's load budget now ([`LoadBudget::try_acquire_now`]), by
+/// [`crate::runner::estimate_configured_runner_bytes`]. Hold the permit
+/// until the build has replaced the runner it rebuilds. Refused: why, with
+/// the sizes.
+pub fn admit_configured_build(
+    what: &str,
+    net: &crate::config::NetworkConfig,
+    neuron_model: crate::sim::NeuronModel,
+) -> Result<LoadPermit, String> {
+    let bytes = crate::runner::estimate_configured_runner_bytes(net, neuron_model);
+    LoadBudget::node().try_acquire_now(bytes).map_err(|refused| {
+        format!(
+            "{what} refused: building its configured network ({} hidden layers of {} cells) needs about {} MB, and this node can allocate only {} MB beside what it runs and loads now",
+            net.num_hidden_layers,
+            net.num_hidden_per_layer_initial,
+            refused.bytes >> 20,
+            refused.available >> 20
+        )
+    })
+}
+
 /// A load the budget refused: its estimated peak is more than the node can
 /// still allocate for loads beside the networks it runs, with no other load
 /// running. Waiting would not help while those networks run, and starting
@@ -516,6 +538,68 @@ impl LoadBudget {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
+    }
+
+    /// Takes `bytes` now if they fit beside the loads running, without
+    /// waiting: for a build that runs under a network's lock (a Reset), which
+    /// must not wait for loads. Unlike [`Self::acquire_beside`], an oversize
+    /// build is refused even on a node that runs no network: it is a
+    /// fallback or a control action, never the node's only way to run.
+    ///
+    /// It never overtakes the loads that come first in line: the room of a
+    /// starved load (waiting [`STARVATION_AFTER`]), and with no load running
+    /// that of the oldest waiting one (the next to start), is kept for them.
+    /// That room is kept even for a waiting load that will itself be
+    /// refused (larger than the node can give it) until it is judged, at
+    /// its next look (when a load ends, or within 5 s): a Reset in that
+    /// window is refused, and can be sent again. Accepted: judging the
+    /// waiter's own admission here would duplicate `acquire_beside`'s rules
+    /// under this lock.
+    pub fn try_acquire_now(self: &Arc<Self>, bytes: u64) -> Result<LoadPermit, LoadRefused> {
+        // Not a load in line (M0d's owner count is of those): it runs at
+        // once or is refused.
+        let permit = |budget: Option<Arc<LoadBudget>>, bytes: u64| LoadPermit {
+            budget,
+            bytes,
+            waited: Duration::ZERO,
+            seniority: None,
+            loaded: false,
+            owner: false,
+        };
+        if bytes <= SMALL_LOAD_BYTES {
+            return Ok(permit(None, 0));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running == 0 {
+            state.idle_capacity = (self.idle_capacity)();
+        }
+        let usable_now = (self.usable_now)();
+        let capacity = usable_now.map_or(state.idle_capacity, |usable| {
+            state.idle_capacity.min(usable)
+        });
+        let known = usable_now.is_some() || state.idle_capacity > 0;
+        let now = Instant::now();
+        let oldest = state.waiting.keys().next().copied();
+        let reserved = state
+            .waiting
+            .iter()
+            .filter(|(place, _)| {
+                now.saturating_duration_since(place.0) >= STARVATION_AFTER
+                    || (state.running == 0 && Some(**place) == oldest)
+            })
+            .fold(0u64, |sum, (_, waiting)| sum.saturating_add(*waiting));
+        let committed = state.in_use.saturating_add(reserved);
+        if known && committed.saturating_add(bytes) > capacity {
+            return Err(LoadRefused {
+                bytes,
+                available: capacity.saturating_sub(committed),
+                networks_running: 0,
+            });
+        }
+        state.in_use = state.in_use.saturating_add(bytes);
+        state.running += 1;
+        drop(state);
+        Ok(permit(Some(Arc::clone(self)), bytes))
     }
 
     /// (bytes in use, loads running, loads waiting).
@@ -1083,6 +1167,50 @@ mod tests {
             .expect("starts after the oversize load")
             .unwrap();
         drop(next);
+    }
+
+    /// Second review of the stack, finding 9: a build admitted now (a
+    /// Reset, a preload's fallback) must not take the room a load that has
+    /// waited its turn is about to start in.
+    #[test]
+    fn a_build_taken_now_does_not_overtake_the_loads_first_in_line() {
+        let budget = LoadBudget::with_capacity(|| 4000 * MB);
+        let starved = (
+            Instant::now() - STARVATION_AFTER - Duration::from_secs(1),
+            1,
+        );
+        budget
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .insert(starved, 3000 * MB);
+        let refused = budget
+            .try_acquire_now(1500 * MB)
+            .err()
+            .expect("the starved load's 3000 MB is kept for it");
+        assert_eq!(refused.available, 1000 * MB);
+        let fits = budget.try_acquire_now(1000 * MB).expect("fits beside it");
+        assert_eq!(budget.usage(), (1000 * MB, 1, 1));
+        drop(fits);
+
+        // Nothing running: the oldest waiting load starts next, starved or
+        // not, and its room is kept too.
+        let mut state = budget.state.lock().unwrap();
+        state.waiting.clear();
+        state.waiting.insert((Instant::now(), 2), 3600 * MB);
+        drop(state);
+        assert_eq!(
+            budget
+                .try_acquire_now(600 * MB)
+                .err()
+                .expect("next in line")
+                .available,
+            400 * MB
+        );
+        budget.state.lock().unwrap().waiting.clear();
+        drop(budget.try_acquire_now(600 * MB).expect("no one in line"));
+        assert_eq!(budget.usage(), (0, 0, 0), "permits given back");
     }
 
     #[test]

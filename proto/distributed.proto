@@ -496,6 +496,29 @@ message Resources {
   // drops the refused load, places the network elsewhere and keeps it off
   // this node while the node lacks room for it. Absent from older workers.
   repeated LoadRefusal load_refusals = 65;
+  // Control commands this node refused (a Reset whose configured network did
+  // not fit in its load budget beside what it runs), reported like
+  // load_refusals. A refused Reset leaves this shard as it was while the
+  // others reset: the orchestrator stops the network on every node. Absent
+  // from older workers; older orchestrators ignore it.
+  repeated ControlRefusal control_refusals = 66;
+}
+
+// A control command a worker refused, rather than risk the networks it runs.
+message ControlRefusal {
+  string network_id = 1;
+  NetworkCommand.CommandType command_type = 2;
+  // Why, with the sizes, as the worker logged it.
+  string reason = 3;
+  // When it refused, in milliseconds since the Unix epoch: the orchestrator
+  // acts once per refusal.
+  uint64 refused_at_ms = 4;
+  // The refused command's NetworkCommand.control_issued_at_ms. The
+  // orchestrator ignores a refused Reset older than its own last rebuild
+  // of the network (a Reset or a New). A later Start, Stop or Repeat never
+  // supersedes one, and nor does a checkpoint a configuration update sends
+  // every node.
+  uint64 command_issued_at_ms = 5;
 }
 
 // A load a worker refused, rather than risk the networks it runs.
@@ -543,6 +566,13 @@ message HeartbeatRequest {
   // sending it again. Older workers never send it and always get the whole
   // view.
   uint64 known_view_generation = 8;
+  // The LoadNetwork path this worker takes, as bits of the memory model the
+  // orchestrator charges loads by (LOAD_MEMORY_MODEL_* in the runner): 1 =
+  // every snapshot imports into an import shell, without building the
+  // configured network first; 2 = a nearly empty dense matrix loads sparse
+  // by its density. Zero or absent: an older worker, which is declared the
+  // legacy charge (the costliest path).
+  uint32 load_memory_model = 9;
 }
 
 message HeartbeatResponse {
@@ -636,6 +666,45 @@ message NetworkCommand {
   // loads against its node-wide load budget with it. Zero: unknown, the
   // worker estimates it from payload_bytes.
   uint64 load_memory_bytes = 11;
+  // The load path load_memory_bytes was estimated for (the bits of
+  // HeartbeatRequest.load_memory_model); zero: the legacy path.
+  uint32 load_memory_model = 12;
+  // The estimate for the legacy path, the costliest: a worker whose path
+  // lacks a bit of load_memory_model charges at least this. Zero: unknown.
+  uint64 legacy_load_memory_bytes = 13;
+  // A START, STOP, RESET or REPEAT the orchestrator issued to every node of
+  // the network, or a LOAD_NETWORK of a NEW: when, by the issuing
+  // orchestrator's clock, in milliseconds since the Unix epoch, strictly
+  // increasing per network. A worker echoes it in a ControlRefusal. It
+  // clears that refusal once it applies a later RESET (by receipt order),
+  // or a NEW's load stamped later than the refused command that replaces
+  // the shard's runner (by this stamp: loads may arrive out of issue
+  // order). Zero: a node-local control (a migration's pause or resume), any
+  // other load, or an older orchestrator.
+  uint64 control_issued_at_ms = 14;
+  // The point-only reconstruction the checkpoint's import routes, and what
+  // load_memory_bytes and legacy_load_memory_bytes charge for it. A worker
+  // whose own NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS routes more charges
+  // itself the difference. Absent: it routes none, or the figure is not
+  // known (an older orchestrator or catalog entry), and the declared peaks
+  // stand.
+  PointReconstructionDemand point_reconstruction = 15;
+}
+
+// The point-only reconstruction a checkpoint's import routes (derived
+// anatomy, kept for display and export): runner::PointReconstructionCharge.
+message PointReconstructionDemand {
+  // Connections it routes with no limit: its non-zero weights between
+  // known cells (every cell of a matrix whose synapses are not counted).
+  uint64 connections = 1;
+  // Whether every matrix's synapses are counted: above a budget, the
+  // import then routes none.
+  bool counted = 2;
+  // The budget its network recorded (connections; 0, no limit), if any.
+  optional uint64 recorded_budget = 3;
+  // The connections the declared peaks charge: what the estimating
+  // process's own budget routes.
+  uint64 charged = 4;
 }
 
 message LoadPayloadRequest {

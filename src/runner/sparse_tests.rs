@@ -713,6 +713,456 @@ mod growth_parity {
         let changes = assert_runners_match(reference(), io_only, 200, 25);
         assert!(changes >= 1, "dense recurrence, sparse I/O: grew");
     }
+
+    /// M7.2b: dense-stored networks whose matrices load sparse by their
+    /// density grow, prune and learn exactly as their dense forms, step
+    /// for step (spikes, voltages, sizes, weights, presence, long-term
+    /// connections).
+    #[test]
+    fn matrices_sparse_by_density_grow_and_learn_like_dense() {
+        for (name, json, steps) in [
+            ("layer 0 growth", fast_growing_layer_zero(), 300),
+            ("growth and removal", growth_heavy_without_morphology(), 400),
+        ] {
+            let d = density_twin(&json, 0.0, 0);
+            let s = density_twin(&json, EVERY_MATRIX, 0);
+            assert!(
+                s.net.weight_storage.is_dense(),
+                "{name}: the setting is kept"
+            );
+            // Every matrix with cells: an empty one (no sensory channels,
+            // no outputs) has no density and keeps its storage.
+            let layers = s.w_hh_rec.len();
+            let (rows_in, cols_in) = s.in_dim();
+            let (rows_out, cols_out) = s.out_dim();
+            let expected = (
+                rows_in * cols_in > 0,
+                vec![true; layers],
+                rows_out * cols_out > 0,
+            );
+            assert_eq!(storage_of(&s), expected, "{name}");
+            let changes = assert_runners_match(d, s, steps, 25);
+            assert!(
+                changes >= 1,
+                "{name}: the network grew ({changes} size changes)"
+            );
+        }
+    }
+}
+
+// ------------------------------------------------- storage by density (M7.2b)
+
+/// A density threshold above any matrix's (fewer non-zero cells than 101 %
+/// of its cells): every `w_in`, recurrent and `w_out` matrix loads sparse.
+const EVERY_MATRIX: f64 = 1.01;
+
+/// `json` restored under dense storage with the density rule at `max` (0:
+/// off) from `min_bytes` dense.
+fn density_twin(json: &str, max: f64, min_bytes: u64) -> Runner {
+    let mut v: serde_json::Value = serde_json::from_str(json).expect("snapshot json");
+    v["net"]["weight_storage"] = serde_json::to_value(WeightStorage::Dense).expect("storage");
+    v["net"]["weight_storage_sparse_density_max"] = max.into();
+    v["net"]["weight_storage_density_min_bytes"] = min_bytes.into();
+    reimport(&v.to_string())
+}
+
+/// A runner restored from `text` (as `twin`, keeping its storage).
+fn reimport(text: &str) -> Runner {
+    let mut r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        NetworkConfig::default(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+    );
+    r.import_network_json(text).expect("import");
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    r.set_morpho_async(false);
+    r
+}
+
+/// M7.2b: a dense-stored network whose matrices load sparse by their
+/// density runs exactly as its dense form, step for step (one and two
+/// hidden layers, plasticity on, graded transmission). Growth: see
+/// `growth_parity::matrices_sparse_by_density_grow_and_learn_like_dense`.
+#[test]
+fn a_layer_sparse_by_density_steps_like_its_dense_form() {
+    for (layers, graded) in [(1, false), (2, false), (1, true)] {
+        let json = small_network(layers, false, true, graded);
+        let d = density_twin(&json, 0.0, 0);
+        let s = density_twin(&json, EVERY_MATRIX, 0);
+        assert!(
+            !d.any_sparse_weights(),
+            "the rule off keeps every matrix dense"
+        );
+        assert!(s.net.weight_storage.is_dense(), "the setting is kept");
+        // Every recurrent matrix the network stores (a network without
+        // growth keeps its profile's layers).
+        let stored = s.w_hh_rec.len();
+        assert_eq!(storage_of(&s), (true, vec![true; stored], true));
+        assert_runners_match(d, s, 120, 20);
+    }
+}
+
+/// With the defaults (5 %, from 64 MiB) BANC v888's recurrent matrix
+/// (18,189 x 18,189, no synapse) loads sparse, and so does one at 4 %; one
+/// at 6 %, one of unknown synapses, one under 64 MiB and any under routed
+/// morphology keep their storage.
+#[test]
+fn the_default_density_rule_takes_large_nearly_empty_matrices_only() {
+    let mut net = NetworkConfig::default();
+    net.use_morphology = false;
+    let banc = (18_189, 18_189);
+    let cells = 18_189u64 * 18_189;
+    let by_density = |net: &NetworkConfig, shape, synapses| {
+        sparse::sparse_by_density(net, shape, synapses, true)
+    };
+    assert!(by_density(&net, banc, Some(0)));
+    assert!(by_density(&net, banc, Some(cells * 4 / 100)));
+    assert!(!by_density(&net, banc, Some(cells * 6 / 100)));
+    assert!(!by_density(&net, banc, None), "synapses unknown: as stored");
+    // 64 MiB is 2,896.3 cells square.
+    assert!(!by_density(&net, (2_896, 2_896), Some(0)));
+    assert!(by_density(&net, (2_897, 2_897), Some(0)));
+    let mut morphology = net.clone();
+    morphology.use_morphology = true;
+    assert!(!by_density(&morphology, banc, Some(0)));
+    let mut off = net.clone();
+    off.weight_storage_sparse_density_max = 0.0;
+    assert!(!by_density(&off, banc, Some(0)));
+}
+
+/// The density decides strictly below the threshold, from the minimum
+/// size, and never for a network whose features sparse layers do not run
+/// (its import still succeeds, dense). A network sparse by density
+/// re-imports its own snapshot (CSR, dense storage) sparse; the metadata
+/// knows that one, and charges a matrix whose density only the import
+/// counts (dense `data`) as dense, more than the import holds.
+#[test]
+fn density_decides_storage_below_its_threshold_from_its_size() {
+    let json = small_network(1, false, true, false);
+    let d = density_twin(&json, 0.0, 0);
+    let (rows, cols) = d.w_hh_rec[0].dim();
+    let nonzero = d.w_hh_rec[0].iter().filter(|&&w| w != 0.0).count();
+    let density = nonzero as f64 / (rows * cols) as f64;
+    assert!(
+        density > 0.05 && density < 0.95,
+        "fixture density {density}"
+    );
+    let bytes = (rows * cols * 8) as u64;
+    assert!(density_twin(&json, density * 1.001, 0).rec_is_sparse(0));
+    assert!(!density_twin(&json, density * 0.999, 0).rec_is_sparse(0));
+    assert!(density_twin(&json, EVERY_MATRIX, bytes).rec_is_sparse(0));
+    assert!(!density_twin(&json, EVERY_MATRIX, bytes + 1).rec_is_sparse(0));
+
+    let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        edit(&mut v);
+        v.to_string()
+    };
+    let morphology = edited(&|v| v["net"]["use_morphology"] = true.into());
+    let r = density_twin(&morphology, EVERY_MATRIX, 0);
+    assert!(
+        !r.any_sparse_weights() && r.net.use_morphology,
+        "routed morphology: dense"
+    );
+    #[cfg(feature = "growth3d")]
+    {
+        let rewiring = |v: &mut serde_json::Value| {
+            v["net"]["aarnn_import_topology_rewire_enabled"] = true.into();
+            v["net"]["aarnn_import_topology_rewire_keep_fraction"] = 0.8.into();
+        };
+        let file = edited(&|v| {
+            rewiring(v);
+            v["runtime_state"] = serde_json::Value::Null;
+        });
+        assert!(
+            !density_twin(&file, EVERY_MATRIX, 0).any_sparse_weights(),
+            "import rewiring of a network file: dense"
+        );
+        let stepped = edited(&|v| rewiring(v));
+        assert!(
+            density_twin(&stepped, EVERY_MATRIX, 0).rec_is_sparse(0),
+            "with runtime state, rewiring does not run"
+        );
+    }
+
+    // A configuration turning routed morphology on is refused, as for any
+    // sparse layer, and the network keeps running as it was.
+    let mut s = density_twin(&json, EVERY_MATRIX, 0);
+    let mut cfg = s.net.clone();
+    cfg.use_morphology = true;
+    assert!(!s.apply_config(cfg));
+    assert!(!s.net.use_morphology && s.rec_is_sparse(0));
+
+    // Its own snapshot: CSR under dense storage, re-imported sparse.
+    let text = serde_json::to_string(&s.snapshot()).expect("snapshot json");
+    let back = reimport(&text);
+    assert!(back.rec_is_sparse(0) && back.net.weight_storage.is_dense());
+    assert_eq!(all_weights(&back), all_weights(&s));
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.loads_sparse() && !meta.loads_sparse_by_storage());
+    assert!(!decode(&text).loads_sparse(), "by its storage: dense");
+    let estimate = estimate_runner_memory(&meta, text.len() as u64);
+    assert!(estimate.steady > connection_heap_bytes(&back));
+
+    // Dense `data`: the metadata counts its synapses as the import does, and
+    // charges the sparse rows the import holds.
+    let dense_text = |max: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        v["net"]["weight_storage_sparse_density_max"] = max.into();
+        v["net"]["weight_storage_density_min_bytes"] = 0.into();
+        v.to_string()
+    };
+    let (on, off) = (dense_text(EVERY_MATRIX), dense_text(0.0));
+    let meta_on = decode_snapshot_metadata_from_slice(on.as_bytes()).expect("metadata");
+    let meta_off = decode_snapshot_metadata_from_slice(off.as_bytes()).expect("metadata");
+    assert!(meta_on.loads_sparse() && !meta_off.loads_sparse());
+    assert_eq!(meta_on.w_hh_rec[0].known_synapses(), Some(nonzero as u64));
+    assert!(meta_on.loads_sparse_by_density(rows, cols, nonzero as u64));
+    let charge = estimate_runner_memory_breakdown(&meta_on, on.len() as u64)
+        .matrices
+        .into_iter()
+        .find(|m| m.name == "w_hh_rec[0]")
+        .expect("w_hh_rec[0]");
+    assert!(charge.loads_sparse && !charge.csr);
+    assert_eq!(charge.synapses, nonzero as u64);
+    let loaded = reimport(&on);
+    assert!(loaded.rec_is_sparse(0));
+    assert!(
+        estimate_runner_memory(&meta_on, on.len() as u64).steady > connection_heap_bytes(&loaded)
+    );
+}
+
+/// Review of M7.2b: a density-sparse runner exports its matrix as CSR under
+/// dense storage. The current metadata charges it sparse, but a worker that
+/// predates the density rule loads it dense. Its estimate
+/// (`LOAD_MEMORY_MODEL_DENSITY_SPARSE` absent) charges that matrix dense, so
+/// an orchestrator can declare it what that worker allocates.
+#[test]
+fn a_worker_without_the_density_rule_is_charged_the_matrix_dense() {
+    let json = small_network(1, false, true, false);
+    let s = density_twin(&json, EVERY_MATRIX, 0);
+    assert!(s.rec_is_sparse(0));
+    let text = serde_json::to_string(&s.snapshot()).expect("snapshot json");
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.loads_sparse() && !meta.loads_sparse_by_storage());
+    let payload = text.len() as u64;
+    let item = |model: u32, wanted: &str| {
+        estimate_runner_memory_breakdown_for(&meta, payload, model)
+            .steady
+            .iter()
+            .find(|(item, _)| *item == wanted)
+            .map_or(0, |&(_, bytes)| bytes)
+    };
+    let without = LOAD_MEMORY_MODEL_IMPORT_SHELL;
+    let rec = meta.w_hh_rec[0];
+    let rec_dense = (rec.rows * rec.cols * 8) as u64;
+    assert!(rec_dense > 0);
+    assert!(
+        item(without, BREAKDOWN_DENSE_WEIGHTS)
+            >= item(LOAD_MEMORY_MODEL_CURRENT, BREAKDOWN_DENSE_WEIGHTS) + rec_dense
+    );
+    assert!(item(LOAD_MEMORY_MODEL_CURRENT, "sparse weight rows") > 0);
+    assert_eq!(item(without, "sparse weight rows"), 0);
+    for model in [without, LOAD_MEMORY_MODEL_LEGACY] {
+        let older = estimate_runner_memory_for(&meta, payload, model);
+        let current = estimate_runner_memory(&meta, payload);
+        // At least the current path's peak, by construction: on this small,
+        // dense fixture (a third of its cells) the sparse path is charged
+        // more, its morphology included.
+        assert!(older.import_peak >= current.import_peak, "model {model}");
+        assert!(older.steady >= current.steady, "model {model}");
+    }
+}
+
+/// Second review of the stack, finding 5: the peak a worker is charged is
+/// the largest of its paths' peaks, each on its own path's estimate. The
+/// peak (`load_peak_with_text`) is the text beside the decoded snapshot,
+/// or the import, whichever is higher: it rises with each figure, so the
+/// largest path's peak is the most any mix of the paths' figures gives.
+#[test]
+fn a_worker_is_charged_its_largest_paths_peak() {
+    let a = RunnerMemoryEstimate {
+        steady: 10,
+        import_peak: 100,
+        export_peak: 0,
+        decoded: 40,
+    };
+    let b = RunnerMemoryEstimate {
+        steady: 60,
+        import_peak: 105,
+        export_peak: 0,
+        decoded: 20,
+    };
+    let payload = 80;
+    assert_eq!(a.load_peak_with_text(payload), 120, "the text phase");
+    assert_eq!(b.load_peak_with_text(payload), 105, "the import");
+
+    let json = small_network(1, false, true, false);
+    let s = density_twin(&json, EVERY_MATRIX, 0);
+    for text in [
+        json.clone(),
+        serde_json::to_string(&s.snapshot()).expect("snapshot json"),
+    ] {
+        let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+        let payload = text.len() as u64;
+        for model in [
+            LOAD_MEMORY_MODEL_LEGACY,
+            LOAD_MEMORY_MODEL_IMPORT_SHELL,
+            LOAD_MEMORY_MODEL_DENSITY_SPARSE,
+            LOAD_MEMORY_MODEL_CURRENT,
+        ] {
+            let paths: Vec<u64> = (0..=LOAD_MEMORY_MODEL_CURRENT)
+                .filter(|&path| path & model == model)
+                .map(|path| {
+                    estimate_runner_memory_breakdown_for(&meta, payload, path)
+                        .estimate()
+                        .worker_load_peak(payload)
+                })
+                .collect();
+            let charged = worker_load_peak_for(&meta, payload, model);
+            assert_eq!(Some(charged), paths.iter().copied().max(), "model {model}");
+            assert!(
+                charged
+                    >= estimate_runner_memory_for(&meta, payload, model).worker_load_peak(payload),
+                "model {model}"
+            );
+            assert!(
+                charged >= worker_load_peak_for(&meta, payload, LOAD_MEMORY_MODEL_CURRENT),
+                "fewer bits are never charged less (model {model})"
+            );
+        }
+    }
+}
+
+/// Second review of the stack, finding 6: a presence matrix given as dense
+/// `data` is decoded dense whichever way its weights load. A snapshot whose
+/// matrices load sparse by their density is charged the decoded presence
+/// as one whose matrices load dense.
+#[test]
+fn dense_presence_is_charged_when_its_weights_load_sparse() {
+    let json = small_network(1, false, true, false);
+    let dense_text = |max: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        v["net"]["weight_storage_sparse_density_max"] = max.into();
+        v["net"]["weight_storage_density_min_bytes"] = 0.into();
+        v.to_string()
+    };
+    let (on, off) = (dense_text(EVERY_MATRIX), dense_text(0.0));
+    let meta_on = decode_snapshot_metadata_from_slice(on.as_bytes()).expect("metadata");
+    let meta_off = decode_snapshot_metadata_from_slice(off.as_bytes()).expect("metadata");
+    assert!(meta_on.loads_sparse() && !meta_off.loads_sparse());
+
+    // Every presence matrix's counters, as `u32` vectors grown by doubling.
+    let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let presence = [&v["p_in"], &v["p_out"]].into_iter().chain(
+        ["p_fwd", "p_bwd", "p_rec"]
+            .into_iter()
+            .filter_map(|k| v[k].as_array())
+            .flatten(),
+    );
+    let expected: u64 = presence
+        .filter_map(|p| p["data"].as_array())
+        .map(|data| match data.len() as u64 {
+            0 => 0,
+            n => n.next_power_of_two() * 4,
+        })
+        .sum();
+    assert!(expected > 0, "the fixture stores dense presence");
+    assert_eq!(meta_on.presence_dense_decoded_bytes, expected);
+    assert_eq!(meta_off.presence_dense_decoded_bytes, expected);
+
+    let decoded = |meta: &SnapshotMetadata, text: &str| {
+        estimate_runner_memory_breakdown(meta, text.len() as u64)
+            .import_decoded
+            .into_iter()
+            .find(|(item, _)| *item == "decoded dense weights and presence")
+            .map(|(_, bytes)| bytes)
+            .expect("decoded item")
+    };
+    let charged_on = decoded(&meta_on, &on);
+    assert!(charged_on >= expected);
+    assert_eq!(
+        charged_on,
+        decoded(&meta_off, &off),
+        "the same dense data is decoded"
+    );
+}
+
+/// The census of a section the metadata pass does not model item by item
+/// (`DecodedFootprint`) charges what its decode gives it by the rules its
+/// documentation gives, the same streamed as from a value already decoded.
+#[test]
+fn the_decoded_footprint_charges_a_skipped_section() {
+    let footprint = |json: &str| {
+        let streamed: DecodedFootprint = serde_json::from_str(json).expect("census");
+        let value: serde_json::Value = serde_json::from_str(json).expect("value");
+        assert_eq!(streamed, DecodedFootprint::of_value(&value), "{json}");
+        streamed.bytes()
+    };
+    assert_eq!(footprint("1.5"), 8);
+    // An absent `Option` of a vector or a string takes their header.
+    assert_eq!(footprint("null"), 24);
+    assert_eq!(footprint("\"abc\""), 24 + 3);
+    assert_eq!(footprint("[]"), 24);
+    // Five numbers: a header and room for eight.
+    assert_eq!(footprint("[1, 2, 3, 4, 5]"), 24 + 8 * 8);
+    // Some of them `null`: `Option`s, a tag each.
+    assert_eq!(footprint("[1.5, null, 2.5]"), 24 + 4 * 16);
+    assert_eq!(footprint("[null, null]"), 24 + 4 * 24);
+    // An object outside any collection: the larger of a struct (its fields
+    // inline) and a map, here the map: two entries in four buckets of a
+    // 24-byte key beside the largest value and a control byte, then 16
+    // control bytes, the keys and the values' heaps.
+    assert_eq!(
+        footprint(r#"{"x": 1.0, "y": [1, 2]}"#),
+        48 + 4 * (24 + 24 + 1) + 16 + 2 + 4 * 8
+    );
+    // Integer keys: a map wherever it is.
+    assert_eq!(
+        footprint(r#"{"1": 1, "2": 2, "30": 3}"#),
+        48 + 4 * (24 + 8 + 1) + 16 + 4
+    );
+    // A vector of objects with the same keys: structs, the largest in
+    // every slot with its margin, its fields' heaps beneath.
+    assert_eq!(
+        footprint(r#"[{"x": 1.0, "y": [1, 2]}]"#),
+        24 + 4 * (8 + 24 + 8) + 4 * 8
+    );
+    assert_eq!(
+        footprint(r#"[{"a": 1, "b": "xy"}, {"a": 2, "b": "z"}]"#),
+        24 + 4 * (8 + 24 + 8) + 3
+    );
+    // With different keys too: structs that leave a default field out
+    // (`skip_serializing_if`), the largest in every slot.
+    assert_eq!(
+        footprint(r#"[{"a": 1}, {"a": 1, "b": "xy"}]"#),
+        24 + 4 * (8 + 24 + 8) + 2
+    );
+    // A struct nested in a struct in a collection is a struct.
+    assert_eq!(footprint(r#"[{"p": {"x": 1, "y": 2}}]"#), 24 + 4 * (16 + 8));
+
+    // A snapshot's stored morphology and other unmodelled sections are
+    // counted, and the decoded phase charges them.
+    let json = small_network(1, false, true, false);
+    let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let morph = serde_json::json!({"segments": vec![[0.5f32; 3]; 1000]});
+    v["runtime_state"]["morph"] = morph.clone();
+    v["topo"] = serde_json::json!({"positions": vec![[0.25f64; 3]; 500]});
+    let text = v.to_string();
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.stores_morphology);
+    // Each point: a vector of three, room for four.
+    let segments = 24 + 1024 * 24 + 1000 * 4 * 8;
+    assert_eq!(meta.decoded_morph_bytes, footprint(&morph.to_string()));
+    assert!(meta.decoded_morph_bytes >= segments as u64);
+    assert!(meta.decoded_rest_bytes >= (24 + 512 * 24 + 500 * 4 * 8) as u64);
+    let estimate = estimate_runner_memory(&meta, text.len() as u64);
+    assert!(estimate.decoded >= meta.decoded_morph_bytes + meta.decoded_rest_bytes);
+    assert!(
+        estimate.load_peak_with_text(text.len() as u64) >= estimate.decoded + text.len() as u64
+    );
 }
 
 /// The step's per-cell passes on Rayon (graded release and the sparse
@@ -1179,18 +1629,29 @@ fn snapshot_metadata_reads_csr_matrices() {
         .chain(&meta.w_hh_rec)
         .chain(std::iter::once(&meta.w_out))
     {
-        assert!(m.csr_entries.is_none() && m.has_data);
+        assert!(m.csr_entries.is_none() && m.has_data());
     }
     assert_eq!(meta.presence_csr_decoded_bytes, 0);
-    // Dense data under sparse storage loads sparse; its entries are
-    // bounded by its cells (they are not counted).
+    // Dense data under sparse storage loads sparse; its entries are its
+    // non-zero values, counted by the decoder.
     let mut forced = meta.clone();
     forced.net.weight_storage = WeightStorage::Sparse;
     assert!(forced.loads_sparse());
-    assert_eq!(
-        forced.w_hh_rec[0].sparse_entries(),
-        (forced.w_hh_rec[0].rows * forced.w_hh_rec[0].cols) as u64
-    );
+    let nonzero = dense.w_hh_rec[0].iter().filter(|w| **w != 0.0).count() as u64;
+    let cells = (forced.w_hh_rec[0].rows * forced.w_hh_rec[0].cols) as u64;
+    assert!(nonzero < cells, "the fixture holds zeros");
+    assert_eq!(forced.w_hh_rec[0].sparse_entries(), nonzero);
+    assert_eq!(forced.w_hh_rec[0].data.values, cells);
+}
+
+/// The steady estimate's morphology item (`morphology and routing caches`).
+fn morphology_charge(meta: &SnapshotMetadata, payload: u64) -> u64 {
+    estimate_runner_memory_breakdown(meta, payload)
+        .steady
+        .iter()
+        .find(|(item, _)| item.starts_with("morphology"))
+        .map(|&(_, bytes)| bytes)
+        .expect("a morphology item")
 }
 
 /// The estimate of a sparse snapshot models its loaded connections (rows,
@@ -1224,7 +1685,7 @@ fn sparse_estimate_follows_the_loaded_runner() {
     let modeled = estimate.steady
         - cells * ESTIMATE_BYTES_PER_CELL_SPARSE
         - synapses * ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING
-        - estimate_morphology_synapses(&meta) * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
+        - morphology_charge(&meta, text.len() as u64)
         - ESTIMATE_BASE_BYTES;
     let held = connection_heap_bytes(&r);
     let error = modeled as f64 / held as f64 - 1.0;
@@ -1292,7 +1753,194 @@ fn estimate_fixtures() -> Vec<(&'static str, SnapshotMetadata, u64)> {
     })
     .to_string();
     out.push(("connectome-sized CSR", meta(&text), 3 << 30));
+    let (name, configured, payload) = configured_larger_than_stored();
+    out.push((name, configured, payload));
     out
+}
+
+/// A dense snapshot whose configuration names far larger layers than it
+/// stores, as BANC v888's does (six configured layers of 18,189 cells,
+/// stored as one of 18,189 and five of one), with its payload size.
+fn configured_larger_than_stored() -> (&'static str, SnapshotMetadata, u64) {
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let text = serde_json::to_string(&dense.snapshot()).expect("snapshot json");
+    let mut meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    meta.net.num_hidden_layers = 6;
+    meta.net.num_hidden_per_layer_initial = 18_189;
+    (
+        "dense, configured larger than stored",
+        meta,
+        text.len() as u64,
+    )
+}
+
+/// The import peak of a dense snapshot no longer charges a runner built at
+/// its configured size: every load imports into an import shell
+/// (`Runner::for_snapshot_import`), which holds one cell a layer. Before, a
+/// dense snapshot was charged `Runner::new` of its configuration (39.4 GiB
+/// of BANC v888's 45.6 GiB peak).
+#[test]
+fn the_import_peak_charges_the_import_shell_not_the_configured_runner() {
+    let (name, configured, payload) = configured_larger_than_stored();
+    let mut stored = configured.clone();
+    stored.net.num_hidden_layers = 1;
+    stored.net.num_hidden_per_layer_initial = 1;
+    let shell = |meta: &SnapshotMetadata| {
+        estimate_runner_memory_breakdown(meta, payload)
+            .import_built
+            .iter()
+            .find(|(item, _)| *item == "import shell before the import")
+            .map(|&(_, bytes)| bytes)
+            .unwrap_or_else(|| panic!("{name}: no import shell item"))
+    };
+    // One cell a layer: 6 recurrent and 10 forward and backward matrices.
+    assert_eq!(shell(&configured), 16 * 8, "{name}");
+    assert_eq!(shell(&stored), 8, "{name}");
+    let peak = |meta: &SnapshotMetadata| estimate_runner_memory(meta, payload).import_peak;
+    assert_eq!(peak(&configured), peak(&stored) + 15 * 8, "{name}");
+}
+
+/// A worker that predates the import shell builds the configured network
+/// before a dense import: its estimate (`LOAD_MEMORY_MODEL_LEGACY`) charges
+/// that runner, so an orchestrator can declare it what it will allocate.
+/// No estimate on the legacy path is below the current one.
+#[test]
+fn the_legacy_load_path_is_charged_the_configured_runner() {
+    let (name, configured, payload) = configured_larger_than_stored();
+    let item = |model: u32, wanted: &str| {
+        estimate_runner_memory_breakdown_for(&configured, payload, model)
+            .import_built
+            .iter()
+            .find(|(item, _)| *item == wanted)
+            .map(|&(_, bytes)| bytes)
+    };
+    let configured_bytes = configured_hidden_weight_bytes(&configured.net);
+    assert_eq!(configured_bytes, 18_189u64 * 18_189 * 16 * 8, "{name}");
+    assert_eq!(
+        item(LOAD_MEMORY_MODEL_LEGACY, BREAKDOWN_CONFIGURED_RUNNER),
+        Some(configured_bytes),
+        "{name}"
+    );
+    assert_eq!(item(LOAD_MEMORY_MODEL_LEGACY, BREAKDOWN_IMPORT_SHELL), None);
+    assert_eq!(
+        item(LOAD_MEMORY_MODEL_CURRENT, BREAKDOWN_IMPORT_SHELL),
+        Some(16 * 8),
+        "{name}"
+    );
+    let peak = |model| estimate_runner_memory_for(&configured, payload, model).import_peak;
+    assert_eq!(
+        peak(LOAD_MEMORY_MODEL_LEGACY),
+        peak(LOAD_MEMORY_MODEL_CURRENT) + configured_bytes - 16 * 8,
+        "{name}"
+    );
+    // An unknown bit changes nothing.
+    assert_eq!(
+        peak(LOAD_MEMORY_MODEL_CURRENT | 1 << 31),
+        peak(LOAD_MEMORY_MODEL_CURRENT)
+    );
+    // Round 3, 2: a load of another model builds the configuration as it
+    // is, and routes its morphology on the weights it draws (a full AARNN
+    // load zeroes them): charged with its build's working space, on the
+    // legacy path only.
+    let as_lif = |model: u32| {
+        estimate_runner_memory_breakdown_for_build(
+            &configured,
+            payload,
+            model,
+            LegacyBuild::AsConfigured(NeuronModel::Lif),
+        )
+    };
+    let routed = configured_morphology_synapses(&configured.net, NeuronModel::Lif);
+    let lif_item = as_lif(LOAD_MEMORY_MODEL_LEGACY)
+        .import_built
+        .iter()
+        .find(|&&(item, _)| item == BREAKDOWN_CONFIGURED_RUNNER)
+        .map(|&(_, bytes)| bytes);
+    assert_eq!(
+        lif_item,
+        Some(
+            configured_bytes
+                + routed
+                    * (ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
+                        + ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE)
+        ),
+        "{name}"
+    );
+    match cfg!(all(feature = "morpho", feature = "growth3d")) {
+        true => assert!(routed > 0, "{name}"),
+        false => assert_eq!(routed, 0, "{name}"),
+    }
+    assert_eq!(
+        as_lif(LOAD_MEMORY_MODEL_CURRENT).estimate(),
+        estimate_runner_memory_for(&configured, payload, LOAD_MEMORY_MODEL_CURRENT),
+        "{name}: the current path builds no configured runner"
+    );
+    for (name, meta, payload) in estimate_fixtures() {
+        let legacy = estimate_runner_memory_for(&meta, payload, LOAD_MEMORY_MODEL_LEGACY);
+        let current = estimate_runner_memory(&meta, payload);
+        assert!(legacy.import_peak >= current.import_peak, "{name}");
+        // A matrix sparse only by its density loads dense on older paths.
+        assert!(legacy.steady >= current.steady, "{name}");
+        // A snapshot sparse by its storage imported into a shell on either
+        // path.
+        if meta.loads_sparse_by_storage() {
+            assert_eq!(
+                legacy,
+                estimate_runner_memory_for(&meta, payload, LOAD_MEMORY_MODEL_IMPORT_SHELL),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// What a Reset or a preload's fallback admits: `Runner::new` of the
+/// configuration, from the configuration alone. It covers the runner's
+/// dense weights and per-cell state, which dominate a large network.
+#[test]
+fn the_configured_build_estimate_covers_the_runner_it_builds() {
+    let mut cfg = NetworkConfig::default();
+    cfg.num_sensory_neurons = 6;
+    cfg.num_output_neurons = 4;
+    cfg.num_hidden_layers = 3;
+    cfg.num_hidden_per_layer_initial = 40;
+    let estimate = estimate_configured_runner_bytes(&cfg, NeuronModel::Lif);
+    let r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        cfg.clone(),
+        NeuronModel::Lif,
+        Learning::Stdp,
+    );
+    let weights: u64 = std::iter::once(&r.w_in)
+        .chain(&r.w_hh_fwd)
+        .chain(&r.w_hh_bwd)
+        .chain(&r.w_hh_rec)
+        .chain(std::iter::once(&r.w_out))
+        .map(|m| (m.len() * 8) as u64)
+        .sum();
+    assert!(weights > 0);
+    assert!(estimate >= weights, "{estimate} < {weights}");
+    // Follow-up 6: the morphology `Runner::new` routes on the weights is
+    // charged, except for an AARNN network that routes through its
+    // morphology, whose build zeroes the weights.
+    let mut routed = cfg.clone();
+    routed.use_morphology = true;
+    let mut weights_routed = cfg.clone();
+    weights_routed.use_morphology = false;
+    let aarnn_routed = estimate_configured_runner_bytes(&routed, NeuronModel::Aarnn);
+    let on_weights = estimate_configured_runner_bytes(&weights_routed, NeuronModel::Aarnn);
+    match cfg!(all(feature = "morpho", feature = "growth3d")) {
+        true => assert!(on_weights > aarnn_routed, "{on_weights} <= {aarnn_routed}"),
+        false => assert_eq!(on_weights, aarnn_routed),
+    }
+    let mut banc = cfg;
+    banc.num_hidden_layers = 6;
+    banc.num_hidden_per_layer_initial = 18_189;
+    assert!(
+        estimate_configured_runner_bytes(&banc, NeuronModel::Aarnn)
+            > configured_hidden_weight_bytes(&banc)
+    );
+    assert!(configured_hidden_weight_bytes(&banc) > 39 << 30);
 }
 
 /// Exact sum of a breakdown list: no item may saturate.
@@ -1339,12 +1987,42 @@ fn the_memory_breakdown_sums_exactly_to_the_estimate() {
             "{name}"
         );
         let morph: u64 = matrices.iter().map(|m| m.morph_synapses).sum();
-        assert_eq!(morph, estimate_morphology_synapses(&meta), "{name}");
         assert_eq!(
-            morph * ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
-            item("morphology"),
+            breakdown.morphology.synapses(),
+            estimate_morphology_synapses(&meta),
             "{name}"
         );
+        match breakdown.morphology {
+            // A restored morphology: its decoded census, and the routing
+            // caches of its records at the dense rate on top; the build
+            // routes nothing.
+            ImportMorphology::Restored { synapses } => {
+                assert!(meta.stores_morphology, "{name}");
+                assert_eq!(synapses, meta.stored_morphology_synapses, "{name}");
+                assert_eq!(morph, 0, "{name}");
+                assert_eq!(
+                    item("morphology"),
+                    synapses * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE + meta.decoded_morph_bytes,
+                    "{name}"
+                );
+            }
+            // A built one: each matrix at the rate measured for the way it
+            // loads.
+            ImportMorphology::Built { .. } | ImportMorphology::None => {
+                assert_eq!(morph, breakdown.morphology.synapses(), "{name}");
+                let held: u64 = matrices
+                    .iter()
+                    .map(|m| {
+                        m.morph_synapses
+                            * match m.loads_sparse {
+                                true => ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
+                                false => ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+                            }
+                    })
+                    .sum();
+                assert_eq!(held, item("morphology"), "{name}");
+            }
+        }
         let layers = meta.hidden_weight_shapes.len() + 1;
         assert_eq!(
             matrices.len(),
@@ -1412,9 +2090,12 @@ fn connectome_scale_csr_snapshot_is_not_estimated_dense() {
 }
 
 /// The estimate charges the morphology a network that loads sparse ends up
-/// holding: built at import unless the realtime policy skips the build,
-/// restored when the snapshot stores one (the policy aside); never for a
-/// dense load.
+/// holding: built at import, restored when the snapshot stores one, by its
+/// synapse records. The realtime policy that may skip the build is the
+/// importing worker's, not the estimating process's: the bound assumes the
+/// build runs whatever this process's policy says (round 3, 4). A dense
+/// load is charged too (follow-up 6): the records of the morphology it
+/// stores, which the import restores as they are.
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 #[test]
 fn estimate_charges_the_morphology_a_sparse_import_holds() {
@@ -1431,37 +2112,351 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     assert!(stored.stores_morphology && !unstored.stores_morphology);
     assert!(stored.loads_sparse() && unstored.loads_sparse());
 
-    // Built at import: the estimate grows by the morphology term.
+    // Built at import: the estimate's morphology items, a synapse each at
+    // the sparse rate, with the build's working space and the export's
+    // copy.
     assert_eq!(estimate_morphology_synapses(&unstored), synapses);
     let with = estimate_runner_memory(&unstored, 0);
-    skip(true);
-    assert_eq!(estimate_morphology_synapses(&unstored), 0);
-    let without = estimate_runner_memory(&unstored, 0);
-    // Restored whatever the policy says.
-    assert_eq!(estimate_morphology_synapses(&stored), synapses);
-    skip(false);
+    let breakdown = estimate_runner_memory_breakdown(&unstored, 0);
+    let item = |items: &[(&'static str, u64)], name: &str| {
+        items
+            .iter()
+            .find(|&&(item, _)| item == name)
+            .map(|&(_, bytes)| bytes)
+            .unwrap_or_else(|| panic!("no item {name}"))
+    };
     assert_eq!(
-        with.steady - without.steady,
+        item(&breakdown.steady, "morphology and routing caches"),
         synapses * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
     );
     assert_eq!(
-        with.import_peak - without.import_peak,
-        synapses * (ESTIMATE_MORPH_BYTES_PER_SYNAPSE + ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE)
+        item(&breakdown.import_built, "morphology build working space"),
+        synapses * ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE
     );
     assert!(
-        with.export_peak >= without.export_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+        item(&breakdown.export, "copy of the morphology")
+            >= synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
     );
+    // This process's policy skipping the build changes nothing.
+    skip(true);
+    assert_eq!(estimate_morphology_synapses(&unstored), synapses);
+    assert_eq!(estimate_runner_memory(&unstored, 0), with);
+    // Restored whatever the policy says: its records, counted by the
+    // metadata pass.
+    let records = built.morph.synapses.len() as u64;
+    assert_eq!(stored.stored_morphology_synapses, records);
+    assert_eq!(estimate_morphology_synapses(&stored), records);
+    skip(false);
     assert!(
         estimate_runner_memory(&stored, 0).import_peak
-            >= with.import_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+            >= with.import_peak + records * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
                 - synapses * ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE
     );
 
-    // A dense load is not charged.
+    // A dense load that stores its morphology is charged that morphology's
+    // decoded census and its records' routing caches at the dense rate: the
+    // ones the import restores, not its weights' present synapses.
     let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
-    let dense = meta(&serde_json::to_string(&dense.snapshot()).expect("snapshot json"));
-    assert!(dense.stores_morphology && !dense.loads_sparse());
-    assert_eq!(estimate_morphology_synapses(&dense), 0);
+    let snapshot = dense.snapshot();
+    let present = snapshot.present_synapses.clone().expect("counted");
+    let recorded = present.w_in
+        + present.w_out
+        + [&present.w_hh_fwd, &present.w_hh_bwd, &present.w_hh_rec]
+            .into_iter()
+            .flatten()
+            .sum::<u64>();
+    let text = serde_json::to_string(&snapshot).expect("snapshot json");
+    let dense_meta = meta(&text);
+    assert!(dense_meta.stores_morphology && !dense_meta.loads_sparse());
+    assert_eq!(dense_meta.present_synapses.as_ref(), Some(&present));
+    assert!(recorded > 0);
+    let records = dense.morph.synapses.len() as u64;
+    assert_eq!(dense_meta.stored_morphology_synapses, records);
+    assert_eq!(estimate_morphology_synapses(&dense_meta), records);
+    assert_eq!(
+        morphology_charge(&dense_meta, text.len() as u64),
+        records * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE + dense_meta.decoded_morph_bytes
+    );
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        dense_meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        false,
+    );
+    r.set_morpho_async(false);
+    r.import_snapshot(decode(&text)).expect("import");
+    let routed = r.morph.synapses.len() as u64;
+    eprintln!("dense load: {recorded} synapses recorded, {routed} in the stored morphology");
+    assert!(routed > 0);
+    assert_eq!(routed, records, "restored as stored");
+
+    // A stored morphology of few synapses on present weights (the shared
+    // brain's 11 Dec 2026 checkpoint: 48 records, 23.5 M non-zero weights)
+    // is charged its records and census, not the weights: the import
+    // restores it as it is.
+    let mut few = dense.snapshot();
+    let state = few.runtime_state.as_mut().expect("runtime state");
+    state
+        .morph
+        .as_mut()
+        .expect("stored morphology")
+        .synapses
+        .truncate(3);
+    // With their per-synapse routes.
+    state.syn_ax_len.truncate(3);
+    state.syn_den_len.truncate(3);
+    state.syn_myelin.truncate(3);
+    state.syn_ax_steps.truncate(3);
+    let few_text = serde_json::to_string(&few).expect("snapshot json");
+    let few_meta = meta(&few_text);
+    assert_eq!(few_meta.stored_morphology_synapses, 3);
+    assert_eq!(few_meta.matrix_synapses(1), dense_meta.matrix_synapses(1));
+    assert_eq!(estimate_morphology_synapses(&few_meta), 3);
+    let few_charge = morphology_charge(&few_meta, few_text.len() as u64);
+    assert_eq!(
+        few_charge,
+        3 * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE + few_meta.decoded_morph_bytes
+    );
+    assert!(few_charge < morphology_charge(&dense_meta, text.len() as u64));
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        few_meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        false,
+    );
+    r.set_morpho_async(false);
+    r.import_snapshot(decode(&few_text)).expect("import");
+    assert_eq!(r.morph.synapses.len(), 3, "restored, not rebuilt");
+
+    // `morph: null` is no stored morphology, for the metadata as for the
+    // import, which builds one on the present synapses.
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+    value["runtime_state"]["morph"] = serde_json::Value::Null;
+    let null_text = value.to_string();
+    let null_meta = meta(&null_text);
+    assert!(!null_meta.stores_morphology && null_meta.has_runtime_state);
+    assert_eq!(
+        (
+            null_meta.stored_morphology_synapses,
+            null_meta.decoded_morph_bytes
+        ),
+        (0, 0)
+    );
+    assert_eq!(estimate_morphology_synapses(&null_meta), recorded);
+    assert_eq!(
+        morphology_charge(&null_meta, null_text.len() as u64),
+        recorded * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
+    );
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        null_meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        false,
+    );
+    r.set_morpho_async(false);
+    r.import_snapshot(decode(&null_text)).expect("import");
+    let built_routes = r.morph.synapses.len() as u64;
+    assert!(
+        built_routes > 0 && built_routes <= recorded,
+        "{built_routes} built, {recorded} recorded"
+    );
+}
+
+/// The metadata decoder counts a dense matrix's values and the non-zero
+/// ones (`-0.0` is zero), and reads past a value that is not a number,
+/// counting it as a synapse: the metadata of a checkpoint whose weights do
+/// not decode still reads (the full decode refuses it).
+#[test]
+fn the_decoder_counts_dense_values_and_reads_past_broken_ones() {
+    let text = serde_json::json!({
+        "net": NetworkConfig::default(),
+        "w_in": { "rows": 1, "cols": 2, "data": [0.0, 0.25] },
+        "w_hh_fwd": [],
+        "w_hh_rec": [{
+            "rows": 3,
+            "cols": 3,
+            "data": [0.0, -0.0, 1.5, 0, 2, "x", null, [1], { "a": 1 }]
+        }],
+        "w_out": { "rows": 1, "cols": 3, "data": [] },
+    })
+    .to_string();
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert_eq!(
+        meta.w_in.data,
+        sparse::DenseCensus {
+            values: 2,
+            nonzero: 1
+        }
+    );
+    assert_eq!(meta.w_in.known_synapses(), Some(1));
+    let rec = meta.w_hh_rec[0];
+    assert_eq!(
+        rec.data,
+        sparse::DenseCensus {
+            values: 9,
+            nonzero: 6
+        }
+    );
+    assert_eq!(rec.sparse_entries(), 6);
+    assert!(!meta.w_out.has_data() && meta.w_out.known_synapses().is_none());
+    assert!(decode_snapshot_with_profile_backfill(&text).is_err());
+}
+
+/// The morphology estimate counts the synapses the import routes: one per
+/// non-zero weight (a dense row skips its zeros). A network that loads
+/// sparse was charged every cell of a projection stored as dense `data`:
+/// one that loads dense (`Auto`, small) in `estimate_morphology_synapses`,
+/// one that loads sparse (`Sparse`) through `sparse_entries` (M7.1,
+/// 22 Dec 2026).
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[test]
+fn the_morphology_estimate_counts_present_synapses_not_dense_cells() {
+    let built = twin(&small_network(1, true, true, false), WeightStorage::Sparse);
+    for storage in [WeightStorage::Auto, WeightStorage::Sparse] {
+        let mut snap = built.snapshot();
+        snap.net.weight_storage = storage;
+        // No stored morphology: the import builds one.
+        snap.runtime_state = None;
+        let (mut cells, mut nonzero) = (0, 0);
+        for m in [&mut snap.w_in, &mut snap.w_out] {
+            let csr = m.csr.take().expect("stored sparse");
+            let mut data = vec![0.0; m.rows * m.cols];
+            for row in 0..m.rows {
+                for k in csr.indptr[row] as usize..csr.indptr[row + 1] as usize {
+                    data[row * m.cols + csr.indices[k] as usize] = csr.values[k];
+                }
+            }
+            cells += data.len();
+            nonzero += data.iter().filter(|w| **w != 0.0).count();
+            m.data = data;
+        }
+        assert!(nonzero < cells, "the projections hold zeros");
+        let text = serde_json::to_string(&snap).expect("snapshot json");
+        let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+        assert!(meta.loads_sparse(), "{storage:?}");
+        let mut r = Runner::for_snapshot_import(
+            LIFParams::default(),
+            STDPParams::default(),
+            meta.net.clone(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+            true,
+        );
+        r.set_morpho_async(false);
+        r.import_snapshot(decode(&text)).expect("import");
+        let routed = r.morph.synapses.len() as u64;
+        assert!(routed > 0);
+        assert_eq!(
+            estimate_morphology_synapses(&meta),
+            routed,
+            "{storage:?}: {cells} projection cells, {nonzero} non-zero"
+        );
+    }
+}
+
+/// `LoadNetwork` built a dense snapshot's runner from the configuration
+/// (`Runner::try_new` of the snapshot's network with growth forced on, as for
+/// an AARNN network) and imported into it; `Runner::try_for_snapshot_import`
+/// now gives an import shell for it too. Both load the same runner, and run
+/// alike, for:
+/// - a stepped dense snapshot (runtime state restored);
+/// - a dense network file (no runtime state) with growth off, so the I/O
+///   defaults come from the forced configuration, not the file's;
+/// - a sparse snapshot;
+/// - a dense snapshot whose layers are smaller than its configuration says
+///   (BANC v888: six configured layers of 18,189 cells, stored as one of
+///   18,189 and five of one), where the shell holds almost nothing before
+///   the import and the configured runner held every configured cell.
+#[test]
+fn the_import_shell_loads_what_the_configured_runner_loaded() {
+    let text_of = |r: &Runner| serde_json::to_string(&r.snapshot()).expect("snapshot json");
+    let stepped = |json: &str| {
+        let mut r = twin(json, WeightStorage::Dense);
+        let n_in = r.net.num_sensory_neurons;
+        for step in 0..12 {
+            r.step(Some(&input(step, n_in)));
+        }
+        text_of(&r)
+    };
+    let dense = stepped(&small_network(2, true, true, false));
+    let network_file = {
+        let mut snap = decode(&stepped(&small_network(2, false, true, false)));
+        snap.runtime_state = None;
+        serde_json::to_string(&snap).expect("snapshot json")
+    };
+    let (_, sparse) = stepped_sparse_snapshot();
+    let oversized = {
+        let mut snap = decode(&dense);
+        snap.net.num_hidden_per_layer_initial = 200;
+        serde_json::to_string(&snap).expect("snapshot json")
+    };
+    for (name, text) in [
+        ("dense", &dense),
+        ("network file", &network_file),
+        ("sparse", &sparse),
+        ("configured larger than stored", &oversized),
+    ] {
+        let load = |configured: bool| {
+            let snap = decode(text);
+            let mut net = snap.net.clone();
+            net.growth_enabled = true;
+            net.use_morphology = true;
+            net.use_aarnn_delays = true;
+            net.morpho_growth_enabled = true;
+            let loads_sparse = snap.loads_sparse();
+            let (lif, stdp) = (LIFParams::default(), STDPParams::default());
+            let (model, learning) = (NeuronModel::Aarnn, Learning::Aarnn);
+            let mut r = match configured && !loads_sparse {
+                true => Runner::try_new(lif, stdp, net, model, learning).expect("runs"),
+                false => {
+                    Runner::try_for_snapshot_import(lif, stdp, net, model, learning, loads_sparse)
+                        .expect("runs")
+                }
+            };
+            assert_eq!(r.is_import_shell(), !configured || loads_sparse, "{name}");
+            let before = r.resident_weight_bytes();
+            r.import_snapshot(snap).expect("import");
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            r.set_morpho_async(false);
+            (r, before)
+        };
+        let (mut configured, configured_before) = load(true);
+        let (mut shell, shell_before) = load(false);
+        assert!(
+            shell_before < 1 << 20,
+            "{name}: {shell_before} bytes in the shell"
+        );
+        if name == "configured larger than stored" {
+            assert!(
+                configured_before > 50 * shell_before.max(1),
+                "the configured runner held the configured cells: {configured_before} bytes"
+            );
+        }
+        assert_eq!(
+            text_of(&shell),
+            text_of(&configured),
+            "{name} after the import"
+        );
+        let n_in = configured.net.num_sensory_neurons;
+        for r in [&mut configured, &mut shell] {
+            fastrand::seed(7);
+            r.rng = fastrand::Rng::with_seed(7);
+            for step in 0..40 {
+                r.step(Some(&input(step, n_in)));
+            }
+        }
+        assert_eq!(
+            text_of(&shell),
+            text_of(&configured),
+            "{name} after 40 steps"
+        );
+    }
 }
 
 /// A sparse snapshot imported into the runner `Runner::for_snapshot_import`
@@ -1477,14 +2472,24 @@ fn shell_import_matches_new() {
         let snap = decode(&text);
         assert!(snap.loads_sparse());
         let net = net.unwrap_or_else(|| snap.net.clone());
-        let mut r = Runner::for_snapshot_import(
-            LIFParams::default(),
-            STDPParams::default(),
-            net,
-            NeuronModel::Aarnn,
-            Learning::Aarnn,
-            shell,
-        );
+        // `shell`: as `LoadNetwork` builds it; otherwise `Runner::new`.
+        let mut r = match shell {
+            true => Runner::for_snapshot_import(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+                true,
+            ),
+            false => Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            ),
+        };
         assert_eq!(r.is_import_shell(), shell);
         if shell {
             assert!(r.resident_weight_bytes() < 1 << 20);
@@ -1523,4 +2528,232 @@ fn shell_import_matches_new() {
     for (k, r) in runners.iter().enumerate() {
         assert_eq!(text_of(r), ran, "runner {k} after 60 steps");
     }
+}
+
+/// Follow-up 6: a snapshot's writer records each matrix's synapses
+/// (`present_synapses`), the owned copy and the streaming export alike; a
+/// snapshot without them (an older build's) is counted by the metadata
+/// pass, the forward and backward matrices included; a matrix with no
+/// count is charged none, never every cell.
+#[test]
+fn snapshot_synapse_counts_are_recorded_or_counted_never_every_cell() {
+    let r = twin(&small_network(2, true, true, false), WeightStorage::Dense);
+    let snapshot = r.snapshot();
+    let present = snapshot.present_synapses.clone().expect("recorded");
+    assert_eq!(present, PresentSynapses::of_snapshot(&snapshot));
+    assert_eq!(present.w_hh_fwd.len(), 1);
+    assert_eq!(present.w_hh_bwd.len(), 1);
+    assert_eq!(present.w_hh_rec.len(), 2);
+    let nonzero = |m: &Array2<f64>| m.iter().filter(|w| **w != 0.0).count() as u64;
+    assert_eq!(present.w_hh_fwd[0], nonzero(&r.w_hh_fwd[0]));
+    assert_eq!(present.w_hh_bwd[0], nonzero(&r.w_hh_bwd[0]));
+    assert!(present.w_hh_fwd[0] > 0 && present.w_hh_bwd[0] > 0);
+    // The streaming export writes the same counts.
+    let streamed = r.export_network_json().expect("export");
+    let decoded: Snapshot = serde_json::from_str(&streamed).expect("decode");
+    assert_eq!(decoded.present_synapses.as_ref(), Some(&present));
+
+    // In the metadata, in the order the estimate lists the matrices.
+    let text = serde_json::to_string(&snapshot).expect("snapshot json");
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert_eq!(meta.present_synapses.as_ref(), Some(&present));
+    let expected = vec![
+        Some(present.w_in),
+        Some(present.w_hh_fwd[0]),
+        Some(present.w_hh_bwd[0]),
+        Some(present.w_hh_rec[0]),
+        Some(present.w_hh_rec[1]),
+        Some(present.w_out),
+    ];
+    assert_eq!(meta.matrix_synapses(2), expected);
+    assert!(uncounted_synapse_matrices(&meta).is_empty());
+
+    // Written by an older build: the metadata pass counts the same.
+    let mut older = snapshot.clone();
+    older.present_synapses = None;
+    let older_text = serde_json::to_string(&older).expect("snapshot json");
+    assert!(!older_text.contains("present_synapses"));
+    let older_meta = decode_snapshot_metadata_from_slice(older_text.as_bytes()).expect("metadata");
+    assert_eq!(older_meta.present_synapses, None);
+    assert_eq!(older_meta.matrix_synapses(2), expected);
+    // Neither part of the fingerprint.
+    let mut a = decode(&text);
+    let mut b = decode(&older_text);
+    assert_eq!(
+        crate::distributed::snapshot_fingerprint(&mut a),
+        crate::distributed::snapshot_fingerprint(&mut b)
+    );
+    assert_eq!(a.present_synapses.as_ref(), Some(&present), "restored");
+
+    // A skeleton's shape-only matrices keep the counts of the morphology
+    // it stores.
+    let mut skeleton = snapshot.clone();
+    for m in skeleton
+        .w_hh_fwd
+        .iter_mut()
+        .chain(skeleton.w_hh_bwd.iter_mut())
+    {
+        m.data.clear();
+    }
+    let skeleton_text = serde_json::to_string(&skeleton).expect("snapshot json");
+    let skeleton_meta =
+        decode_snapshot_metadata_from_slice(skeleton_text.as_bytes()).expect("metadata");
+    assert_eq!(skeleton_meta.matrix_synapses(2), expected);
+
+    // No backward matrix and no recorded count, for a load that builds its
+    // morphology (none stored): charged none (the payload floor covers it,
+    // and the metadata pass warns), not its 24 x 24 cells.
+    let mut value: serde_json::Value = serde_json::from_str(&older_text).expect("json");
+    if let Some(state) = value["runtime_state"].as_object_mut() {
+        state.remove("morph");
+    }
+    let built_text = value.to_string();
+    value.as_object_mut().expect("object").remove("w_hh_bwd");
+    let missing = decode_snapshot_metadata_from_slice(value.to_string().as_bytes()).expect("meta");
+    assert!(!missing.stores_morphology);
+    let counts = missing.matrix_synapses(2);
+    assert_eq!(counts[2], None);
+    assert_eq!(counts[1], expected[1]);
+    let warned = match cfg!(all(feature = "morpho", feature = "growth3d")) {
+        true => vec!["w_hh_bwd[0]".to_owned()],
+        false => Vec::new(),
+    };
+    assert_eq!(uncounted_synapse_matrices(&missing), warned);
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    {
+        let (shapes, sizes) = snapshot_weight_shapes(&missing);
+        let loads = sparse::snapshot_sparse_loads(&missing, sizes.len(), true);
+        let per_matrix = morphology_synapses_per_matrix(&missing, &shapes, &loads);
+        assert_eq!(per_matrix[2], 0);
+        assert_eq!(per_matrix[1], present.w_hh_fwd[0]);
+        // Built on every counted matrix.
+        let built = decode_snapshot_metadata_from_slice(built_text.as_bytes()).expect("meta");
+        assert_eq!(
+            estimate_morphology_synapses(&built),
+            expected.iter().flatten().sum::<u64>()
+        );
+        // Restored when stored: its records, whatever the matrices say;
+        // a matrix without a count is no warning then.
+        assert_eq!(
+            estimate_morphology_synapses(&older_meta),
+            r.morph.synapses.len() as u64
+        );
+        let mut value: serde_json::Value = serde_json::from_str(&older_text).expect("json");
+        value.as_object_mut().expect("object").remove("w_hh_bwd");
+        let stored =
+            decode_snapshot_metadata_from_slice(value.to_string().as_bytes()).expect("meta");
+        assert!(stored.stores_morphology);
+        assert!(uncounted_synapse_matrices(&stored).is_empty());
+    }
+    #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+    let _ = built_text;
+}
+
+/// Round 3, 13: the point-only reconstruction an import routes for a
+/// snapshot that stores none is charged a connection each (its present
+/// synapses), within its budget: the recorded request, else the default.
+/// Above a budget, with every matrix counted, none: the import counts the
+/// connections and builds nothing. One the snapshot stores is kept, not
+/// routed.
+#[cfg(feature = "growth3d")]
+#[test]
+fn the_point_only_reconstruction_is_charged_within_its_budget() {
+    if std::env::var_os("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS").is_some() {
+        eprintln!("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS is set: skipped");
+        return;
+    }
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let snapshot = dense.snapshot();
+    let present = snapshot.present_synapses.clone().expect("counted");
+    let connections = present.w_in
+        + present.w_out
+        + [&present.w_hh_fwd, &present.w_hh_bwd, &present.w_hh_rec]
+            .into_iter()
+            .flatten()
+            .sum::<u64>();
+    assert!(connections > 1 && connections < 50_000, "{connections}");
+    let value = serde_json::to_value(&snapshot).expect("json");
+    let meta_of = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = value.clone();
+        edit(&mut value);
+        let text = value.to_string();
+        (
+            decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata"),
+            text.len() as u64,
+        )
+    };
+    let charged = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let (meta, bytes) = meta_of(edit);
+        let breakdown = estimate_runner_memory_breakdown(&meta, bytes);
+        breakdown
+            .steady
+            .iter()
+            .find(|&&(item, _)| item == BREAKDOWN_POINT_RECONSTRUCTION)
+            .map(|&(_, bytes)| bytes)
+            .expect("a reconstruction item")
+    };
+    let per = ESTIMATE_POINT_RECONSTRUCTION_BYTES_PER_CONNECTION;
+    let none_stored = |value: &mut serde_json::Value| {
+        value["procedural_reconstruction"] = serde_json::Value::Null;
+    };
+    assert_eq!(
+        charged(&none_stored),
+        connections * per,
+        "the default budget"
+    );
+    let recorded = |max_connections: u64| {
+        move |value: &mut serde_json::Value| {
+            none_stored(value);
+            value["procedural_reconstruction_budget"] =
+                serde_json::json!({ "tier": "resources", "max_connections": max_connections });
+        }
+    };
+    assert_eq!(charged(&recorded(0)), connections * per, "no limit");
+    assert_eq!(charged(&recorded(connections)), connections * per);
+    assert_eq!(charged(&recorded(connections - 1)), 0, "above its budget");
+    let stored = |value: &mut serde_json::Value| {
+        value["procedural_reconstruction"] = serde_json::json!({});
+    };
+    assert_eq!(charged(&stored), 0, "a stored one is kept");
+
+    // Round 4, nit 13: what a load carries, so that a worker whose own
+    // budget routes more charges itself the difference. Set to 0 (no
+    // limit), the worker routes every connection.
+    let charge_of = |edit: &dyn Fn(&mut serde_json::Value)| {
+        PointReconstructionCharge::of_snapshot(&meta_of(edit).0)
+    };
+    let over = charge_of(&recorded(connections - 1));
+    assert_eq!(
+        (
+            over.connections,
+            over.counted,
+            over.recorded_budget,
+            over.charged
+        ),
+        (connections, true, Some(connections - 1), 0)
+    );
+    assert_eq!(over.routed_under(Some("0")), connections, "no limit here");
+    assert_eq!(over.shortfall_bytes_under(Some("0")), connections * per);
+    assert_eq!(over.shortfall_bytes_under(None), 0, "the same setting");
+    assert_eq!(over.routed_under(Some("1")), 0, "above this budget");
+    let default = charge_of(&none_stored);
+    assert_eq!(
+        (default.recorded_budget, default.charged),
+        (None, connections)
+    );
+    assert_eq!(
+        default.shortfall_bytes_under(Some("1")),
+        0,
+        "never below the charge"
+    );
+    let uncounted = PointReconstructionCharge {
+        counted: false,
+        ..over
+    };
+    assert_eq!(uncounted.routed_under(Some("1")), 1, "at most the budget");
+    assert_eq!(
+        charge_of(&stored),
+        PointReconstructionCharge::default(),
+        "a stored one is kept"
+    );
 }

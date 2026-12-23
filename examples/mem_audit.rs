@@ -10,7 +10,7 @@
 //!
 //! 1. streaming decode of the snapshot and `import_snapshot` into the
 //!    runner a node's `LoadNetwork` builds (`Runner::for_snapshot_import`:
-//!    an import shell for a snapshot that loads sparse) (import peak);
+//!    an import shell) (import peak);
 //! 2. the loaded runner (live bytes per copy), with
 //!    `Runner::heap_bytes_breakdown`;
 //! 3. `steps` simulation steps with deterministic sensory input (step time
@@ -875,6 +875,15 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
         meta.net.weight_storage_dense_max_bytes
     );
     println!(
+        "  routed morphology (use_morphology) {}, runtime state {}, density rule (sparse below {} % from {} B dense): {}",
+        meta.net.use_morphology,
+        meta.has_runtime_state,
+        100.0 * meta.net.weight_storage_sparse_density_max,
+        meta.net.weight_storage_density_min_bytes,
+        meta.density_rule_blocker()
+            .map_or_else(|| "applies".to_owned(), |why| format!("not applied: {why}"))
+    );
+    println!(
         "  w_in {} x {}, hidden weight shapes {:?}, w_out {} x {}, electrical {:?}",
         meta.input_rows,
         meta.input_cols,
@@ -895,32 +904,79 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
 
     let breakdown = aarnn_rust::runner::estimate_runner_memory_breakdown(&meta, payload_bytes);
     let estimate = breakdown.estimate();
-    let morph_bytes = |synapses: u64| synapses.saturating_mul(336);
+    // The morphology at the rate for the way the matrix loads
+    // (`ESTIMATE_MORPH_BYTES_PER_SYNAPSE` a synapse sparse), the dense rate
+    // otherwise.
+    let morph_bytes = |m: &aarnn_rust::runner::MatrixMemoryCharge| {
+        m.morph_synapses.saturating_mul(match m.loads_sparse {
+            true => aarnn_rust::runner::ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
+            false => aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+        })
+    };
     println!(
-        "\nestimate per matrix (synapses charged vs present: non-zero values as stored; morphology at 336 B a synapse):"
+        "\nestimate per matrix (synapses charged vs present: non-zero values as stored; morphology at {} B a synapse sparse, {} B dense; sparse*: charged dense, loads sparse by its density):",
+        aarnn_rust::runner::ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
+        aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
     );
     for m in &breakdown.matrices {
         let present = matrices
             .iter()
             .find(|stored| stored.name == m.name)
             .map(MatrixCensus::present);
+        // The import counts the non-zero values of dense `data` and loads a
+        // matrix sparse when they are few enough, and so does the decoder:
+        // `sparse*` (charged dense, loads sparse) would be a disagreement.
+        let by_density = present.is_some_and(|p| {
+            !m.loads_sparse && meta.loads_sparse_by_density(m.rows as usize, m.cols as usize, p)
+        });
         println!(
             "  {:<14} {:>8} x {:<8} {} {}  synapses charged {:>13} present {:>13}  weights {:>10.1} MiB  ledger {:>9.1} MiB  morphology synapses {:>13} ({:>10.1} MiB)",
             m.name,
             m.rows,
             m.cols,
-            if m.loads_sparse { "sparse" } else { "dense " },
+            match (m.loads_sparse, by_density) {
+                (true, _) => "sparse",
+                (false, true) => "sparse*",
+                (false, false) => "dense ",
+            },
             if m.csr { "csr " } else { "data" },
             m.synapses,
             present.map_or_else(|| "-".to_owned(), |p| p.to_string()),
             mib_u(m.weights),
             mib_u(m.ledger),
             m.morph_synapses,
-            mib_u(morph_bytes(m.morph_synapses))
+            mib_u(morph_bytes(m))
         );
     }
-    // The morphology charged against what the import routes (one synapse
-    // per non-zero weight), at the model's own per-synapse rates.
+    // A stored morphology is restored as it is: charged its records (the
+    // metadata pass's count, checked against this census's), not the
+    // matrices' present synapses.
+    if let aarnn_rust::runner::ImportMorphology::Restored { synapses } = breakdown.morphology {
+        let present: u64 = matrices
+            .iter()
+            .filter(|m| m.name.starts_with("w_"))
+            .map(MatrixCensus::present)
+            .sum();
+        let charged = breakdown
+            .steady
+            .iter()
+            .find(|(name, _)| name.starts_with("morphology"))
+            .map_or(0, |&(_, bytes)| bytes);
+        println!(
+            "  morphology: restored as stored, charged its {:.1} MiB decoded and the routing caches of its {synapses} synapse records ({} B each): {:.1} MiB; {present} present weights not routed by it{}",
+            mib_u(meta.decoded_morph_bytes),
+            aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+            mib_u(charged),
+            match stored_morph_synapses {
+                Some(census) if census != synapses => {
+                    format!(" (MISMATCH: this census counts {census} records)")
+                }
+                _ => String::new(),
+            }
+        );
+    }
+    // The morphology charged against what the import's build routes (one
+    // synapse per non-zero weight), at the model's own per-synapse rates.
     let charged_morph: u64 = breakdown.matrices.iter().map(|m| m.morph_synapses).sum();
     if charged_morph > 0 {
         let present_morph: u64 = breakdown
@@ -1019,6 +1075,8 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
             "stored_morph_synapses": stored_morph_synapses,
             "loads_sparse": meta.loads_sparse(),
             "stores_morphology": meta.stores_morphology,
+            "metadata_stored_morphology_synapses": meta.stored_morphology_synapses,
+            "morphology_path": format!("{:?}", breakdown.morphology),
             "charged_matrices": breakdown.matrices.iter().map(|m| serde_json::json!({
                 "name": m.name, "rows": m.rows, "cols": m.cols,
                 "loads_sparse": m.loads_sparse, "csr": m.csr, "synapses": m.synapses,
@@ -1089,8 +1147,8 @@ fn main() -> anyhow::Result<()> {
     let decode_s = t0.elapsed().as_secs_f64();
     report("decoded snapshot");
     let decoded = live() - base;
-    // A snapshot that loads sparse goes into an import shell
-    // (`Runner::for_snapshot_import`), as in LoadNetwork.
+    // A snapshot goes into an import shell (`Runner::for_snapshot_import`),
+    // as in LoadNetwork.
     let loads_sparse = snap.loads_sparse();
     let mut cfg = snap.net.clone();
     cfg.growth_enabled = true;
