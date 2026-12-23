@@ -363,7 +363,13 @@ impl Runner {
     ///   [`Snapshot::loads_sparse`] or [`SnapshotMetadata::loads_sparse`]):
     ///   an [`Runner::import_shell`] (`net` unused), as before. A
     ///   connectome's configuration built dense is BANC's 160,000 cells:
-    ///   205 GB.
+    ///   205 GB. Its import takes the I/O defaults (feedback map, growth
+    ///   I/O targets) of the snapshot's own configuration, as every sparse
+    ///   load did before; they differ from `net`'s where `net` changes them
+    ///   (`LoadNetwork` forces growth on for an AARNN network), so this is
+    ///   not the runner [`Runner::new`] of `net` would have imported into.
+    ///   Taking `net`'s would change the growth I/O targets of the sparse
+    ///   connectomes in production, which is not this path's to decide.
     /// - For one that loads dense: an [`Runner::import_shell_for`] `net`,
     ///   which also sets what [`Runner::new`] of `net` sets and an import
     ///   keeps. It used to be [`Runner::new`] of `net`: for BANC v888's
@@ -371,9 +377,10 @@ impl Runner {
     ///   of 18,189 and five of one) 39.4 GiB before the import, of a 45.6 GiB
     ///   peak.
     ///
-    /// Either loads the runner that importing into [`Runner::new`] of `net`
-    /// loads (`sparse_tests::shell_import_matches_new`,
-    /// `sparse_tests::the_import_shell_loads_what_the_configured_runner_loaded`).
+    /// Either loads the runner the load path loaded before the import shell
+    /// (`sparse_tests::shell_import_matches_new`,
+    /// `sparse_tests::the_import_shell_loads_what_the_configured_runner_loaded`):
+    /// the dense one what importing into [`Runner::new`] of `net` loads.
     /// Only for a runner that imports a snapshot: with none to import, build
     /// [`Runner::new`].
     ///

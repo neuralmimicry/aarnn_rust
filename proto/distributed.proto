@@ -543,6 +543,12 @@ message HeartbeatRequest {
   // sending it again. Older workers never send it and always get the whole
   // view.
   uint64 known_view_generation = 8;
+  // The LoadNetwork path this worker takes, as bits of the memory model the
+  // orchestrator charges loads by (LOAD_MEMORY_MODEL_* in the runner): 1 =
+  // every snapshot imports into an import shell, without building the
+  // configured network first. Zero or absent: an older worker, which is
+  // declared the legacy charge (the costliest path).
+  uint32 load_memory_model = 9;
 }
 
 message HeartbeatResponse {
@@ -636,6 +642,12 @@ message NetworkCommand {
   // loads against its node-wide load budget with it. Zero: unknown, the
   // worker estimates it from payload_bytes.
   uint64 load_memory_bytes = 11;
+  // The load path load_memory_bytes was estimated for (the bits of
+  // HeartbeatRequest.load_memory_model); zero: the legacy path.
+  uint32 load_memory_model = 12;
+  // The estimate for the legacy path, the costliest: a worker whose path
+  // lacks a bit of load_memory_model charges at least this. Zero: unknown.
+  uint64 legacy_load_memory_bytes = 13;
 }
 
 message LoadPayloadRequest {

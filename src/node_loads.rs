@@ -61,6 +61,27 @@ pub fn estimate_load_bytes(payload_bytes: u64, declared_peak_bytes: u64) -> u64 
     }
 }
 
+/// Admits building `Runner::new(net)` (a Reset, a preload's fallback) into
+/// the node's load budget now ([`LoadBudget::try_acquire_now`]), by
+/// [`crate::runner::estimate_configured_runner_bytes`]. Hold the permit
+/// until the build has replaced the runner it rebuilds. Refused: why, with
+/// the sizes.
+pub fn admit_configured_build(
+    what: &str,
+    net: &crate::config::NetworkConfig,
+) -> Result<LoadPermit, String> {
+    let bytes = crate::runner::estimate_configured_runner_bytes(net);
+    LoadBudget::node().try_acquire_now(bytes).map_err(|refused| {
+        format!(
+            "{what} refused: building its configured network ({} hidden layers of {} cells) needs about {} MB, and this node can allocate only {} MB beside what it runs and loads now",
+            net.num_hidden_layers,
+            net.num_hidden_per_layer_initial,
+            refused.bytes >> 20,
+            refused.available >> 20
+        )
+    })
+}
+
 /// A load the budget refused: its estimated peak is more than the node can
 /// still allocate for loads beside the networks it runs, with no other load
 /// running. Waiting would not help while those networks run, and starting
@@ -412,6 +433,44 @@ impl LoadBudget {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
+    }
+
+    /// Takes `bytes` now if they fit beside the loads running, without
+    /// waiting: for a build that runs under a network's lock (a Reset), which
+    /// must not wait for loads. Unlike [`Self::acquire_beside`], an oversize
+    /// build is refused even on a node that runs no network: it is a
+    /// fallback or a control action, never the node's only way to run.
+    pub fn try_acquire_now(self: &Arc<Self>, bytes: u64) -> Result<LoadPermit, LoadRefused> {
+        let permit = |budget: Option<Arc<LoadBudget>>, bytes: u64| LoadPermit {
+            budget,
+            bytes,
+            waited: Duration::ZERO,
+            seniority: None,
+            loaded: false,
+        };
+        if bytes <= SMALL_LOAD_BYTES {
+            return Ok(permit(None, 0));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running == 0 {
+            state.idle_capacity = (self.idle_capacity)();
+        }
+        let usable_now = (self.usable_now)();
+        let capacity = usable_now.map_or(state.idle_capacity, |usable| {
+            state.idle_capacity.min(usable)
+        });
+        let known = usable_now.is_some() || state.idle_capacity > 0;
+        if known && state.in_use.saturating_add(bytes) > capacity {
+            return Err(LoadRefused {
+                bytes,
+                available: capacity.saturating_sub(state.in_use),
+                networks_running: 0,
+            });
+        }
+        state.in_use = state.in_use.saturating_add(bytes);
+        state.running += 1;
+        drop(state);
+        Ok(permit(Some(Arc::clone(self)), bytes))
     }
 
     /// (bytes in use, loads running, loads waiting).

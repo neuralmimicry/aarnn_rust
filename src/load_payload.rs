@@ -63,6 +63,8 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
         // The worker admits the load against this peak; without it the
         // worker assumes 6x the payload.
         load_memory_bytes: command.load_memory_bytes,
+        load_memory_model: command.load_memory_model,
+        legacy_load_memory_bytes: command.legacy_load_memory_bytes,
     }
 }
 
@@ -301,6 +303,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         }
     }
 

@@ -1339,6 +1339,90 @@ fn the_import_peak_charges_the_import_shell_not_the_configured_runner() {
     assert_eq!(peak(&configured), peak(&stored) + 15 * 8, "{name}");
 }
 
+/// A worker that predates the import shell builds the configured network
+/// before a dense import: its estimate (`LOAD_MEMORY_MODEL_LEGACY`) charges
+/// that runner, so an orchestrator can declare it what it will allocate.
+/// No estimate on the legacy path is below the current one.
+#[test]
+fn the_legacy_load_path_is_charged_the_configured_runner() {
+    let (name, configured, payload) = configured_larger_than_stored();
+    let item = |model: u32, wanted: &str| {
+        estimate_runner_memory_breakdown_for(&configured, payload, model)
+            .import_built
+            .iter()
+            .find(|(item, _)| *item == wanted)
+            .map(|&(_, bytes)| bytes)
+    };
+    let configured_bytes = configured_hidden_weight_bytes(&configured.net);
+    assert_eq!(configured_bytes, 18_189u64 * 18_189 * 16 * 8, "{name}");
+    assert_eq!(
+        item(LOAD_MEMORY_MODEL_LEGACY, BREAKDOWN_CONFIGURED_RUNNER),
+        Some(configured_bytes),
+        "{name}"
+    );
+    assert_eq!(item(LOAD_MEMORY_MODEL_LEGACY, BREAKDOWN_IMPORT_SHELL), None);
+    assert_eq!(
+        item(LOAD_MEMORY_MODEL_CURRENT, BREAKDOWN_IMPORT_SHELL),
+        Some(16 * 8),
+        "{name}"
+    );
+    let peak = |model| estimate_runner_memory_for(&configured, payload, model).import_peak;
+    assert_eq!(
+        peak(LOAD_MEMORY_MODEL_LEGACY),
+        peak(LOAD_MEMORY_MODEL_CURRENT) + configured_bytes - 16 * 8,
+        "{name}"
+    );
+    // An unknown bit changes nothing.
+    assert_eq!(
+        peak(LOAD_MEMORY_MODEL_CURRENT | 1 << 31),
+        peak(LOAD_MEMORY_MODEL_CURRENT)
+    );
+    for (name, meta, payload) in estimate_fixtures() {
+        let legacy = estimate_runner_memory_for(&meta, payload, LOAD_MEMORY_MODEL_LEGACY);
+        let current = estimate_runner_memory(&meta, payload);
+        assert!(legacy.import_peak >= current.import_peak, "{name}");
+        assert_eq!(legacy.steady, current.steady, "{name}");
+        // A snapshot that loads sparse imported into a shell on either path.
+        if meta.loads_sparse() {
+            assert_eq!(legacy, current, "{name}");
+        }
+    }
+}
+
+/// What a Reset or a preload's fallback admits: `Runner::new` of the
+/// configuration, from the configuration alone. It covers the runner's
+/// dense weights and per-cell state, which dominate a large network.
+#[test]
+fn the_configured_build_estimate_covers_the_runner_it_builds() {
+    let mut cfg = NetworkConfig::default();
+    cfg.num_sensory_neurons = 6;
+    cfg.num_output_neurons = 4;
+    cfg.num_hidden_layers = 3;
+    cfg.num_hidden_per_layer_initial = 40;
+    let estimate = estimate_configured_runner_bytes(&cfg);
+    let r = Runner::new(
+        LIFParams::default(),
+        STDPParams::default(),
+        cfg.clone(),
+        NeuronModel::Lif,
+        Learning::Stdp,
+    );
+    let weights: u64 = std::iter::once(&r.w_in)
+        .chain(&r.w_hh_fwd)
+        .chain(&r.w_hh_bwd)
+        .chain(&r.w_hh_rec)
+        .chain(std::iter::once(&r.w_out))
+        .map(|m| (m.len() * 8) as u64)
+        .sum();
+    assert!(weights > 0);
+    assert!(estimate >= weights, "{estimate} < {weights}");
+    let mut banc = cfg;
+    banc.num_hidden_layers = 6;
+    banc.num_hidden_per_layer_initial = 18_189;
+    assert!(estimate_configured_runner_bytes(&banc) > configured_hidden_weight_bytes(&banc));
+    assert!(configured_hidden_weight_bytes(&banc) > 39 << 30);
+}
+
 /// Exact sum of a breakdown list: no item may saturate.
 fn exact_sum(items: &[(&'static str, u64)]) -> u64 {
     items

@@ -1577,6 +1577,14 @@ impl RunnerMemoryBreakdown {
 /// out) and the export copies.
 const BREAKDOWN_DENSE_WEIGHTS: &str = "dense weights (f64 cells, electrical included)";
 
+/// [`RunnerMemoryBreakdown`] import item: the import shell a load imports
+/// into ([`LOAD_MEMORY_MODEL_IMPORT_SHELL`]).
+pub const BREAKDOWN_IMPORT_SHELL: &str = "import shell before the import";
+
+/// [`RunnerMemoryBreakdown`] import item on the legacy path: the runner
+/// built from the configuration before a dense import.
+pub const BREAKDOWN_CONFIGURED_RUNNER: &str = "configured runner before the import";
+
 /// Memory a runner built from this snapshot needs, for admission control
 /// and placement before loading it. The model follows the representation:
 ///
@@ -1609,11 +1617,98 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
     estimate_runner_memory_breakdown(meta, payload_bytes).estimate()
 }
 
+/// [`LOAD_MEMORY_MODEL_CURRENT`] bit: every snapshot load imports into an
+/// import shell (`Runner::for_snapshot_import`), without building the
+/// configured network first (M7.2a).
+pub const LOAD_MEMORY_MODEL_IMPORT_SHELL: u32 = 1;
+
+/// The legacy load path: a snapshot that loads dense is imported into
+/// `Runner::new` of its configuration. The costliest path, so its estimate
+/// bounds every other.
+pub const LOAD_MEMORY_MODEL_LEGACY: u32 = 0;
+
+/// The load path of this build, as its heartbeats advertise it
+/// (`HeartbeatRequest.load_memory_model`) and as [`estimate_runner_memory`]
+/// charges it. An orchestrator declares this estimate only to a worker that
+/// advertises every bit, and [`LOAD_MEMORY_MODEL_LEGACY`]'s to the rest: a
+/// worker that predates a bit takes the costlier path, and was OOM-killed
+/// when it was charged the cheaper one.
+pub const LOAD_MEMORY_MODEL_CURRENT: u32 = LOAD_MEMORY_MODEL_IMPORT_SHELL;
+
+/// [`estimate_runner_memory`] for a worker whose load path has the bits
+/// `model` (`LOAD_MEMORY_MODEL_*`); a bit this build does not know is
+/// ignored. Removing a bit never lowers the estimate.
+pub fn estimate_runner_memory_for(
+    meta: &SnapshotMetadata,
+    payload_bytes: u64,
+    model: u32,
+) -> RunnerMemoryEstimate {
+    estimate_runner_memory_breakdown_for(meta, payload_bytes, model).estimate()
+}
+
 /// [`estimate_runner_memory`] item by item.
 pub fn estimate_runner_memory_breakdown(
     meta: &SnapshotMetadata,
     payload_bytes: u64,
 ) -> RunnerMemoryBreakdown {
+    estimate_runner_memory_breakdown_for(meta, payload_bytes, LOAD_MEMORY_MODEL_CURRENT)
+}
+
+/// Dense weight bytes of `Runner::new(net)`: `net`'s recurrent, forward and
+/// backward matrices at its configured initial layer size (`w_in` and
+/// `w_out` are not counted: the snapshot's own are). What the legacy load
+/// path built before every dense import (BANC v888: six layers of 18,189
+/// cells, 39.4 GiB), and what a Reset builds.
+pub fn configured_hidden_weight_bytes(net: &crate::config::NetworkConfig) -> u64 {
+    hidden_weight_bytes(
+        net.num_hidden_per_layer_initial as u64,
+        net.num_hidden_layers,
+    )
+}
+
+/// Dense weight bytes of `layers` hidden layers of `n` cells: the recurrent
+/// matrices and the forward and backward ones between layers.
+fn hidden_weight_bytes(n: u64, layers: usize) -> u64 {
+    let layers = layers.max(1) as u64;
+    n.saturating_mul(n)
+        .saturating_mul(layers.saturating_add(2 * layers.saturating_sub(1)))
+        .saturating_mul(8)
+}
+
+/// Memory `Runner::new(net)` holds once built: its dense weights
+/// ([`configured_hidden_weight_bytes`], plus `w_in` and `w_out`), their
+/// presence counters and ledger, the per-cell state and the runner's base.
+/// Admits the configured builds that are not snapshot imports (a Reset, a
+/// preload's fallback), which have no snapshot to estimate from.
+pub fn estimate_configured_runner_bytes(net: &crate::config::NetworkConfig) -> u64 {
+    let n = net.num_hidden_per_layer_initial as u64;
+    let layers = net.num_hidden_layers.max(1) as u64;
+    let io_cells = n
+        .saturating_mul(net.num_sensory_neurons as u64)
+        .saturating_add((net.num_output_neurons as u64).saturating_mul(n));
+    let weights = configured_hidden_weight_bytes(net).saturating_add(io_cells.saturating_mul(8));
+    let cells = weights / 8;
+    // Presence counters (a counter a slot) and the ledger (a bit a slot,
+    // rounded up to words), as the estimate charges a dense matrix.
+    let presence = cells.saturating_mul(4);
+    let ledger = cells.div_ceil(64).saturating_mul(8);
+    weights
+        .saturating_add(presence)
+        .saturating_add(ledger)
+        .saturating_add(
+            n.saturating_mul(layers)
+                .saturating_mul(ESTIMATE_BYTES_PER_CELL),
+        )
+        .saturating_add(ESTIMATE_BASE_BYTES)
+}
+
+/// [`estimate_runner_memory_for`] item by item.
+pub fn estimate_runner_memory_breakdown_for(
+    meta: &SnapshotMetadata,
+    payload_bytes: u64,
+    model: u32,
+) -> RunnerMemoryBreakdown {
+    let import_shell = model & LOAD_MEMORY_MODEL_IMPORT_SHELL != 0;
     let (shapes, sizes) = snapshot_weight_shapes(meta);
     // The matrices of `shapes` that load sparse; the others are dense.
     let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
@@ -1729,17 +1824,19 @@ pub fn estimate_runner_memory_breakdown(
         decoded_dense_presence.saturating_add(if loads_sparse { 0 } else { presence_csr });
     // The runner a load imports into: an import shell for every snapshot
     // (`Runner::for_snapshot_import`), the default network of one cell,
-    // counted as one cell per layer. It used to be `Runner::new` of the
-    // configuration for a snapshot that loads dense: dense weights at the
-    // configured initial layer size (BANC v888: six layers of 18,189 cells,
-    // 39.4 GiB), only for the import to replace them.
-    let initial = {
-        let n = 1u64;
-        let layers = meta.net.num_hidden_layers.max(1) as u64;
-        let square = n.saturating_mul(n);
-        square
-            .saturating_mul(layers.saturating_add(2 * layers.saturating_sub(1)))
-            .saturating_mul(8)
+    // counted as one cell per layer. On the legacy path, `Runner::new` of
+    // the configuration for a snapshot that loads dense: dense weights at
+    // the configured initial layer size (BANC v888: six layers of 18,189
+    // cells, 39.4 GiB), only for the import to replace them.
+    let (initial_item, initial) = match import_shell || loads_sparse {
+        true => (
+            BREAKDOWN_IMPORT_SHELL,
+            hidden_weight_bytes(1, meta.net.num_hidden_layers),
+        ),
+        false => (
+            BREAKDOWN_CONFIGURED_RUNNER,
+            configured_hidden_weight_bytes(&meta.net),
+        ),
     };
     // The import moves the decoded dense weight buffers into the runner
     // (their spare capacity is dropped), so at its high-water mark the
@@ -1758,7 +1855,7 @@ pub fn estimate_runner_memory_breakdown(
     });
     let mut import_built = vec![
         ("decoded dense weights and presence", decoded_dense),
-        ("import shell before the import", initial),
+        (initial_item, initial),
     ];
     import_built.extend(
         steady
@@ -1776,7 +1873,7 @@ pub fn estimate_runner_memory_breakdown(
     let import_decoded = vec![
         ("decoded dense weights and presence", decoded_dense),
         ("decoded CSR matrices and presence", decoded_csr),
-        ("import shell before the import", initial),
+        (initial_item, initial),
     ];
     // The export: a copy of the weights and presence counters (dense, or
     // CSR for a sparse matrix), and the pretty JSON text in a buffer grown

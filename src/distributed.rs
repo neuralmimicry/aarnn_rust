@@ -785,6 +785,13 @@ pub struct PendingCommand {
     /// reports that state: a restarted worker would apply an empty payload
     /// to whatever copy it holds, or to a fresh network.
     placement_base: Option<u64>,
+    /// The load's peak on a worker that takes the legacy load path
+    /// ([`crate::runner::LOAD_MEMORY_MODEL_LEGACY`]); 0: unknown, or no
+    /// costlier than `command.load_memory_bytes`. Declared instead of that
+    /// to a worker whose heartbeat lacks a bit of
+    /// [`crate::runner::LOAD_MEMORY_MODEL_CURRENT`]
+    /// ([`declare_load_memory`]).
+    legacy_load_memory_bytes: u64,
 }
 
 /// A `LoadNetwork` payload that is a central owner backup on disk.
@@ -794,6 +801,9 @@ pub struct BackupPayloadFile {
     pub bytes: u64,
     pub network_id: String,
     pub seq: u64,
+    /// The backup's load peak on the legacy load path
+    /// ([`crate::central_backup::BackupEntry::legacy_load_memory_bytes`]).
+    pub legacy_load_memory_bytes: u64,
 }
 
 impl PendingCommand {
@@ -822,6 +832,7 @@ impl PendingCommand {
             payload_file: None,
             held_payload: None,
             placement_base: None,
+            legacy_load_memory_bytes: 0,
         }
     }
 
@@ -842,6 +853,7 @@ impl PendingCommand {
         Self {
             command: Arc::new(command),
             load_fingerprint: Some(load_fingerprint),
+            legacy_load_memory_bytes: file.legacy_load_memory_bytes,
             payload_file: Some(Arc::new(file)),
             held_payload: None,
             placement_base: None,
@@ -880,6 +892,8 @@ impl PendingCommand {
             command: Arc::new(command),
             load_fingerprint: Some(load_fingerprint),
             payload_file: None,
+            legacy_load_memory_bytes: held
+                .load_memory_bytes_for(crate::runner::LOAD_MEMORY_MODEL_LEGACY),
             held_payload: Some(held),
             placement_base: None,
         }
@@ -968,6 +982,7 @@ impl From<NetworkCommand> for PendingCommand {
             payload_file: None,
             held_payload: None,
             placement_base: None,
+            legacy_load_memory_bytes: 0,
         }
     }
 }
@@ -1011,7 +1026,39 @@ fn warn_unfetchable_load(network_id: &str, what: std::fmt::Arguments<'_>) {
 /// inline: it goes by reference to a worker that can fetch it, and not at all
 /// to one that cannot (releases before 0.1.40). Copying a checkpoint into a
 /// heartbeat response under the cluster lock took 0.3 s per 615 MB.
+/// The load peak a `LoadNetwork` declares to a worker whose load path has
+/// the bits `worker_model` (`HeartbeatRequest.load_memory_model`): the
+/// queued estimate ([`crate::runner::LOAD_MEMORY_MODEL_CURRENT`]'s) to a
+/// worker that takes that path, else the legacy estimate. A worker that
+/// predates the import shell builds the configured network before a dense
+/// import (BANC v888: 39.4 GiB more), and its budget trusts the declared
+/// peak. Every delivery carries the legacy estimate too, for a worker to
+/// fall back on ([`load_command_bytes`]).
+fn declare_load_memory(command: &mut NetworkCommand, pending: &PendingCommand, worker_model: u32) {
+    use crate::runner::{LOAD_MEMORY_MODEL_CURRENT, LOAD_MEMORY_MODEL_LEGACY};
+    let legacy = pending
+        .legacy_load_memory_bytes
+        .max(command.load_memory_bytes);
+    command.legacy_load_memory_bytes = legacy;
+    if worker_model & LOAD_MEMORY_MODEL_CURRENT == LOAD_MEMORY_MODEL_CURRENT {
+        command.load_memory_model = LOAD_MEMORY_MODEL_CURRENT;
+    } else {
+        command.load_memory_model = LOAD_MEMORY_MODEL_LEGACY;
+        command.load_memory_bytes = legacy;
+    }
+}
+
 fn pending_load_delivery(
+    pending: &PendingCommand,
+    worker_fetches_payloads: bool,
+    worker_model: u32,
+) -> Option<NetworkCommand> {
+    let mut command = pending_load_delivery_any(pending, worker_fetches_payloads)?;
+    declare_load_memory(&mut command, pending, worker_model);
+    Some(command)
+}
+
+fn pending_load_delivery_any(
     pending: &PendingCommand,
     worker_fetches_payloads: bool,
 ) -> Option<NetworkCommand> {
@@ -1863,6 +1910,8 @@ fn plan_backed_node_load(
                 payload_bytes: 0,
                 load_fingerprint: 0,
                 load_memory_bytes: 0,
+                load_memory_model: 0,
+                legacy_load_memory_bytes: 0,
             };
             return (fingerprint, Some(unload.into()));
         }
@@ -1889,6 +1938,8 @@ fn plan_backed_node_load(
         payload_bytes: 0,
         load_fingerprint: 0,
         load_memory_bytes: 0,
+        load_memory_model: 0,
+        legacy_load_memory_bytes: 0,
     };
     let (pending, described) = match &source {
         PlannedSource::PlacementOnly => {
@@ -1911,6 +1962,7 @@ fn plan_backed_node_load(
                     bytes: entry.bytes,
                     network_id: network_id.to_owned(),
                     seq: entry.seq,
+                    legacy_load_memory_bytes: entry.legacy_load_memory_bytes().unwrap_or(0),
                 },
                 fingerprint,
             ),
@@ -2239,10 +2291,22 @@ async fn run_workspace_autosave_writer(
     }
 }
 
+/// Applies a control action to a network. A Reset whose configured network
+/// does not fit in the node's load budget beside what it runs is refused,
+/// and nothing changes: it builds that network (BANC's configuration: six
+/// layers of 18,189 cells, 39.4 GiB) while the running one is still alive.
 fn apply_control_to_managed_network(
     net: &mut ManagedNetwork,
     action: proto::control_update::Action,
-) {
+) -> Result<(), String> {
+    // The build a Reset makes, admitted before anything changes.
+    let _reset_permit = match action {
+        proto::control_update::Action::Reset => Some(crate::node_loads::admit_configured_build(
+            &format!("Reset of network {}", net.id),
+            &net.initial_config,
+        )?),
+        _ => None,
+    };
     // A control command decides the playing state from here on; a pending
     // resource resume must not undo it.
     net.resource_paused = false;
@@ -2342,6 +2406,7 @@ fn apply_control_to_managed_network(
             net.initial_stdp = stdp;
         }
     }
+    Ok(())
 }
 
 /// Pause a playing network because memory stayed critical. Its state stays
@@ -3733,8 +3798,14 @@ impl HeldNetworkPayload {
     /// it is not a checkpoint (the worker then estimates from the payload
     /// size).
     pub fn load_memory_bytes(&self) -> u64 {
+        self.load_memory_bytes_for(crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+    }
+
+    /// [`Self::load_memory_bytes`] on a worker whose load path has the bits
+    /// `model` ([`crate::runner::estimate_runner_memory_for`]).
+    pub fn load_memory_bytes_for(&self, model: u32) -> u64 {
         self.metadata.as_deref().map_or(0, |metadata| {
-            crate::runner::estimate_runner_memory(metadata, self.payload.len() as u64)
+            crate::runner::estimate_runner_memory_for(metadata, self.payload.len() as u64, model)
                 .worker_load_peak(self.payload.len() as u64)
         })
     }
@@ -7648,13 +7719,26 @@ fn load_refusal_report_window() -> Duration {
 /// the worker's load budget charges it: the declared peak, else a multiple of
 /// the payload. Every node of a network gets the whole payload, whatever its
 /// share of the layers.
+///
+/// The declared peak counts when it was estimated for a load path no
+/// cheaper than this build's: its `load_memory_model` has no bit this build
+/// lacks (a path with fewer bits only costs more). Otherwise the worker
+/// takes at least the legacy estimate the command carries, which bounds
+/// every path: it never trusts a peak estimated for a cheaper path than its
+/// own.
 fn load_command_bytes(command: &NetworkCommand) -> u64 {
     let payload_bytes = if command.payload_bytes > 0 {
         command.payload_bytes
     } else {
         command.config_json.len() as u64
     };
-    crate::node_loads::estimate_load_bytes(payload_bytes, command.load_memory_bytes)
+    let declared = match command.load_memory_model & !crate::runner::LOAD_MEMORY_MODEL_CURRENT {
+        0 => command.load_memory_bytes,
+        _ => command
+            .load_memory_bytes
+            .max(command.legacy_load_memory_bytes),
+    };
+    crate::node_loads::estimate_load_bytes(payload_bytes, declared)
 }
 
 /// N5: adds a load queued for `node_id` to the ledger; a newer load of
@@ -15426,6 +15510,8 @@ impl DistributedNode {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         };
         // The address is intentionally read and validated above. Keep the
         // binding in this method so a future transport adapter cannot enqueue
@@ -16856,26 +16942,33 @@ impl DistributedNode {
         // The depth the owner ran at, from the start of the file only, and
         // the peak memory of loading the file, from its metadata (streamed,
         // never read whole), for the worker's load budget.
-        let (aarnn_depth, load_memory_bytes) = match &transfer {
+        let (aarnn_depth, load_memory_bytes, legacy_load_memory_bytes) = match &transfer {
             Ok(Some((metadata, _))) => {
                 let path = reservation.path.clone();
                 let bytes = metadata.snapshot_bytes;
                 tokio::task::spawn_blocking(move || {
-                    let load_memory_bytes =
-                        crate::runner::decode_snapshot_metadata_from_path(&path)
-                            .ok()
-                            .map(|metadata| {
-                                crate::central_backup::snapshot_load_memory_bytes(&metadata, bytes)
-                            });
+                    let peaks = crate::runner::decode_snapshot_metadata_from_path(&path)
+                        .ok()
+                        .map(|metadata| {
+                            (
+                                crate::central_backup::snapshot_load_memory_bytes(&metadata, bytes),
+                                crate::central_backup::snapshot_load_memory_bytes_for(
+                                    &metadata,
+                                    bytes,
+                                    crate::runner::LOAD_MEMORY_MODEL_LEGACY,
+                                ),
+                            )
+                        });
                     (
                         crate::central_backup::snapshot_aarnn_depth(&path),
-                        load_memory_bytes,
+                        peaks.map(|(current, _)| current),
+                        peaks.map(|(_, legacy)| legacy),
                     )
                 })
                 .await
-                .unwrap_or((None, None))
+                .unwrap_or((None, None, None))
             }
-            _ => (None, None),
+            _ => (None, None, None),
         };
         let OwnerBackupReservation {
             root,
@@ -16939,6 +17032,7 @@ impl DistributedNode {
                     invalid: false,
                     aarnn_depth,
                     load_memory_bytes,
+                    legacy_load_memory_bytes,
                 };
                 if layers.is_empty() {
                     nm_err!(
@@ -17804,7 +17898,7 @@ impl DistributedNode {
             found = true;
             match net_arc.try_write() {
                 Ok(mut net) => {
-                    apply_control_to_managed_network(&mut net, action);
+                    apply_control_to_managed_network(&mut net, action)?;
                     lock_external_sensory_ingress(&net.external_sensory_ingress)
                         .sync_network_metadata(&net);
                 }
@@ -17921,6 +18015,8 @@ impl DistributedNode {
                     payload_bytes: 0,
                     load_fingerprint: 0,
                     load_memory_bytes: 0,
+                    load_memory_model: 0,
+                    legacy_load_memory_bytes: 0,
                 };
                 match fresh_payload.as_ref() {
                     Some(fresh) => {
@@ -22759,6 +22855,8 @@ impl DistributedNode {
                         payload_bytes: 0,
                         load_fingerprint: 0,
                         load_memory_bytes: 0,
+                        load_memory_model: 0,
+                        legacy_load_memory_bytes: 0,
                     };
                     all_pending.push((
                         node_id.clone(),
@@ -22783,6 +22881,8 @@ impl DistributedNode {
                         payload_bytes: 0,
                         load_fingerprint: 0,
                         load_memory_bytes: 0,
+                        load_memory_model: 0,
+                        legacy_load_memory_bytes: 0,
                     };
                     all_pending.push((node_id_clone, stop_cmd.into()));
                 }
@@ -23088,6 +23188,8 @@ impl DistributedNode {
                             payload_bytes: 0,
                             load_fingerprint: 0,
                             load_memory_bytes: 0,
+                            load_memory_model: 0,
+                            legacy_load_memory_bytes: 0,
                         };
                         all_pending.push((
                             node_id.clone(),
@@ -23112,6 +23214,8 @@ impl DistributedNode {
                             payload_bytes: 0,
                             load_fingerprint: 0,
                             load_memory_bytes: 0,
+                            load_memory_model: 0,
+                            legacy_load_memory_bytes: 0,
                         };
                         all_pending.push((node_id_clone, stop_cmd.into()));
                     }
@@ -23192,6 +23296,8 @@ impl DistributedNode {
                         payload_bytes: 0,
                         load_fingerprint: 0,
                         load_memory_bytes: 0,
+                        load_memory_model: 0,
+                        legacy_load_memory_bytes: 0,
                     };
                     all_pending.push((removed_node.clone(), unload_cmd.into()));
                 }
@@ -24615,7 +24721,9 @@ impl DistributedNode {
                 if let Some(net_arc) = net_arc {
                     let mut net = net_arc.write().await;
                     if let Some(action) = control_action_from_command(cmd_type) {
-                        apply_control_to_managed_network(&mut net, action);
+                        if let Err(error) = apply_control_to_managed_network(&mut net, action) {
+                            nm_err!("[alert] {error}");
+                        }
                         lock_external_sensory_ingress(&net.external_sensory_ingress)
                             .sync_network_metadata(&net);
                         if cmd_type == CommandType::Start {
@@ -26383,9 +26491,11 @@ impl DistributedNeuromorphic for DistributedNode {
                                 continue;
                             }
                         }
-                        if let Some(delivery) =
-                            pending_load_delivery(&command, worker_fetches_payloads)
-                        {
+                        if let Some(delivery) = pending_load_delivery(
+                            &command,
+                            worker_fetches_payloads,
+                            req.load_memory_model,
+                        ) {
                             commands.push(delivery);
                         }
                         retained.push(command);
@@ -26983,6 +27093,8 @@ impl DistributedNeuromorphic for DistributedNode {
                                     payload_bytes: 0,
                                     load_fingerprint: 0,
                                     load_memory_bytes: 0,
+                                    load_memory_model: 0,
+                                    legacy_load_memory_bytes: 0,
                                 };
                                 // The payload is shared with every queued
                                 // command, never copied into them.
@@ -27079,6 +27191,8 @@ impl DistributedNeuromorphic for DistributedNode {
                                         payload_bytes: 0,
                                         load_fingerprint: 0,
                                         load_memory_bytes: 0,
+                                        load_memory_model: 0,
+                                        legacy_load_memory_bytes: 0,
                                     };
                                     commands_to_send
                                         .push((node_id.clone(), PendingCommand::from(cmd)));
@@ -27105,7 +27219,10 @@ impl DistributedNeuromorphic for DistributedNode {
 
         if let (Some(net_arc), Some(action)) = (local_net_arc, local_control) {
             let mut net = net_arc.write().await;
-            apply_control_to_managed_network(&mut net, action);
+            if let Err(error) = apply_control_to_managed_network(&mut net, action) {
+                nm_err!("[alert] {error}");
+                return Err(Status::resource_exhausted(error));
+            }
             lock_external_sensory_ingress(&net.external_sensory_ingress)
                 .sync_network_metadata(&net);
         }
@@ -28455,6 +28572,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         };
         let pending = HashMap::from([("worker-a".to_owned(), vec![command.into()])]);
         let fingerprint = |payload: &[u8]| {
@@ -28495,6 +28614,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         };
         let expected =
             network_load_command_fingerprint(b"checkpoint", &[0, 2], &[2], 4, "lif", "stdp");
@@ -28527,6 +28648,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         };
 
         // A payload carried in the command.
@@ -28536,11 +28659,16 @@ mod tests {
             ..command.clone()
         });
         let fingerprint = pending.load_fingerprint().expect("load fingerprint");
-        let reference = pending_load_delivery(&pending, true).expect("by reference");
+        let reference =
+            pending_load_delivery(&pending, true, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .expect("by reference");
         assert!(reference.config_json.is_empty());
         assert_eq!(reference.payload_bytes, payload.len() as u64);
         assert_eq!(reference.load_fingerprint, fingerprint);
-        assert!(pending_load_delivery(&pending, false).is_none());
+        assert!(
+            pending_load_delivery(&pending, false, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .is_none()
+        );
 
         // A held payload, shared with the queued command.
         let held = Arc::new(HeldNetworkPayload::prepare("y".repeat(inline_max + 1)));
@@ -28549,12 +28677,17 @@ mod tests {
             PendingCommand::with_held_payload(command.clone(), Arc::clone(&held), held_fingerprint);
         assert!(pending.config_json.is_empty(), "no copy in the queue");
         assert_eq!(pending.payload_len(), held.len() as u64);
-        let reference = pending_load_delivery(&pending, true).expect("by reference");
+        let reference =
+            pending_load_delivery(&pending, true, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .expect("by reference");
         assert!(reference.config_json.is_empty());
         assert_eq!(reference.payload_bytes, held.len() as u64);
         assert_eq!(reference.load_fingerprint, held_fingerprint);
         assert!(crate::load_payload::needs_fetch(&reference));
-        assert!(pending_load_delivery(&pending, false).is_none());
+        assert!(
+            pending_load_delivery(&pending, false, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .is_none()
+        );
 
         // Small payloads keep the inline path for every worker, held or not.
         let small = PendingCommand::from(NetworkCommand {
@@ -28563,7 +28696,7 @@ mod tests {
         });
         for fetches in [true, false] {
             assert_eq!(
-                pending_load_delivery(&small, fetches)
+                pending_load_delivery(&small, fetches, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
                     .expect("inline")
                     .config_json,
                 b"{}".to_vec()
@@ -28578,7 +28711,9 @@ mod tests {
         );
         let pending = PendingCommand::with_held_payload(command, held, held_fingerprint);
         for fetches in [true, false] {
-            let inline = pending_load_delivery(&pending, fetches).expect("inline");
+            let inline =
+                pending_load_delivery(&pending, fetches, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                    .expect("inline");
             assert_eq!(inline.config_json, b"{}".to_vec());
             assert!(!crate::load_payload::needs_fetch(&inline));
         }
@@ -28609,7 +28744,9 @@ mod tests {
         let fingerprint = held.load_command_fingerprint(&command.layers, &[], 1, "", "");
         let pending =
             PendingCommand::with_held_payload(command.clone(), Arc::clone(&held), fingerprint);
-        let delivered = pending_load_delivery(&pending, true).expect("by reference");
+        let delivered =
+            pending_load_delivery(&pending, true, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .expect("by reference");
         assert!(crate::load_payload::needs_fetch(&delivered));
         assert_eq!(delivered.load_memory_bytes, peak);
 
@@ -28624,12 +28761,158 @@ mod tests {
                 bytes: 5 << 20,
                 network_id: "fly".to_owned(),
                 seq: 3,
+                legacy_load_memory_bytes: 0,
             },
             42,
         );
-        let delivered = pending_load_delivery(&pending, true).expect("by reference");
+        let delivered =
+            pending_load_delivery(&pending, true, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .expect("by reference");
         assert_eq!(delivered.payload_bytes, 5 << 20);
         assert_eq!(delivered.load_memory_bytes, 777 << 20);
+    }
+
+    /// Review of #201, finding 1: a current orchestrator declared the import
+    /// shell's load peak (BANC: about 6.2 GiB) to a worker that predates
+    /// it. That worker still builds the configured network before a dense
+    /// import (39.4 GiB more) and its budget trusts the declared peak, so it
+    /// would be OOM-killed with the networks beside it. A worker whose
+    /// heartbeat does not advertise the import shell is declared the legacy
+    /// peak; one that does, the import shell's. Both carry the legacy peak.
+    #[tokio::test]
+    async fn an_old_worker_is_declared_the_legacy_load_peak() {
+        use crate::runner::{LOAD_MEMORY_MODEL_CURRENT, LOAD_MEMORY_MODEL_LEGACY};
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        // BANC's shape: configured larger than it stores.
+        let mut snapshot: serde_json::Value =
+            serde_json::from_str(&single_target_snapshot(40)).expect("snapshot");
+        snapshot["net"]["num_hidden_layers"] = 6.into();
+        snapshot["net"]["num_hidden_per_layer_initial"] = 2_000.into();
+        let held = Arc::new(HeldNetworkPayload::prepare(snapshot.to_string()));
+        let current = held.load_memory_bytes();
+        let legacy = held.load_memory_bytes_for(LOAD_MEMORY_MODEL_LEGACY);
+        let configured = 2_000u64 * 2_000 * 16 * 8;
+        assert!(current > 0);
+        assert!(
+            legacy >= current + configured - 16 * 8,
+            "legacy {legacy}, current {current}"
+        );
+
+        let node = DistributedNode::new("orch".to_string(), true);
+        let command = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "alpha".to_owned(),
+            layers: vec![0],
+            desired_aarnn_depth: 1,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            ..NetworkCommand::default()
+        };
+        let fingerprint = held.load_command_fingerprint(&[0], &[], 1, "aarnn", "aarnn");
+        {
+            let mut state = node.state.write().await;
+            for worker in ["old", "new"] {
+                state.nodes.insert(
+                    worker.to_owned(),
+                    NodeStatus {
+                        node_id: worker.to_owned(),
+                        address: "127.0.0.1:65534".to_owned(),
+                        ..Default::default()
+                    },
+                );
+                state
+                    .last_heartbeat
+                    .insert(worker.to_owned(), std::time::Instant::now());
+                state
+                    .pending_commands
+                    .entry(worker.to_owned())
+                    .or_default()
+                    .push(PendingCommand::with_held_payload(
+                        command.clone(),
+                        Arc::clone(&held),
+                        fingerprint,
+                    ));
+            }
+            state.network_registry.insert(
+                "alpha".to_owned(),
+                NetworkStatus {
+                    network_id: "alpha".to_owned(),
+                    num_layers: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let delivered = |worker: &'static str, load_memory_model: u32| {
+            let node = &node;
+            async move {
+                node.heartbeat(Request::new(HeartbeatRequest {
+                    node_id: worker.to_owned(),
+                    resources: Some(Resources::default()),
+                    load_payload_fetch: true,
+                    load_memory_model,
+                    ..Default::default()
+                }))
+                .await
+                .expect("heartbeat")
+                .into_inner()
+                .commands
+                .into_iter()
+                .find(|command| command.network_id == "alpha")
+                .expect("the load is delivered")
+            }
+        };
+        // A worker from before the import shell sends no model (0).
+        let old = delivered("old", 0).await;
+        assert_eq!(old.load_memory_bytes, legacy);
+        assert_eq!(old.load_memory_model, LOAD_MEMORY_MODEL_LEGACY);
+        assert_eq!(old.legacy_load_memory_bytes, legacy);
+        let new = delivered("new", LOAD_MEMORY_MODEL_CURRENT).await;
+        assert_eq!(new.load_memory_bytes, current);
+        assert_eq!(new.load_memory_model, LOAD_MEMORY_MODEL_CURRENT);
+        assert_eq!(new.legacy_load_memory_bytes, legacy);
+
+        // The worker's own budget: a peak declared for its own path counts;
+        // one declared for a path it lacks (a bit it does not know) is
+        // raised to the legacy peak.
+        let payload = held.len() as u64;
+        assert_eq!(
+            load_command_bytes(&new),
+            crate::node_loads::estimate_load_bytes(payload, current)
+        );
+        assert_eq!(
+            load_command_bytes(&old),
+            crate::node_loads::estimate_load_bytes(payload, legacy)
+        );
+        let foreign = NetworkCommand {
+            load_memory_model: LOAD_MEMORY_MODEL_CURRENT | 1 << 31,
+            ..new.clone()
+        };
+        assert_eq!(
+            load_command_bytes(&foreign),
+            crate::node_loads::estimate_load_bytes(payload, legacy)
+        );
+
+        // A backup file is declared the legacy peak recorded with it.
+        let file = PendingCommand::with_payload_file(
+            NetworkCommand {
+                load_memory_bytes: 777 << 20,
+                ..command
+            },
+            BackupPayloadFile {
+                path: PathBuf::from("/nonexistent/backup.json"),
+                bytes: 5 << 20,
+                network_id: "alpha".to_owned(),
+                seq: 3,
+                legacy_load_memory_bytes: 9_999 << 20,
+            },
+            42,
+        );
+        let old = pending_load_delivery(&file, true, 0).expect("by reference");
+        assert_eq!(old.load_memory_bytes, 9_999 << 20);
+        let new =
+            pending_load_delivery(&file, true, LOAD_MEMORY_MODEL_CURRENT).expect("by reference");
+        assert_eq!(new.load_memory_bytes, 777 << 20);
     }
 
     #[test]
@@ -28899,9 +29182,13 @@ mod tests {
                     .held_payload()
                     .map(|held| held.payload().as_bytes().to_vec())
                     .unwrap_or_else(|| {
-                        pending_load_delivery(command, true)
-                            .expect("delivered")
-                            .config_json
+                        pending_load_delivery(
+                            command,
+                            true,
+                            crate::runner::LOAD_MEMORY_MODEL_CURRENT,
+                        )
+                        .expect("delivered")
+                        .config_json
                     })
             })
             .collect()
@@ -32947,7 +33234,8 @@ mod tests {
         let reference = {
             let state = node.state.read().await;
             let pending = &state.pending_commands["worker-a"][0];
-            pending_load_delivery(pending, true).expect("by reference")
+            pending_load_delivery(pending, true, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .expect("by reference")
         };
         assert!(reference.config_json.is_empty());
         assert_eq!(reference.payload_bytes, payload.len() as u64);
@@ -33323,7 +33611,9 @@ mod tests {
             ));
             // The worker fingerprints the command it receives; the
             // scheduler's cached fingerprint must agree with it.
-            let delivered = pending_load_delivery(command, true).expect("delivered");
+            let delivered =
+                pending_load_delivery(command, true, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                    .expect("delivered");
             assert_eq!(delivered.config_json, snapshot_json.as_bytes());
             assert_eq!(
                 *fingerprint,
@@ -33403,6 +33693,7 @@ mod tests {
                 stable_executor_capabilities: Vec::new(),
                 command_results: Vec::new(),
                 load_payload_fetch: false,
+                load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
                 known_view_generation: 0,
             }))
             .await
@@ -33659,6 +33950,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
         assert!(
@@ -33691,6 +33984,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         };
         let expected_fingerprint = network_load_command_fingerprint(
             &command.config_json,
@@ -33805,6 +34100,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         };
         {
             let mut state = node.state.write().await;
@@ -34357,6 +34654,8 @@ mod tests {
             payload_bytes: 1 << 30,
             load_fingerprint: 77,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         };
         // No client is needed: the applied fingerprint short-circuits.
         assert!(
@@ -34602,6 +34901,7 @@ mod tests {
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results,
             load_payload_fetch: false,
+            load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
         };
 
         let first = node
@@ -34853,6 +35153,7 @@ mod tests {
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: vec![result],
             load_payload_fetch: false,
+            load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
         }))
         .await
         .expect("disjoint stable registration");
@@ -35074,6 +35375,7 @@ mod tests {
                 stable_executor_capabilities: vec![stable_capability_wire()],
                 command_results: Vec::new(),
                 load_payload_fetch: false,
+                load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
                 known_view_generation: 0,
             }))
             .await
@@ -35091,6 +35393,7 @@ mod tests {
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: Vec::new(),
             load_payload_fetch: false,
+            load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
             known_view_generation: 0,
         }))
         .await
@@ -35127,6 +35430,7 @@ mod tests {
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: Vec::new(),
             load_payload_fetch: false,
+            load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
         }))
         .await
         .expect("a fenced source drain must be accepted");
@@ -35179,6 +35483,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
         {
@@ -35266,6 +35572,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -35389,6 +35697,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
         let network = node
@@ -35473,6 +35783,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -35557,6 +35869,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -35585,6 +35899,8 @@ mod tests {
                     payload_bytes: 0,
                     load_fingerprint: 0,
                     load_memory_bytes: 0,
+                    load_memory_model: 0,
+                    legacy_load_memory_bytes: 0,
                 })
                 .await;
         });
@@ -35639,6 +35955,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -35685,6 +36003,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
         {
@@ -35737,6 +36057,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
         {
@@ -36524,6 +36846,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         }
     }
 
@@ -37941,7 +38265,8 @@ mod tests {
         drop(network);
         node.handle_incoming_spike_batch(batch(44, 0), None).await;
         let mut network = net_arc.write().await;
-        apply_control_to_managed_network(&mut network, proto::control_update::Action::Stop);
+        apply_control_to_managed_network(&mut network, proto::control_update::Action::Stop)
+            .expect("control");
         network.admit_staged_ingress();
         assert!(network.remote_spikes_fwd.is_empty());
     }
@@ -38142,6 +38467,8 @@ mod tests {
                     payload_bytes: 0,
                     load_fingerprint: 0,
                     load_memory_bytes: 0,
+                    load_memory_model: 0,
+                    legacy_load_memory_bytes: 0,
                 })
                 .await;
             let state = worker.state.read().await;
@@ -39151,6 +39478,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -39244,6 +39573,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -39316,6 +39647,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -39397,6 +39730,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -39523,6 +39858,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
         assert!(node.state.read().await.networks.contains_key("alpha"));
@@ -39539,6 +39876,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -39612,6 +39951,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -39698,6 +40039,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
 
@@ -39742,6 +40085,8 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
         })
         .await;
         let network = network.read().await;
@@ -40431,6 +40776,8 @@ mod tests {
                 payload_bytes: 0,
                 load_fingerprint: 0,
                 load_memory_bytes: 0,
+                load_memory_model: 0,
+                legacy_load_memory_bytes: 0,
             })
             .await;
         {
@@ -40453,6 +40800,8 @@ mod tests {
                 payload_bytes: 0,
                 load_fingerprint: 0,
                 load_memory_bytes: 0,
+                load_memory_model: 0,
+                legacy_load_memory_bytes: 0,
             })
             .await;
         {
@@ -41828,7 +42177,8 @@ mod resource_pause_tests {
         assert!(window.held_secs >= 1.0, "{window:?}");
         assert_eq!(window.paused_secs, 0.0, "{window:?}");
         // Stopped by a command meanwhile: paused on purpose.
-        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop)
+            .expect("control");
         assert_eq!(stopped_network_idle(&net), Idle::Paused);
     }
 
@@ -41836,7 +42186,8 @@ mod resource_pause_tests {
     fn an_operator_stop_during_a_resource_pause_is_kept() {
         let mut net = playing_network();
         pause_for_resources(&mut net, "test: memory critical");
-        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop)
+            .expect("control");
 
         assert!(!resume_after_resources(&mut net, "test: memory recovered"));
         assert!(!net.playing);
@@ -41846,7 +42197,8 @@ mod resource_pause_tests {
     #[test]
     fn a_stopped_network_is_not_started_by_the_pacer() {
         let mut net = playing_network();
-        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop)
+            .expect("control");
         pause_for_resources(&mut net, "test: memory critical");
         assert!(!net.resource_paused);
 
@@ -41858,14 +42210,53 @@ mod resource_pause_tests {
     fn an_operator_start_during_a_resource_pause_clears_the_pending_resume() {
         let mut net = playing_network();
         pause_for_resources(&mut net, "test: memory critical");
-        apply_control_to_managed_network(&mut net, proto::control_update::Action::Start);
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Start)
+            .expect("control");
         assert!(net.playing);
         assert!(!net.resource_paused);
 
         // A later operator stop must then survive the pacer's resume.
-        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop)
+            .expect("control");
         assert!(!resume_after_resources(&mut net, "test: memory recovered"));
         assert!(!net.playing);
+    }
+
+    /// Review of #201, finding 2: a Reset builds `Runner::new` of the
+    /// network's initial configuration while the running copy is still
+    /// alive, under the network's lock and outside any budget. For an
+    /// imported BANC that configuration is six layers of 18,189 cells
+    /// (39.4 GiB). One that does not fit is refused and changes nothing.
+    #[test]
+    fn a_reset_whose_configured_build_does_not_fit_is_refused() {
+        if crate::monitor::resource_sample().headroom_bytes.is_none() {
+            return; // no memory to judge by
+        }
+        let mut net = playing_network();
+        let playing = net.playing;
+        net.runner.t = 77;
+        net.initial_config.num_hidden_layers = 6;
+        net.initial_config.num_hidden_per_layer_initial = 50_000_000;
+        let refused =
+            apply_control_to_managed_network(&mut net, proto::control_update::Action::Reset)
+                .expect_err("a Reset far past the node's memory is refused");
+        assert!(
+            refused.contains("Reset of network resource-pause-test refused"),
+            "{refused}"
+        );
+        assert_eq!(net.runner.t, 77, "the running network is kept");
+        assert_eq!(net.playing, playing);
+
+        net.initial_config = NetworkConfig::default();
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Reset)
+            .expect("a Reset that fits");
+        assert_eq!(net.runner.t, 0);
+        assert!(!net.playing);
+        assert_eq!(
+            crate::node_loads::LoadBudget::node().usage().0,
+            0,
+            "permit given back"
+        );
     }
 }
 
@@ -42732,7 +43123,9 @@ mod central_backup_tests {
         let pending = queued_load(&*orchestrator.state.read().await, node_id, network_id)
             .unwrap_or_else(|| panic!("a load of {network_id} is queued for {node_id}"));
         let fingerprint = pending.load_fingerprint().expect("fingerprint");
-        let mut command = pending_load_delivery(&pending, true).expect("delivered");
+        let mut command =
+            pending_load_delivery(&pending, true, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+                .expect("delivered");
         if crate::load_payload::needs_fetch(&command) {
             let stream = orchestrator
                 .fetch_load_payload(Request::new(LoadPayloadRequest {
@@ -43183,6 +43576,7 @@ mod central_backup_tests {
             invalid: false,
             aarnn_depth: None,
             load_memory_bytes: None,
+            legacy_load_memory_bytes: None,
         };
         let status = |orchestrator: &DistributedNode| {
             let orchestrator = orchestrator.clone();
@@ -44233,6 +44627,7 @@ mod central_backup_tests {
                 invalid: false,
                 aarnn_depth: None,
                 load_memory_bytes: None,
+                legacy_load_memory_bytes: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -44365,6 +44760,7 @@ mod central_backup_tests {
                 invalid: false,
                 aarnn_depth: None,
                 load_memory_bytes: None,
+                legacy_load_memory_bytes: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -46225,6 +46621,7 @@ mod central_backup_tests {
             invalid: false,
             aarnn_depth: None,
             load_memory_bytes: None,
+            legacy_load_memory_bytes: None,
         }
     }
 

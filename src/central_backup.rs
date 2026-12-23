@@ -78,12 +78,35 @@ pub struct BackupEntry {
     /// rather than by a multiple of its size (absent in older entries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_memory_bytes: Option<u64>,
+    /// [`Self::load_memory_bytes`] on the legacy load path
+    /// ([`crate::runner::LOAD_MEMORY_MODEL_LEGACY`]), declared to a worker
+    /// that predates the import shell. Absent in entries written before it:
+    /// their `load_memory_bytes` was estimated for that path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_load_memory_bytes: Option<u64>,
+}
+
+impl BackupEntry {
+    /// The entry's load peak on the legacy load path, if known.
+    pub fn legacy_load_memory_bytes(&self) -> Option<u64> {
+        self.legacy_load_memory_bytes.or(self.load_memory_bytes)
+    }
 }
 
 /// Peak memory of a worker loading a snapshot file of `bytes` with
 /// `metadata` ([`crate::runner::RunnerMemoryEstimate::worker_load_peak`]).
 pub fn snapshot_load_memory_bytes(metadata: &crate::runner::SnapshotMetadata, bytes: u64) -> u64 {
-    crate::runner::estimate_runner_memory(metadata, bytes).worker_load_peak(bytes)
+    snapshot_load_memory_bytes_for(metadata, bytes, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+}
+
+/// [`snapshot_load_memory_bytes`] on a worker whose load path has the bits
+/// `model` ([`crate::runner::estimate_runner_memory_for`]).
+pub fn snapshot_load_memory_bytes_for(
+    metadata: &crate::runner::SnapshotMetadata,
+    bytes: u64,
+    model: u32,
+) -> u64 {
+    crate::runner::estimate_runner_memory_for(metadata, bytes, model).worker_load_peak(bytes)
 }
 
 /// All backups of one network.
@@ -1048,6 +1071,7 @@ pub struct CopiedSnapshot {
     load_seed: u64,
     aarnn_depth: u32,
     load_memory_bytes: u64,
+    legacy_load_memory_bytes: u64,
 }
 
 impl CopiedSnapshot {
@@ -1092,6 +1116,11 @@ impl CopiedSnapshot {
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
             load_memory_bytes: snapshot_load_memory_bytes(&metadata, bytes),
+            legacy_load_memory_bytes: snapshot_load_memory_bytes_for(
+                &metadata,
+                bytes,
+                crate::runner::LOAD_MEMORY_MODEL_LEGACY,
+            ),
         })
     }
 
@@ -1128,6 +1157,11 @@ impl CopiedSnapshot {
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
             load_memory_bytes: snapshot_load_memory_bytes(&metadata, bytes),
+            legacy_load_memory_bytes: snapshot_load_memory_bytes_for(
+                &metadata,
+                bytes,
+                crate::runner::LOAD_MEMORY_MODEL_LEGACY,
+            ),
         })
     }
 
@@ -1172,6 +1206,7 @@ impl CopiedSnapshot {
             invalid: false,
             aarnn_depth: Some(self.aarnn_depth),
             load_memory_bytes: Some(self.load_memory_bytes),
+            legacy_load_memory_bytes: Some(self.legacy_load_memory_bytes),
         };
         catalog.record(entry.clone());
         Ok(entry)
@@ -3163,6 +3198,7 @@ mod tests {
             invalid: false,
             aarnn_depth: None,
             load_memory_bytes: None,
+            legacy_load_memory_bytes: None,
         }
     }
 
