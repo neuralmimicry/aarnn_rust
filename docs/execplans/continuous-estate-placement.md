@@ -1255,6 +1255,9 @@ freeze switch remains.
     - the orchestrator ignores a refusal of a command issued before its own
       last control of that network. This covers a refusal still in flight
       when the operator controls the network again.
+
+    Round 3 found this let a later Start or Repeat supersede a refused
+    Reset, and replaced it: see the fourth review below.
   - **S2, a bare configuration to an older worker.** It was delivered with
     `load_memory_bytes` 0, so a #194 worker built it unbudgeted (BANC's
     configuration: 39.4 GiB). The queued load now keeps the configured
@@ -1358,8 +1361,9 @@ freeze switch remains.
       censused the stored morphology. The count is exact and costs no
       extra pass.
     - A load that stores a morphology is charged the larger of its records
-      at 352 B and its decoded census, steady. Its import transient and
-      its export copy are charged by the records, at least the census.
+      at 352 B and its decoded census, steady (round 3: their sum). Its
+      import transient and its export copy are charged by the records, at
+      least the census.
     - A load that builds its morphology is charged per matrix by its
       present synapses, as above.
     - `morph: null` counts as no stored morphology, as the import reads
@@ -1402,7 +1406,8 @@ freeze switch remains.
     doubling would swing the slope). Built (`Runner::new`): 337 B a
     synapse added, the presence counters included. Loaded from their
     snapshots, which store the morphology, less what the rest of the
-    model charges for the growth (the presence counters): 212 B. Between
+    model charges for the growth (the presence counters): 212 B (round 3:
+    339 B, once neither load routes a point-only reconstruction). Between
     0.02 and 0.1 the build gave 328 B. The constant is about 4 % above
     the larger, for the spread of the random weights, and the test
     requires it to cover both. The loaded figure is now taken per stored
@@ -1419,7 +1424,9 @@ freeze switch remains.
     that way, so the orchestrator charges a bare configuration as the
     worker builds it. For the same reason, the configured runner of the
     legacy load path (`Runner::new` before a dense import, on a worker
-    without the import shell) is charged its weights only. An earlier
+    without the import shell) is charged its weights only (round 3: for a
+    full AARNN load; a load of another model is charged its morphology
+    too). An earlier
     draft charged it morphology routed on those weights, about 559 GB for a
     BANC-sized configuration. That would have made such networks
     unplaceable on #194 workers during the rollout. The legacy-path test
@@ -1468,6 +1475,153 @@ freeze switch remains.
     the legacy configured runner's morphology (above), and a test that
     compared two configurations which both route through their
     morphology.
+- [x] `2026-12-23` Fourth review of the stack (round 3, `416f3f77`): one
+  blocker, three should-fix items and nine nits, all fixed locally
+  (SHA and results at the end of this entry).
+  - **Blocker: a refused Reset was superseded by a later Start or Repeat.**
+    This was S1's fix reopening round 1's finding 2, a silent shard
+    desync. The orchestrator ignored a refusal older than its last control
+    of any kind, and a worker cleared it on any later Start, Reset or
+    Repeat. A Reset and a Start in one heartbeat: the worker refused the
+    Reset for room, applied the Start and cleared the refusal, so the
+    other shards were rebuilt, this one kept its old state, and nothing
+    alerted. (A Repeat only rewinds a runner, so it rebuilds nothing
+    either.) Now:
+    - the orchestrator keeps a second stamp per network,
+      `last_rebuild_issued_ms`: the network-wide Reset (either control
+      path), a New (either path), and a checkpoint sent to every node by a
+      configuration update. Only a refused Reset older than the last
+      rebuild is ignored. A Start, Stop or Repeat never supersedes one,
+      and nor does the orchestrator's own Stop for a refusal;
+    - a worker clears a refusal by receipt order, not by stamp. A network's
+      commands run in arrival order in its lane
+      (`node_loads::run_command_lanes`), so a Reset applied after the
+      refusal, or a load that replaced the shard's runner (a checkpoint
+      imported into a fresh runner, or a fresh load of the network),
+      clears it whatever its stamp. That also covers an orchestrator that
+      failed over with its clock behind the last one. A Start, Stop or
+      Repeat, a configuration applied in place, a placement-only or
+      repeated load, and a failed import leave it reported;
+    - an unload no longer clears it either (a change from S1). Placement
+      may move the refusing node's shard away in the same batch, and the
+      moved state is the one that was not reset. The refusal is reported
+      for the rest of its window (`NM_LOAD_REFUSAL_REPORT_SECS`, 15 min).
+      The cost: an orchestrator that fails over within that window, after
+      the operator has reset the network again, stops it once more and
+      alerts. That is conservative, never silent;
+    - clock assumption, documented on `note_control_refusals`: a stamp is
+      the issuing orchestrator's wall clock, compared only with that
+      orchestrator's own stamps. A new orchestrator holds none, so it acts
+      on any refusal still reported, and one whose predecessor's clock ran
+      ahead treats those refusals as newer. Both give a stop and an alert
+      at worst;
+    - tests: a Reset refused then Started in one batch, end to end (the
+      worker keeps the refusal, the orchestrator stops the network on
+      every node); refused then Repeat, Start and Stop; refused then a
+      Reset that fits, stamped earlier (the failover clock); a checkpoint
+      load, a placement-only and a repeated load, an unload and a fresh
+      load; on the orchestrator, a later Reset or New on either path
+      supersedes and a later Start, Repeat or Stop does not, and a fresh
+      orchestrator acts whatever the stamp.
+  - **Should-fix 2: the legacy charge held only for full AARNN loads.** A
+    #194 worker's `Runner::new` of a load that names another model (not
+    `load_runs_full_aarnn`) keeps the weights it draws and routes its
+    morphology on them. `LegacyBuild { FullAarnn, AsConfigured(model) }`
+    now says what the legacy path builds. `AsConfigured` adds
+    `configured_morphology_synapses(net, model)` x (352 + 40) B to the
+    configured runner. The figure is threaded through `with_held_payload`,
+    `LoadNeed::of`, and the owner-backup catalog entry, which is computed
+    at registration with the network's registry model (an operator's
+    catalog import, whose model is not known, is charged as full AARNN).
+    The worker's full-AARNN forcing is one shared function now
+    (`runner::run_as_full_aarnn`), used by the worker, by
+    `configured_build_bytes` and by the estimate.
+  - **Should-fix 3: the allocation test's legacy path was not the
+    worker's.** `load(.., legacy)` now builds what the worker builds: the
+    snapshot's configuration run as full AARNN, and, as a third path, a
+    load of the LIF model on the configuration as it is.
+  - **Should-fix 4: the realtime policy was read from the estimating
+    process.** Whether `NM_REALTIME_IPC` or `NM_REALTIME_DISABLE_MORPHO`
+    skips a morphology build is the importing worker's setting, not the
+    orchestrator's. The estimates no longer read it: the bound assumes
+    the build runs (for an import's built morphology and for a configured
+    build's).
+  - **Nits:**
+    - 5: a stored morphology whose per-layer somas, axons or dendrites do
+      not match the topology is rebuilt on every weight
+      (`resize_io_morphology`) when an I/O resize follows the import. The
+      metadata pass does not read those per-layer counts, and only an
+      incompatible legacy import writes such a file. Documented as covered
+      only by the payload floor;
+    - 6: a restored morphology is charged its decoded census plus 352 B a
+      record for the routing caches built on top of it, summed (was the
+      larger of the two);
+    - 7: `estimate_configured_runner_bytes` and the legacy configured
+      runner use the configuration `Runner::new` builds
+      (`runner_network_config`) throughout: a clumping design may add
+      layers;
+    - 8: the layer-pair counts multiply saturating;
+    - 10: the metadata pass's warning for uncounted matrices is said at
+      most once a minute, with the number held back;
+    - 11: `examples/mem_audit.rs` uses `ESTIMATE_MORPH_BYTES_PER_SYNAPSE`
+      (now public) instead of 336;
+    - 12: `scripts/qa/load_peak_old_vs_new.sh` refuses an existing
+      `$WORK/old` that is not at `OLD_REV`, and its header gives the cost
+      (two release builds with all features) and the system libraries
+      `--all-features` links;
+    - 13: the point-only reconstruction an import routes for a snapshot
+      that stores none is charged (steady, its copy and its JSON in an
+      export): 1 KB a connection, its present synapses, within its budget
+      (`NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`, else the network's
+      recorded request, else 50,000; 0 is no limit). Above the budget,
+      with every matrix counted, none: the import counts first and builds
+      nothing. The budget is read from this process's environment, as the
+      worker's: a deployment sets it alike on every node.
+  - **Pre-deploy check (a), by the coordinator** (`mem_audit` at
+    `416f3f77`, import shell, 5 steps, 26 GiB cap, on the production
+    checkpoints copied 23 Dec):
+    - shared L0 b1436 (4.07 GiB payload, sparse): decoded 6.77 GiB; import
+      peak 6.93 GiB (estimate 10 % above); steady 1.91 GiB (+7 %); export,
+      text held, 10.90 GiB (+13 %). Payload plus decoded, 10.84 GiB,
+      matches the report's own-path peak;
+    - tenant b895 (2.63 GiB, dense): import 6.28 GiB (+4.6 %); steady 3.62
+      GiB (+4.2 %); export, text held, 21.77 GiB (+17 %; 10.4 GiB of it
+      pretty JSON);
+    - shared L1-2 b1437 (2.77 GiB, sparse): import 3.96 GiB (+11 %);
+      steady 0.83 GiB (+16 %); export 5.21 GiB (+14 %);
+    - `malloc_trim` gives nothing back on these, and the RSS high-water
+      mark sits below the heap peak.
+
+    So on the new path every estimate is at or above the measurement, and
+    the 8x floor (32.56, 21.05 and 22.16 GiB declared) leaves about 2-3x
+    slack. The 8.4-10.5x peaks of 20-22 Dec were #194's dense path; this
+    stack does not change what is declared for it.
+  - **A finding from the allocation test.** With the reconstruction now
+    charged, its rate measurement moved: at the lower density (about
+    14,000 synapses) the import built a point-only reconstruction, and at
+    the higher (52,000, above the 50,000 default budget) it did not. That
+    drop had depressed the loaded slope. Measured with neither load
+    routing one, a restored morphology takes 339 B a record (not the 212 B
+    recorded above), against 352 B charged: about 4 % margin, as for the
+    build (338.6 B). The restored charge now adds the decoded census on
+    top, so its own margin is larger.
+  - **Results:** local commit `f9ca62c4` on `416f3f77` (not pushed).
+    Targeted suites through cool-run, `--test-threads=2`:
+    - check (all features, every target): clean;
+    - allocation test, all features: passed. Dense morphology 338.6 B per
+      present synapse built (14,074 to 52,511) and 338.9 B per stored
+      record loaded (13,343 to 51,979), against 352 B. Every load path is
+      covered: model 3, model 0 run as full AARNN, and model 0 of a LIF
+      load (85.8 MB measured peak; 189.5, 194.6 and 220.8 MB modelled).
+      The measured peak is the same on all three: the fixture peaks while
+      its text and decoded copy are both live, before the configured
+      runner is built, so the legacy build's own term is covered but not
+      stressed;
+    - runner, refusal and estimate tests: 296 passed (the three new
+      refusal tests and the reconstruction test included);
+    - distributed, node-load, preload and placement tests: 449 passed;
+    - default features: check clean, allocation test passed;
+    - no new warnings on changed lines, under either feature set.
 - [ ] Follow-ups from the review, in this order, one small PR each,
   tests first:
   1. the #199 X64 flake: make the runner-against-runner parity tests
@@ -1485,11 +1639,20 @@ freeze switch remains.
      by the allocation test and by a production `memory.peak` for each
      import, after pre-deploy check (a) has compared the charge with the
      shared brain's measured 24-30 GB;
-  7. shed morphology evolution at the pacer's Warn band, as cell growth
-     already is (`morpho_allowed` reads `shed_optional_work`). Today a
-     restored morphology can grow until Critical holds its steps. This
-     changes behaviour under pressure, so it needs the coordinator's
-     decision.
+  7. pause morphology evolution at the pacer's Warn band, as cell growth
+     already is (`morpho_allowed` reads `shed_optional_work`), resume it
+     automatically at Normal, and log and count each pause. Today a
+     restored morphology can grow until Critical holds its steps. Kept
+     out of the M7.2 stack: its own PR, after the growth-force PR (every
+     AARNN load forces growth on). It changes behaviour under pressure,
+     so the coordinator confirms it with the owner before it merges;
+  8. charge an owner backup its real export cost. The export-peak
+     estimate models the text-held `export_network_json` path, but owner
+     backups stream (`StreamedSnapshotExport::Serialise`: a counting pass,
+     then chunks, no text held), so they cost the steady heap plus one
+     snapshot copy. Wherever placement charges an owner the export peak it
+     over-charges: for the tenant network about 25.5 GiB against about
+     7 GiB. Not changed in the M7.2 stack (check (a), 23 Dec).
 - [ ] M1, M2, M3: one small draft PR each.
 - [ ] M1-M11.
 
@@ -1905,6 +2068,28 @@ Rollback:
     dense and sparse branches get the same I/O targets.
   - Delivered as its own small PR off `main`, not in the M7.2 stack.
   - Authority: the owner's directive of 11 Dec; the coordinator, 23 Dec.
+- **D21, 23 Dec: what supersedes a refused Reset.**
+  - Round 3 found that S1 let any later control (a Start, a Repeat)
+    supersede a refused Reset, which left the refusing node's shard out of
+    step with no alert.
+  - Decision: only a rebuild supersedes one.
+    - On the orchestrator, by stamp: a later Reset, New, or checkpoint sent
+      to every node (`last_rebuild_issued_ms`).
+    - On a worker, by receipt order: a Reset applied after the refusal, or
+      a load that replaced the shard's runner. The worker never compares
+      stamps, so an orchestrator whose clock is behind after a failover
+      still clears it.
+    - An unload no longer clears it: placement may move the shard that was
+      not reset to another node in the same batch. The refusal is reported
+      until its window ends. The cost is a second stop, with an alert, if
+      the orchestrator fails over within that window after the operator
+      has reset the network again.
+  - Alternatives considered: clearing on an unload, as S1 did and as
+    round 3 suggested (rejected: a shard moved off in the same batch hides
+    the desync); stamping loads so a worker can tell a network-wide
+    rebuild from a migration (not needed once clearing goes by receipt
+    order).
+  - Approval: pending coordinator review.
 
 ## Outcomes & Retrospective
 
