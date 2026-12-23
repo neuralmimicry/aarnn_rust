@@ -482,9 +482,12 @@ why = "Kenyon cells: spike threshold about 20 mV above rest (Turner et al. 2008)
 # spikes are small in these unipolar cells), so an equal voltage threshold is
 # ASSUMED: a unit's rest lies further below threshold than a slow unit's by the
 # difference in resting potential, 20 mV (fast) and 12 mV (intermediate). The
-# slow units keep the default gap (15 mV at offset 0; `25 sqrt(0.36 + 0.16 x)`
-# mV at x), so 35 mV is x = 10.0 and 27 mV is x = 5.0. Their input resistances
-# (150 / 300 / 700 Mohm) are the importer's input gain already.
+# slow units keep the default gap: the runner's RS kernel rests at -70 mV with
+# its saddle at -50 mV, 20 mV apart at offset 0 and `10 sqrt(x + 4)` mV at x
+# (bio.rs SpikingClass). So 40 mV is x = 12.0 and 32 mV is x = 6.24. (Until
+# 23 Dec these offsets were 10.0 and 5.0, from a wrong 15 mV default gap: they
+# gave +17.4 and +10 mV.) Their input resistances (150 / 300 / 700 Mohm) are the
+# importer's input gain already.
 # The male CNS names the tibia flexor pool (Ti flexor MN) but not its classes:
 # the largest unit of each leg's pool by input synapses (the size proxy; Lesser
 # et al. 2024, doi:10.1038/s41586-024-07600-z) takes the fast class, as BANC's
@@ -495,13 +498,13 @@ why = "Kenyon cells: spike threshold about 20 mV above rest (Turner et al. 2008)
 name = "MN:tibia_flexor_fast"
 types = ["Ti flexor MN"]
 largest_per_leg = 1
-threshold_offset = 10.0
+threshold_offset = 12.0
 why = "fast tibia flexor MNs rest 20 mV below the slow units' -48 mV (Azevedo et al. 2020 Fig 3C, n = 15 / 14); equal spike threshold assumed; class by size rank"
 
 [[spiking]]
 name = "MN:tibia_flexor_intermediate"
 types = ["Ti flexor MN"]
-threshold_offset = 5.0
+threshold_offset = 6.24
 why = "intermediate tibia flexor MNs rest 12 mV below the slow units' -48 mV (Azevedo et al. 2020 Fig 3C, n = 11 / 14); equal spike threshold assumed"
 
 # The connectome shows a synapse's transmitter, not its receptor. Kenyon cells
