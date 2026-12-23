@@ -571,22 +571,34 @@ impl BackupCatalog {
     }
 
     /// Backups whose lineage tells which Resets the network's state went
-    /// through: intact, written since its last replacement, and not an
-    /// import (which may carry another network's lineage). With their
-    /// lineage. Rounds 4 and 5: the evidence that settles a recorded Reset
-    /// and that re-checks a withdrawal.
+    /// through, with their lineage: every one but an import (which may
+    /// carry another network's lineage). Rounds 4 to 6: the evidence that
+    /// settles a recorded Reset and that re-checks a withdrawal.
+    ///
+    /// Round 6: a backup whose file is damaged (invalid) still counts. Its
+    /// lineage was recorded from the node's runner when it was exported, so
+    /// it still proves the node ran that Reset's state. Neither does a
+    /// written-at time before the last replacement exclude one: a lineage
+    /// at or above a Reset recorded since the replacement can come only from
+    /// state after it, and comparing the clocks of two orchestrators could
+    /// drop real evidence.
     pub fn lineage_evidence(&self) -> impl Iterator<Item = (u64, &BackupEntry)> {
         self.entries
             .iter()
-            .filter(|entry| {
-                !entry.invalid
-                    && entry.written_at_ms > self.replaced_at_ms
-                    && !self
-                        .imports
-                        .iter()
-                        .any(|imported| imported.seq == entry.seq)
-            })
+            .filter(|entry| !self.is_import(entry.seq))
             .filter_map(|entry| entry.reset_lineage_ms.map(|lineage| (lineage, entry)))
+    }
+
+    /// Whether backup `seq` is an import (an operator's file, not a backup
+    /// of the network's own state).
+    pub fn is_import(&self, seq: u64) -> bool {
+        self.imports.iter().any(|imported| imported.seq == seq)
+    }
+
+    /// Whether `entry` is a backup of the network's own state that records
+    /// a Reset (round 6, N1): not an import, and a lineage above zero.
+    pub fn records_own_lineage(&self, entry: &BackupEntry) -> bool {
+        !self.is_import(entry.seq) && entry.reset_lineage_ms.is_some_and(|lineage| lineage > 0)
     }
 
     /// How `entry` stands to the Reset in force (`None`: none in force).
@@ -710,6 +722,18 @@ impl BackupCatalog {
                 reset: 0,
                 mode: match source {
                     PlannedSource::PlacementOnly => ResetHoldMode::ByLineage,
+                    // Round 6 (N1): a backup of the network's own state
+                    // keeps the lineage it records: one of a Reset this
+                    // store withdrew proves it was issued, and the node
+                    // that restores it must run it as that Reset's state
+                    // once it is issued again, never be rebuilt by it.
+                    PlannedSource::Backup(entry) if self.records_own_lineage(entry) => {
+                        ResetHoldMode::ByLineage
+                    }
+                    // The held payload, an operator's replacement or an
+                    // import (whose file may record another cluster's
+                    // lineage, or one a clock ahead stamped), and a backup
+                    // that records none: of no Reset (round 5, limit 4).
                     _ => ResetHoldMode::Predates,
                 },
             };
@@ -5859,13 +5883,22 @@ mod tests {
             ..entry(7, &[0, 1], 7_000)
         });
         assert_eq!(catalog.next_reset_floor(), 9_001);
-        // With no Reset in force a load carries none; a payload's state
-        // that records no lineage is then taken as never Reset.
+        // With no Reset in force a load carries none. The held payload is
+        // then taken as never Reset; a backup of the network's own state
+        // that records a Reset keeps it (round 6, N1: should that Reset be
+        // issued again, the state is its own, never rebuilt by it).
+        assert_eq!(
+            catalog.reset_load(reason, &PlannedSource::Held, &[0, 1], capable),
+            ResetLoad::Send {
+                reset: 0,
+                mode: ResetHoldMode::Predates
+            }
+        );
         assert_eq!(
             catalog.reset_load(reason, &source, &[0, 1], capable),
             ResetLoad::Send {
                 reset: 0,
-                mode: ResetHoldMode::Predates
+                mode: ResetHoldMode::ByLineage
             }
         );
     }

@@ -741,10 +741,13 @@ enum ResetHold {
   RESET_HOLD_ADOPT = 1;
   // The payload is known to predate the Reset (the held payload, or a
   // backup registered before it): rebuilt as the Reset did unless it
-  // records that it descends from it. With no Reset (zero), the state it
-  // leaves records none (lineage 0), whatever its file says; a load that
-  // did not apply leaves the state there, only one that records no lineage
-  // taken to descend from none.
+  // records that it descends from it. With no Reset (zero: the held
+  // payload, a replacement, an import, or a backup that records no Reset),
+  // the state it leaves records none (lineage 0), whatever its file says;
+  // a load that did not apply leaves the state there, only one that
+  // records no lineage taken to descend from none. With no Reset, a backup
+  // of the network's own state that records one is sent BY_LINEAGE with
+  // zero, and keeps it.
   RESET_HOLD_PREDATES = 2;
 }
 
