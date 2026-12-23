@@ -803,9 +803,11 @@ def main() -> None:
     net["aarnn_myelin_min_conduction_gain"]= 1.0
     net["aarnn_myelin_max_conduction_gain"]= 3.5
     net["aarnn_myelin_initial"]            = 0.40
-    net["aarnn_import_topology_rewire_enabled"]          = True
-    net["aarnn_import_topology_rewire_keep_fraction"]    = 0.78
-    net["aarnn_import_topology_rewire_region_bias"]      = 0.35
+    # An imported connectome keeps every neuron and synapse: no import
+    # rewiring (the runtime also skips it for anything marked a connectome).
+    net["aarnn_import_topology_rewire_enabled"]          = False
+    net["aarnn_import_topology_rewire_keep_fraction"]    = 1.0
+    net["aarnn_import_topology_rewire_region_bias"]      = 0.0
     net["clumping_design"]               = "ZebraFish"
     net["max_total_neurons"]             = max(h + o, int(net.get("max_total_neurons", 0) or 0))
     net["brain_regions"]                 = ZEBRAFISH_TOPO_REGIONS
@@ -831,6 +833,11 @@ def main() -> None:
         "p_out":    {"rows": o, "cols": h,  "data": flatten_int(p_out)},
         "layer_range": None,
         "connectome_labels": {
+            "provenance": {
+                "kind":     "connectome",
+                "importer": "build_zebrafish_network_json.py",
+                "dataset":  "seunglab_zebrafish_04152019",
+            },
             "sensory_nodes":  ZEBRAFISH_SENSOR_CHANNELS,
             "hidden_nodes":   [str(n) for n in hidden_nodes],
             "output_nodes":   ZEBRAFISH_OUTPUT_CHANNELS,

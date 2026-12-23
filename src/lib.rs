@@ -54,6 +54,8 @@ pub mod cluster_snapshot;
 pub mod config;
 /// Asynchronous GVT and distributed consistent-cut coordination.
 pub mod consistent_cut;
+/// Bearer credentials of the cluster control plane (`UpdateNetwork`).
+pub mod control_auth;
 /// Reliable bounded causal data-plane reference types.
 pub mod data_plane;
 /// Deployment modes, topology intent, and infrastructure autodetection helpers.
@@ -194,6 +196,9 @@ pub mod neuron_shard;
 pub mod node_liveness;
 /// How a worker node loads networks without disturbing the ones it runs.
 pub mod node_loads;
+/// A worker node's startup network, loaded without building the network its
+/// startup snapshot replaces.
+pub mod node_preload;
 /// N5: large networks kept off the shared brain's node.
 pub mod node_sharing;
 #[cfg(feature = "openmpi")]

@@ -7,7 +7,7 @@
 //! The source of truth is `proto/management.proto`; `build.rs` regenerates
 //! Rust clients and servers on every build. No generated output is edited by
 //! hand or committed as a second schema.
-// management-schema-source-digest:cc4bd877a876500d
+// management-schema-source-digest:cda6523c8d383cbb
 
 pub const MANAGEMENT_SCHEMA_VERSION: u32 = 2;
 

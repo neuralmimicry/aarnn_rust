@@ -921,7 +921,8 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         ("POST", ["api", "runtime", "workspaces", _, "control"]) => {
             Some(AccessRequirement::aarnn_use())
         }
-        ("POST", ["api", "runtime", "workspaces", _, "import"]) => {
+        ("POST", ["api", "runtime", "workspaces", _, "import"])
+        | ("POST", ["api", "runtime", "workspaces", _, "import", "cancel"]) => {
             Some(AccessRequirement::aarnn_use())
         }
         ("GET", ["api", "runtime", "workspaces", _, "export"]) => {
@@ -2825,6 +2826,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runtime/workspaces/{workspace_id}/import",
             post(import_runtime_workspace).layer(upload_limit),
+        )
+        .route(
+            "/runtime/workspaces/{workspace_id}/import/cancel",
+            post(cancel_runtime_workspace_import),
         )
         .route(
             "/runtime/workspaces/{workspace_id}/export",
@@ -6491,6 +6496,32 @@ async fn control_runtime_workspace(
     }
 }
 
+/// Cancel the snapshot import being prepared for a workspace. The running
+/// network is not affected; the import request returns its cancellation.
+async fn cancel_runtime_workspace_import(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<RuntimeWorkspaceOwnerQuery>,
+) -> axum::response::Response {
+    let owner = match resolve_runtime_workspace_owner(&user, query.owner.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match state
+        .runtime
+        .cancel_workspace_import(&owner, &workspace_id)
+        .await
+    {
+        Ok(cancelled) => Json(json!({ "cancelled": cancelled })).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn import_runtime_workspace(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
@@ -6522,53 +6553,101 @@ async fn import_runtime_workspace(
         )
             .into_response();
     }
+    let charge: Option<Arc<dyn aarnn_rust::runtime::ImportCharge>> = (cost > 0).then(|| {
+        Arc::new(WorkspaceImportTokens {
+            state: state.clone(),
+            user: user.clone(),
+            owner: owner.clone(),
+            workspace_id: workspace_id.clone(),
+            cost,
+        }) as Arc<dyn aarnn_rust::runtime::ImportCharge>
+    });
     match state
         .runtime
-        .import_workspace_json_with_limits(&owner, &workspace_id, payload, limits)
+        .import_workspace_json_charged(&owner, &workspace_id, payload, limits, charge)
         .await
     {
-        Ok(detail) => {
-            if cost > 0 {
-                let request_id = format!(
-                    "aarnn:import:{}:{}:{}:{}",
-                    user.username.trim(),
-                    owner.trim(),
-                    workspace_id.trim(),
-                    now_ts()
-                );
-                if let Err(err) = debit_tokens(
-                    &state,
-                    &user,
-                    cost,
-                    request_id,
-                    json!({
-                        "operation": "import_workspace",
-                        "workspace_owner": owner,
-                        "workspace_id": workspace_id,
-                        "network_id": detail.summary.network_id,
-                        "source": "aarnn_web_ui",
-                    }),
-                )
-                .await
-                {
-                    return (
-                        StatusCode::PAYMENT_REQUIRED,
-                        Json(json!({ "error": err.to_string(), "required_tokens": cost })),
-                    )
-                        .into_response();
-                }
-            }
-            Json(detail).into_response()
-        }
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) if err.is::<aarnn_rust::runtime::ImportChargeFailed>() => (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({ "error": err.to_string(), "required_tokens": cost })),
+        )
+            .into_response(),
         Err(err) => neuron_cap_error_response(&err, entitlement.as_ref())
             .or_else(|| sonata_error_response(&err))
             .unwrap_or_else(|| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    import_error_status(&err),
                     Json(json!({ "error": err.to_string() })),
                 )
                     .into_response()
             }),
+    }
+}
+
+/// Tokens for a workspace import, charged by the import job when the
+/// import commits (not when this request answers), with the job id in the
+/// billing request id so that a repeated debit for the same job is not
+/// charged twice.
+struct WorkspaceImportTokens {
+    state: Arc<AppState>,
+    user: AuthUser,
+    owner: String,
+    workspace_id: String,
+    cost: i64,
+}
+
+impl WorkspaceImportTokens {
+    fn request_id(&self, job_id: &str) -> String {
+        format!(
+            "aarnn:import:{}:{}:{}:{}",
+            self.user.username.trim(),
+            self.owner.trim(),
+            self.workspace_id.trim(),
+            job_id
+        )
+    }
+
+    fn meta(&self, job_id: &str) -> Value {
+        json!({
+            "operation": "import_workspace",
+            "workspace_owner": self.owner,
+            "workspace_id": self.workspace_id,
+            "network_id": self.workspace_id,
+            "import_job_id": job_id,
+            "source": "aarnn_web_ui",
+        })
+    }
+}
+
+impl aarnn_rust::runtime::ImportCharge for WorkspaceImportTokens {
+    fn charge(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>> {
+        let (state, user, cost) = (self.state.clone(), self.user.clone(), self.cost);
+        let (request_id, meta) = (self.request_id(job_id), self.meta(job_id));
+        Box::pin(async move { debit_tokens(&state, &user, cost, request_id, meta).await })
+    }
+
+    fn refund(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, ()> {
+        let (state, user, cost) = (self.state.clone(), self.user.clone(), self.cost);
+        let (request_id, meta) = (self.request_id(job_id), self.meta(job_id));
+        Box::pin(async move { refund_tokens(&state, &user, cost, request_id, meta).await })
+    }
+}
+
+/// HTTP status of a failed workspace import: a cancelled import or one that
+/// lost a race with another change is a conflict, a deleted workspace is
+/// gone, no memory for the new engine is a temporary refusal.
+fn import_error_status(err: &anyhow::Error) -> StatusCode {
+    if err.is::<aarnn_rust::runner::ImportCancelled>()
+        || err.is::<aarnn_rust::runtime::WorkspaceImportConflict>()
+    {
+        StatusCode::CONFLICT
+    } else if err.is::<aarnn_rust::runtime::WorkspaceDeleted>() {
+        StatusCode::GONE
+    } else if err.is::<aarnn_rust::runtime::ImportMemoryRefused>() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
     }
 }
 
@@ -7977,6 +8056,11 @@ async fn execute_http_management_operation(
                     .map(|_| ())
                     .ok_or_else(|| anyhow::anyhow!("workspace has no published snapshot"))
             }),
+        // A cluster network is retired through the orchestrator's management
+        // API or its RETIRE control, never through a workspace.
+        OperationKind::Retire => Err(anyhow::anyhow!(
+            "retire is an orchestrator operation (--cluster-control-action retire)"
+        )),
     };
     let final_state = match result {
         Ok(()) => OperationState::Succeeded,
@@ -8059,6 +8143,7 @@ async fn management_http_submit(
         OperationKind::Reset => ManagementCapability::Reset,
         OperationKind::Export => ManagementCapability::Export,
         OperationKind::Start | OperationKind::Stop => ManagementCapability::Operate,
+        OperationKind::Retire => ManagementCapability::Retire,
     };
     let Some(management) = state.management.as_ref().cloned() else {
         return management_http_error(
@@ -8739,6 +8824,7 @@ async fn control_network(
 
     let update = network_update_request::Update::Control(ControlUpdate {
         action: action as i32,
+        reason: String::new(),
     });
 
     let resp = match client

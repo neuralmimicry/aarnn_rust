@@ -37,6 +37,7 @@ mod cluster_lock;
 mod cluster_snapshot;
 mod config;
 mod consistent_cut;
+mod control_auth;
 mod data_plane;
 mod deployment;
 mod deterministic;
@@ -89,6 +90,7 @@ mod neuron_shard;
 mod node_auth;
 mod node_liveness;
 mod node_loads;
+mod node_preload;
 mod node_sharing;
 #[cfg(feature = "openmpi")]
 mod openmpi_runtime;
@@ -624,9 +626,20 @@ struct Cli {
     cluster_control_network: Option<String>,
 
     /// Control action to send to the network specified by --cluster-control-network.
-    /// Accepted values: start, stop, reset, repeat, new
-    #[arg(long, value_parser = ["start", "stop", "reset", "repeat", "new"])]
+    /// Accepted values: start, stop, reset, repeat, new, retire.
+    /// `retire` retires the network for good: the orchestrator refuses it
+    /// unless the network has a confirmed central owner backup (it takes a
+    /// final one first), unloads it from every node and writes the tombstone
+    /// owner-backups/<network>/retired.json, so neither a restart nor a
+    /// worker's report brings it back. It needs an explicit
+    /// --cluster-control-network; nothing is deleted.
+    #[arg(long, value_parser = ["start", "stop", "reset", "repeat", "new", "retire"])]
     cluster_control_action: Option<String>,
+
+    /// Why the network is retired (`--cluster-control-action retire` only),
+    /// recorded in its tombstone.
+    #[arg(long)]
+    cluster_control_reason: Option<String>,
 
     /// Stream one node's live snapshot of a network into a NEW file, then
     /// exit: `--fetch-network-snapshot <ADDR> <NETWORK> <OUT>`. ADDR is the
@@ -1036,15 +1049,29 @@ fn configured_tokio_worker_threads() -> Option<usize> {
         .filter(|threads| *threads > 0)
 }
 
+/// Queue a command from a heartbeat response. A load of a network whose
+/// load is in flight is dropped (the orchestrator sends a pending load again
+/// until it is applied), but first `supersede` is asked to stop a warm-copy
+/// load of it that still waits for the load budget when this one is an
+/// owner load ([`crate::distributed::DistributedNode::supersede_waiting_warm_load`]):
+/// the lane is then free for the owner load when it is sent again, rather
+/// than after the owner loads ahead of the warm copy (M0d).
 fn queue_received_worker_command(
     pending: &mut std::collections::VecDeque<crate::distributed::proto::NetworkCommand>,
     in_flight_loads: &std::collections::HashSet<String>,
     command: crate::distributed::proto::NetworkCommand,
+    supersede: impl FnOnce(&crate::distributed::proto::NetworkCommand) -> bool,
 ) -> bool {
     let is_load = command.r#type
         == crate::distributed::proto::network_command::CommandType::LoadNetwork as i32;
     if is_load {
         if in_flight_loads.contains(&command.network_id) {
+            if supersede(&command) {
+                nm_log!(
+                    "[info] Network {}: an owner load arrived while its warm-copy load waits for the load budget; the warm load stops, and the owner load is applied when the orchestrator sends it again",
+                    command.network_id
+                );
+            }
             return false;
         }
         if let Some(existing) = pending.iter_mut().find(|existing| {
@@ -1108,6 +1135,32 @@ struct OrchestratorNetworkSpec {
     /// precedence, see `central_backup::resolve_desired_aarnn_depth`).
     #[serde(default)]
     desired_aarnn_depth: Option<u32>,
+    /// The pinned SHA-256 of the release's source snapshot (the fleet
+    /// entry's `source_sha256`). For a retired network id, a spec whose
+    /// declared source differs from the retired generation's is a new
+    /// release (see `central_backup::RetiredNetwork::release_decision`).
+    #[serde(default)]
+    source_sha256: Option<String>,
+    /// The pinned SHA-256 of the prepared (staged) copy (`prepared_sha256`).
+    #[serde(default)]
+    prepared_sha256: Option<String>,
+}
+
+impl OrchestratorNetworkSpec {
+    /// The source this spec declares (checked by
+    /// `check_startup_spec_settings`; a malformed digest is left out).
+    fn release_identity(&self) -> crate::central_backup::ReleaseIdentity {
+        let digest = |value: &Option<String>| {
+            value
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .and_then(|value| crate::central_backup::normalize_sha256(value).ok())
+        };
+        crate::central_backup::ReleaseIdentity {
+            source_sha256: digest(&self.source_sha256),
+            prepared_sha256: digest(&self.prepared_sha256),
+        }
+    }
 }
 
 fn selected_infrastructure_roots(
@@ -1909,13 +1962,15 @@ fn align_startup_snapshot(
     // consuming or reseeding the process-wide random stream.
     let snapshot_seed = decoded.rng_seed;
     let seed = snapshot_seed.unwrap_or_else(|| stable_snapshot_seed(&snapshot_json));
-    let mut runner = crate::runner::Runner::new(
+    let loads_sparse = decoded.loads_sparse();
+    let mut runner = crate::runner::Runner::try_for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         decoded.net,
         neuron_model,
         learning,
-    );
+        loads_sparse,
+    )?;
     if snapshot_seed.is_none() {
         // Import may reset runtime arrays before restoring the optional seed.
         // Seed first so even a legacy snapshot without `rng_seed` stays stable.
@@ -1930,7 +1985,10 @@ fn align_startup_snapshot(
     aligned_config.sensory_target_layer = target_config.sensory_target_layer;
     aligned_config.output_source_layer = target_config.output_source_layer;
     aligned_config.spike_io = target_config.spike_io.clone();
-    runner.apply_config(aligned_config);
+    anyhow::ensure!(
+        runner.apply_config(aligned_config),
+        "startup snapshot I/O routing refused (see the log)"
+    );
 
     if runner.net.num_sensory_neurons != requested_sensory {
         runner.resize_sensory_seeded(requested_sensory, seed ^ 0x5345_4E53_4F52_5901);
@@ -2238,6 +2296,14 @@ impl StartupNetworkJob {
             Self::Spec { network_id, .. } | Self::Default { network_id } => network_id,
         }
     }
+
+    /// The source its spec declares (none for the default network).
+    fn release_identity(&self) -> crate::central_backup::ReleaseIdentity {
+        match self {
+            Self::Spec { spec, .. } => spec.release_identity(),
+            Self::Default { .. } => crate::central_backup::ReleaseIdentity::default(),
+        }
+    }
 }
 
 /// The startup networks by name, and what their builds share. Parses the
@@ -2363,6 +2429,16 @@ fn check_startup_spec_settings(
         .unwrap_or_else(|| args.learning.to_str().to_string());
     sim_learning_for_startup_spec(&learning_rule)
         .with_context(|| format!("startup network '{}'", network_id))?;
+    for (field, value) in [
+        ("source_sha256", spec.source_sha256.as_deref()),
+        ("prepared_sha256", spec.prepared_sha256.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+            crate::central_backup::normalize_sha256(value)
+                .map_err(|error| anyhow::anyhow!(error))
+                .with_context(|| format!("startup network '{}': {}", network_id, field))?;
+        }
+    }
     Ok(())
 }
 
@@ -3033,11 +3109,32 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
         "reset" => control_update::Action::Reset,
         "repeat" => control_update::Action::Repeat,
         "new" => control_update::Action::New,
+        "retire" => control_update::Action::Retire,
         other => anyhow::bail!(
-            "Unknown control action '{}'; accepted: start stop reset repeat new",
+            "Unknown control action '{}'; accepted: start stop reset repeat new retire",
             other
         ),
     };
+    let reason = args
+        .cluster_control_reason
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if action == control_update::Action::Retire && explicit_network_id.is_none() {
+        // Never retire a network picked for the operator.
+        anyhow::bail!("--cluster-control-action retire needs --cluster-control-network");
+    }
+    if action != control_update::Action::Retire && !reason.is_empty() {
+        anyhow::bail!("--cluster-control-reason applies to --cluster-control-action retire only");
+    }
+    let node_id = args
+        .node_id
+        .clone()
+        .or_else(|| std::env::var("NM_NODE_ID").ok())
+        .or_else(|| std::env::var("AARNN_NODE_ID").ok())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
 
     let detected_addr = autodetected_orchestrator_addr(args);
     let addr = args
@@ -3067,6 +3164,12 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
                 .unwrap_or(&value)
                 .to_owned()
         });
+    if action == control_update::Action::Retire && bearer_token.is_none() {
+        // The orchestrator refuses a retire without one: say so here.
+        anyhow::bail!(
+            "--cluster-control-action retire needs the control bearer in NM_ORCHESTRATOR_BEARER_TOKEN"
+        );
+    }
     rt.block_on(async move {
         let endpoint = crate::management::grpc_client_endpoint(&addr)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -3123,6 +3226,7 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
             network_id: network_id.clone(),
             update: Some(network_update_request::Update::Control(ControlUpdate {
                 action: action as i32,
+                reason,
             })),
         };
         let mut request = Request::new(req);
@@ -3134,14 +3238,46 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
                     .map_err(|error| anyhow::anyhow!("invalid orchestrator bearer token: {error}"))?,
             );
         }
-        client
+        if action == control_update::Action::Retire
+            && crate::node_auth::live_causal_transport_enabled()
+        {
+            // With live mTLS the orchestrator also requires this node's
+            // session identity for a retire.
+            crate::node_auth::attach_node_metadata(&mut request, &node_id)
+                .map_err(|error| anyhow::anyhow!("live node transport: {error}"))?;
+        }
+        let response = client
             .update_network(request)
             .await
-            .map_err(|s| anyhow::anyhow!("gRPC error: {}", s))?;
+            .map_err(|s| anyhow::anyhow!("gRPC error: {}", s))?
+            .into_inner();
         println!(
             "Sent {} to network '{}' via {}",
             action_str, network_id, addr
         );
+        if !response.detail.is_empty() {
+            println!("{}", response.detail);
+        }
+        if action == control_update::Action::Retire {
+            // An orchestrator that predates RETIRE refuses it above; one that
+            // answers without a retirement did not retire anything.
+            let Some(retirement) = response.retirement else {
+                anyhow::bail!(
+                    "orchestrator {} answered without a retirement: network '{}' was not retired",
+                    addr,
+                    network_id
+                );
+            };
+            println!(
+                "backup_used={} last_backup_seq={} last_backup_sha256={} unloaded_nodes={} tombstone={} already_retired={}",
+                retirement.backup_used,
+                retirement.last_backup_seq,
+                retirement.last_backup_sha256,
+                retirement.unloaded_nodes.join(","),
+                retirement.tombstone_path,
+                retirement.already_retired
+            );
+        }
         anyhow::Ok(())
     })
 }
@@ -3730,21 +3866,23 @@ fn handle_axon_delay_model_command(
         LearningRule::Oja => sim::Learning::Oja,
         LearningRule::Aarnn => sim::Learning::Aarnn,
     };
-    let mut runner = Runner::new(
+    let loads_sparse = snapshot.loads_sparse();
+    let mut runner = Runner::try_for_snapshot_import(
         LIFParams::default(),
         STDPParams::default(),
         snapshot.net.clone(),
         neuron_model,
         learning,
-    );
+        loads_sparse,
+    )?;
     runner.import_snapshot(snapshot)?;
     let change = runner.set_axon_delay_model(model);
-    let json = runner.export_network_json()?;
-    drop(runner);
+    // Serialised straight into the file (temporary file, fsync, rename).
     let output = std::path::Path::new(&command.output);
-    let tmp = output.with_extension("axon-delay-model.tmp");
-    std::fs::write(&tmp, json.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, output).with_context(|| format!("rename to {}", output.display()))?;
+    runner
+        .export_network_to_path(output, crate::runner::SnapshotJsonStyle::Pretty)
+        .with_context(|| format!("write {}", output.display()))?;
+    drop(runner);
     print_json_pretty(&serde_json::json!({
         "input": command.input,
         "output": command.output,
@@ -5087,6 +5225,20 @@ fn main() -> anyhow::Result<()> {
                 let force_restores = crate::central_backup::ForceRestores::from_env()
                     .map_err(|error| anyhow::anyhow!(error))?;
                 rt.block_on(async move {
+                    // A retired network (a tombstone in the owner backups)
+                    // is built only as a new release: a spec declaring a
+                    // source other than the retired generation's. Its old
+                    // directory is then moved aside; any other spec for it
+                    // is dropped, loudly.
+                    let release_specs = startup_jobs
+                        .iter()
+                        .map(|job| (job.network_id().to_owned(), job.release_identity()))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    let still_retired = node.resolve_retired_startup_networks(&release_specs).await;
+                    let startup_jobs = startup_jobs
+                        .into_iter()
+                        .filter(|job| !still_retired.contains(job.network_id()))
+                        .collect::<Vec<_>>();
                     let startup_ids = startup_jobs
                         .iter()
                         .map(|job| job.network_id().to_owned())
@@ -5480,7 +5632,7 @@ fn main() -> anyhow::Result<()> {
 
     // Step 4: Batch Simulation Execution
     // Perform the time-stepping simulation of the SNN.
-    let sim_out = sim::run_snn(
+    let sim_out = match sim::run_snn(
         args.simulation_time_ms,
         &lif,
         &stdp,
@@ -5489,7 +5641,14 @@ fn main() -> anyhow::Result<()> {
         &sensory_spikes,
         neuron_model,
         learning,
-    );
+    ) {
+        Ok(sim_out) => sim_out,
+        Err(msg) => {
+            return Err(anyhow::anyhow!(
+                "this network cannot run in batch mode: {msg}"
+            ));
+        }
+    };
 
     // Step 5: Post-Simulation Analysis and Reporting
     let total_h_spikes: usize = sim_out
@@ -5752,7 +5911,7 @@ fn run_continuous(
     seed: u64,
     aer_cfg: Option<AerIoConfig>,
 ) -> anyhow::Result<()> {
-    let mut runner = Runner::new(lif, stdp, net_cfg, neuron_model, learning);
+    let mut runner = Runner::try_new(lif, stdp, net_cfg, neuron_model, learning)?;
     if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
         eprintln!("{note}");
     }
@@ -6476,8 +6635,6 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
 
                 let lif = LIFParams::default();
                 let stdp = STDPParams::default();
-                let mut runner =
-                    Runner::new(lif.clone(), stdp.clone(), cfg.clone(), model, learning);
 
                 // Fingerprint the preloaded network the way the load path
                 // fingerprints the orchestrator's later LoadNetwork, so an
@@ -6489,62 +6646,102 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 // here matches it. Before, this stored a hash of the raw file
                 // bytes, which never matched; the first load re-applied the
                 // FAFB configuration and the worker was OOM-killed.
-                let mut preload_snapshot_hash = None;
-                if let Some(json) = preload_snapshot_json.take() {
-                    // Hash the whole checkpoint only when the orchestrator
-                    // will hold and send it (see
-                    // `orchestrator_holds_startup_snapshot`); for larger
-                    // snapshots it sends the configuration only.
-                    let hash_snapshot = orchestrator_holds_startup_snapshot(json.len());
-                    match crate::runner::decode_snapshot_with_profile_backfill(&json) {
-                        Ok(mut snapshot) => {
-                            // Free the text (2.7 GB for FAFB) before the
-                            // runner state is built from the decoded copy.
-                            drop(json);
-                            if hash_snapshot {
-                                preload_snapshot_hash =
-                                    Some(crate::distributed::snapshot_fingerprint(&mut snapshot));
-                            }
-                            if let Err(e) = runner.import_snapshot(snapshot) {
-                                nm_err!(
-                                    "[warn] Failed to preload startup snapshot for node {}: {}",
-                                    args.brain_id,
-                                    e
-                                );
-                            } else {
-                                // What the loaded copy holds, next to the
-                                // admission estimate logged above.
-                                let mut held = runner.heap_bytes_breakdown();
-                                held.sort_by(|a, b| b.1.cmp(&a.1));
-                                let total: usize = held.iter().map(|(_, b)| b).sum();
-                                let largest: Vec<String> = held
-                                    .iter()
-                                    .take(4)
-                                    .map(|(name, b)| format!("{name} {} MB", b >> 20))
-                                    .collect();
-                                nm_log!(
-                                    "[startup] node {} runner holds ~{} MB in its large containers \
-                                     ({})",
-                                    args.brain_id,
-                                    total >> 20,
-                                    largest.join(", ")
-                                );
-                            }
-                        }
-                        Err(e) => nm_err!(
-                            "[warn] Failed to preload startup snapshot for node {}: {}",
-                            args.brain_id,
-                            e
-                        ),
-                    }
+                // Hash the whole checkpoint only when the orchestrator will
+                // hold and send it (see `orchestrator_holds_startup_snapshot`);
+                // for larger snapshots it sends the configuration only.
+                let hash_snapshot = preload_snapshot_json
+                    .as_ref()
+                    .is_some_and(|json| orchestrator_holds_startup_snapshot(json.len()));
+                // A startup snapshot goes into a shell runner
+                // (`Runner::import_shell`, see `crate::node_preload`) rather
+                // than one built for its own network first: the import
+                // throws that build away, and for large networks it took
+                // longer than the import itself. The decode, build and import
+                // run on the node's bounded, lower-priority import pool, off
+                // the async runtime, with a progress line every few seconds.
+                // The preload builds `cfg` when there is no snapshot or its
+                // import fails: a configuration this model cannot run is
+                // refused here, as an error, not as a panic in the build.
+                if let Some(msg) = crate::runner::synaptic_refusal(&cfg, model) {
+                    anyhow::bail!(
+                        "node {} startup network refused: [synaptic] {msg}",
+                        args.brain_id
+                    );
                 }
-                let preload_config_fingerprint = preload_raw_fingerprint.map(|raw| {
-                    crate::distributed::ConfigFingerprint::preloaded(
-                        raw,
-                        &cfg,
-                        preload_snapshot_hash,
+                let preload_started = std::time::Instant::now();
+                let progress = std::sync::Arc::new(crate::node_preload::PreloadProgress::new());
+                let preloaded = {
+                    let recipe = crate::node_preload::RunnerRecipe {
+                        lif,
+                        stdp,
+                        model,
+                        learning,
+                    };
+                    let cfg = cfg.clone();
+                    let json = preload_snapshot_json.take();
+                    let label = args.brain_id.clone();
+                    let task_progress = progress.clone();
+                    crate::node_preload::log_progress_until(
+                        crate::node_loads::run_background(move || {
+                            crate::node_preload::preload_startup_runner(
+                                &recipe,
+                                &cfg,
+                                json,
+                                hash_snapshot,
+                                &label,
+                                &task_progress,
+                            )
+                        }),
+                        &progress,
+                        &args.brain_id,
+                        crate::node_preload::PROGRESS_LOG_EVERY,
                     )
-                });
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("node {} startup preload failed: {}", args.brain_id, e)
+                    })?
+                };
+                let mut runner = preloaded.runner;
+                let preload_snapshot_hash = preloaded.snapshot_hash;
+                nm_log!(
+                    "[startup] node {} preloaded its startup network in {:.1}s ({:?} built in \
+                     {:.3}s)",
+                    args.brain_id,
+                    preload_started.elapsed().as_secs_f64(),
+                    preloaded.base,
+                    preloaded.base_build.as_secs_f64()
+                );
+                if preloaded.snapshot_imported {
+                    // What the loaded copy holds, next to the admission
+                    // estimate logged above.
+                    let mut held = runner.heap_bytes_breakdown();
+                    held.sort_by(|a, b| b.1.cmp(&a.1));
+                    let total: usize = held.iter().map(|(_, b)| b).sum();
+                    let largest: Vec<String> = held
+                        .iter()
+                        .take(4)
+                        .map(|(name, b)| format!("{name} {} MB", b >> 20))
+                        .collect();
+                    nm_log!(
+                        "[startup] node {} runner holds ~{} MB in its large containers ({})",
+                        args.brain_id,
+                        total >> 20,
+                        largest.join(", ")
+                    );
+                }
+                // A sparse preload that did not import keeps the import
+                // shell (`crate::node_preload::import_into_new_runner`), not
+                // this network: no fingerprint, so the orchestrator's
+                // `LoadNetwork` of it is applied.
+                let preload_config_fingerprint = preload_raw_fingerprint
+                    .filter(|_| !runner.is_import_shell())
+                    .map(|raw| {
+                        crate::distributed::ConfigFingerprint::preloaded(
+                            raw,
+                            &cfg,
+                            preload_snapshot_hash,
+                        )
+                    });
 
                 // Ensure robot/runtime I/O contract comes from the active config,
                 // even when startup snapshots carry stale S/O dimensions.
@@ -6560,15 +6757,17 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     aligned.sensory_target_layer = cfg.sensory_target_layer;
                     aligned.output_source_layer = cfg.output_source_layer;
                     aligned.spike_io = cfg.spike_io.clone();
-                    runner.apply_config(aligned);
-                    nm_log!(
-                        "[info] IO alignment from config applied for {}: S={} O={} in_layer={:?} out_layer={:?}",
-                        args.brain_id,
-                        runner.net.num_sensory_neurons,
-                        runner.net.num_output_neurons,
-                        runner.net.sensory_target_layer,
-                        runner.net.output_source_layer
-                    );
+                    // A refused alignment is logged by `apply_config`.
+                    if runner.apply_config(aligned) {
+                        nm_log!(
+                            "[info] IO alignment from config applied for {}: S={} O={} in_layer={:?} out_layer={:?}",
+                            args.brain_id,
+                            runner.net.num_sensory_neurons,
+                            runner.net.num_output_neurons,
+                            runner.net.sensory_target_layer,
+                            runner.net.output_source_layer
+                        );
+                    }
                 }
                 #[cfg(feature = "stable_executor_live")]
                 let mut stable_runtime = if let Some(path) = args.stable_runtime_manifest.as_ref() {
@@ -6843,18 +7042,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             .map_err(|error| anyhow::anyhow!(error))?;
         crate::management::required_management_grpc_tls()
             .map_err(|error| anyhow::anyhow!(error))?;
-        let mut policy = Policy::default();
-        for principal in std::env::var("NM_MANAGEMENT_PRINCIPALS")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|principal| !principal.is_empty())
-        {
-            policy.grant(principal, crate::management::Capability::Operate);
-            policy.grant(principal, crate::management::Capability::Read);
-            policy.grant(principal, crate::management::Capability::Reset);
-            policy.grant(principal, crate::management::Capability::Export);
-        }
+        // Retiring a network is granted on its own list (empty by default):
+        // an operator is never a retirer by being an operator.
+        let policy = Policy::from_principal_lists(
+            &std::env::var(crate::management::MANAGEMENT_PRINCIPALS_ENV).unwrap_or_default(),
+            &std::env::var(crate::management::MANAGEMENT_RETIRE_PRINCIPALS_ENV).unwrap_or_default(),
+        );
         let state_path = std::env::var("NM_MANAGEMENT_STATE_PATH").map_err(|_| {
             anyhow::anyhow!("NM_MANAGEMENT_STATE_PATH is required when management_v1 is enabled")
         })?;
@@ -6951,6 +7144,11 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     let checkpoint_transfer_service =
         crate::checkpoint_transfer::StableCheckpointTransferService::from_env(node_id.clone())
             .map_err(|error| anyhow::anyhow!(error))?;
+    if is_orchestrator && let Some(config) = crate::central_backup::OwnerBackupConfig::from_env() {
+        // Before anything is served: a worker reporting a retired network
+        // is refused, and the status lists it, while the store opens.
+        node.read_tombstones_early(config.root).await;
+    }
     let mut shutdown_rx_server = shutdown_rx.clone();
     tokio::spawn(async move {
         let grpc_max_msg_bytes = grpc_max_message_bytes();
@@ -7076,6 +7274,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         // the store before any network is placed, then back up and watch.
         node.enable_owner_backups(config).await;
         node.spawn_owner_backup_task(shutdown_rx.clone());
+    } else if is_orchestrator {
+        // The tombstones live in the store: without it nothing is known
+        // to be retired.
+        nm_err!(
+            "[alert] Owner backups off (NM_OWNER_BACKUP_DIR unset): retired networks are not enforced, so a worker reporting one registers it again, and no network can be retired"
+        );
     }
 
     // Orchestrator runtime stalls, for the eviction stall discount (returns
@@ -7084,6 +7288,14 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     let shutdown_rx_stalls = shutdown_rx.clone();
     tokio::spawn(async move {
         node_stalls.run_stall_monitor(shutdown_rx_stalls).await;
+    });
+
+    // Orchestrator: judge silent workers on a timer, not in every heartbeat
+    // (returns at once on a worker; F02).
+    let node_eviction = node.clone();
+    let shutdown_rx_eviction = shutdown_rx.clone();
+    tokio::spawn(async move {
+        node_eviction.run_eviction_judge(shutdown_rx_eviction).await;
     });
 
     // Orchestrator capacity policy (NM_AUTOSCALE=1; returns at once when off
@@ -7174,6 +7386,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             // carrying an acknowledgement is lost, the orchestrator can
             // safely receive the identical digest-bound result again.
             let mut command_results: Vec<NetworkCommandResult> = Vec::new();
+            // The last full cluster view the orchestrator sent, applied again
+            // when a heartbeat response says it is unchanged (F02).
+            let mut view_copy = crate::distributed::HeartbeatViewCopy::default();
             let mut pending_commands: std::collections::VecDeque<NetworkCommand> =
                 std::collections::VecDeque::new();
             let mut in_flight_loads = std::collections::HashSet::new();
@@ -7393,6 +7608,8 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         stable_executor_capabilities,
                         command_results: command_results.clone(),
                         load_payload_fetch: true,
+                        known_view_generation: view_copy.known_generation(),
+                        load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
                     };
                     let mut heartbeat_request = tonic::Request::new(hb_req);
                     if let Err(error) = crate::node_auth::attach_node_metadata(
@@ -7432,7 +7649,17 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 };
                                 node_inner.state.write().await.aarnn_depth_hold = Some(hold);
                             }
-                            if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
+                            // An "unchanged" response is completed from the
+                            // copy; one naming a view this worker does not
+                            // hold leaves its view as it is (the next
+                            // heartbeat asks for the whole view).
+                            let view_known = view_copy.resolve(&mut resp);
+                            if !view_known {
+                                nm_err!(
+                                    "[warn] Heartbeat response names cluster view {} that this worker does not hold; keeping its view",
+                                    resp.view_generation
+                                );
+                            } else if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
                                 let mut state = node_inner.state.write().await;
                                 if !resp.peers.is_empty() {
                                     let now = std::time::Instant::now();
@@ -7499,6 +7726,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                     &mut pending_commands,
                                     &in_flight_loads,
                                     command,
+                                    |command| node_inner.supersede_waiting_warm_load(command),
                                 );
                             }
                             while let Some(command) = pending_commands.pop_front() {
@@ -7807,6 +8035,10 @@ mod worker_command_queue_tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
+            control_issued_at_ms: 0,
+            point_reconstruction: None,
         }
     }
 
@@ -7819,12 +8051,14 @@ mod worker_command_queue_tests {
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            first.clone()
+            first.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            first.clone()
+            first.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&first));
@@ -7833,19 +8067,30 @@ mod worker_command_queue_tests {
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            revised.clone()
+            revised.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&revised));
 
         let load_in_flight = HashSet::from(["alpha".to_owned()]);
+        let mut asked = Vec::new();
         assert!(!queue_received_worker_command(
             &mut pending,
             &load_in_flight,
-            load_command(b"snapshot-c")
+            load_command(b"snapshot-c"),
+            |command| {
+                asked.push(command.network_id.clone());
+                true
+            }
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&revised));
+        assert_eq!(
+            asked,
+            vec!["alpha".to_owned()],
+            "the in-flight network's waiting warm load is asked to stop"
+        );
     }
 }
 
@@ -8947,7 +9192,6 @@ async fn write_node_snapshots_on_exit(
     };
     let mut written = 0;
     for (id, network) in networks {
-        let json = network.read().await.runner.export_network_json();
         let safe: String = id
             .chars()
             .map(|c| {
@@ -8959,13 +9203,22 @@ async fn write_node_snapshots_on_exit(
             })
             .collect();
         let path = dir.join(format!("{safe}.json"));
-        let tmp = dir.join(format!(".{safe}.json.tmp"));
-        match json.map_err(|error| error.to_string()).and_then(|json| {
-            std::fs::write(&tmp, json.as_bytes())
-                .and_then(|_| std::fs::rename(&tmp, &path))
-                .map_err(|error| error.to_string())
-        }) {
-            Ok(()) => {
+        // Serialised from the runner straight into the file (temporary
+        // file, fsync, rename), off the async workers: neither a copy of
+        // the state nor its text is held.
+        let target = path.clone();
+        let exported = tokio::task::spawn_blocking(move || {
+            network
+                .blocking_read()
+                .runner
+                .export_network_to_path(&target, crate::runner::SnapshotJsonStyle::Pretty)
+                .map_err(|error| format!("{error:#}"))
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|exported| exported);
+        match exported {
+            Ok(_) => {
                 written += 1;
                 nm_log!(
                     "[shutdown] final_snapshot network={id} path={}",

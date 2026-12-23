@@ -142,6 +142,15 @@ pub enum AarnnBiomimicryProfile {
 }
 
 impl AarnnBiomimicryProfile {
+    /// Whether the taxon's axons carry compact myelin. Vertebrates do:
+    /// oligodendrocytes (CNS) and Schwann cells (PNS) wrap internodes
+    /// between nodes of Ranvier. Invertebrates (Drosophila, C. elegans, the
+    /// insect-like hexapod) have no compact myelin: their axons conduct
+    /// without it, so their myelin stays 0 and never grows.
+    pub fn has_compact_myelin(self) -> bool {
+        matches!(self, Self::Human | Self::ZebraFish)
+    }
+
     /// Best-effort parser from metadata hints (dataset names, species tags, file paths).
     pub fn from_hint(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
@@ -307,6 +316,14 @@ pub struct IzhikevichParams {
     pub v_th: f64,
     /// Simulation time step Δt (ms).
     pub dt: f64,
+    /// Inhibitory reversal potential (mV); see
+    /// `AarnnBioParams::inhibitory_reversal_mv`. None = current-based.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inh_reversal_mv: Option<f64>,
+    /// Excitatory reversal potential (mV) for separate synaptic integration;
+    /// see `AarnnBioParams::excitatory_reversal_mv`. None = 0 mV there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exc_reversal_mv: Option<f64>,
 }
 
 impl IzhikevichParams {
@@ -346,6 +363,8 @@ impl IzhikevichParams {
             recovery_increment_d: d_val,
             v_th: 30.0,
             dt,
+            inh_reversal_mv: None,
+            exc_reversal_mv: None,
         }
     }
 }
@@ -432,6 +451,37 @@ pub struct AarnnBioParams {
     pub homeostasis_tau_ms: f64,
     /// Homeostasis gain applied to threshold offsets.
     pub homeostasis_gain: f64,
+    /// GABA-A / glycine reversal potential (mV) of Izhikevich-type cells.
+    /// None (default): inhibition is a current, as before. Some(E): a net
+    /// inhibitory chemical synaptic input is a conductance
+    /// g = -I / (V_ref - E), with V_ref the cell type's intrinsic rest (so
+    /// at rest it carries the same current), and g (E - v) is integrated
+    /// semi-implicitly: inhibition shunts the membrane towards E and never
+    /// past it. Only the synaptic drive: tonic, electrical (gap junction)
+    /// and dendritic currents and the adaptive-threshold offset stay
+    /// currents. Graded cells use `graded_e_inh_mv` instead. With
+    /// current-based inhibition, forward Euler of a large
+    /// inhibitory transient overshoots below the quadratic's lower root,
+    /// where the membrane catapults back up into a spike, so strongly
+    /// inhibited cells fired and inhibitory loops acted as excitatory ones.
+    /// Cl- reversal is about -70 to -80 mV in mature neurons (Kaila 1994).
+    ///
+    /// With `NetworkConfig::aarnn_synaptic_integration = separate` this is
+    /// the reversal of the cell's own inhibitory (GABA-A / GluCl) channel,
+    /// which then acts at every depth whatever the excitatory input; None
+    /// there means [`crate::aarnn::dynamics::DEFAULT_INHIBITORY_REVERSAL_MV`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inhibitory_reversal_mv: Option<f64>,
+    /// Reversal potential (mV) of the excitatory (AMPA / kainate / nicotinic
+    /// ACh) channel under `NetworkConfig::aarnn_synaptic_integration =
+    /// separate`; None means
+    /// [`crate::aarnn::dynamics::DEFAULT_EXCITATORY_REVERSAL_MV`] (0 mV:
+    /// cation channels permeable to Na+ and K+ reverse near 0 mV, AMPA
+    /// receptors of hippocampal neurons at about 0 mV, Jonas & Sakmann
+    /// 1992; insect nicotinic receptors at about -5 to 0 mV). Ignored by the
+    /// net integration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excitatory_reversal_mv: Option<f64>,
     /// Neuromodulation enabled (affects plasticity/excitability).
     pub neuromodulation_enabled: bool,
     /// Dopaminergic gain multiplier for plasticity.
@@ -533,6 +583,65 @@ pub enum NmdaGateModel {
     Ungated,
 }
 
+/// How excitatory and inhibitory chemical synaptic input reach an AARNN
+/// membrane (`NetworkConfig::aarnn_synaptic_integration`).
+///
+/// Default: `net`, the engine's form before December 2026, so every network,
+/// preset and snapshot runs as it was tuned (bit-identical).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SynapticIntegration {
+    /// Legacy: each cell's input of a step is the NET sum of its excitatory
+    /// and inhibitory synaptic events (`W s`), split by sign only afterwards,
+    /// so excitation and inhibition arriving in the same step cancel before
+    /// the receptor kinetics and only the remainder enters AMPA/NMDA or
+    /// GABA. Every channel acts as a current.
+    #[default]
+    #[serde(alias = "legacy")]
+    Net,
+    /// Biomimetic: excitatory and inhibitory events are accumulated apart
+    /// and drive separate receptor populations (AMPA/NMDA and GABA-A states),
+    /// as in neurons, where they are different channels with their own
+    /// conductances and time courses. The receptor kinetics run at every
+    /// runtime depth, depth 0 included: the synapse is the same at every
+    /// depth, which differs only in the cell's detail. (The net form's
+    /// depth 0 lands each event's whole kernel charge in one step, a delta
+    /// synapse that inflates excitation and, for inhibition, overshoots the
+    /// Izhikevich quadratic's lower root; real AMPA and GABA-A currents
+    /// decay over milliseconds, Hestrin et al. 1990, Otis & Mody 1992.)
+    /// Each channel acts as a conductance through its own reversal potential
+    /// (`AarnnBioParams::excitatory_reversal_mv`, `inhibitory_reversal_mv`;
+    /// the NMDA Mg2+ block's `aarnn_nmda_e_rev_mv`), normalised to carry the
+    /// same current as the net form at the cell type's intrinsic resting
+    /// potential (for a spiking cell its preset's rest with no input, the
+    /// saddle-node potential for a preset without one; for a graded cell
+    /// `graded_v_rest_mv`, as its net input). The conductance belongs to the
+    /// synapse: a tonic current changes the cell's potential and so the
+    /// driving force, not the conductance. Channels are integrated
+    /// semi-implicitly so none drives the membrane past its reversal. A
+    /// reversal within `MIN_DRIVING_FORCE_MV` of the reference (or beyond
+    /// it) refuses the network; reversals are never moved.
+    /// Graded (non-spiking) cells use their own reversals for the two
+    /// channels, `AarnnBioParams::graded_e_exc_mv` and `graded_e_inh_mv`
+    /// (not the spiking cells' `excitatory_reversal_mv` /
+    /// `inhibitory_reversal_mv`).
+    /// The receptor class of an event is the sign of its synapse's weight.
+    /// AARNN neuron model only (the LIF and plain Izhikevich models log an
+    /// error and run the net form; the batch simulator `sim::run_snn`
+    /// refuses it); the OpenCL core pipeline has no kernel for it and is
+    /// refused (the CPU reference runs), see `Runner::device_blocker`.
+    ///
+    /// Deployment: a binary built before this mode existed drops the
+    /// `aarnn_synaptic_integration` and reversal fields when it loads a
+    /// snapshot or configuration (unknown fields are ignored), so it would
+    /// silently run a separate-mode network as `net`. Do not enable
+    /// `separate` in production (shared brain, distributed owners and
+    /// workers, backups restored by other nodes) until every node that can
+    /// load the network runs a version with it.
+    #[serde(alias = "conductance", alias = "split")]
+    Separate,
+}
+
 /// Selectable signal sources for neuromodulator dynamics (AARNN).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -575,6 +684,8 @@ impl Default for AarnnBioParams {
             homeostasis_target_rate_hz: 3.0,
             homeostasis_tau_ms: 2000.0,
             homeostasis_gain: 0.25,
+            inhibitory_reversal_mv: None,
+            excitatory_reversal_mv: None,
             neuromodulation_enabled: true,
             dopamine_gain: 1.0,
             acetylcholine_gain: 1.0,
@@ -708,6 +819,77 @@ impl AarnnLaminarAxis {
 /// a configuration that names the model). [`Self::ENV`] overrides the
 /// setting for every network the process builds or loads. Layers without
 /// morphology keep the distance between somas: there is no tree to walk.
+/// How the runner stores the weight matrices (see
+/// `docs/execplans/sparse-recurrent-weights.md`).
+///
+/// `Dense` (the default) keeps every matrix dense, as before. `Sparse`
+/// stores the recurrent matrices row-sparse. `Auto` (what connectome
+/// importers set) stores a recurrent matrix sparse when the snapshot gives
+/// it as CSR or its dense form would exceed
+/// [`NetworkConfig::weight_storage_dense_max_bytes`]. Both forms give the
+/// same results on a network small enough for either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightStorage {
+    #[default]
+    Dense,
+    Sparse,
+    Auto,
+}
+
+impl WeightStorage {
+    pub fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense)
+    }
+}
+
+/// Default [`NetworkConfig::weight_storage_dense_max_bytes`]: 2 GiB.
+pub const WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT: u64 = 2 << 30;
+
+fn weight_storage_dense_max_bytes_is_default(v: &u64) -> bool {
+    *v == WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
+}
+
+fn weight_storage_dense_max_bytes_default() -> u64 {
+    WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
+}
+
+/// Default [`NetworkConfig::weight_storage_sparse_density_max`]: 5 %.
+///
+/// Per synapse, a sparse matrix holds 25 bytes once running (12 in its row,
+/// 4 in the presence ledger's track, 9 that running adds: the estimate's
+/// rates), and a dense one 8.125 bytes a cell (the weight and a ledger
+/// bit), so the sparse form is the smaller below about 32 % density. Per
+/// step, the dense recurrent loop reads a spike for every cell and the
+/// sparse one an index and a spike for every synapse, so it is the cheaper
+/// below at least that density too. 5 % keeps a margin of 6.5 times on
+/// both: the sparse form's other costs (a synapse inserted into a row moves
+/// the row's tail, a lookup searches the row, no device kernels) never
+/// outweigh what it saves, and a network denser than that keeps the form it
+/// ran in before.
+pub const WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT: f64 = 0.05;
+
+/// Default [`NetworkConfig::weight_storage_density_min_bytes`]: 64 MiB, a
+/// matrix of 2,896 x 2,896 cells. Smaller matrices (designed networks) keep
+/// their storage: the most density could save on one is 64 MiB.
+pub const WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT: u64 = 64 << 20;
+
+fn weight_storage_sparse_density_max_is_default(v: &f64) -> bool {
+    *v == WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT
+}
+
+fn weight_storage_sparse_density_max_default() -> f64 {
+    WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT
+}
+
+fn weight_storage_density_min_bytes_is_default(v: &u64) -> bool {
+    *v == WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT
+}
+
+fn weight_storage_density_min_bytes_default() -> u64 {
+    WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxonDelayModel {
@@ -777,6 +959,88 @@ impl AxonDelayModel {
 }
 
 impl std::fmt::Display for AxonDelayModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where an axon's myelin lives (`NetworkConfig::myelin_model`).
+///
+/// Myelin wraps an axon's internodes, between nodes of Ranvier, so every
+/// bouton downstream of a stretch of axon shares that stretch's myelin, and
+/// adaptive myelination follows the axon's own spike traffic (Gibson et al.
+/// 2014, Science 344:1252304). [`Self::PerSegment`] stores the myelin on
+/// each axon segment (`AxonSeg::myelin`): a bouton's axonal conduction time
+/// integrates length / velocity(myelin) over its path along the tree, and
+/// the dendritic part and the bouton latency are not myelinated.
+/// [`Self::PerSynapseLegacy`] is the model before 18 Dec 2026: one myelin
+/// value per synapse, driven by pre x post coincidence, dividing the whole
+/// route delay; it reproduces results recorded with it.
+///
+/// Taxa without compact myelin
+/// ([`AarnnBiomimicryProfile::has_compact_myelin`]) keep no myelin state in
+/// either model. [`Self::ENV`] overrides the setting for every network the
+/// process builds or loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MyelinModel {
+    /// Myelin per axon segment (the default).
+    #[default]
+    PerSegment,
+    /// One myelin value per synapse (the model before 18 Dec 2026).
+    PerSynapseLegacy,
+}
+
+impl MyelinModel {
+    /// Environment variable that overrides the configured model
+    /// (`per_segment` or `per_synapse_legacy`).
+    pub const ENV: &'static str = "NM_MYELIN_MODEL";
+
+    /// Parse `per_segment` or `per_synapse_legacy` (case, surrounding space
+    /// and `-`/`_` ignored).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "per_segment" | "segment" => Some(Self::PerSegment),
+            "per_synapse_legacy" | "per_synapse" | "legacy" => Some(Self::PerSynapseLegacy),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerSegment => "per_segment",
+            Self::PerSynapseLegacy => "per_synapse_legacy",
+        }
+    }
+
+    /// The model named by [`Self::ENV`], if it is set to a valid value. An
+    /// invalid value is ignored (and reported once).
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var(Self::ENV).ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let parsed = Self::parse(&raw);
+        if parsed.is_none() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                crate::nm_err!(
+                    "[warn] {}={raw:?} is not `per_segment` or `per_synapse_legacy`; ignored",
+                    Self::ENV
+                );
+            });
+        }
+        parsed
+    }
+
+    /// The model a network uses: [`Self::ENV`] when set, else the
+    /// configured model, else [`Self::PerSegment`].
+    pub fn resolve(configured: Option<Self>) -> Self {
+        Self::from_env().or(configured).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Display for MyelinModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -3282,6 +3546,12 @@ pub struct NetworkConfig {
     /// running network keeps the network's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axon_delay_model: Option<AxonDelayModel>,
+    /// Where axonal myelin is kept ([`MyelinModel`]). `None` (absent from
+    /// the document) is [`MyelinModel::PerSegment`]; a snapshot written
+    /// before this field existed has its per-synapse myelin moved onto the
+    /// axon segments when it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub myelin_model: Option<MyelinModel>,
 
     // --- Geometry & Physics Constraints ---
     /// If true, the system ensures neurons and segments do not occupy the same 3D space.
@@ -3499,6 +3769,10 @@ pub struct NetworkConfig {
     /// NMDA reversal potential (mV). Default 0; bounded to -10..10 mV when
     /// used.
     pub aarnn_nmda_e_rev_mv: f64,
+    /// How excitatory and inhibitory synaptic input reach the membrane:
+    /// `net` (the default, legacy) or `separate` (separate receptor channels,
+    /// conductance-based); see [`SynapticIntegration`].
+    pub aarnn_synaptic_integration: SynapticIntegration,
     /// Enable neuromodulator volume transmission (diffusive local field).
     pub volume_transmission_enabled: bool,
     /// Spatial radius for local neuromodulator diffusion.
@@ -3539,17 +3813,22 @@ pub struct NetworkConfig {
     pub aarnn_release_prob_heterogeneity: f32,
     /// Enable activity-dependent myelination / demyelination of conduction.
     pub aarnn_myelination_enabled: bool,
-    /// Myelin growth rate per ms for active synapses.
+    /// Myelin growth rate per ms above the activity target (of an axon's
+    /// segments, or of a synapse in the legacy model).
     pub aarnn_myelination_rate: f32,
-    /// Myelin decay rate per ms for underused synapses.
+    /// Myelin decay rate per ms below the activity target.
     pub aarnn_demyelination_rate: f32,
-    /// Activity target above which myelin tends to increase.
+    /// Activity target above which myelin tends to increase: the axon's
+    /// presynaptic spike trace per segment, the pre x post trace product
+    /// per synapse in the legacy model.
     pub aarnn_myelination_activity_target: f32,
     /// Minimum conduction gain for poorly myelinated pathways.
     pub aarnn_myelin_min_conduction_gain: f32,
     /// Maximum conduction gain for highly myelinated pathways.
     pub aarnn_myelin_max_conduction_gain: f32,
-    /// Initial per-synapse myelin factor in [0,1].
+    /// Myelin in [0,1] at the onset of myelination: of every myelinatable
+    /// axon segment ([`MyelinModel::PerSegment`]), or of every synapse
+    /// ([`MyelinModel::PerSynapseLegacy`]).
     pub aarnn_myelin_initial: f32,
     /// Enable deterministic topology-aware sparse rewiring when importing snapshots.
     pub aarnn_import_topology_rewire_enabled: bool,
@@ -3762,6 +4041,41 @@ pub struct NetworkConfig {
     /// Execution placement, sharding, grouping, and federation intent for this network.
     pub deployment: DeploymentConfig,
 
+    // --- Weight storage ---
+    /// Dense or row-sparse weight matrices ([`WeightStorage`]). Absent from
+    /// a document (and not written while dense): dense.
+    #[serde(default, skip_serializing_if = "WeightStorage::is_dense")]
+    pub weight_storage: WeightStorage,
+    /// Under [`WeightStorage::Auto`], the dense size (bytes) above which a
+    /// recurrent matrix is stored sparse (default 2 GiB).
+    #[serde(
+        default = "weight_storage_dense_max_bytes_default",
+        skip_serializing_if = "weight_storage_dense_max_bytes_is_default"
+    )]
+    pub weight_storage_dense_max_bytes: u64,
+    /// A weight matrix (`w_in`, a recurrent one, `w_out`) of at least
+    /// [`Self::weight_storage_density_min_bytes`] dense whose non-zero cells
+    /// are fewer than this fraction of its cells loads sparse, whatever
+    /// [`Self::weight_storage`] says (default
+    /// [`WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT`], 5 %; 0 turns it off).
+    /// Exact: an absent synapse adds nothing, so either form gives the same
+    /// results. Not for a network that turns on what sparse layers do not
+    /// run (routed morphology, or import rewiring of a network file): it
+    /// loads as its storage says.
+    #[serde(
+        default = "weight_storage_sparse_density_max_default",
+        skip_serializing_if = "weight_storage_sparse_density_max_is_default"
+    )]
+    pub weight_storage_sparse_density_max: f64,
+    /// The dense size (bytes) from which a matrix's density decides its
+    /// storage ([`Self::weight_storage_sparse_density_max`]; default
+    /// [`WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT`], 64 MiB).
+    #[serde(
+        default = "weight_storage_density_min_bytes_default",
+        skip_serializing_if = "weight_storage_density_min_bytes_is_default"
+    )]
+    pub weight_storage_density_min_bytes: u64,
+
     // --- UI Configuration ---
     /// Target frame rate for the visualization engine.
     pub ui_target_fps: f32,
@@ -3822,6 +4136,7 @@ impl Default for NetworkConfig {
             bouton_latency_ms: 0.5,
             bouton_jitter_ms: 0.1,
             axon_delay_model: None,
+            myelin_model: None,
             // Geometry defaults (conservative; normalized scene units ~ [-1,1])
             enforce_unique_geometry: true,
             min_node_sep: 0.02,
@@ -3918,6 +4233,7 @@ impl Default for NetworkConfig {
             aarnn_nmda_mg_mm: 1.0,
             aarnn_nmda_mg_slope_per_mv: 0.062,
             aarnn_nmda_e_rev_mv: 0.0,
+            aarnn_synaptic_integration: SynapticIntegration::Net,
             volume_transmission_enabled: false,
             volume_transmission_radius: 0.3,
             volume_transmission_strength: 0.0,
@@ -4001,6 +4317,10 @@ impl Default for NetworkConfig {
             spike_io: SpikeIoConfig::default(),
             fpaa: FpaaConfig::default(),
             deployment: DeploymentConfig::default(),
+            weight_storage: WeightStorage::Dense,
+            weight_storage_dense_max_bytes: WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT,
+            weight_storage_sparse_density_max: WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT,
+            weight_storage_density_min_bytes: WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT,
             ui_target_fps: 60.0,
         };
         apply_aarnn_human_biomimicry_defaults(&mut cfg);

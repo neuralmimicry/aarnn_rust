@@ -2122,7 +2122,7 @@ Fixes on the way:
   - joint-angle and foot channels could become optional groups;
   - a 1x1 camera cell only.
 
-The legacy hand-made Webots `HexapodRobot.proto` is not updated. The native Webots adapter uses the record-generated Freenove model.
+The legacy-controller Webots `HexapodRobot.proto` is now generated on the Freenove twin (`scripts/build_webots_hexapod_assets.py`, from the `HEX_*` constants; 17 Dec). Unity and Unreal carry the same chassis, mounts, links and masses, and `test_hexapod_twin_is_the_freenove_geometry_in_every_engine` pins all five engines to the constants. The native Webots adapter uses the record-generated Freenove model.
 
 **Fly anatomy v4** (`scripts/embodiment_legacy.py`).
 - The head (0.6 g) and abdomen (0.5 g) are now real bodies. Their moments cancel, so mass (10.3 g) and centre of mass are unchanged. v3 hung them as massless decoration.

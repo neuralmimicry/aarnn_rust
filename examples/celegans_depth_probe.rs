@@ -220,15 +220,17 @@ fn main() -> Result<(), String> {
         // Spatial-mode calibration (scripts/calibrate_spatial_network.py):
         // every morphological synapse's route delay and attenuation (axon and
         // dendrite length, dendritic compartment gain, myelination, fatigue)
-        // as the runtime computes them, plus its release probability.
+        // as the runtime computes them, plus its weight from the matrices.
+        // (Synapses no longer store a release probability: release follows
+        // `p_release_default`, printed below, so the script takes 1.0.)
         let mut lines = Vec::new();
         for (idx, syn) in runner.morph.synapses.iter().enumerate() {
             let (steps, atten) = runner.syn_delay_and_atten(idx);
             lines.push(
                 serde_json::json!({
-                    "pre_layer": syn.pre_layer, "pre_id": syn.pre_id,
-                    "post_layer": syn.post_layer, "post_id": syn.post_id,
-                    "weight": syn.weight, "p_release": syn.p_release,
+                    "pre_layer": syn.pre_layer(), "pre_id": syn.pre_id(),
+                    "post_layer": syn.post_layer(), "post_id": syn.post_id(),
+                    "weight": runner.synapse_weight(syn),
                     "delay_steps": steps, "attenuation": atten,
                 })
                 .to_string(),

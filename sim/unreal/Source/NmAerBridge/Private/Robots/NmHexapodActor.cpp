@@ -29,8 +29,9 @@ UNmHexapodComponent::UNmHexapodComponent()
 // [18..23] 6 foot contacts
 // [24..26] 3 body accelerometer (velocity derivative)
 // [27..29] 3 body gyro
-// [30..31] 2 sonar (front/rear)
-// [32..33] 2 camera event channels
+// [30..31] 2 camera event channels
+// [32..33] 2 sonar (left/right): the head's single HC-SR04, both transducers
+//          facing forward, as the generated twin and the Webots proto
 // ----------------------------------------------------------------------------
 
 void UNmHexapodComponent::CollectSensors(TArray<float>& OutSensors)
@@ -87,28 +88,45 @@ void UNmHexapodComponent::CollectSensors(TArray<float>& OutSensors)
         PrevAngularVel = AngVel;
     }
 
-    // --- Sonar front/rear [30..31] ---
+    // --- Sonar left/right [32..33]: the head HC-SR04 (HEX_HEAD sonar: 10.5 cm
+    // forward, 1.3 cm either side, 6 cm up), both transducers facing forward.
+    // Each beam is the centre ray and a ring of six at the twin's 7.5 deg
+    // half-angle (the Webots sensor's 15 deg aperture); the nearest echo wins.
     if (BodyMesh)
     {
         const FVector BodyLoc     = BodyMesh->GetComponentLocation();
         const FVector ForwardDir  = BodyMesh->GetForwardVector();
+        const FVector RightDir    = BodyMesh->GetRightVector();
+        const FVector UpDir       = BodyMesh->GetUpVector();
         const ANmHexapodActor* HexActor = Cast<ANmHexapodActor>(Owner);
-        const float MaxRange = HexActor ? HexActor->MaxSonarRangeCm : 150.f;
+        const float MaxRange = HexActor ? HexActor->MaxSonarRangeCm : 300.f;
+        static constexpr float SonarHalfAngleDeg = 7.5f;
+        // Unreal: X forward, Y right, Z up; the left transducer is at -Y.
+        const FVector SonarOffsetCm[2] = { FVector(10.5f, -1.3f, 6.0f), FVector(10.5f, 1.3f, 6.0f) };
 
-        auto TraceDistance = [&](const FVector& Dir) -> float
+        auto TraceNearness = [&](const FVector& Offset) -> float
         {
-            FHitResult Hit;
-            FCollisionQueryParams Params; Params.AddIgnoredActor(Owner);
-            const bool bHit = World->LineTraceSingleByChannel(
-                Hit, BodyLoc, BodyLoc + Dir * MaxRange, ECC_Visibility, Params);
-            return bHit ? (1.f - (Hit.Distance / MaxRange)) : 0.f;
+            const FVector Origin = BodyLoc + ForwardDir * Offset.X + RightDir * Offset.Y + UpDir * Offset.Z;
+            const FVector Tilted = ForwardDir.RotateAngleAxis(SonarHalfAngleDeg, UpDir);
+            float Nearest = MaxRange;
+            for (int32 r = 0; r < 7; ++r)
+            {
+                const FVector Dir = (r == 0) ? ForwardDir : Tilted.RotateAngleAxis(60.f * (r - 1), ForwardDir);
+                FHitResult Hit;
+                FCollisionQueryParams Params; Params.AddIgnoredActor(Owner);
+                if (World->LineTraceSingleByChannel(Hit, Origin, Origin + Dir * Nearest, ECC_Visibility, Params))
+                {
+                    Nearest = FMath::Min(Nearest, Hit.Distance);
+                }
+            }
+            return 1.f - (Nearest / MaxRange);
         };
 
-        OutSensors[32] = TraceDistance((ForwardDir - BodyMesh->GetRightVector() * .25f).GetSafeNormal()); // left
-        OutSensors[33] = TraceDistance((ForwardDir + BodyMesh->GetRightVector() * .25f).GetSafeNormal()); // right
+        OutSensors[32] = TraceNearness(SonarOffsetCm[0]); // left
+        OutSensors[33] = TraceNearness(SonarOffsetCm[1]); // right
     }
 
-    // --- Camera event channels [32..33]: luminance delta as on/off events ---
+    // --- Camera event channels [30..31]: luminance delta as on/off events ---
     if (HeadCamera && HeadCamera->TextureTarget)
     {
         FRenderTarget* RT = HeadCamera->TextureTarget->GameThread_GetRenderTargetResource();
@@ -152,8 +170,8 @@ void UNmHexapodComponent::ApplyActuators(const TArray<float>& Actuators)
         // Reference linear decode (actuation.rs): activation 0..1 spans the
         // joint's command range and joints stay driven at activation 0. The
         // range is this body's own +-MaxAngleDeg pitch command (the Swing2
-        // limit is 55 deg), not hexapod.json's control_range ([-0.7,0.7],
-        // [-1.4,-0.2], [-1.9,-0.5] rad).
+        // limit is 55 deg); hexapod.json's control_range is +-1.5708 rad
+        // (the Freenove servos' 0..180 deg span).
         if (IsFreshFrame())
         {
             GradedJoints.Accept(Actuators.GetData(), static_cast<size_t>(Actuators.Num()));
@@ -218,9 +236,10 @@ ANmHexapodActor::ANmHexapodActor()
     // --- Physics root body (kept minimal and mostly hidden) ---
     BodyMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Body"));
     BodyMesh->SetStaticMesh(CubeMesh);
-    BodyMesh->SetWorldScale3D(FVector(0.27f, 0.17f, 0.036f));
+    // Freenove Big Hexapod chassis, 17 x 14 x 5.6 cm (embodiment_legacy HEX_CHASSIS).
+    BodyMesh->SetWorldScale3D(FVector(0.17f, 0.14f, 0.056f));
     BodyMesh->SetSimulatePhysics(true);
-    BodyMesh->SetMassOverrideInKg(NAME_None, 1.200f, true); // Overrides the default huge autocalculated mass (keeps physics stable)
+    BodyMesh->SetMassOverrideInKg(NAME_None, 1.100f, true); // Overrides the default huge autocalculated mass (keeps physics stable)
     BodyMesh->SetLinearDamping(1.8f);
     BodyMesh->SetAngularDamping(2.4f);
     BodyMesh->SetVisibility(false, false); // Do NOT propagate to children (keeps visual decks/legs visible!)
@@ -230,15 +249,15 @@ ANmHexapodActor::ANmHexapodActor()
     // --- Visible stacked chassis deck (non-physical) ---
     ChassisDeckLower = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("ChassisDeckLower"));
     ChassisDeckLower->SetStaticMesh(CubeMesh);
-    ChassisDeckLower->SetWorldScale3D(FVector(0.29f, 0.19f, 0.012f));
-    ChassisDeckLower->SetRelativeLocation(FVector(0.f, 0.f, 2.0f));
+    ChassisDeckLower->SetWorldScale3D(FVector(0.22f, 0.16f, 0.012f));
+    ChassisDeckLower->SetRelativeLocation(FVector(0.f, 0.f, 3.0f));
     ChassisDeckLower->SetupAttachment(BodyMesh);
     ChassisDeckLower->SetSimulatePhysics(false);
     ChassisDeckLower->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
     ChassisDeckUpper = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("ChassisDeckUpper"));
     ChassisDeckUpper->SetStaticMesh(CubeMesh);
-    ChassisDeckUpper->SetWorldScale3D(FVector(0.25f, 0.15f, 0.010f));
+    ChassisDeckUpper->SetWorldScale3D(FVector(0.22f, 0.16f, 0.010f));
     ChassisDeckUpper->SetRelativeLocation(FVector(0.f, 0.f, 7.0f));
     ChassisDeckUpper->SetupAttachment(BodyMesh);
     ChassisDeckUpper->SetSimulatePhysics(false);
@@ -246,19 +265,22 @@ ANmHexapodActor::ANmHexapodActor()
 
     ChassisNose = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("ChassisNose"));
     ChassisNose->SetStaticMesh(CubeMesh);
-    ChassisNose->SetWorldScale3D(FVector(0.06f, 0.10f, 0.020f));
-    ChassisNose->SetRelativeLocation(FVector(13.5f, 0.f, 6.0f));
+    ChassisNose->SetWorldScale3D(FVector(0.024f, 0.048f, 0.024f));
+    ChassisNose->SetRelativeLocation(FVector(9.3f, 0.f, 6.0f));
     ChassisNose->SetupAttachment(BodyMesh);
     ChassisNose->SetSimulatePhysics(false);
     ChassisNose->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
-    // Leg attachment positions: 3 per side (front/middle/rear) aligned with shortened body
+    // Leg mounts and links of the Freenove Big Hexapod, as every engine's twin
+    // (embodiment_legacy HEX_MOUNTS, HEX_LINKS; pinned by
+    // scripts/qa/test_simulator_content.py): legs 0-2 left (front, mid, rear),
+    // 3-5 right, the mounts on the chassis mid-plane.
     const FVector LegAttach[6] = {
-        FVector( 11.5f,  10.0f, -1.f), FVector( 0.f,  10.0f, -1.f), FVector(-11.5f,  10.0f, -1.f),
-        FVector( 11.5f, -10.0f, -1.f), FVector( 0.f, -10.0f, -1.f), FVector(-11.5f, -10.0f, -1.f),
+        FVector( 7.6f,  5.5f, 0.f), FVector( 0.f,  8.5f, 0.f), FVector(-7.6f,  5.5f, 0.f),
+        FVector( 7.6f, -5.5f, 0.f), FVector( 0.f, -8.5f, 0.f), FVector(-7.6f, -5.5f, 0.f),
     };
 
-    const float JointLengths[UNmHexapodComponent::JointsPerLeg] = {7.f, 11.f, 14.f}; // cm
+    const float JointLengths[UNmHexapodComponent::JointsPerLeg] = {3.3f, 9.0f, 11.0f}; // cm
     const float JointRadii[UNmHexapodComponent::JointsPerLeg] = {1.7f, 1.5f, 1.3f}; // cm
     const char* JointNames[] = {"coxa", "femur", "tibia"};
 
@@ -278,7 +300,7 @@ ANmHexapodActor::ANmHexapodActor()
             const FVector SegOffset = PrevOffset + FVector(0.f, 0.f, -JointLengths[j] * 0.5f);
             Seg->SetRelativeLocation(SegOffset);
             Seg->SetSimulatePhysics(true);
-            Seg->SetMassOverrideInKg(NAME_None, (j == 0) ? 0.040f : ((j == 1) ? 0.150f : 0.140f), true); // Stable realistic mass (coxa=40g, femur=150g, tibia=140g)
+            Seg->SetMassOverrideInKg(NAME_None, (j == 0) ? 0.070f : ((j == 1) ? 0.075f : 0.025f), true); // Freenove link masses (HEX_LINK_MASS: coxa 70 g, femur 75 g, tibia 25 g)
             Seg->SetLinearDamping(1.0f);
             Seg->SetAngularDamping(1.6f);
             LegSegments.Add(Seg);
@@ -320,7 +342,7 @@ ANmHexapodActor::ANmHexapodActor()
     USceneCaptureComponent2D* HeadCam = CreateDefaultSubobject<USceneCaptureComponent2D>(
         TEXT("HeadCamera"));
     HeadCam->SetupAttachment(BodyMesh);
-    HeadCam->SetRelativeLocation(FVector(13.5f, 0.f, 5.f));
+    HeadCam->SetRelativeLocation(FVector(10.0f, 0.f, 8.5f)); // HEX_HEAD camera
     HeadCam->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
     HeadCam->bCaptureEveryFrame = true;
 
@@ -407,22 +429,22 @@ void ANmHexapodActor::BeginPlay()
     // at BeginPlay to guarantee they completely bypass/override any stale Blueprint serialization data.
     if (BodyMesh)
     {
-        BodyMesh->SetMassOverrideInKg(NAME_None, 1.200f, true);
+        BodyMesh->SetMassOverrideInKg(NAME_None, 1.100f, true);
         BodyMesh->SetSimulatePhysics(true);
         BodyMesh->SetVisibility(false, false); // Do NOT propagate to children (keeps visual decks/legs visible!)
         BodyMesh->SetHiddenInGame(true, false); // Do NOT propagate to children (keeps visual decks/legs visible!)
     }
 
-    FVector RootScale = BodyMesh ? BodyMesh->GetRelativeScale3D() : FVector(0.27f, 0.17f, 0.036f);
-    if (RootScale.X < 0.001f) RootScale.X = 0.27f;
-    if (RootScale.Y < 0.001f) RootScale.Y = 0.17f;
-    if (RootScale.Z < 0.001f) RootScale.Z = 0.036f;
+    FVector RootScale = BodyMesh ? BodyMesh->GetRelativeScale3D() : FVector(0.17f, 0.14f, 0.056f);
+    if (RootScale.X < 0.001f) RootScale.X = 0.17f;
+    if (RootScale.Y < 0.001f) RootScale.Y = 0.14f;
+    if (RootScale.Z < 0.001f) RootScale.Z = 0.056f;
 
     if (BodyMesh && ChassisDeckLower)
     {
         ChassisDeckLower->AttachToComponent(BodyMesh, FAttachmentTransformRules::KeepRelativeTransform);
-        ChassisDeckLower->SetRelativeLocation(FVector(0.f, 0.f, 2.0f));
-        ChassisDeckLower->SetRelativeScale3D(FVector(0.29f, 0.19f, 0.012f) / RootScale);
+        ChassisDeckLower->SetRelativeLocation(FVector(0.f, 0.f, 3.0f));
+        ChassisDeckLower->SetRelativeScale3D(FVector(0.22f, 0.16f, 0.012f) / RootScale);
         ChassisDeckLower->SetSimulatePhysics(false);
         ChassisDeckLower->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     }
@@ -431,7 +453,7 @@ void ANmHexapodActor::BeginPlay()
     {
         ChassisDeckUpper->AttachToComponent(BodyMesh, FAttachmentTransformRules::KeepRelativeTransform);
         ChassisDeckUpper->SetRelativeLocation(FVector(0.f, 0.f, 7.0f));
-        ChassisDeckUpper->SetRelativeScale3D(FVector(0.25f, 0.15f, 0.010f) / RootScale);
+        ChassisDeckUpper->SetRelativeScale3D(FVector(0.22f, 0.16f, 0.010f) / RootScale);
         ChassisDeckUpper->SetSimulatePhysics(false);
         ChassisDeckUpper->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     }
@@ -439,8 +461,8 @@ void ANmHexapodActor::BeginPlay()
     if (BodyMesh && ChassisNose)
     {
         ChassisNose->AttachToComponent(BodyMesh, FAttachmentTransformRules::KeepRelativeTransform);
-        ChassisNose->SetRelativeLocation(FVector(13.5f, 0.f, 6.0f));
-        ChassisNose->SetRelativeScale3D(FVector(0.06f, 0.10f, 0.020f) / RootScale);
+        ChassisNose->SetRelativeLocation(FVector(9.3f, 0.f, 6.0f));
+        ChassisNose->SetRelativeScale3D(FVector(0.024f, 0.048f, 0.024f) / RootScale);
         ChassisNose->SetSimulatePhysics(false);
         ChassisNose->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     }
@@ -495,7 +517,7 @@ void ANmHexapodActor::BeginPlay()
             if (LegSegments.IsValidIndex(Idx) && LegSegments[Idx])
             {
                 LegSegments[Idx]->SetSimulatePhysics(true);
-                LegSegments[Idx]->SetMassOverrideInKg(NAME_None, (j == 0) ? 0.040f : ((j == 1) ? 0.150f : 0.140f), true);
+                LegSegments[Idx]->SetMassOverrideInKg(NAME_None, (j == 0) ? 0.070f : ((j == 1) ? 0.075f : 0.025f), true);
             }
         }
 
@@ -507,7 +529,7 @@ void ANmHexapodActor::BeginPlay()
             UStaticMeshComponent* Foot = FootSpheres[leg];
             Foot->SetSimulatePhysics(false);
             Foot->AttachToComponent(TibiaSeg, FAttachmentTransformRules::KeepRelativeTransform);
-            Foot->SetRelativeLocation(FVector(0.f, 0.f, -14.0f * 0.5f)); // Fixed at tibia tip
+            Foot->SetRelativeLocation(FVector(0.f, 0.f, -11.0f * 0.5f)); // Fixed at tibia tip (HEX_LINKS tibia)
             
             FVector TibiaScale = TibiaSeg->GetRelativeScale3D();
             if (TibiaScale.X < 0.001f) TibiaScale.X = 1.0f;
@@ -564,11 +586,13 @@ void ANmHexapodActor::BeginPlay()
         // Attached foot follows its parent tibia segment automatically in splayed pose
     }
 
-    // Sensor package on the body front: camera housing flanked by two sonar eyes.
+    // Sensor package on the body front: camera housing above the HC-SR04's two
+    // forward transducers (HEX_HEAD sonar: 10.5 cm forward, 1.3 cm either side,
+    // 6 cm up), where CollectSensors traces from.
     const FVector Front = Base + Fwd * (BodyHalf.X + 3.0f) + Up * (BodyHalf.Z * 0.5f);
     if (CameraHousing) { CameraHousing->SetWorldLocation(Front); }
-    if (SonarLeft)     { SonarLeft->SetWorldLocation(Front + Right * (-BodyHalf.Y * 0.7f) + Fwd * 1.5f); }
-    if (SonarRight)    { SonarRight->SetWorldLocation(Front + Right * ( BodyHalf.Y * 0.7f) + Fwd * 1.5f); }
+    if (SonarLeft)     { SonarLeft->SetWorldLocation(Base + Fwd * 10.5f + Right * (-1.3f) + Up * 6.0f); }
+    if (SonarRight)    { SonarRight->SetWorldLocation(Base + Fwd * 10.5f + Right * ( 1.3f) + Up * 6.0f); }
 
     // Wire each leg joint at the world midpoint of the two bodies it connects.
     for (int32 leg = 0; leg < UNmHexapodComponent::NumLegs; ++leg)
