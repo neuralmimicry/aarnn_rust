@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -48,12 +49,14 @@ std::vector<std::string> wing_labels(bool male) {
 
 // A synthetic spike train (test stimulus): regular at rate_hz (brain Hz, at most one spike
 // per frame) from start_ms to stop_ms (brain ms), optionally only in bursts of burst_ms
-// every burst_period_ms; the outputs are desynchronised by golden-ratio phases.
+// every burst_period_ms; the outputs are desynchronised by golden-ratio phases. A Poisson
+// train fires each output independently with probability rate x frame (seeded generator).
 struct Train {
   std::vector<std::size_t> outputs;
   double rate_hz = 0.0;
   double start_ms = 0.0, stop_ms = 1e12;
   double burst_period_ms = 0.0, burst_ms = 0.0;
+  bool poisson = false;
 };
 
 // One network's wing MNs, the world's spike drive and the wing motor.
@@ -93,7 +96,21 @@ class Rig {
     t.stop_ms = stop_ms;
     return t;
   }
-  // All the power MNs (DLM, DVM, both sides) at rate_hz.
+  // A burst of a class on a side: a spike every frame for burst_ms (brain ms) from start_ms
+  // (the opener b2 opens a wing, the folder iii1 folds it; test stimulus).
+  Train burst(const char *cls, int side, double start_ms, double burst_ms = 10.0) const {
+    Train t = tonic(cls, side, 1.0, start_ms, start_ms + burst_ms);
+    t.rate_hz = 1000.0 / kDtModelMs;
+    return t;
+  }
+  // A class on a side at a REAL fly rate (Hz; the brain fires at real / time_stretch()).
+  Train real_rate(const char *cls, int side, double real_hz, bool poisson = false) const {
+    Train t = tonic(cls, side, 0.0);
+    t.rate_hz = real_hz / time_stretch();
+    t.poisson = poisson;
+    return t;
+  }
+  // All the power MNs (DLM, DVM, both sides) at rate_hz (brain Hz).
   Train power(double rate_hz, double start_ms = 0.0, double stop_ms = 1e12) const {
     Train t;
     t.outputs = outputs("DLM", -1);
@@ -121,6 +138,13 @@ class Rig {
       return;
     if (t.burst_period_ms > 0.0 && std::fmod(now_ms - t.start_ms, t.burst_period_ms) >= t.burst_ms)
       return;
+    if (t.poisson) {
+      const double p = t.rate_hz * kDtModelMs * 1e-3;
+      for (const std::size_t o : t.outputs)
+        if (uniform_(rng_) < p)
+          drive_.spike(o, now_ms);
+      return;
+    }
     for (std::size_t i = 0; i < t.outputs.size(); ++i) {
       const double phase = std::fmod(0.6180339887 * static_cast<double>(i), 1.0);
       const double a = (now_ms - t.start_ms) * 1e-3 * t.rate_hz + phase;
@@ -133,6 +157,8 @@ class Rig {
   FlyMotorMap map_;
   MnRateDrive drive_;
   std::vector<double> exc_;
+  std::mt19937_64 rng_{20261223};
+  std::uniform_real_distribution<double> uniform_{0.0, 1.0};
 };
 
 // One frame of a wing's state.
@@ -397,12 +423,11 @@ void print_jo(const char *what, const std::vector<Frame> &frames, double from_br
 }
 
 // ---------------------------------------------------------------------------------------
-// Unilateral extension: b1 of one side (the tonic basalar), tonic; nothing else.
+// Unilateral extension: a burst of the opener b2 on one side; nothing else.
 void test_extension(bool male) {
-  std::printf("\n%s: right b1 tonic at its full rate (no power, no hg1)\n",
-              male ? "MALE" : "FEMALE");
+  std::printf("\n%s: a right b2 burst (the opener; no power, no hg1)\n", male ? "MALE" : "FEMALE");
   Rig rig(male);
-  const auto frames = run(rig, {rig.tonic("b1", 1, 1.0)}, 2000.0);
+  const auto frames = run(rig, {rig.burst("b2", 1, 100.0)}, 2000.0);
   const Summary s = summarise(frames, 1000.0);
   std::printf(
       "  extension L %.3f R %.3f; stroke DOF L %.3f (folded %.3f) R %.3f rad; ring max L %.3f R "
@@ -411,24 +436,28 @@ void test_extension(bool male) {
       degrees(s.ring_max[0]), degrees(s.ring_max[1]), degrees(s.sine[1]));
   check(s.extension[1] > 0.9 && s.extension[0] == 0.0, "only the right wing extends");
   check(s.left_folded, "the left wing stays exactly folded and silent");
-  check(degrees(s.ring_max[1]) < 1.0, "a tonic drive above the resonance stays quiet");
+  check(degrees(s.ring_max[1]) < 1.0, "the open wing, held by the hinge, stays quiet");
   check(!s.any_flying, "no flight");
-  // and it folds back when the drive stops
+  // the hinge is bistable: the wing stays open without b2, and the folder iii1 folds it
   const auto after = run(rig, {}, 3000.0);
-  check(after.back().wing[1].extension < 0.01 && folded_exactly(after.back().wing[0], false),
-        "the wing folds back when b1 stops");
+  check(after.back().wing[1].extension > 0.9, "the wing stays open when b2 stops (bistable hinge)");
+  const auto fold = run(rig, {rig.burst("iii1", 1, rig.now_ms)}, 3000.0);
+  check(fold.back().wing[1].extension < 0.01 && folded_exactly(fold.back().wing[0], false),
+        "an iii1 burst folds it back");
 }
 
-// Sine: extension + hg1 tonic + the power MNs at a sub-flight rate.
+// Sine: extension (a b2 burst) + hg1 tonic + the power MNs at a sub-flight rate.
 std::vector<Frame> sine_song(Rig &rig, double power_hz, double ms) {
-  return run(rig, {rig.tonic("b1", 1, 1.0), rig.tonic("hg1", 1, 0.9), rig.power(power_hz)}, ms);
+  return run(rig, {rig.burst("b2", 1, 0.0), rig.tonic("hg1", 1, 0.9), rig.power(power_hz)}, ms);
 }
 
 void test_sine(bool male) {
-  std::printf("\n%s: right b1 tonic 1.0, hg1 tonic 0.9, power MNs %.1f Hz (sub-flight)\n",
-              male ? "MALE" : "FEMALE", 0.6);
+  // 0.6 of the thorax drive's ON rate (brain Hz): below it, so no beat starts
+  const double sub_hz = 0.6 * FlyWingMuscles::kPowerOnRealHz / time_stretch();
+  std::printf("\n%s: right b2 burst, hg1 tonic 0.9, power MNs %.2f Hz (sub-flight)\n",
+              male ? "MALE" : "FEMALE", sub_hz);
   Rig rig(male);
-  const auto frames = sine_song(rig, 0.6, 6000.0);
+  const auto frames = sine_song(rig, sub_hz, 6000.0);
   const Summary s = summarise(frames, 3000.0);
   std::printf(
       "  extension L %.3f R %.3f; sine L %.2f R %.2f deg at %.1f Hz; ring max R %.2f deg; "
@@ -448,22 +477,27 @@ void test_sine(bool male) {
       snd.hz[0], snd.moment_mm4_s[0], snd.hz[1], snd.moment_mm4_s[1], snd.axis[0][0],
       snd.axis[0][1], snd.axis[0][2]);
   print_jo("sine", frames, 3000.0, !male, true);
-  // flight overrides song: raise the power MNs to a flight rate
+  // flight overrides song on the open wing: raise the power MNs to a flight rate. The
+  // clutch decides per wing: the open right wing strokes, the folded left one stays folded.
   std::printf("  then the power MNs at 5 Hz (flight):\n");
-  const auto flight = run(
-      rig, {rig.tonic("b1", 1, 1.0), rig.tonic("hg1", 1, 0.9), rig.power(5.0, rig.now_ms)}, 4000.0);
+  const auto flight = run(rig, {rig.tonic("hg1", 1, 0.9), rig.power(5.0, rig.now_ms)}, 4000.0);
   bool override_ok = true, flew = false;
   for (const auto &f : flight)
     if (f.flying) {
       flew = true;
-      for (const auto &w : f.wing)
-        override_ok = override_ok && !w.vibration && w.sine == 0.0 && w.ring == 0.0 && w.powered;
+      const auto &r = f.wing[1], &l = f.wing[0];
+      override_ok = override_ok && !r.vibration && r.sine == 0.0 && r.ring == 0.0 && r.powered &&
+                    !l.powered && folded_exactly(l, false);
     }
   const Frame &last = flight.back();
-  std::printf("    flying %d; both wings beat at %.0f Hz, sine %.2f / %.2f deg, ring %.2f / %.2f\n",
-              last.flying, last.wing[1].f0, degrees(last.wing[0].sine), degrees(last.wing[1].sine),
-              degrees(last.wing[0].ring), degrees(last.wing[1].ring));
-  check(flew && override_ok, "flight overrides song: both wings take the flight envelope");
+  std::printf(
+      "    flying %d; the right wing beats at %.0f Hz, the left powered %d; sine %.2f / %.2f "
+      "deg\n",
+      last.flying, last.wing[1].f0, last.wing[0].powered, degrees(last.wing[0].sine),
+              degrees(last.wing[1].sine));
+  check(flew && override_ok,
+        "flight power: the open right wing takes the flight envelope, the folded left stays "
+        "folded");
 }
 
 // Pulses: extension + bursts of i1 (test stimulus) every burst_period_ms, each about half
@@ -471,12 +505,12 @@ void test_sine(bool male) {
 void test_pulse(bool male, bool with_ps1) {
   const double period = 100.0, burst = 6.0;  // brain ms
   std::printf(
-      "\n%s: right b1 tonic 1.0; i1%s bursts of %.0f ms every %.0f ms (brain; %.1f / "
+      "\n%s: right b2 burst; i1%s bursts of %.0f ms every %.0f ms (brain; %.1f / "
       "%.1f ms real)\n",
       male ? "MALE" : "FEMALE", with_ps1 ? " + ps1" : "", burst, period, real_ms(burst),
       real_ms(period));
   Rig rig(male);
-  std::vector<Train> trains{rig.tonic("b1", 1, 1.0)};
+  std::vector<Train> trains{rig.burst("b2", 1, 0.0)};
   for (const char *cls : {"i1", "ps1"}) {
     if (std::strcmp(cls, "ps1") == 0 && !with_ps1)
       continue;
@@ -513,7 +547,8 @@ void test_pulse(bool male, bool with_ps1) {
 void test_flight_unchanged(bool male) {
   Rig on(male, true), off(male, false);
   // take-off at 5 Hz power with tonic steering, a turn (b2 left, i1 right), 9 Hz, landing
-  std::vector<Train> trains{on.power(5.0, 0.0, 3000.0), on.power(9.0, 3000.0, 5000.0)};
+  std::vector<Train> trains{on.power(5.0, 0.0, 3000.0), on.power(9.0, 3000.0, 5000.0),
+                            on.burst("b2", -1, 0.0)};  // take-off: both wings open
   for (const char *cls : {"b1", "b3", "i2", "iii3", "hg4"})
     trains.push_back(on.tonic(cls, -1, 0.5));
   trains.push_back(on.tonic("b2", 0, 0.6, 2000.0, 2600.0));
@@ -555,6 +590,155 @@ void test_flight_unchanged(bool male) {
       "grounded frames vibrating\n",
       male ? "MALE" : "FEMALE", frames, flying, mismatches, grounded_song);
   check(flying > 1000 && mismatches == 0, "bilateral flight is unchanged by the song mechanics");
+}
+
+// The thorax drive and the per-wing clutch (fly_wings.hpp, top: "Thorax drive", "Unfold
+// state and clutch"). Per frame: the thorax beat, each wing's extension, stroking and its
+// aerodynamic force (wing_force of its envelope; zero for a disengaged wing).
+struct GateStats {
+  long frames = 0, beat = 0, flying = 0;
+  std::array<long, 2> stroking{}, lift{};
+  std::array<double, 2> max_ext{}, max_force{};
+  double first_stroke_ms[2] = {-1.0, -1.0};  // brain ms
+};
+GateStats gate_run(Rig &rig, const std::vector<Train> &trains, double brain_ms,
+                   bool forces = true) {
+  GateStats g;
+  const long n = std::lround(brain_ms / kDtModelMs);
+  for (long k = 0; k < n; ++k) {
+    rig.step(trains);
+    ++g.frames;
+    g.beat += rig.wings.thorax_beat();
+    g.flying += rig.wings.flying();
+    for (bool right : {false, true}) {
+      const auto s = static_cast<std::size_t>(right ? 1 : 0);
+      const bool on = rig.wings.stroking(right);
+      g.stroking[s] += on;
+      if (on && g.first_stroke_ms[s] < 0.0)
+        g.first_stroke_ms[s] = rig.now_ms;
+      g.max_ext[s] = std::max(g.max_ext[s], rig.wings.extension(right));
+      if (!forces)
+        continue;
+      const WingForce wf = wing_force(rig.wings.envelope(right), right, rig.wings.hover(), {}, {},
+                                      32, 4, motor_body(rig.male()));
+      const double m = std::sqrt(wf.force[0] * wf.force[0] + wf.force[1] * wf.force[1] +
+                                 wf.force[2] * wf.force[2]);
+      g.max_force[s] = std::max(g.max_force[s], m);
+      g.lift[s] += m > 0.0;
+    }
+  }
+  return g;
+}
+
+void test_gate(bool male) {
+  const char *who = male ? "MALE" : "FEMALE";
+  const double on = FlyWingMuscles::power_on(), off = FlyWingMuscles::power_off();
+  const double hover_hz = 5.0;  // brain Hz: the hover excitation 0.25 (fly_wings.hpp)
+  std::printf("\n%s: thorax drive ON at A >= %.4f (%.1f Hz real), OFF below %.4f (%.1f Hz real)\n",
+              who, on, FlyWingMuscles::kPowerOnRealHz, off, FlyWingMuscles::kPowerOffRealHz);
+  // 1. folded wings on a beating thorax (flight-level A): no stroke, no lift
+  Rig rig(male);
+  const GateStats a = gate_run(rig, {rig.power(hover_hz)}, 6000.0);
+  std::printf(
+      "  1. power MNs %.0f Hz brain, wings folded: A %.3f, thorax beat %ld / %ld frames, "
+      "stroking L %ld R %ld, lift frames L %ld R %ld, E max L %.3f R %.3f\n",
+      hover_hz, rig.wings.power(), a.beat, a.frames, a.stroking[0], a.stroking[1], a.lift[0],
+      a.lift[1], a.max_ext[0], a.max_ext[1]);
+  check(rig.wings.thorax_beat() && a.beat > a.frames / 2, "gate 1: flight-level A runs the thorax");
+  check(a.flying == 0 && a.stroking[0] == 0 && a.stroking[1] == 0,
+        "gate 1: folded wings on a beating thorax do not stroke");
+  check(a.max_force[0] == 0.0 && a.max_force[1] == 0.0, "gate 1: folded wings make no lift");
+  check(a.max_ext[0] == 0.0 && a.max_ext[1] == 0.0, "gate 1: the power MNs do not open a wing");
+  // 2. a right b2 burst with that A: the right wing alone strokes
+  const double t_burst = rig.now_ms;
+  const GateStats b =
+      gate_run(rig, {rig.power(hover_hz), rig.burst("b2", 1, t_burst)}, 2000.0);
+  const double open_real_ms = b.first_stroke_ms[1] < 0.0
+                                  ? -1.0
+                                  : real_ms(b.first_stroke_ms[1] - t_burst);
+  std::printf(
+      "  2. + right b2 burst: stroking L %ld R %ld frames (engaged %.1f ms real after the "
+      "burst starts), max force L %.3g R %.3g N (model)\n",
+      b.stroking[0], b.stroking[1], open_real_ms, b.max_force[0], b.max_force[1]);
+  check(b.stroking[1] > 0 && b.stroking[0] == 0, "gate 2: b2 + A strokes the right wing only");
+  check(b.max_force[1] > 0.0 && b.max_force[0] == 0.0, "gate 2: lift on the right side only");
+  check(open_real_ms > 0.0 && open_real_ms <= 20.0,
+        "gate 2: the wing engages within 20 ms real (voluntary take-off opens in 10.75-11.5 ms)");
+  // 3. the power MNs stop: the beat stops once A falls below OFF, not before (hysteresis)
+  long frames = 0, stop_frame = -1;
+  double a_at_stop = -1.0, a_before = -1.0;
+  bool on_between = false;
+  while (frames < 20000 && stop_frame < 0) {
+    const double prev = rig.wings.power();
+    rig.step({});
+    ++frames;
+    if (rig.wings.thorax_beat() && rig.wings.power() < on && rig.wings.power() >= off)
+      on_between = true;
+    if (!rig.wings.thorax_beat()) {
+      stop_frame = frames;
+      a_at_stop = rig.wings.power();
+      a_before = prev;
+    }
+  }
+  const GateStats c = gate_run(rig, {}, 1000.0);
+  std::printf(
+      "  3. power MNs silent: the beat stops after %.2f s real at A %.4f (previous frame "
+      "%.4f); afterwards stroking L %ld R %ld, lift frames %ld / %ld, right E %.2f\n",
+      real_ms(stop_frame * kDtModelMs) * 1e-3, a_at_stop, a_before, c.stroking[0], c.stroking[1],
+      c.lift[0], c.lift[1], rig.wings.extension(true));
+  check(stop_frame > 0 && a_at_stop < off && a_before >= off,
+        "gate 3: the beat stops when A falls below the OFF threshold");
+  check(on_between, "gate 3: hysteresis, the beat runs on between OFF and ON");
+  check(c.flying == 0 && c.lift[0] == 0 && c.lift[1] == 0,
+        "gate 3: no beat, no stroke or lift (the open wing stays still)");
+  // 3b. MEASUREMENT (not a check): the lowest regular power-MN rate that starts the beat
+  //     from rest within 6 s brain. A is a first-order lag with rise faster than fall, so it
+  //     rectifies the spike ripple of the population trace and settles above the mean
+  //     excitation: the beat can start below the nominal 2.2 Hz real.
+  double start_real_hz = -1.0;
+  for (double real_hz = 1.20; real_hz <= 2.30 && start_real_hz < 0.0; real_hz += 0.05) {
+    Rig mid(male);
+    const GateStats d = gate_run(mid, {mid.power(real_hz / time_stretch())}, 6000.0, false);
+    if (d.beat > 0)
+      start_real_hz = real_hz;
+  }
+  std::printf(
+      "  3b. measurement: a regular power-MN train starts the beat from %.2f Hz real "
+      "(nominal ON %.1f Hz real; A settles above the mean excitation)\n",
+      start_real_hz, FlyWingMuscles::kPowerOnRealHz);
+  // 4. a stance-like pattern: b2 0.7-1.6 Hz real, iii1 11-17 Hz real, the tonic steering
+  //    classes and the power MNs at the rates the networks fired in stance (r14, male:
+  //    power ~6.4 Hz real, b1 <= 6.8, b3 6.1, i1 15.9, i2 14.4, iii3 12.9 Hz real)
+  struct Stance {
+    double b2, iii1;
+    bool poisson;
+  };
+  for (const Stance st : {Stance{0.7, 17.0, false}, Stance{1.6, 11.0, false},
+                          Stance{0.7, 17.0, true}, Stance{1.6, 11.0, true}}) {
+    Rig r(male);
+    std::vector<Train> trains{r.power(6.4 / time_stretch()),
+                              r.real_rate("b2", -1, st.b2, st.poisson),
+                              r.real_rate("iii1", -1, st.iii1, st.poisson)};
+    const std::array<std::pair<const char *, double>, 5> steering{
+        {{"b1", 6.8}, {"b3", 6.1}, {"i1", 15.9}, {"i2", 14.4}, {"iii3", 12.9}}};
+    for (const auto &[cls, hz] : steering)
+      trains.push_back(r.real_rate(cls, -1, hz, st.poisson));
+    // regular trains: 6 s brain; Poisson: 60 s real (170 s brain), no forces
+    const double ms = st.poisson ? 60000.0 * time_stretch() : 6000.0;
+    const GateStats g = gate_run(r, trains, ms, !st.poisson);
+    std::printf(
+        "  4. stance pattern%s (b2 %.1f, iii1 %.0f Hz real), %.0f s real: A %.3f, beat %ld / "
+        "%ld, E max L %.3f R %.3f, stroking L %ld R %ld\n",
+        st.poisson ? " (Poisson, measurement)" : "", st.b2, st.iii1, real_ms(ms) * 1e-3,
+        r.wings.power(), g.beat, g.frames, g.max_ext[0], g.max_ext[1], g.stroking[0],
+        g.stroking[1]);
+    // the required check is on the regular trains; the Poisson trains are a MEASUREMENT of
+    // how often chance b2 doublets (two spikes within about 4 ms real) switch the latch
+    if (!st.poisson)
+      check(g.max_ext[0] < 0.01 && g.max_ext[1] < 0.01 && g.flying == 0 &&
+                g.max_force[0] == 0.0 && g.max_force[1] == 0.0,
+            "gate 4: a stance-like MN pattern keeps both wings folded");
+  }
 }
 
 // hear(): one frequency adds in phase, different frequencies in power.
@@ -634,7 +818,8 @@ void print_table() {
       }
     char effect[160];
     if (m.group == FlightGroup::power)
-      std::snprintf(effect, sizeof effect, "power (beat amplitude via mean MN rate; 20 Hz full)");
+      std::snprintf(effect, sizeof effect,
+                    "power (IFM activation A from the mean MN rate; 20 Hz brain full)");
     else if (m.group == FlightGroup::tension)
       std::snprintf(effect, sizeof effect, "beat frequency +%.0f %%", 100.0 * m.d_frequency_frac);
     else
@@ -645,9 +830,9 @@ void print_table() {
     std::string role;
     char buf[160];
     if (roles[c].extend > 0.0)
-      role += "extends; ";
+      role += "opens (bistable hinge); ";
     if (roles[c].extend < 0.0)
-      role += "folds; ";
+      role += "folds (bistable hinge); ";
     if (roles[c].stroke_rad != 0.0 || roles[c].deviation_rad != 0.0) {
       std::snprintf(buf, sizeof buf, "offset stroke %+.0f dev %+.0f deg (twitch -> ring); ",
                     degrees(roles[c].stroke_rad) * FlyWingMuscles::kSongCompliance,
@@ -661,7 +846,7 @@ void print_table() {
       role += buf;
     }
     if (m.group == FlightGroup::power)
-      role += "sine power (sub-flight); flight above 0.05; ";
+      role += "sine power (below the thorax drive); thorax drive ON / OFF at 2.2 / 1.2 Hz real; ";
     if (role.empty())
       role = "-";
     std::printf("| %s | %s | %s | %s | %s | %s | %s |\n", m.name, cell(0).c_str(), cell(1).c_str(),
@@ -685,6 +870,8 @@ int main(int argc, char **argv) {
   test_pulse(true, true);
   test_flight_unchanged(true);
   test_flight_unchanged(false);
+  test_gate(true);
+  test_gate(false);
   if (table)
     print_table();
   std::printf("\n%s (%d failed checks)\n", failures ? "FAILED" : "all checks passed", failures);

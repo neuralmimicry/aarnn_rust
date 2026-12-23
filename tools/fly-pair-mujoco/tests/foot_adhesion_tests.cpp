@@ -2015,8 +2015,10 @@ void test_hold(Bench &b, const std::string &out) {
 // else bears on the floor (by part), the lowest point of each part, and per driven DOF and
 // direction the torque asked, the static torque needed, the fit's torque, the capacity, the
 // MNs' saturation, the joint-limit torque and the verdict on any shortfall (Bench::dof_json).
-// The check: the root origin within 10 % of the target (test setting) with no coxa or abdomen
-// contact.
+// The check: the root origin within 10 % of the pose's own set-down height with no coxa or
+// abdomen contact. The target is the root above the least-squares plane of the six pads; on a
+// flat floor the lowest pad touches it, so the floor-referenced height the pose gives is the
+// design's set-down height (root above the lowest pad, upright), not the target itself.
 void test_stand_height(Bench &b, const std::string &out) {
   std::ofstream o(out + "/stand_height.jsonl");
   const std::string saved = b.posture;
@@ -2189,9 +2191,11 @@ void test_stand_height(Bench &b, const std::string &out) {
                   upz / nn, pitch / nn, pads / nn, pl, low_min.count("coxa") ? mm(low_min.at("coxa")) : -1.0, any(bear_mean, "coxa"),
                   low_min.count("abdomen") ? mm(low_min.at("abdomen")) : -1.0, any(bear_mean, "abdomen"),
                   any(bear_mean, "head"), any(bear_mean, "thorax"), unproduced.c_str());
-      check(b.finite() && std::fabs(root_mm - target_mm) <= 0.1 * target_mm && coxa_clear && abd_clear,
-            "stand_height " + name + ": thorax held at " + std::to_string(root_mm) + " mm (target " +
-                std::to_string(target_mm) + " +- 10 %), coxae " + (coxa_clear ? "clear" : "touching") + ", abdomen " +
+      const double set_down_mm = mm(b.clearance[static_cast<std::size_t>(s)].stand);
+      check(b.finite() && std::fabs(root_mm - set_down_mm) <= 0.1 * set_down_mm && coxa_clear && abd_clear,
+            "stand_height " + name + ": thorax held at " + std::to_string(root_mm) + " mm (the pose sets down at " +
+                std::to_string(set_down_mm) + " +- 10 %; target " + std::to_string(target_mm) +
+                " above the pads' plane), coxae " + (coxa_clear ? "clear" : "touching") + ", abdomen " +
                 (abd_clear ? "clear" : "touching"));
       b.cap_pose.clear();
       b.cap_use = Bench::CapUse::replace;

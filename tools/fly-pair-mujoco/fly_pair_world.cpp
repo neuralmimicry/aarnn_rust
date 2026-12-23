@@ -1452,7 +1452,11 @@ int main(int argc, char **argv) {
     // per fly: wings beating, and which legs (bit per leg, lf lm lh rf rm rh order of
     // the senses) touch anything
     trace << ",\"flying\":[" << w.fly[0].wings.flying() << "," << w.fly[1].wings.flying()
-          << "],\"legs\":[";
+          << "],\"thorax_beat\":[" << w.fly[0].wings.thorax_beat() << "," << w.fly[1].wings.thorax_beat()
+          << "],\"ifm_a\":[" << w.fly[0].wings.power() << "," << w.fly[1].wings.power()
+          << "],\"wing_ext\":[[" << w.fly[0].wings.extension(false) << "," << w.fly[0].wings.extension(true)
+          << "],[" << w.fly[1].wings.extension(false) << "," << w.fly[1].wings.extension(true)
+          << "]],\"legs\":[";
     for (int f = 0; f < 2; ++f) {
       int mask = 0;
       for (std::size_t leg = 0; leg < w.fly[f].in.leg_contact.size(); ++leg)

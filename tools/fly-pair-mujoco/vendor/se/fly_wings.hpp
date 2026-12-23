@@ -8,13 +8,47 @@
 // quasi-steady aerodynamic force at each wing hinge (decision D2: the 200 Hz beat is
 // averaged at the 8 ms step; the owner approved it on 14 Dec 2026).
 //
-// Power. The indirect flight muscles (DLM, DVM) are asynchronous and stretch-activated:
-// their MNs fire at ~5 Hz against a ~200 Hz beat and set the mechanical power through the
-// muscle's Ca2+ level, not the beat itself. Power rises with tau 0.44 s and falls with
-// tau 1.79 s; raising the MN rate from 3 to 9 Hz gives 1.7x power, and aerodynamic power
-// goes as (n * Phi)^3 (Gordon & Dickinson 2006 PNAS 103:4311). Excitation u = 1 is taken
-// as 20 Hz, hover as 5 Hz (u = 0.25). The beat runs only while the power MNs keep the
-// power above a small threshold: no power MN activity, no wingbeat, no lift.
+// Power ([M] measured, [E] estimated, [D] derived or a design choice). The indirect flight
+// muscles (DLM, DVM) are asynchronous and stretch-activated: their MNs fire at ~5 Hz against
+// a ~200 Hz beat and set the mechanical power through the muscle's Ca2+ level, not the beat
+// itself. The IFM activation A (power_) follows the mean power-MN excitation with the
+// kinetics of the MECHANICAL POWER that Gordon & Dickinson measured after a step in MN rate:
+// rise tau 0.442 s, fall tau 1.79 s [M] (2006 PNAS 103:4311, Fig. 1d, PMID 16537527,
+// doi:10.1073/pnas.0510109103; they report no Ca2+ time constant, and none is published for
+// the IFM in vivo, so using these as the Ca2+-like integrator is [E]). Raising the MN rate
+// from 3 to 9 Hz gives 1.7x power [M] (ibid.), power is linear in the IFM Ca2+ level [M]
+// (Lehmann, Skandalis & Berthe 2013 J R Soc Interface 10:20121050, PMID 23486171,
+// doi:10.1098/rsif.2012.1050), and aerodynamic power goes as (n * Phi)^3. Excitation u = 1 is
+// 20 Hz and hover 5 Hz (u = 0.25) on the spike drive's scale, which runs in brain (model)
+// time (fly_mn_rate_drive.hpp): 57 and 14 Hz real (an open scale question, LOCAL_CHANGES.md).
+// A rises faster than it falls, so it rectifies the spike ripple of the population trace and
+// settles somewhat above the mean excitation (wing_song_tests measures by how much).
+// Thorax drive: the thorax oscillates while A >= u(2.2 Hz) and stops below u(1.2 Hz), real
+// mean power-MN rates (power_on, power_off) [D from M: 2.2 Hz is the lowest individual mean
+// DLM rate in sustained tethered flight, 4.25 +- 0.9 Hz overall (Iyengar & Wu 2014
+// J Neurogenet 28:316, PMID 25159538, doi:10.3109/01677063.2014.957827); DLMs also fire
+// outside flight, in grooming bursts of mean ISI^-1 0.4-1.2 Hz (Lee, Iyengar & Wu 2019
+// J Neurogenet 33:125, PMID 30982417, doi:10.1080/01677063.2019.1581188) and in song]. No
+// source gives a resting DLM rate or a minimum rate to start the beat.
+// Unfold state and clutch: each wing has an extension E (0 folded, 1 open). The direct wing
+// opener b2 (= pa3) opens it [M: Card & Dickinson 2008 JEB 211:341, PMID 18203989,
+// doi:10.1242/jeb.012682, citing Wisser & Nachtigall 1984]; the third axillary muscle iii1
+// folds it [E: Melis 2023 thesis, as cited in fly_body.hpp]. b1, b3, i2 and iii3 are tonic in
+// flight (Lindsay, Sustar & Dickinson 2017 Curr Biol 27:345, PMID 28132816,
+// doi:10.1016/j.cub.2016.12.018) and are neither openers nor folders. The hinge is bistable
+// [D]: a wing opens when the opener's activation exceeds the folder's by kLatchMargin (a
+// burst of two or more spikes within a few ms, not an isolated spike) and stays open (b2 is
+// phasic in flight, so a held-open wing cannot need it) until the folder exceeds the opener
+// by the same margin. E relaxes towards open with tau 4.8 ms [D from M: voluntary take-off
+// opens a wing in 10.75-11.5 ms (Card & Dickinson 2008 Table 1), about 2.3 tau] and towards
+// folded with tau 50 ms [E]. A wing is engaged with the thorax (strokes, makes lift, sounds)
+// only while the thorax drive runs AND its own E >= 0.9 [D]; a folded wing is disengaged by
+// the wing-hinge clutch [M qualitative: Deora, Singh & Sane 2015 PNAS 112:1481, PMID
+// 25605915, doi:10.1073/pnas.1412279112]. The clutch decides per wing: an open wing on a
+// beating thorax strokes, the other may stay folded. No power MN activity, no wingbeat; no
+// opener activity, no wingbeat either. Nothing here decides to fly. The world's wingbeat
+// senses (haltere, wing and tegula CS, notum) follow flying(), i.e. an engaged wing: a
+// thorax beat with both wings disengaged is not sensed [D; no source measures it].
 //
 // Tension muscles (ps, tp) stiffen the thorax and raise the frequency; at constant power
 // the amplitude falls in proportion (n * Phi held). Steering muscles move that side's
@@ -45,13 +79,11 @@
 // Song mechanics (set_song(true); off by default, so the fleet keeps the flight-only wing).
 // Song and flight use most of the same wing muscles in distinct configurations, are
 // exclusive, and the flight command overrides song (O'Sullivan et al. 2018 Curr Biol
-// 28:2705): at flight power both wings take the flight envelope above, unchanged. Below
-// it each wing is its own side's: nothing here decides to sing, every quantity follows that
-// side's muscle activations.
-//   - Extension: the basalar muscles (b1, b2) promote the wing out of its folded rest, the
-//     third axillary muscles (iii1, iii3, iii4) fold it back (model inference, after the
-//     classical roles of the insect wing-base muscles; Melis 2023 has iii1 in unfolding and
-//     folding). The extension relaxes to that balance (tau 30 ms out, 50 ms back: estimates).
+// 28:2705): an engaged wing (open on a beating thorax) takes the flight envelope above,
+// unchanged. Any other wing is its own side's: nothing here decides to sing, every quantity
+// follows that side's muscle activations.
+//   - Extension: the unfold state E above (opener b2, folder iii1, bistable). Song and
+//     flight share it: a song wing is an open wing on a thorax below the flight drive.
 //   - The extended wing on its hinge is a damped resonator (second order, exact for a
 //     forcing held over each step): its resonance is 240 Hz for the male, the median
 //     intrapulse frequency of D. melanogaster (range 150-350 Hz), which, unlike the sine
@@ -388,9 +420,9 @@ inline const std::array<SongRole, kFlightMuscles.size()> &song_roles() {
     for (std::size_t c = 0; c < kFlightMuscles.size(); ++c) {
       const auto &m = kFlightMuscles[c];
       const std::string name = m.name;
-      if (name == "b1" || name == "b2")
+      if (name == "b2")  // the opener (Card & Dickinson 2008)
         r[c].extend = 1.0;
-      else if (name == "iii1" || name == "iii3" || name == "iii4")
+      else if (name == "iii1")  // the folder [E]; b1, b3, i2, iii3 are tonic in flight
         r[c].extend = -1.0;
       if (m.group == FlightGroup::steering) {
         r[c].stroke_rad = 0.5 * (m.d_amp_ventral_deg - m.d_amp_dorsal_deg) * kPi / 180.0;
@@ -462,7 +494,9 @@ class FlyWingMuscles {
       side.fill(0.0);
     power_ = 0.0;
     phase_ = 0.0;
-    flying_ = false;
+    beat_ = false;
+    extension_ = {};
+    open_ = {};
     reset_song();
   }
 
@@ -482,10 +516,11 @@ class FlyWingMuscles {
   }
   double ring_displacement(bool right) const { return normal_y(right ? 1 : 0); }
   bool vibrating() const {
-    if (flying_ || !song_)
+    if (!song_)
       return false;
     for (bool right : {false, true})
-      if (sine(right) > kVibrationFloorRad || ring(right) > kVibrationFloorRad)
+      if (!stroking(right) &&
+          (sine(right) > kVibrationFloorRad || ring(right) > kVibrationFloorRad))
         return true;
     return false;
   }
@@ -494,7 +529,15 @@ class FlyWingMuscles {
 
   std::size_t channels() const { return channels_.size(); }
   const HoverKinematics &hover() const { return hover_; }
-  bool flying() const { return flying_; }
+  // The fly's own wingbeat: at least one wing engaged (open on a beating thorax).
+  bool flying() const { return stroking(false) || stroking(true); }
+  // The thorax drive (IFM activation above the beat threshold, with hysteresis).
+  bool thorax_beat() const { return beat_; }
+  // One wing engaged with the beating thorax: strokes, makes lift and sound.
+  bool stroking(bool right) const {
+    return beat_ && extension_[right ? 1 : 0] >= kEngagedExtension;
+  }
+  // The IFM activation A (0..1 of the 20 Hz range).
   double power() const { return power_; }
   double activation(bool right, int flight_class) const {
     return activation_[right ? 1 : 0][static_cast<std::size_t>(flight_class)];
@@ -507,7 +550,13 @@ class FlyWingMuscles {
   }
   void set_power(double value) {
     power_ = value;
-    flying_ = power_ >= kPowerOn;
+    beat_ = power_ >= power_on();
+  }
+  // Set a wing's unfold state directly (probes and tests): open (latched, E = 1) or folded.
+  void set_extension(bool right, bool open) {
+    const auto s = static_cast<std::size_t>(right ? 1 : 0);
+    open_[s] = open;
+    extension_[s] = open ? 1.0 : 0.0;
   }
 
   // excitation: per network output (0..1); dt in model ms.
@@ -538,16 +587,19 @@ class FlyWingMuscles {
         drive[side][c] = u;
         activation_[side][c] = activation_step(activation_[side][c], u, dt_model_ms, fast);
       }
-    // power: the Ca2+-limited power of the asynchronous muscles, shared by both wings
+    // IFM activation A: G&D 2006's power kinetics [M] as the Ca2+-like integrator [E],
+    // shared by both wings (one thorax)
     const double u_power = power_count ? power_drive / power_count : 0.0;
-    power_ = activation_step(power_, u_power, dt_model_ms, {440.0, 1790.0});
-    if (!flying_ && power_ >= kPowerOn)
-      flying_ = true;
-    else if (flying_ && power_ < kPowerOff)
-      flying_ = false;
-    const WingEnvelope left = flight_envelope(false);
-    phase_ += dt_model_ms * 1e-3 * left.frequency_hz / time_stretch();
-    phase_ -= std::floor(phase_);
+    power_ = activation_step(power_, u_power, dt_model_ms, {442.0, 1790.0});
+    if (!beat_ && power_ >= power_on())
+      beat_ = true;
+    else if (beat_ && power_ < power_off())
+      beat_ = false;
+    unfold_step(dt_model_ms);
+    if (beat_) {  // the thorax's beat phase (shared by both wings)
+      phase_ += dt_model_ms * 1e-3 * thorax_frequency_hz() / time_stretch();
+      phase_ -= std::floor(phase_);
+    }
     if (song_)
       song_step(drive, dt_model_ms);
   }
@@ -559,19 +611,21 @@ class FlyWingMuscles {
     return rel(20.0 * power_) / rel(20.0 * hover_.power_excitation);
   }
 
-  // The flight envelope at flight power; below it the song mechanics' envelope (when on),
-  // else a folded, unpowered wing.
+  // The flight envelope of an engaged wing; any other wing the song mechanics' envelope
+  // (when on), else an unpowered wing at its own extension.
   WingEnvelope envelope(bool right) const {
-    return flying_ || !song_ ? flight_envelope(right) : song_envelope(right);
+    return stroking(right) || !song_ ? flight_envelope(right) : song_envelope(right);
   }
 
   WingEnvelope flight_envelope(bool right) const {
     WingEnvelope w;
     w.downstroke_fraction = hover_.downstroke_fraction;
     w.rotation_sharpness = hover_.rotation_sharpness;
-    w.powered = flying_;
-    if (!flying_)
+    w.powered = stroking(right);
+    if (!w.powered) {  // disengaged by the clutch: no stroke, no lift
+      w.extension = extension_[right ? 1 : 0];
       return w;
+    }
     const auto &a = activation_[right ? 1 : 0];
     double tension = 0.0, amp_v = 0, amp_d = 0, dev_v = 0, dev_d = 0, aoa_d = 0, aoa_u = 0,
            rot = 0;
@@ -625,15 +679,31 @@ class FlyWingMuscles {
     return w;
   }
 
-  static constexpr double kPowerOn = 0.05;   // ~1 Hz power MN firing starts the beat
-  static constexpr double kPowerOff = 0.03;
+  // Thorax drive thresholds on A: on at a mean power-MN rate of 2.2 Hz, off below 1.2 Hz,
+  // REAL fly rates [D from M: Iyengar & Wu 2014, Lee et al. 2019; top of this file]. The
+  // spike drive's power scale is u = 1 at kPowerFullModelHz in model (brain) time
+  // (fly_mn_rate_drive.hpp), and a real rate is the model rate x time_stretch().
+  static constexpr double kPowerFullModelHz = 20.0;
+  static constexpr double kPowerOnRealHz = 2.2;
+  static constexpr double kPowerOffRealHz = 1.2;
+  static double power_on() { return kPowerOnRealHz / time_stretch() / kPowerFullModelHz; }
+  static double power_off() { return kPowerOffRealHz / time_stretch() / kPowerFullModelHz; }
+  // Unfold state (see the top of this file): engaged at E >= 0.9 [D]; the bistable hinge
+  // switches when opener and folder activations differ by kLatchMargin (a tenth of the
+  // range of activation, more than one isolated twitch gives (about 0.08), so a single spike
+  // never switches it and a burst of two or more spikes in successive frames does) [D];
+  // open tau 4.8 ms [D from M, Card & Dickinson 2008], fold tau 50 ms [E] (real ms).
+  static constexpr double kEngagedExtension = 0.9;
+  static constexpr double kLatchMargin = 0.1;
+  static constexpr double kOpenTauMs = 4.8;
+  static constexpr double kFoldTauMs = 50.0;
+  // The sine's power gate (song): the sine amplitude grows with A up to the thorax drive's
+  // ON threshold and is full there [E] (the former law's form, full at the beat threshold).
   // Song mechanics constants (estimates unless cited at the top of this file).
   static constexpr double kSongResonanceHz = 150.0;          // the male's sine carrier
   static constexpr double kPulseResonanceHz = 240.0;         // the male's hinge (pulses)
   static constexpr double kTwitchRiseMs = 1.0;               // real ms, steering force
   static constexpr double kTwitchDecayMs = 4.0;              // real ms
-  static constexpr double kExtendTauMs = 30.0;               // real ms
-  static constexpr double kFoldTauMs = 50.0;                 // real ms
   static constexpr double kSongQ = 2.0;                      // a free ring loses 80 % per cycle
   static constexpr double kSongCompliance = 4.0;             // offset per flight reversal shift
   static constexpr double kSineAmpRad = 15.0 * kPi / 180.0;  // full hg1 x power
@@ -652,7 +722,8 @@ class FlyWingMuscles {
   std::array<std::array<double, kFlightMuscles.size()>, 2> activation_{};
   double power_ = 0.0;
   double phase_ = 0.0;
-  bool flying_ = false;
+  bool beat_ = false;               // thorax drive on (A with hysteresis)
+  std::array<bool, 2> open_{};      // the bistable hinge's state per wing
   // song mechanics
   bool song_ = false;
   double song_hz_ =
@@ -664,7 +735,6 @@ class FlyWingMuscles {
   std::array<std::array<HingeResonator, 2>, 2> hinge_{};  // [side][stroke, deviation]
 
   void reset_song() {
-    extension_ = {};
     sine_ = {};
     omega0_.fill(2.0 * kPi * song_hz_);
     ring_omega0_.fill(2.0 * kPi * pulse_hz_);
@@ -684,14 +754,50 @@ class FlyWingMuscles {
     return hinge_[s][1].v * std::cos(a) - hinge_[s][0].v * std::sin(a);
   }
 
-  // One step of each wing's extension, hinge resonator and sine (song mechanics).
+  // The thorax's beat frequency (the left wing's flight envelope as if engaged: power and
+  // the left tension muscles; both wings share one thorax).
+  double thorax_frequency_hz() const {
+    const auto &a = activation_[0];
+    double tension = 0.0;
+    for (std::size_t c = 0; c < kFlightMuscles.size(); ++c)
+      if (kFlightMuscles[c].group != FlightGroup::power)
+        tension +=
+            (a[c] - kFlightMuscles[c].hover_activation) * kFlightMuscles[c].d_frequency_frac;
+    const double k = std::cbrt(std::max(0.0, power_ratio()));
+    return hover_.frequency_hz * std::sqrt(k) * std::max(0.5, 1.0 + tension);
+  }
+
+  // One step of each wing's unfold state (top of this file): the bistable hinge switches
+  // on the opener (b2) and folder (iii1) activations, then E relaxes towards it.
+  void unfold_step(double dt_model_ms) {
+    const double dt_s = std::max(0.0, dt_model_ms) * 1e-3 / time_stretch();
+    const auto &roles = song_roles();
+    for (std::size_t s = 0; s < 2; ++s) {
+      double open = 0.0, fold = 0.0;
+      for (std::size_t c = 0; c < kFlightMuscles.size(); ++c) {
+        if (roles[c].extend > 0.0)
+          open += roles[c].extend * activation_[s][c];
+        else if (roles[c].extend < 0.0)
+          fold -= roles[c].extend * activation_[s][c];
+      }
+      if (open - fold >= kLatchMargin)
+        open_[s] = true;
+      else if (fold - open >= kLatchMargin)
+        open_[s] = false;
+      const double target = open_[s] ? 1.0 : 0.0;
+      const double tau_s = (target > extension_[s] ? kOpenTauMs : kFoldTauMs) * 1e-3;
+      extension_[s] = target + (extension_[s] - target) * std::exp(-dt_s / tau_s);
+    }
+  }
+
+  // One step of each wing's hinge resonator and sine (song mechanics).
   // drive: each side's mean excitation per flight class this step.
   void song_step(const std::array<std::array<double, kFlightMuscles.size()>, 2> &drive,
                  double dt_model_ms) {
     const double dt_s = std::max(0.0, dt_model_ms) * 1e-3 / time_stretch();
     const auto &roles = song_roles();
     for (std::size_t s = 0; s < 2; ++s) {
-      double extend = 0.0, stroke = 0.0, deviation = 0.0, sustain = 0.0, tension = 0.0;
+      double stroke = 0.0, deviation = 0.0, sustain = 0.0, tension = 0.0;
       for (std::size_t c = 0; c < kFlightMuscles.size(); ++c) {
         const double a = activation_[s][c];
         const bool phasic =
@@ -700,16 +806,12 @@ class FlyWingMuscles {
           twitch_[s][c] = activation_step(twitch_[s][c], drive[s][c], dt_model_ms,
                                           {kTwitchRiseMs, kTwitchDecayMs});
         const double f = phasic ? twitch_[s][c] : a;  // the force at the hinge
-        extend += roles[c].extend * a;
         stroke += roles[c].stroke_rad * f;
         deviation += roles[c].deviation_rad * f;
         sustain += roles[c].sustain * a;
         tension += a * kFlightMuscles[c].d_frequency_frac;
       }
-      const double target = std::clamp(extend, 0.0, 1.0);
-      const double tau_s = (target > extension_[s] ? kExtendTauMs : kFoldTauMs) * 1e-3;
-      extension_[s] = target + (extension_[s] - target) * std::exp(-dt_s / tau_s);
-      if (flying_) {  // the flight command overrides song
+      if (stroking(s == 1)) {  // an engaged wing flies: flight overrides song on it
         sine_[s] = 0.0;
         hinge_[s] = {};
         continue;
@@ -724,7 +826,7 @@ class FlyWingMuscles {
       hinge_[s][0].step(engaged * kSongCompliance * stroke, hinge_omega0, zeta(), dt_s);
       hinge_[s][1].step(engaged * kSongCompliance * deviation, hinge_omega0, zeta(), dt_s);
       const double target_sine = kSineAmpRad * engaged * std::clamp(sustain, 0.0, 1.0) *
-                                 std::clamp(power_ / kPowerOn, 0.0, 1.0);
+                                 std::clamp(power_ / power_on(), 0.0, 1.0);
       const double ring_s = 1.0 / (zeta() * omega0);  // a Q = 2 ring's amplitude time
       sine_[s] = target_sine + (sine_[s] - target_sine) * std::exp(-dt_s / ring_s);
       song_phase_[s] += dt_s * omega0 / (2.0 * kPi);

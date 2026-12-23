@@ -33,7 +33,7 @@ inline constexpr double kFemaleLengthMm = 2.5;  // body length, the "BL" of the 
 inline constexpr double kDtModelMs = 2.0;       // the world's 2 ms frame
 
 // A fly hovering at the hover set point of its sex (no network: the class activations and
-// the power at their hover values).
+// the power at their hover values, both wings open).
 inline FlyWingMuscles hovering(bool male, double power = -1.0) {
   FlyWingMuscles w;
   w.set_sex(male);
@@ -42,6 +42,8 @@ inline FlyWingMuscles hovering(bool male, double power = -1.0) {
       for (bool right : {false, true})
         w.set_activation(right, static_cast<int>(c), kFlightMuscles[c].hover_activation);
   w.set_power(power < 0.0 ? w.hover().power_excitation : power);
+  w.set_extension(false, true);  // both wings open (engaged with the beating thorax)
+  w.set_extension(true, true);
   return w;
 }
 
