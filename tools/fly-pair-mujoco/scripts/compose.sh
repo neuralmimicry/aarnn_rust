@@ -41,7 +41,7 @@ for (( a = 0; a < total; a += per )); do
     -framerate 50 -start_number "$a" -i "$M/frame_%06d.png" \
     -framerate 50 -start_number "$a" -i "$F/frame_%06d.png" \
     -filter_complex "\
-[0:v]trim=start_frame=$(( a + 1 )),setpts=PTS-STARTPTS,fps=50,$note\
+[0:v]trim=start_frame=$(( a + 1 )),setpts=PTS-STARTPTS,fps=50,${note}\
 drawtext=fontfile=$FONT:text='$title':x=20:y=h-46:fontsize=24:fontcolor=white:$box,\
 drawtext=fontfile=$FONT:text='t = %{eif\:t+$t.02\:d}.%{eif\:mod((t+0.02)*100\,100)\:d\:2} s sim time (1\:1)':x=20:y=18:fontsize=26:fontcolor=white:$box[robot];\
 [1:v]crop=1632:540:0:0,\
