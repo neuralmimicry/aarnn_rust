@@ -2360,33 +2360,45 @@ void test_capacity(Bench &b, const std::string &out) {
   }
 }
 
-// The front-leg tibia flexor calibration (vendor/se/fly_muscles.hpp, "Front-leg tibia flexion
-// calibrated to Azevedo 2020"; a body-model check, no physics run). Per sex and front leg, at
-// FTi 90 degrees, isometric: each class's MNs, their share sum and their full-activation torque
-// (uN mm real) and tibia-tip force at Azevedo's 0.417 mm lever, the sum against the target
-// (100 uN x 0.417 mm, x r^4 male) and the torque limit; then one MN of each class driven by
-// 1 and 2 spikes 10 ms real apart and by a 500 ms real full drive through the world's own
-// spike decoder (MnRateDrive) and activation, against Azevedo's single-spike forces (fast
-// ~10 uN, intermediate ~1 uN, slow < 0.1 uN; two spikes ~1.6x one). Writes fti_cal.csv.
+// The tibia flexor calibration (vendor/se/fly_muscles.hpp, "Front-leg tibia flexion calibrated
+// to Azevedo 2020" and "Middle- and hind-leg tibia flexion scaled by femur geometry"; a
+// body-model check, no physics run). Per sex and leg, at FTi 90 degrees, isometric: each
+// class's MNs, their share sum and their full-activation torque (uN mm real) and tibia-tip
+// force (front: at Azevedo's 0.417 mm lever; middle and hind: at the leg's own tibia tip),
+// the sum against the target (front 100 uN x 0.417 mm, middle and hind x femur L r^2; x r^4
+// male) and the torque limit; then one MN of each class driven by 1 and 2 spikes 10 ms real
+// apart and by a 500 ms real full drive through the world's own spike decoder (MnRateDrive)
+// and activation, against Azevedo's single-spike forces (front leg: fast ~10 uN, intermediate
+// ~1 uN, slow < 0.1 uN; two spikes ~1.6x one). Then the middle legs' TTM pool ("Middle-leg
+// trochanter depression calibrated to Zumstein 2004") at the take-off posture: its MNs full
+// against 101 uN x the lever, the TTMn alone, the sternotrochanter MNs sharing the unit, and
+// the CTr limits. Writes fti_cal.csv and jump_cal.csv.
 void test_fti_cal(Bench &b, const std::string &out) {
   std::ofstream o(out + "/fti_cal.csv");
   o << "sex,leg,class,mns,share_sum,full_uNmm,full_tip_uN,one_spike_tip_uN,two_spike_tip_uN,tetanus_tip_uN,"
        "t_peak_one_real_ms\n";
+  std::ofstream oj(out + "/jump_cal.csv");
+  oj << "sex,leg,group,mns,pitch_uNmm,roll_uNmm,pad_uN,target_pitch_uNmm,limit_pitch_uNmm,limit_roll_uNmm\n";
   static const char *kClass[3] = {"fast", "intermediate", "slow"};
-  const double lever = nm_webots::fly::kFrontTibiaProbeLeverMm;
+  static constexpr double kTibiaTipMm[3] = {nm_webots::fly::kFrontTibiaProbeLeverMm, 0.667, 0.684};
   for (int s = 0; s < 2; ++s) {
     b.reset(s, poses()[0], true);
     Fly &f = b.fly();
     const auto &body = nm_webots::fly::motor_body(f.male);
     const double r4 = body.muscle_force_ratio * body.muscle_length_ratio;
-    const double target = nm_webots::fly::kFrontTibiaTipForceUN * lever * r4;
-    for (const char *leg : {"lf", "rf"}) {
+    for (const char *leg : {"lf", "rf", "lm", "rm", "lh", "rh"}) {
+      const auto leg_id = nm_webots::fly::leg_of_motor(std::string(leg) + "_fti");
+      const double lever = kTibiaTipMm[nm_webots::fly::leg_segment(leg_id)];
+      const double target = nm_webots::fly::tibia_flexor_target_uNmm(leg_id) * r4;
       const int dof = dof_index(std::string(leg) + "_fti");
-      // anatomical angles: every DOF at neutral, this FTi at 90 degrees
+      // anatomical angles: every DOF at neutral, this FTi where the unit (the left-front one,
+      // moved by the leg's neutral offset) sits at its 90 degree calibration angle
       std::vector<double> q(kDofCount), qd(kDofCount, 0.0);
       for (int i = 0; i < kDofCount; ++i)
         q[static_cast<std::size_t>(i)] = kDofs[i].neutral_rad;
-      q[static_cast<std::size_t>(dof)] = nm_webots::fly::kFrontTibiaCalibrationRad;
+      q[static_cast<std::size_t>(dof)] =
+          kDofs[dof].neutral_rad + nm_webots::fly::mirror_sign(std::string(leg) + "_fti") *
+                                       (nm_webots::fly::kFrontTibiaCalibrationRad - kDofs[dof_index("lf_fti")].neutral_rad);
       const auto torque_of = [&](const FlyLegMuscles &legs, int output) {
         double t = 0.0;  // uN mm real, one output's units on this DOF
         for (std::size_t u = 0; u < legs.units(); ++u) {
@@ -2412,7 +2424,7 @@ void test_fti_cal(Bench &b, const std::string &out) {
       std::array<double, 3> share{0.0, 0.0, 0.0};
       for (std::size_t o2 = 0; o2 < f.map.outputs.size(); ++o2) {
         const auto &spec = f.map.outputs[o2];
-        if (spec.flexor_class < 0 || spec.leg != nm_webots::fly::leg_of_motor(std::string(leg) + "_fti"))
+        if (spec.flexor_class < 0 || spec.leg != leg_id)
           continue;
         members[static_cast<std::size_t>(spec.flexor_class)].push_back(static_cast<int>(o2));
         share[static_cast<std::size_t>(spec.flexor_class)] += spec.shares.empty() ? 0.0 : spec.shares[0];
@@ -2478,8 +2490,72 @@ void test_fti_cal(Bench &b, const std::string &out) {
                   sex(s), leg, sum, target, sum / lever, limit,
                   body.dofs[dof].max_torque_model / nm_webots::fly::torque_scale() * 1e9);
       check(std::fabs(sum / target - 1.0) < 0.02, std::string("fti_cal ") + sex(s) + " " + leg +
-                                                       ": all flexor MNs full give the measured torque (2 %)");
+                                                       ": all flexor MNs full give the target torque (2 %)");
       check(limit >= sum, std::string("fti_cal ") + sex(s) + " " + leg + ": the limit passes it");
+      check(std::fabs(limit / (sum * nm_webots::fly::kTibiaFlexorLimitHeadroom) - 1.0) < 0.03 ||
+                limit <= body.dofs[dof].max_torque_model / nm_webots::fly::torque_scale() * 1e9 * 1.0001,
+            std::string("fti_cal ") + sex(s) + " " + leg + ": the limit keeps the x1.242 headroom");
+    }
+    // the middle legs' TTM pool at the take-off posture
+    for (const char *leg : {"lm", "rm"}) {
+      const auto leg_id = nm_webots::fly::leg_of_motor(std::string(leg) + "_fti");
+      const int pitch = dof_index(std::string(leg) + "_ctr_pitch");
+      const int roll = dof_index(std::string(leg) + "_ctr_roll");
+      const int fti = dof_index(std::string(leg) + "_fti");
+      std::vector<double> q(kDofCount), qd(kDofCount, 0.0), tq(kDofCount, 0.0);
+      for (int i = 0; i < kDofCount; ++i)
+        q[static_cast<std::size_t>(i)] = kDofs[i].neutral_rad;
+      q[static_cast<std::size_t>(pitch)] += nm_webots::fly::kJumpCtrPitchRad;
+      q[static_cast<std::size_t>(fti)] += nm_webots::fly::kJumpFtiRad;
+      const double dt = b.w.m->opt.timestep * 1e3;
+      const double real = 1e9 / nm_webots::fly::torque_scale();  // model N m -> uN mm
+      const auto full = [&](const std::vector<int> &outs, double *pt, double *rt) {
+        FlyLegMuscles legs(f.map, f.male);
+        std::vector<double> exc(f.map.outputs.size(), 0.0);
+        for (int o3 : outs)
+          exc[static_cast<std::size_t>(o3)] = 1.0;
+        for (double now = 0.0; now < 1000.0 * time_stretch(); now += dt) {
+          std::fill(tq.begin(), tq.end(), 0.0);
+          legs.step(exc, q.data(), qd.data(), dt, tq.data());
+        }
+        *pt = tq[static_cast<std::size_t>(pitch)] * real;
+        *rt = tq[static_cast<std::size_t>(roll)] * real;
+      };
+      std::vector<int> tdt, ttmn, sterno;
+      for (std::size_t o2 = 0; o2 < f.map.outputs.size(); ++o2) {
+        const auto &spec = f.map.outputs[o2];
+        if (spec.leg != leg_id || spec.effector != nm_webots::fly::Effector::leg_muscle)
+          continue;
+        if (spec.tdt) {
+          tdt.push_back(static_cast<int>(o2));
+          if (spec.cell_type == "TTMn" || spec.cell_type.find("_TT") != std::string::npos)
+            ttmn.push_back(static_cast<int>(o2));
+        } else if (spec.peripheral_target == "sternotrochanter_extensor_muscle") {
+          sterno.push_back(static_cast<int>(o2));
+        }
+      }
+      const double target = nm_webots::fly::jump_target_uNmm() * r4;
+      FlyLegMuscles limits(f.map, f.male);
+      const double lp = limits.torque_limit(pitch) * real, lr = limits.torque_limit(roll) * real;
+      const double lever = nm_webots::fly::kJumpLeverMm * body.muscle_length_ratio;
+      double tdt_p = 0.0;
+      for (auto [name, outs] : {std::pair<const char *, const std::vector<int> *>{"ttm_pool", &tdt},
+                                {"ttmn_alone", &ttmn}, {"sternotrochanter", &sterno}}) {
+        double p = 0.0, r = 0.0;
+        if (!outs->empty())
+          full(*outs, &p, &r);
+        if (outs == &tdt)
+          tdt_p = p;
+        std::printf("jump_cal %s %s %-16s %zu MNs: CTr pitch %+.2f uN mm, roll %+.2f uN mm = %.1f uN at the pad "
+                    "(target %.2f, limits %.2f / %.2f)\n",
+                    sex(s), leg, name, outs->size(), p, r, p / lever, target, lp, lr);
+        oj << sex(s) << "," << leg << "," << name << "," << outs->size() << "," << p << "," << r << ","
+           << p / lever << "," << target << "," << lp << "," << lr << "\n";
+      }
+      check(!tdt.empty(), std::string("jump_cal ") + sex(s) + " " + leg + ": a TTM pool");
+      check(std::fabs(std::fabs(tdt_p) / target - 1.0) < 0.02,
+            std::string("jump_cal ") + sex(s) + " " + leg + ": the TTM pool full gives the jump torque (2 %)");
+      check(lp >= std::fabs(tdt_p), std::string("jump_cal ") + sex(s) + " " + leg + ": the CTr pitch limit passes it");
     }
   }
 }

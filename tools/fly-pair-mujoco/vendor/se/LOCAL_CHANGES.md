@@ -237,7 +237,7 @@ the active pulls of Fig. 1 state neither lever nor angle, and the text notes the
 be slightly underestimated". The implied range is 85-100 uN at 0.417-0.518 mm (the probe at
 the tip of this body's 0.518 mm front tibia): 35.4-51.8 uN mm.
 
-**What (front legs only; the middle and hind legs are unchanged pending review).**
+**What (front legs; the middle and hind legs follow in the next section).**
 - `fly_body.hpp`: front-leg tibia flexor MNs get a motor-unit class (`FlexorClass`,
   `MnSpec::flexor_class`):
   - fast: BANC `tibia_flexor_Fast`;
@@ -263,5 +263,122 @@ the tip of this body's 0.518 mm front tibia): 35.4-51.8 uN mm.
 
 **Known gaps.** No tetanic force by class in Drosophila; the male CNS has no fast/intermediate
 annotation (his recruitment order is not represented); the accessory flexor has its own tendon
-in the fly but shares the flexor unit's geometry here; T2/T3 flexors, the extensor and the
-other leg muscles are not calibrated (leg-muscle proposal).
+in the fly but shares the flexor unit's geometry here; the extensor and the other leg muscles
+are not calibrated (leg-muscle proposal); T2/T3 flexors: next section.
+
+## Middle- and hind-leg tibia flexion scaled by femur geometry (feat/fly-pair-complete, 23 Dec 2026)
+
+Flagged [S/E]: scaled and estimated, not measured. Leg-muscle proposal item (a), approved.
+
+**Why.** No middle- or hind-leg tibia force measurement was found. Every leg reuses the front
+leg's musculoskeletal flexor unit, so the T2/T3 flexors kept the uncalibrated ~1 uN mm (FTi
+flexion 0.047 of the 20 uN mm clamp against extension 0.522).
+
+**What.**
+- `fly_body.hpp`: the flexor classes (`FlexorClass`, `tibia_flexor_class`, was
+  `front_tibia_flexor_class`) apply on every leg, by the same annotations. BANC annotates
+  `tibia_flexor_Fast` on lm, lh and rh (not rm, where the fast share passes to the intermediate
+  class), and accessory tibia flexor MNs on every leg. This is an inference from shared
+  annotation; Azevedo recorded the front leg only. The classes' kinetics follow, as on the front
+  legs.
+- `fly_muscles.hpp`: `tibia_flexor_gain(Leg)` scales the unit to a per-segment target
+  (`tibia_flexor_target_uNmm`): every flexor MN fully active, at the unit's 90 degree
+  calibration angle (the left-front angle moved to the leg by its neutral offset), isometric.
+  - Front: 41.7 uN mm, measured (Azevedo 2020, previous section).
+  - Middle and hind: the front leg's x femur length x r^2. The flexor fills the femur, so its
+    force goes as the cross-section and, for the same fibre architecture, its torque capacity
+    as its volume.
+  - This body's femora (CTr to FTi and collider radius, NeuroMechFly v2 rig / S): front 0.705 x
+    0.0597 mm, middle 0.784 x 0.0584 mm, hind 0.836 x 0.0734 mm. L r^2 is x1.064 (middle) and
+    x1.793 (hind): 44.4 and 74.7 uN mm female (male x r^4: 26.6 and 44.8).
+  - Range bound (the alternative rule: the front leg's 100 uN at the tip of each leg's own
+    tibia, 0.667 and 0.684 mm): 66.7 and 68.4 uN mm.
+- `leg_muscle_torque_limit`: FTi on every leg is limited at the front leg's headroom (0.518 /
+  0.417 = x1.242) over its target: 51.8 / 55.1 / 92.9 uN mm female, 31.1 / 33.1 / 55.7 male.
+  The world widens the actuator ctrlrange to match. The rating (20 uN mm) is unchanged.
+- Check (`foot_adhesion_tests fti_cal`, feet/leg_cal): all flexor MNs full give 41.69 / 44.37 /
+  74.74 uN mm female and 25.00 / 26.61 / 44.82 male, each within 0.1 % of its target, below
+  its limit.
+
+**Known gaps.** The scaling rule is an estimate. The middle-leg range bound (66.7) passes its
+limit (55.1), so a sensitivity run at the bound must raise the limit with it. The male CNS has
+no fast annotation on any leg.
+
+## Middle-leg trochanter depression calibrated to Zumstein 2004 (feat/fly-pair-complete, 23 Dec 2026)
+
+Leg-muscle proposal item (b), approved.
+
+**Why.** On the middle legs the tergotrochanter MNs (the jump muscle TTM's pool) drove the
+front leg's sterno-tergo-trochanter extensor units uncalibrated, and shared them with the
+sternotrochanter MNs. The pool gave 4.6 uN mm on the CTr, against the 30 uN mm clamp.
+
+**Source.** According to PubMed, Zumstein et al. 2004 (J Exp Biol 207:3515-3522, PMID
+15339947, doi:10.1242/jeb.01181) built "a sensitive strain gauge setup, which measures the
+forces produced by tethered flies through their mesothoracic legs". The abstract reports:
+- "The peak force produced by the main jumping muscle of female flies" is 101 +- 4.4 uN,
+  8.2 ms to the peak.
+- The peak is "not affected significantly by altering the leg angle (femur-tibia joint angle)
+  in the range of 75-120 degrees".
+- Their take-off model gives 274 uN (137 uN per leg), and "the measured and calculated forces
+  agree to within 40 %".
+
+The 40 % agreement holds only for 101 uN against 137 uN per leg, so 101 uN is taken per leg
+[M]. This reading is from the abstract; the full text was not available. Range bound: 50.5 uN,
+if both legs pressed the gauge.
+
+**Lever, from this body's geometry** (`target/flyc/scripts/tdt_takeoff.py`, the arena as
+committed):
+- The take-off posture: the rest pose (NeuroMechFly v2 neutral) with the middle leg's pad held
+  on the rest floor plane (0.548 mm below the CTr; male 0.482). The femur-tibia angle is swept
+  over Zumstein's 75-120 degrees, and the CTr pitch is solved to keep the pad down.
+- A vertical pad force then has a lever about the CTr pitch hinge of 1.37 mm (75 degrees) to
+  1.83 mm (120 degrees), female.
+- At the middle of the range (97.5 degrees: CTr pitch +0.177 rad and FTi -0.292 rad from
+  neutral; femur 27 degrees above the horizontal) the lever is 1.63 mm. The male's is x0.880,
+  Froude-similar, at the same angles.
+- The levers are longer than the 0.5-0.8 mm first assumed: in this sprawled stance the pad
+  sits 1.4-1.8 mm out from the CTr axis.
+
+**What.**
+- `fly_body.hpp`: `MnSpec::tdt` marks middle-leg MNs whose peripheral target is
+  `tergotrochanter_extensor_muscle`. That is 4 per side in each dataset:
+  - BANC: 2 PDMN, the TT MN, and one MesoLN_dorsal_3 that BANC sends to the tergotrochanter;
+  - male CNS: TTMn, the Tergotr. MN and 2 STTMm.
+- `fly_muscles.hpp`: `jump_gain()` scales the TTM pool's share of the two units. Fully active
+  together at the take-off posture, isometric, the pool gives 101 uN x 1.628 mm = 164.4 uN mm
+  on the CTr pitch (female; male x r^4: 98.6). The units' own force-length and arm curves set
+  the torque at other postures. The sternotrochanter MNs that share the units keep their
+  uncalibrated share (2.5 uN mm).
+  - Range: 138-185 uN mm (75-120 degrees); 69-92 uN mm at 50.5 uN.
+- `leg_muscle_torque_limit`: the middle legs' CTr pitch and roll limits are the TTM pool's
+  calibrated torque on each at take-off x1.242:
+  - pitch 204.2 uN mm (male 122.5);
+  - roll 118.6 uN mm (male 71.1). The front-leg units also roll the femur, by 95.4 uN mm at
+    full drive.
+- Check (`foot_adhesion_tests fti_cal`, jump_cal.csv): the pool full gives 164.43 uN mm, 101.0
+  uN at the pad, on both sides and in both sexes (male 68.8 uN), within 2 % of the target and
+  below the limit.
+
+**Known gaps.**
+- The TTM's motor supply. If the TTM is driven by the TTMn alone (the giant-fibre pathway), a
+  TTMn-only escape gets a quarter of the pool, 25.2 uN at the pad (male 17.2), because the pool
+  shares equally among its 4 MNs. The tables send 4 MNs per side to the muscle, so the pool,
+  not the TTMn, carries the measured force.
+- The roll torque is the front-leg unit's. There are no T2 musculoskeletal data (D19).
+- The take-off posture is this body's sprawled rest stance, not a measured jump posture.
+- No T2/T3 trochanter data for the front-to-hind comparison: the front and hind CTr are
+  unchanged.
+
+## Femur reductor (leg-muscle proposal item c): left inert
+
+The coordinator asked for the femur reductor's sign to be checked against the muscle's
+attachments in Soler et al. 2004 (Development 131:6041-6051, PMID 15537687,
+doi:10.1242/dev.01527). On 23 Dec 2026 only the abstract was accessible: the journal page
+requires access, and the paper is not in PMC. The sign stays unverified, and the
+`femur_reductor_muscle` MNs stay inert ("direction not tabled").
+
+## Other proposal items, recorded with no change (23 Dec 2026)
+
+- (d) Middle and hind promotors: there are no T2/T3 tergopleural promotor MNs, so no puller is
+  added without an MN (Cheong et al. 2026, doi:10.7554/eLife.96084).
+- (e) TiTa, (f) the tibia extensor, (g) Wang et al. 2025 passive stiffness: no change.

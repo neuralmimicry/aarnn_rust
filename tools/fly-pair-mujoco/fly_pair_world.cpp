@@ -122,14 +122,18 @@
 // arms). The middle and hind legs reuse the left front leg's muscles, mirrored onto each leg's
 // own neutral pose, because there are no T2/T3 musculoskeletal data. The brain can move a DOF
 // only as hard as the muscles of its mapped MNs pull, and several directions have almost
-// nothing. Capacity per leg DOF (foot_adhesion_tests "capacity", 23 Dec 2026: the MN tables by
-// bilateral consensus, the front FTi flexor calibrated; vendor/se/LOCAL_CHANGES.md): every
+// nothing. Capacity per leg DOF (foot_adhesion_tests "capacity", 23 Dec 2026, feet/leg_cal:
+// the MN tables by bilateral consensus, the tibia flexors calibrated on every leg and the
+// middle legs' TTM pool to Zumstein 2004; vendor/se/LOCAL_CHANGES.md): every
 // non-inert MN of the DOF fully excited at the neutral pose, force-length and force-velocity
 // at 1 (an upper bound), as a fraction of the DOF's torque clamp, each way (+ / - = the joint's
 // positive / negative qpos direction; FTi + is flexion), with the number of MNs whose net
 // torque on the DOF is each way:
-//   Clamps (uN mm real, female / male): ThC and CTr 30.0 / 18.0, FTi 20.0 / 12.0 (front FTi:
-//   the muscle limit, 51.8 / 31.1), TiTa 5.0 / 3.0.
+//   Clamps (uN mm real, female / male): ThC and CTr 30.0 / 18.0, FTi 20.0 / 12.0, TiTa 5.0 /
+//   3.0, except where the muscle limit is higher: FTi front 51.8 / 31.1, middle 55.1 / 33.1,
+//   hind 92.9 / 55.7; middle CTr pitch 204.2 / 122.5 and roll 118.6 / 71.1. A fraction of a
+//   raised clamp is a smaller share of a larger torque: the middle CTr pitch - (0.023 of
+//   204.2) is the same 4.6 uN mm as before (0.154 of 30).
 //   DOF              female +     -   MNs + / -  |  male +     -   MNs + / -
 //   lf_thc_yaw          0.038  0.239    2 / 11   |       0.038  0.239    2 / 11
 //   lf_thc_pitch        0.265  0.076    7 / 6    |       0.265  0.076    7 / 6
@@ -141,16 +145,16 @@
 //   lm_thc_yaw          0.038  0.155    3 / 6    |       0.038  0.195    4 / 7
 //   lm_thc_pitch        0.232  0.004    7 / 2    |       0.265  0.004    9 / 2
 //   lm_thc_roll         0.212  0.006    4 / 5    |       0.212  0.035    4 / 7
-//   lm_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    8 / 9
-//   lm_ctr_roll         0.180  0.009   16 / 2    |       0.180  0.009   15 / 2
-//   lm_fti              0.047  0.522   16 / 2    |       0.047  0.522   15 / 2
+//   lm_ctr_pitch        0.836  0.023    8 / 10   |       0.836  0.023    8 / 9
+//   lm_ctr_roll         0.889  0.002   16 / 2    |       0.889  0.002   15 / 2
+//   lm_fti              0.763  0.189   16 / 2    |       0.763  0.189   15 / 2
 //   lm_tita             0.616  0.308   13 / 1    |       0.616  0.308   11 / 1
 //   lh_thc_yaw          0.038  0.195    4 / 7    |       0.038  0.195    2 / 8
 //   lh_thc_pitch        0.265  0.004    9 / 2    |       0.265  0.004    8 / 2
 //   lh_thc_roll         0.212  0.035    4 / 7    |       0.212  0.035    4 / 6
 //   lh_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    5 / 9
 //   lh_ctr_roll         0.180  0.009   17 / 1    |       0.180  0.009   13 / 1
-//   lh_fti              0.047  0.522   14 / 4    |       0.047  0.522   19 / 2
+//   lh_fti              0.763  0.112   14 / 4    |       0.763  0.112   19 / 2
 //   lh_tita             0.440  0.220   13 / 1    |       0.440  0.220   10 / 2
 //   rf_thc_yaw          0.038  0.239    2 / 11   |       0.038  0.239    2 / 9
 //   rf_thc_pitch        0.265  0.076    7 / 6    |       0.265  0.076    5 / 6
@@ -162,25 +166,31 @@
 //   rm_thc_yaw          0.038  0.195    4 / 7    |       0.038  0.195    4 / 7
 //   rm_thc_pitch        0.265  0.004    9 / 2    |       0.265  0.004    9 / 2
 //   rm_thc_roll         0.212  0.035    4 / 7    |       0.212  0.035    4 / 7
-//   rm_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    8 / 9
-//   rm_ctr_roll         0.180  0.009   16 / 2    |       0.180  0.009   15 / 2
-//   rm_fti              0.047  0.522   17 / 2    |       0.047  0.522   15 / 2
+//   rm_ctr_pitch        0.836  0.023    8 / 10   |       0.836  0.023    8 / 9
+//   rm_ctr_roll         0.889  0.002   16 / 2    |       0.889  0.002   15 / 2
+//   rm_fti              0.763  0.189   17 / 2    |       0.763  0.189   15 / 2
 //   rm_tita             0.616  0.308   11 / 2    |       0.616  0.308    9 / 1
 //   rh_thc_yaw          0.038  0.195    3 / 7    |       0.038  0.195    2 / 8
 //   rh_thc_pitch        0.265  0.004    8 / 2    |       0.265  0.004    8 / 2
 //   rh_thc_roll         0.212  0.035    4 / 6    |       0.212  0.035    4 / 6
 //   rh_ctr_pitch        0.273  0.154    8 / 10   |       0.273  0.154    6 / 9
 //   rh_ctr_roll         0.180  0.009   17 / 1    |       0.180  0.009   13 / 2
-//   rh_fti              0.047  0.522   15 / 3    |       0.047  0.522   18 / 2
+//   rh_fti              0.763  0.112   15 / 3    |       0.763  0.112   18 / 2
 //   rh_tita             0.440  0.220   13 / 1    |       0.440  0.220    9 / 1
 // Where it is short:
-//   - FTi flexion 0.047 against extension 0.522 in the middle and hind legs: the model's tibia
-//     flexor has a peak force of 68 uN and a 0.014 mm arm at the neutral angle, the extensor
-//     304 uN and 0.034 mm; the accessory tibia flexor MNs have no geometry of their own and
-//     share the flexor's one unit. The front legs are calibrated to Azevedo et al. 2020's
-//     measured tibia force (39.5 uN mm at the neutral angle, 41.7 at 90 degrees; by MN class,
-//     vendor/se/fly_muscles.hpp); the middle and hind legs await review.
-//   - CTr roll - 0.009 in every leg (2 MNs).
+//   - FTi extension: 10.4 uN mm (female) on every leg, the model's uncalibrated extensor (304 uN,
+//     0.034 mm arm); no Drosophila extensor force was found to calibrate it. The flexors are
+//     calibrated (front: Azevedo et al. 2020's measured force, 39.5 uN mm at the neutral angle,
+//     41.7 at 90 degrees; middle and hind: scaled by femur L r^2, 44.4 and 74.7 uN mm at the
+//     unit's 90 degrees [S/E]; by MN class, vendor/se/fly_muscles.hpp). Before: middle and hind
+//     flexion 0.047 of 20 (0.9 uN mm) against extension 0.522. The accessory tibia flexor MNs
+//     have no geometry of their own and share the flexor's one unit.
+//   - Middle CTr: pitch + 170.8 uN mm (female), the TTM pool's 164.4 at take-off plus the
+//     sternotrochanter MNs; roll + 105.4, because the front-leg unit the TTM pool borrows also
+//     rolls the femur (no T2 musculoskeletal data, D19: the roll share is the front leg's).
+//     Pitch -: 4.6 uN mm. The front and hind CTr are unchanged (8.2 / 4.6 uN mm).
+//   - CTr roll - 0.009 of 30 in the front and hind legs, 0.002 of 118.6 in the middle legs
+//     (0.26 uN mm, 2 MNs).
 //   - Middle and hind ThC pitch - 0.004 and ThC roll - 0.006-0.035 (front 0.076 and 0.076):
 //     those legs have no tergopleural promotor MNs, and the T2/T3 connectome has none either
 //     (Cheong et al. 2026 eLife, doi:10.7554/eLife.96084, found no T2/T3 serial homologues
@@ -583,8 +593,8 @@ class World {
       f.qadr[i] = j >= 0 ? m->jnt_qposadr[j] : -1;
       f.dadr[i] = j >= 0 ? m->jnt_dofadr[j] : -1;
       f.act[i] = a;
-      // the muscles' torque limit above the motor rating (front FTi, fly_muscles.hpp): the
-      // actuator must pass it
+      // the muscles' torque limit above the motor rating (FTi on every leg, the middle legs'
+      // CTr; fly_muscles.hpp leg_muscle_torque_limit): the actuator must pass it
       if (a >= 0) {
         const double lim = f.legs.torque_limit(i);
         if (lim > m->actuator_ctrlrange[2 * a + 1]) {

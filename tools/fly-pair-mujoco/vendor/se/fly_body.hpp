@@ -27,12 +27,12 @@
 //
 // Population coding (D58): all MNs of one muscle on one leg share that muscle's peak force,
 // equally except the fast/slow tibia extensor pair (FETi 9 : SETi 1, Azevedo et al. 2020)
-// and the front-leg tibia flexor, whose fast, intermediate and slow classes each get their
-// own share (FlexorClass, local change), so the force rises with the number of MNs
-// recruited and their rates and never exceeds the muscle's own peak force (fly_muscles.hpp;
-// on the front legs the flexor's peak is calibrated to Azevedo et al. 2020's measured
-// tibia force). Proboscis classes divide one side's drive by the MNs of that class on that
-// side in the network.
+// and the tibia flexor, whose fast, intermediate and slow classes each get their own share
+// (FlexorClass, local change), so the force rises with the number of MNs recruited and
+// their rates and never exceeds the muscle's own peak force (fly_muscles.hpp; the flexor's
+// peak is calibrated to Azevedo et al. 2020's measured front tibia force, and scaled by
+// femur geometry on the middle and hind legs). Proboscis classes divide one side's drive by
+// the MNs of that class on that side in the network.
 //
 // Side mirroring is part of the table: an MN's action is the left-front musculoskeletal
 // muscle moved to the MN's leg, and each DOF carries a mirror sign derived from the body's
@@ -349,8 +349,11 @@ struct MnSpec {
   std::string peripheral_target;
   std::string confidence;
   std::string flags;
-  // Front-leg tibia flexor MNs: their motor-unit class (FlexorClass), -1 for every other MN.
+  // Tibia flexor MNs: their motor-unit class (FlexorClass), -1 for every other MN.
   int flexor_class = -1;
+  // Middle-leg tergotrochanter MNs (the jump muscle TTM's pool on the T2 leg; fly_muscles.hpp
+  // "Middle-leg trochanter depression calibrated to Zumstein 2004").
+  bool tdt = false;
 };
 
 // ---------------------------------------------------------------------------------------
@@ -455,7 +458,8 @@ inline constexpr std::array<LegDirectMuscle, 4> kLegDirectMuscles{{
      "Soler et al. 2004; Azevedo et al. 2024"},
     {"femur_reductor_muscle", 0.0, "femur reduction (CTr roll): direction not tabled",
      "Snodgrass 1935: reduction = posterior deflection of the femur; sign on this body "
-     "unmeasured (D58 follow-up)"},
+     "unmeasured (D58 follow-up); Soler et al. 2004's attachments not verifiable (abstract "
+     "only, 23 Dec 2026)"},
 }};
 
 // One side's full drive of a leg muscle without a musculoskeletal unit (model N m): the
@@ -505,8 +509,9 @@ inline bool contains(const std::string &text, const char *part) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Front-leg tibia flexion by motor-unit class (local change, vendor/se/LOCAL_CHANGES.md
-// "Front-leg tibia flexion calibrated to Azevedo 2020"). Azevedo et al. 2020 (eLife
+// Tibia flexion by motor-unit class (local change, vendor/se/LOCAL_CHANGES.md "Front-leg
+// tibia flexion calibrated to Azevedo 2020", and "Middle- and hind-leg tibia flexion scaled
+// by femur geometry" for the other legs). Azevedo et al. 2020 (eLife
 // 9:e56754, PMID 32490810, doi:10.7554/eLife.56754) recorded the front-leg tibia flexor's
 // motor units as three classes: one fast MN (R81A07) on the large fibres in the middle of
 // the femur, 2-5 intermediate MNs (R22A08) on the proximal fibres, and a slow MN (R35C09),
@@ -518,6 +523,9 @@ inline bool contains(const std::string &text, const char *part) {
 //   slow:          accessory_tibia_flexor_muscle MNs (distal femur). Azevedo identified
 //                  one of them as slow; the others are given the class of the fibre
 //                  region they share (an inference, not a recording).
+// Azevedo recorded the front leg only. The middle and hind legs get the same classes by the
+// same annotations (BANC annotates tibia_flexor_Fast on lm, lh and rh, and accessory tibia
+// flexor MNs on every leg): an inference from shared annotation, not a recording.
 enum class FlexorClass : int { fast = 0, intermediate = 1, slow = 2 };
 
 // Each class's share of the flexor's full force: single-spike force at the tibia tip
@@ -536,10 +544,11 @@ inline double flexor_class_fraction(int c) {
 }
 
 inline bool leg_is_front(Leg leg) { return leg == Leg::lf || leg == Leg::rf; }
+inline bool leg_is_middle(Leg leg) { return leg == Leg::lm || leg == Leg::rm; }
 
-// The class of a resolved front-leg MN on the tibia flexor unit, or -1.
-inline int front_tibia_flexor_class(const MnSpec &s) {
-  if (!leg_is_front(s.leg))
+// The class of a resolved leg MN on the tibia flexor unit, or -1.
+inline int tibia_flexor_class(const MnSpec &s) {
+  if (s.leg == Leg::count)
     return -1;
   if (s.peripheral_target == "tibia_flexor_muscle")
     return static_cast<int>(contains(s.cell_type, "Fast") || contains(s.cell_type, "fast")
@@ -703,8 +712,10 @@ inline MnSpec resolve_mn_output(int row) {
     else if (contains(spec.cell_type, "SETi"))
       spec.kinetics = MnKinetics::slow;
     if (!spec.muscles.empty()) {
-      // front-leg tibia flexor: its class's kinetics (fly_muscles.hpp) and share (share_pools)
-      spec.flexor_class = front_tibia_flexor_class(spec);
+      // tibia flexor: its class's kinetics (fly_muscles.hpp) and share (share_pools)
+      spec.flexor_class = tibia_flexor_class(spec);
+      // middle-leg tergotrochanter: the TTM pool (fly_muscles.hpp, Zumstein 2004)
+      spec.tdt = leg_is_middle(spec.leg) && spec.peripheral_target == "tergotrochanter_extensor_muscle";
       if (spec.flexor_class >= 0) {
         static constexpr MnKinetics kinetics[3] = {MnKinetics::fast, MnKinetics::intermediate,
                                                    MnKinetics::slow};
@@ -880,7 +891,7 @@ struct FlyMotorMap {
       double total = 0.0;
       for (std::size_t o : members)
         total += weight(outputs[o]);
-      // A front-leg tibia flexor pool whose MNs all have a class: each class gets its share
+      // A tibia flexor pool whose MNs all have a class: each class gets its share
       // of the muscle (flexor_class_fraction), split equally among that class's MNs on the
       // leg. A class with no MN on the leg (the male CNS has no fast annotation) passes its
       // share to the intermediate class, or without one to the other class present.

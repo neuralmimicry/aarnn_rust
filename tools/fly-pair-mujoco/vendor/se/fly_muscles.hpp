@@ -176,46 +176,166 @@ inline double sample(const double *xs, const double *ys, int n, double x) {
 // is Froude-scaled, x r^4). The tendon path and arm curve stay the musculoskeletal model's:
 // the measurement fixes the torque, not how it divides into force and arm. Implied range:
 // 85-100 uN at 0.417-0.518 mm (the probe at the tip of this body's 0.518 mm front tibia),
-// 35.4-51.8 uN mm. The middle and hind legs keep the uncalibrated unit (not measured; see
-// the leg-muscle proposal).
+// 35.4-51.8 uN mm.
 inline constexpr double kFrontTibiaTipForceUN = 100.0;
 inline constexpr double kFrontTibiaProbeLeverMm = 0.417;
 inline constexpr double kFrontTibiaCalibrationRad = 1.5707963267948966;  // FTi 90 degrees
 // This body's front tibia, FTi to TiTa (NeuroMechFly v2 rig: 4.144 mm model / S).
 inline constexpr double kFrontTibiaLengthMm = 0.518;
+// The FTi torque limit over the calibrated torque: the top of the measured range (100 uN at
+// the tip of the 0.518 mm tibia) over the calibration (at 0.417 mm), 1.242.
+inline constexpr double kTibiaFlexorLimitHeadroom = kFrontTibiaLengthMm / kFrontTibiaProbeLeverMm;
 
-// The flexor unit's force gain on the front legs (female geometry; the male's ratio follows).
-inline double front_tibia_flexor_gain() {
-  static const double gain = [] {
+// Middle- and hind-leg tibia flexion scaled by femur geometry (local change, LOCAL_CHANGES.md
+// "Middle- and hind-leg tibia flexion scaled by femur geometry"; flagged [S/E]: scaled and
+// estimated, not measured). No middle- or hind-leg tibia force measurement was found, and
+// every leg reuses the front leg's musculoskeletal unit, so without this they would keep
+// the uncalibrated ~1 uN mm. The flexor fills the femur: its force goes as the femur's
+// cross-section (r^2) and, for the same fibre architecture, its volume and thus its torque
+// capacity as femur length x r^2 (L r^2). This body's femora, CTr to FTi and collider
+// radius (NeuroMechFly v2 rig, model / S): front 0.705 x 0.0597 mm, middle 0.784 x 0.0584 mm,
+// hind 0.836 x 0.0734 mm, so L r^2 is x1.064 (middle) and x1.793 (hind) the front leg's:
+// 44.4 and 74.7 uN mm. Range bound (an alternative rule: the front leg's 100 uN at the tip
+// of each leg's own tibia, 0.667 and 0.684 mm): 66.7 and 68.4 uN mm. The limit keeps the
+// front leg's headroom (x1.242): 55.1 and 92.9 uN mm. The calibration angle is the unit's:
+// the left-front FTi at 90 degrees, moved to the leg by its neutral offset like every unit,
+// not a measured femur-tibia angle of that leg.
+inline constexpr double kFemurLengthMm[3] = {0.705, 0.784, 0.836};  // front, middle, hind
+inline constexpr double kFemurRadiusMm[3] = {0.0597, 0.0584, 0.0734};
+
+inline int leg_segment(Leg leg) {
+  return leg == Leg::count ? 0 : static_cast<int>(leg) % 3;  // 0 front, 1 middle, 2 hind
+}
+
+// The flexor's full torque at the calibration (female, uN mm real): front measured, middle
+// and hind scaled by femur L r^2.
+inline double tibia_flexor_target_uNmm(Leg leg) {
+  const auto lr2 = [](int k) { return kFemurLengthMm[k] * kFemurRadiusMm[k] * kFemurRadiusMm[k]; };
+  return kFrontTibiaTipForceUN * kFrontTibiaProbeLeverMm * lr2(leg_segment(leg)) / lr2(0);
+}
+
+// The flexor unit's torque at FTi 90 degrees, isometric, every MN fully active, before any
+// gain (female, uN mm real). Every leg uses the front leg's unit and its left-front angle.
+inline double tibia_flexor_unit_torque_uNmm() {
+  static const double torque = [] {
     const int m = muscle_index("LFTibia_flex_93434");
     if (m < 0)
-      return 1.0;
+      return 0.0;
     const MuscleGeometry &g = kMuscles[m];
     const MuscleDof &md = g.dofs[0];
     const double q = kFrontTibiaCalibrationRad;
     const double arm = sample(md.q_rad, md.r_mm, kMuscleSamples, q);
     const double length = sample(md.q_rad, md.length_mm, kMuscleSamples, q);
     const double norm = g.range[0] + (length - g.lengthrange_mm[0]) / g.optimal_length_mm;
-    const double fl = force_length(norm, g.lmin, g.lmax);
-    const double unit_torque = g.peak_force_uN * fl * arm;  // uN mm, all MNs fully active
-    return unit_torque > 0.0 ? kFrontTibiaTipForceUN * kFrontTibiaProbeLeverMm / unit_torque : 1.0;
+    return g.peak_force_uN * force_length(norm, g.lmin, g.lmax) * arm;
   }();
-  return gain;
+  return torque;
 }
 
-// The leg muscles' torque limit on DOF i (model N m): the DOF's motor rating, except front
-// FTi, whose limit is raised to the top of the measured range (100 uN at the tip of the
-// 0.518 mm tibia = 51.8 uN mm female, x r^4 male) so that the measured torque is not
-// clipped. The rating itself (max_torque_model) still scales the joint campaniform
-// sensilla and the test bench's posture drive, which this change leaves as they were.
+// The flexor unit's force gain on a leg (female geometry; the male's ratio follows).
+inline double tibia_flexor_gain(Leg leg) {
+  const double unit = tibia_flexor_unit_torque_uNmm();
+  return unit > 0.0 ? tibia_flexor_target_uNmm(leg) / unit : 1.0;
+}
+
+// Middle-leg trochanter depression calibrated to Zumstein 2004 (local change, LOCAL_CHANGES.md
+// "Middle-leg trochanter depression calibrated to Zumstein 2004"). Zumstein et al. 2004
+// (J Exp Biol 207:3515-3522, PMID 15339947, doi:10.1242/jeb.01181) measured "the forces
+// produced by tethered flies through their mesothoracic legs": "The peak force produced by
+// the main jumping muscle of female flies" (the TTM) is 101 +- 4.4 uN, 8.2 ms to the peak,
+// "not affected significantly by altering the leg angle (femur-tibia joint angle) in the
+// range of 75-120 degrees", against a take-off model of 274 uN (137 uN per leg). "The
+// measured and calculated forces agree to within 40 %" holds only for 101 uN against
+// 137 uN per leg, so 101 uN is taken per leg [M] (read from the abstract; the full text was
+// not available; range bound 50.5 uN if both legs pressed the gauge). The lever is this
+// body's (tdt_takeoff.py): in the rest pose with the pad held on the rest floor plane
+// (0.548 mm below the CTr), the femur-tibia angle swept over Zumstein's 75-120 degrees and
+// the CTr pitch solved to keep the pad down, a vertical pad force has a lever about the CTr
+// pitch hinge of 1.37 mm (75) to 1.83 mm (120); at the middle of the range (97.5 degrees,
+// CTr pitch +0.177 rad from neutral) 1.63 mm. The tergotrochanter MNs of the middle leg
+// (the TTM's pool: TTMn and the other MNs the tables send to tergotrochanter_extensor_muscle
+// on lm/rm), fully active together, give 101 uN x 1.63 mm = 164 uN mm on the CTr pitch at
+// that posture, isometric (female; male x r^4); the unit's own force-length and arm curves
+// set it at other postures. Range: 138-185 uN mm (75-120 degrees), 69-92 at 50.5 uN. The
+// sternotrochanter MNs that share the unit keep their uncalibrated share.
+inline constexpr double kJumpForcePerLegUN = 101.0;
+inline constexpr double kJumpLeverMm = 1.628;
+inline constexpr double kJumpCtrPitchRad = 0.177;  // CTr pitch from neutral at take-off
+inline constexpr double kJumpFtiRad = -0.292;      // FTi from neutral (97.5 degrees)
+
+// The TTM pool's units on the CTr at the take-off posture, every unit at full share and full
+// activation, isometric, before any gain (female, uN mm real): pitch and roll.
+struct CtrTorque {
+  double pitch = 0.0;
+  double roll = 0.0;
+};
+inline CtrTorque jump_unit_torque_uNmm() {
+  static const CtrTorque torque = [] {
+    CtrTorque t;
+    const int pitch = dof_index("lf_ctr_pitch");
+    const int roll = dof_index("lf_ctr_roll");
+    for (const char *name :
+         {"LFF_sterno-tergo-trochanter_extensor_a", "LFF_sterno-tergo-trochanter_extensor_b"}) {
+      const int m = muscle_index(name);
+      if (m < 0 || pitch < 0 || roll < 0)
+        continue;
+      const MuscleGeometry &g = kMuscles[m];
+      double length = g.length_neutral_mm;
+      double arm[3] = {0, 0, 0};
+      for (int d = 0; d < g.dof_count && d < 3; ++d) {
+        const int i = dof_index(g.dofs[d].dof);
+        const double q = kDofs[i].neutral_rad + (i == pitch ? kJumpCtrPitchRad : 0.0);
+        const auto &md = g.dofs[d];
+        length += sample(md.q_rad, md.length_mm, kMuscleSamples, q) - g.length_neutral_mm;
+        arm[d] = sample(md.q_rad, md.r_mm, kMuscleSamples, q);
+      }
+      const double norm = g.range[0] + (length - g.lengthrange_mm[0]) / g.optimal_length_mm;
+      const double force = g.peak_force_uN * force_length(norm, g.lmin, g.lmax);
+      for (int d = 0; d < g.dof_count && d < 3; ++d) {
+        const int i = dof_index(g.dofs[d].dof);
+        if (i == pitch)
+          t.pitch += force * arm[d];
+        else if (i == roll)
+          t.roll += force * arm[d];
+      }
+    }
+    return t;
+  }();
+  return torque;
+}
+
+inline double jump_target_uNmm() { return kJumpForcePerLegUN * kJumpLeverMm; }
+
+// The TTM pool's force gain (female geometry; the male's ratio follows).
+inline double jump_gain() {
+  const double unit = jump_unit_torque_uNmm().pitch;
+  return unit > 0.0 ? jump_target_uNmm() / unit : 1.0;
+}
+
+// The leg muscles' torque limit on DOF i (model N m): the DOF's motor rating, raised where a
+// calibrated muscle would pass it, by the headroom of the front FTi's measured range (x1.242)
+// so that the calibrated torque is not clipped: FTi on every leg (the flexor targets above;
+// 51.8 / 55.1 / 92.9 uN mm female, x r^4 male), and the middle legs' CTr pitch and roll (the
+// TTM pool's calibrated torque on each at take-off). The rating itself (max_torque_model)
+// still scales the joint campaniform sensilla and the test bench's posture drive, which this
+// change leaves as they were.
 inline double leg_muscle_torque_limit(int i, const MotorBody &body) {
   const double rating = body.dofs[i].max_torque_model;
   const std::string motor = kDofs[i].motor;
-  if (motor != "lf_fti" && motor != "rf_fti")
+  const Leg leg = leg_of_motor(motor);
+  if (leg == Leg::count)
     return rating;
-  const double measured = kFrontTibiaTipForceUN * kFrontTibiaLengthMm * body.muscle_force_ratio *
-                          body.muscle_length_ratio * 1e-9 * torque_scale();
-  return std::max(rating, measured);
+  const std::string joint = motor.substr(3);
+  double uNmm = 0.0;  // female, real
+  if (joint == "fti") {
+    uNmm = kTibiaFlexorLimitHeadroom * tibia_flexor_target_uNmm(leg);
+  } else if (leg_is_middle(leg) && (joint == "ctr_pitch" || joint == "ctr_roll")) {
+    const CtrTorque unit = jump_unit_torque_uNmm();
+    const double t = joint == "ctr_pitch" ? unit.pitch : unit.roll;
+    uNmm = kTibiaFlexorLimitHeadroom * std::fabs(t) * jump_gain();
+  }
+  const double model = uNmm * body.muscle_force_ratio * body.muscle_length_ratio * 1e-9 * torque_scale();
+  return std::max(rating, model);
 }
 
 // The state of one muscle unit after a step (real-fly units).
@@ -250,6 +370,19 @@ class FlyLegMuscles {
 
   explicit FlyLegMuscles(const FlyMotorMap &map, bool male = false) { configure(map, male); }
 
+  // The summed share of the TTM pool's MNs on one leg's unit m (their part of the pool).
+  static double tdt_share_sum(const FlyMotorMap &map, Leg leg, int m) {
+    double sum = 0.0;
+    for (const auto &spec : map.outputs) {
+      if (!spec.tdt || spec.leg != leg || spec.effector != Effector::leg_muscle)
+        continue;
+      for (std::size_t k = 0; k < spec.muscles.size(); ++k)
+        if (spec.muscles[k] == m)
+          sum += k < spec.shares.size() ? spec.shares[k] : spec.force_share;
+    }
+    return sum;
+  }
+
   void configure(const FlyMotorMap &map, bool male = false) {
     body_ = &motor_body(male);
     units_.clear();
@@ -274,9 +407,14 @@ class FlyLegMuscles {
         unit.muscle = m;
         unit.leg = spec.leg;
         unit.share = k < spec.shares.size() ? spec.shares[k] : spec.force_share;
-        // front-leg tibia flexor MNs: the unit calibrated to the measured torque (above)
+        // tibia flexor MNs: the unit calibrated to its leg's torque (above)
         if (spec.flexor_class >= 0)
-          unit.share *= front_tibia_flexor_gain();
+          unit.share *= tibia_flexor_gain(spec.leg);
+        // middle-leg TTM pool: its MNs together give the measured jump torque (above)
+        if (spec.tdt) {
+          const double sum = tdt_share_sum(map, spec.leg, m);
+          unit.share *= sum > 0.0 ? jump_gain() / sum : 0.0;
+        }
         const auto &geometry = kMuscles[m];
         for (int d = 0; d < geometry.dof_count && d < 3; ++d) {
           const std::string motor = leg_dof(spec.leg, geometry.dofs[d].dof);
