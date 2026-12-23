@@ -160,7 +160,7 @@ pub fn compute_delay_and_attenuation(spec: DelayAttenuationSpec) -> DelayAttenua
         let dist = (spec.axon_length.max(0.0) + spec.dendrite_length.max(0.0)).max(0.0);
         let dist_scale = spec.path_length_scale.max(1.0e-3);
         let normalized_dist = if dist > 0.0 { dist / dist_scale } else { 0.0 };
-        attenuation = (-atten_k * normalized_dist).exp().clamp(1.0e-2, 1.0);
+        attenuation = libm::exp(-atten_k * normalized_dist).clamp(1.0e-2, 1.0);
     }
 
     if let Some(profile) = spec.dendritic_profile {

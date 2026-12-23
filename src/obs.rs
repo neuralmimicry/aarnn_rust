@@ -615,8 +615,29 @@ impl Metrics {
         INSTANCE.get_or_init(|| Self {
             data: Mutex::new(HashMap::new()),
             last_report: Mutex::new(Instant::now()),
-            report_interval: Duration::from_secs(2),
+            // `NM_METRICS_REPORT_INTERVAL_MS` lets a benchmark accumulate
+            // timings for longer than the default 2 s report window.
+            report_interval: Duration::from_millis(bounded_env_u64(
+                "NM_METRICS_REPORT_INTERVAL_MS",
+                2_000,
+                100,
+                u64::MAX / 2,
+            )),
         })
+    }
+
+    /// Take every accumulated metric as `(name, hits, total)` and reset the
+    /// registry, so a caller (a benchmark) can attribute time to phases
+    /// without parsing the periodic report.
+    pub fn drain(&self) -> Vec<(&'static str, u64, Duration)> {
+        let mut data = self.data.lock().unwrap();
+        let mut out: Vec<_> = data
+            .drain()
+            .map(|(name, m)| (name, m.count, m.total_time))
+            .collect();
+        out.sort_by_key(|(name, _, _)| *name);
+        *self.last_report.lock().unwrap() = Instant::now();
+        out
     }
 
     /// Records a timing duration for a specific named metric.

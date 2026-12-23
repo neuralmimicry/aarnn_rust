@@ -14,6 +14,7 @@ use std::path::Path;
 
 use crate::config::{Block, ConfigError, ConfigStream, Control, Frame, Header};
 use crate::image::{ConfigImage, encoded_len};
+use crate::routing::{DigitalSignal, Io5Output, Io5Pin, PinRoute, pin_routes};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +22,22 @@ pub struct ChipState {
     pub addr: u8,
     /// The chip's configuration as minimal blocks (compact to persist).
     pub blocks: Vec<Block>,
+    /// Which oscillator each IO5 pin carries: `routing::pin_routes` of
+    /// `blocks`, kept in step by every change made through this record
+    /// (recomputed when a change touches more than oscillator capacitors,
+    /// and on load, so a record written before routes existed gains them).
+    /// Empty for a design without comparator outputs, such as Okika `4osc`,
+    /// whose IO5 pins both carry CAB1's analogue sine (measured on IO5P).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<PinRoute>,
+}
+
+/// Capacitor arrays only (bank A bytes 0-7 of a CAB): such a change cannot
+/// alter which layout a CAB holds or where IO5 is routed.
+fn capacitors_only(blocks: &[Block]) -> bool {
+    blocks.iter().all(|b| {
+        matches!(b.bank, 0x03 | 0x05 | 0x07 | 0x09) && usize::from(b.byte) + b.data.len() <= 8
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,9 +114,11 @@ impl BoardState {
                     Header::Primary { addr1, .. } => addr1,
                     Header::Update { addr } => addr,
                 };
+                let image = ConfigImage::from_frame(frame)?;
                 Ok(ChipState {
                     addr,
-                    blocks: ConfigImage::from_frame(frame)?.to_blocks(),
+                    blocks: image.to_blocks(),
+                    routes: pin_routes(&image),
                 })
             })
             .collect::<Result<_, ConfigError>>()?;
@@ -120,6 +139,72 @@ impl BoardState {
         let mut image = ConfigImage::default();
         image.apply_blocks(&state.blocks)?;
         Ok(image)
+    }
+
+    /// Recompute `chip`'s routes from its recorded contents.
+    pub fn refresh_routes(&mut self, chip: usize) -> Result<(), ConfigError> {
+        let routes = pin_routes(&self.image(chip)?);
+        self.chips
+            .get_mut(chip)
+            .ok_or(ConfigError::NoChip(chip))?
+            .routes = routes;
+        Ok(())
+    }
+
+    /// Recompute every chip's routes (a record loaded from disk).
+    pub fn refresh_all_routes(&mut self) -> Result<(), ConfigError> {
+        (0..self.chips.len()).try_for_each(|c| self.refresh_routes(c))
+    }
+
+    /// The measured paths of `chip`, one per pin at most.
+    pub fn routes(&self, chip: usize) -> &[PinRoute] {
+        self.chips.get(chip).map_or(&[], |c| c.routes.as_slice())
+    }
+
+    /// Every measured slot of the board: (chip, pin, path).
+    pub fn measured_slots(&self) -> Vec<(usize, PinRoute)> {
+        self.chips
+            .iter()
+            .enumerate()
+            .flat_map(|(chip, c)| c.routes.iter().map(move |r| (chip, *r)))
+            .collect()
+    }
+
+    /// The pin that carries the oscillator in `cab` of `chip`: its route's
+    /// pin, or, when the chip records no routes (an analogue-output design
+    /// such as Okika `4osc`), IO5P for CAB1, whose output that pin carries
+    /// (the reading before routes were recorded). `None`: no pin shows this
+    /// CAB's oscillator, so a measurement would read another one.
+    pub fn pin_for_oscillator(&self, chip: usize, cab: u8) -> Option<Io5Pin> {
+        let routes = self.routes(chip);
+        if routes.is_empty() {
+            return (cab == 1).then_some(Io5Pin::P);
+        }
+        routes
+            .iter()
+            .find(|r| r.path.oscillator_cab == cab)
+            .map(|r| r.pin)
+    }
+
+    /// The oscillator CAB the route on `pin` of `chip` ends at.
+    pub fn oscillator_on_pin(&self, chip: usize, pin: Io5Pin) -> Option<u8> {
+        self.routes(chip)
+            .iter()
+            .find(|r| r.pin == pin)
+            .map(|r| r.path.oscillator_cab)
+    }
+
+    /// The pin carrying comparator `cab` of `chip` (its IO5 selector), or
+    /// IO5P for a chip whose IO5 is not a digital output (as before).
+    pub fn pin_for_comparator(&self, chip: usize, cab: u8) -> Result<Option<Io5Pin>, ConfigError> {
+        let image = self.image(chip)?;
+        Ok(match Io5Output::decode(&image) {
+            None => Some(Io5Pin::P),
+            Some(io) => [(Io5Pin::P, io.p), (Io5Pin::N, io.n)]
+                .into_iter()
+                .find(|(_, s)| *s == DigitalSignal::Comparator(cab))
+                .map(|(pin, _)| pin),
+        })
     }
 
     /// The smallest update frame that makes `chip` hold `target`, or None if
@@ -292,24 +377,44 @@ impl BoardState {
             .get_mut(chip)
             .ok_or(ConfigError::NoChip(chip))?
             .blocks = image.to_blocks();
+        if !(matches!(bank, 0x03 | 0x05 | 0x07 | 0x09) && byte < 8) {
+            self.refresh_routes(chip)?;
+        }
         Ok(())
+    }
+
+    /// Replace `chip`'s recorded contents (no hardware), keeping its routes
+    /// in step.
+    pub fn set_chip_blocks(&mut self, chip: usize, blocks: Vec<Block>) -> Result<(), ConfigError> {
+        self.chips
+            .get_mut(chip)
+            .ok_or(ConfigError::NoChip(chip))?
+            .blocks = blocks;
+        self.refresh_routes(chip)
     }
 
     /// Record a plan the board accepted.
     pub fn commit(&mut self, plan: &UpdatePlan) -> Result<(), ConfigError> {
         let mut image = self.image(plan.chip)?;
         image.apply_blocks(&plan.frame.blocks)?;
-        self.chips
+        let chip = self
+            .chips
             .get_mut(plan.chip)
-            .ok_or(ConfigError::NoChip(plan.chip))?
-            .blocks = image.to_blocks();
+            .ok_or(ConfigError::NoChip(plan.chip))?;
+        chip.blocks = image.to_blocks();
+        // Capacitor-only changes (every fast rhythm update) skip the decode.
+        if !capacitors_only(&plan.frame.blocks) {
+            chip.routes = pin_routes(&image);
+        }
         self.updates_applied += 1;
         Ok(())
     }
 
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        serde_json::from_str(&text).map_err(std::io::Error::other)
+        let mut state: Self = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+        state.refresh_all_routes().map_err(std::io::Error::other)?;
+        Ok(state)
     }
 
     /// Durable atomic write: temporary file, fsync, rename, fsync of the

@@ -96,6 +96,14 @@ pub struct DeviceModel {
     pub caps_lut: u32,
     pub caps_pwl: u32,
     pub max_inputs_per_opamp: u32,
+    /// Leak across a switched-capacitor integrator, in Cout units x Hz: it
+    /// acts as `G / f_clk` more units of Cout, so it matters only on slow
+    /// CAB clocks. 0 in the datasheet model.
+    #[serde(default)]
+    pub integrator_leak_cout_hz: f64,
+    /// 1-sigma spread of that leak between sections and boards.
+    #[serde(default)]
+    pub integrator_leak_sigma_cout_hz: f64,
 }
 
 /// Resources one block uses on a device.
@@ -235,11 +243,28 @@ impl Default for An231e04 {
                 caps_lut: 2,
                 caps_pwl: 2,
                 max_inputs_per_opamp: 4,
+                integrator_leak_cout_hz: 0.0,
+                integrator_leak_sigma_cout_hz: 0.0,
             },
             pika_measured: false,
         }
     }
 }
+
+/// Slowest CAB clock at which the switched-capacitor model was measured to
+/// hold on the Pi.Ka: 62.7 Hz, ACLK 16 MHz through the SYS1 prescaler (code
+/// 250, /500) and the Clock0 divider (code 255, /510), on crowpi2 on 9 Dec
+/// 2026 (7 Dec reached 250 Hz). The divider codes go no lower than 61.5 Hz.
+/// The FilterBilinear peak ratios held there (tau up to 4.07 s), and its
+/// phase at Cout 1-2 bounds a leak across the integrator to 2 +- 2 Cout units
+/// x Hz (see [`An231e04::pika_measured`]).
+pub const PIKA_MEASURED_CAB_CLOCK_MIN_HZ: f64 = 16.0e6 / (500.0 * 510.0);
+
+/// Leak across a FilterBilinear integrator on the Pi.Ka: G = 2 +- 2 Cout
+/// units x Hz, timed from the filter's phase at Cout 1-2 on 1 kHz-62.7 Hz
+/// CAB clocks (crowpi2, 9 Dec 2026; docs/an231/routing.md, "The slow-clock
+/// leak, timed").
+pub const PIKA_MEASURED_LEAK_COUT_HZ: f64 = 2.0;
 
 impl An231e04 {
     /// The AN231E04 as reached from a Raspberry Pi through an Okika Pi.Ka,
@@ -255,11 +280,29 @@ impl An231e04 {
     ///   chips on the board (shared RESET_B and ACTIVATE): at least 1 ms of
     ///   reset, the stream (445 bytes for four chips: 0.94 ms at 4 MHz),
     ///   and ACTIVATE within 10 ms. 12 ms is used as the measured bound.
+    /// - slowest CAB clock: the datasheet's 1 kHz minimum is a guarantee at
+    ///   25 C, not a limit of the switched-capacitor law. On crowpi2 on
+    ///   7 Dec 2026 a FilterBilinear section followed its model on
+    ///   prescaled CAB clocks of 51.3 kHz down to 250 Hz (35 comparisons,
+    ///   mean 0.32 %, tau 5 ms-1.02 s; docs/an231/routing.md, "Slow CAB
+    ///   clocks"), and on 9 Dec at 125 Hz and 62.7 Hz (24 comparisons from
+    ///   250 Hz down, mean 0.21 %, max 0.51 %, tau up to 4.07 s; "Slower CAB
+    ///   clocks"). So 62.7 Hz is the measured floor. The chain's level fell
+    ///   0.68 % at 62.7 Hz, which a leak of 13 Cout units x Hz would have
+    ///   explained, but timing the filter's phase at Cout 1-2 on 1 kHz-62.7 Hz
+    ///   gave G = 2 +- 2 ("The slow-clock leak, timed"): tau at Cint 255,
+    ///   Cout 1 within 3 +- 3 % of the model on 62.7 Hz, about 0.8 % per
+    ///   second of tau. The kernel simulators take G = 2 with a 1-sigma
+    ///   spread of 2 per section, truncated to 0-4 (the measured bound), and
+    ///   the kernel synthesis sizes the poles for the nominal 2.
     pub fn pika_measured() -> Self {
         let mut d = Self::default();
         d.model.name = "Anadigm/Okika AN231E04 on an Okika Pi.Ka (measured host path)".into();
         d.model.reconfig_param_s = 25.0e-6;
         d.model.reconfig_full_s = 12.0e-3;
+        d.model.cab_clock_min_hz = PIKA_MEASURED_CAB_CLOCK_MIN_HZ;
+        d.model.integrator_leak_cout_hz = PIKA_MEASURED_LEAK_COUT_HZ;
+        d.model.integrator_leak_sigma_cout_hz = PIKA_MEASURED_LEAK_COUT_HZ;
         d.pika_measured = true;
         d
     }
@@ -529,6 +572,7 @@ impl FpaaDevice for An231e04 {
         ];
         if self.pika_measured {
             const SRC: &str = "measured on crowpi2 5 Dec 2026, crates/aarnn-an231 (pika latency/program/osc); docs/an231";
+            const ROUTING_SRC: &str = "measured on crowpi2 5, 7 and 9 Dec 2026 through the routing probes (crates/aarnn-an231 routing::bilinear_probe, lut_filter_probe, examples/leak_probe; tests/data/sweeps); docs/an231/routing.md";
             const RHYTHM_SRC: &str = "measured on crowpi2 5 Dec 2026, `ames experiment rhythm` through pika serve (band/rhythm/calibrate); docs/ames/gap-assessment.md";
             facts.extend([
                 fact(
@@ -585,6 +629,36 @@ impl FpaaDevice for An231e04 {
                     "0.14-0.21 % s.d. per ~6-period GPIO measurement (0.4 % range); closed-loop targets tighter than this cannot be verified",
                     Measured,
                     RHYTHM_SRC,
+                ),
+                fact(
+                    "CAB clock (measured floor)",
+                    "62.7 Hz: the FilterBilinear peak ratios held on prescaled CAB clocks of 51.3 kHz, 10 kHz, 2.5 kHz, 1 kHz and 250 Hz (7 Dec: 35 comparisons, mean 0.32 %, max 2.09 %) and 250 Hz, 125 Hz and 62.7 Hz (9 Dec: 24 comparisons, mean 0.21 %, max 0.51 %, tau up to 4.07 s); SYS1 prescaler 250 with Clock0 255; below 62.7 Hz untested (the codes reach 61.5 Hz)",
+                    Measured,
+                    ROUTING_SRC,
+                ),
+                fact(
+                    "slow-clock leak (FilterBilinear)",
+                    "G = 2 +- 2 Cout units x Hz across the integrator (CAB4, chip 0, SoC 53-56 C): the filter's phase at Cout 1-2 against the design on 1 kHz, 250 Hz, 125 Hz and 62.7 Hz CAB clocks (fit 2.0 +- 0.7 over 20 comparisons; the 13 derived from the 0.68 % level fall at 62.7 Hz is excluded); tau and DC gain scale by Cout / (Cout + G / f_clk): at Cint 255, Cout 1 within 3 +- 3 % of the model on 62.7 Hz (tau 4.07 s), about 0.8 % per second of tau; gain at Cout 1-12 within 0.7 % of the model on 125 Hz-1 kHz; temperature dependence not resolved",
+                    Measured,
+                    ROUTING_SRC,
+                ),
+                fact(
+                    "switched-capacitor low pass (FilterBilinear CAM)",
+                    "gain Cin/Cout, tau = (2 Cint + Cout) / (2 Cout f_clk): at 4 MHz 16 ratios mean 1.5 % (40 and 120 kHz within 1.1 %); on slow clocks tau 5-100 ms within 0.48 % (14 comparisons), peak ratios up to tau 1.02 s at 250 Hz and 4.07 s at 62.7 Hz (within 0.51 %); phase at Cout 1-2 and Cint 255 against the design within 0.6 deg of the model on 125 Hz-1 kHz with a CAB2 input (1.2 deg on 62.7 Hz)",
+                    Measured,
+                    ROUTING_SRC,
+                ),
+                fact(
+                    "switched-capacitor integrator (OscillatorTriSqr CAM)",
+                    "period 1.50 (C4 + C5)(1/C6 + 1/C7) / f_clk + 1.96 / f_clk, duty (1/C7)/(1/C6 + 1/C7): 44 sweep points, period mean 0.33 %, max 1.2 %, duty within 0.003",
+                    Measured,
+                    ROUTING_SRC,
+                ),
+                fact(
+                    "host-written input (PeriodicWave LUT into FilterBilinear)",
+                    "a 256-sample LUT written as configuration data reaches the filter (FPAASonar FPAA1, B6 = 08): gain within 0.9 % at 4 MHz; Cint/Cout ratios deviate up to 6.9 % at 4 MHz and 17 % on slow clocks; the filter output itself is read only through band passes or a comparator",
+                    Measured,
+                    ROUTING_SRC,
                 ),
                 fact(
                     "update stall (open issue)",
@@ -858,6 +932,8 @@ mod tests {
             .filter(|f| f.status == FactStatus::Measured)
             .count();
         assert!(measured >= 4, "{measured} measured facts");
+        assert_eq!(d.model.cab_clock_min_hz, PIKA_MEASURED_CAB_CLOCK_MIN_HZ);
+        assert_eq!(An231e04::default().model.cab_clock_min_hz, 1.0e3);
         assert!(
             An231e04::default()
                 .facts()

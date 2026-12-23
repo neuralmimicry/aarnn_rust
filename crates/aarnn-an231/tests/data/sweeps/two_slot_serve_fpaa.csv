@@ -1,0 +1,260 @@
+utc,window,step,chip,pin,cab,expected_hz,freq_hz,high_fraction,detail
+11:26:19,A,slots,,,,,,,0P=CAB2;0N=CAB3;1P=CAB2;1N=CAB3;2P=CAB2;2N=CAB3;3P=CAB2;3N=CAB3
+11:26:20,A,base_all,0,P,,,148393.0,0.3739,all lines
+11:26:20,A,base_all,0,N,,,80134.44,0.3689,all lines
+11:26:20,A,base_all,1,P,,,148313.89,0.3738,all lines
+11:26:20,A,base_all,1,N,,,80147.97,0.3707,all lines
+11:26:20,A,base_all,2,P,,,148334.52,0.374,all lines
+11:26:20,A,base_all,2,N,,,80103.72,0.3688,all lines
+11:26:20,A,base_all,3,P,,,148363.26,0.3735,all lines
+11:26:20,A,base_all,3,N,,,80177.46,0.372,all lines
+11:26:20,A,base_pinP,0,P,2,148400.0,149107.9282,,asked pin=P cab=None
+11:26:20,A,base_pinN,0,N,3,80130.0,80138.5322,,asked pin=N cab=None
+11:26:20,A,base_pinP,1,P,2,148400.0,148295.8706,,asked pin=P cab=None
+11:26:20,A,base_pinN,1,N,3,80130.0,76993.712,,asked pin=N cab=None
+11:26:20,A,base_pinP,2,P,2,148400.0,148311.724,,asked pin=P cab=None
+11:26:20,A,base_pinN,2,N,3,80130.0,80096.9235,,asked pin=N cab=None
+11:26:20,A,base_pinP,3,P,2,148400.0,148410.5464,,asked pin=P cab=None
+11:26:21,A,base_pinN,3,N,3,80130.0,80169.7788,,asked pin=N cab=None
+11:26:21,A,base_cab,0,P,2,100000.0,149134.2183,,asked pin=None cab=2
+11:26:21,A,base_cab,0,N,3,100000.0,80136.8763,,asked pin=None cab=3
+11:26:25,A,rhythm_c0N_100k,0,N,3,100004.7,,,target 100000.0 caps [254 253 3 78 253 252 81 3] sent 16 B write 100 us
+11:26:25,A,after_c0N_100k,0,P,,,148312.95,0.374,all lines
+11:26:25,A,after_c0N_100k,0,N,,,99261.33,0.3748,all lines
+11:26:25,A,after_c0N_100k,1,P,,,148231.92,0.3738,all lines
+11:26:25,A,after_c0N_100k,1,N,,,79462.39,0.3712,all lines
+11:26:25,A,after_c0N_100k,2,P,,,147639.43,0.3736,all lines
+11:26:25,A,after_c0N_100k,2,N,,,80094.24,0.3684,all lines
+11:26:25,A,after_c0N_100k,3,P,,,147698.69,0.3738,all lines
+11:26:25,A,after_c0N_100k,3,N,,,80181.57,0.3716,all lines
+11:26:25,A,rhythm_c0P_120k,0,P,2,119999.6,,,target 120000.0 caps [255 255 3 94 249 249 96 3] sent 15 B write 113 us
+11:26:25,A,after_c0P_120k,0,P,,,119006.47,0.3712,all lines
+11:26:25,A,after_c0P_120k,0,N,,,99267.98,0.3741,all lines
+11:26:25,A,after_c0P_120k,1,P,,,148318.84,0.3741,all lines
+11:26:25,A,after_c0P_120k,1,N,,,80150.36,0.3707,all lines
+11:26:25,A,after_c0P_120k,2,P,,,148349.06,0.3737,all lines
+11:26:25,A,after_c0P_120k,2,N,,,80100.78,0.369,all lines
+11:26:25,A,after_c0P_120k,3,P,,,148390.41,0.3739,all lines
+11:26:25,A,after_c0P_120k,3,N,,,80180.08,0.3715,all lines
+11:26:25,A,rhythm_c0N_80k,0,N,3,80131.8,,,target 80130.0 caps [255 255 2 63 250 249 64 2] sent 16 B write 92 us
+11:26:25,A,after_c0N_80k,0,P,,,119732.0,0.3716,all lines
+11:26:25,A,after_c0N_80k,0,N,,,80049.74,0.3653,all lines
+11:26:25,A,after_c0N_80k,1,P,,,149033.83,0.3737,all lines
+11:26:25,A,after_c0N_80k,1,N,,,80155.75,0.371,all lines
+11:26:25,A,after_c0N_80k,2,P,,,149046.82,0.3737,all lines
+11:26:25,A,after_c0N_80k,2,N,,,80105.79,0.3684,all lines
+11:26:25,A,after_c0N_80k,3,P,,,149049.69,0.3737,all lines
+11:26:25,A,after_c0N_80k,3,N,,,80184.11,0.3715,all lines
+11:26:25,A,rhythm_c0P_148k,0,P,2,148395.2,,,target 148400.0 caps [255 255 4 115 249 249 120 4] sent 14 B write 89 us
+11:26:26,A,after_c0P_148k,0,P,,,147379.55,0.3706,all lines
+11:26:26,A,after_c0P_148k,0,N,,,80053.25,0.3656,all lines
+11:26:26,A,after_c0P_148k,1,P,,,149044.46,0.374,all lines
+11:26:26,A,after_c0P_148k,1,N,,,80153.47,0.3707,all lines
+11:26:26,A,after_c0P_148k,2,P,,,149061.54,0.3736,all lines
+11:26:26,A,after_c0P_148k,2,N,,,80105.43,0.3688,all lines
+11:26:26,A,after_c0P_148k,3,P,,,149127.68,0.3737,all lines
+11:26:26,A,after_c0P_148k,3,N,,,80182.47,0.371,all lines
+11:26:28,A,rhythm_c1N_100k,1,N,3,100004.7,,,target 100000.0 caps [254 253 3 78 253 252 81 3] sent 16 B write 86 us
+11:26:28,A,after_c1N_100k,0,P,,,147378.97,0.3706,all lines
+11:26:28,A,after_c1N_100k,0,N,,,80050.47,0.3655,all lines
+11:26:28,A,after_c1N_100k,1,P,,,149038.52,0.374,all lines
+11:26:28,A,after_c1N_100k,1,N,,,99883.62,0.3632,all lines
+11:26:28,A,after_c1N_100k,2,P,,,149059.61,0.3736,all lines
+11:26:28,A,after_c1N_100k,2,N,,,80105.7,0.369,all lines
+11:26:28,A,after_c1N_100k,3,P,,,149132.17,0.3737,all lines
+11:26:28,A,after_c1N_100k,3,N,,,80180.54,0.3719,all lines
+11:26:28,A,rhythm_c1P_120k,1,P,2,119999.6,,,target 120000.0 caps [255 255 3 94 249 249 96 3] sent 15 B write 86 us
+11:26:28,A,after_c1P_120k,0,P,,,146698.14,0.3709,all lines
+11:26:28,A,after_c1P_120k,0,N,,,80035.69,0.3652,all lines
+11:26:28,A,after_c1P_120k,1,P,,,118961.46,0.374,all lines
+11:26:28,A,after_c1P_120k,1,N,,,99187.92,0.3629,all lines
+11:26:28,A,after_c1P_120k,2,P,,,148457.24,0.374,all lines
+11:26:28,A,after_c1P_120k,2,N,,,80104.06,0.3687,all lines
+11:26:28,A,after_c1P_120k,3,P,,,148378.76,0.3736,all lines
+11:26:28,A,after_c1P_120k,3,N,,,80176.3,0.3708,all lines
+11:26:28,A,rhythm_c1N_80k,1,N,3,80131.8,,,target 80130.0 caps [255 255 2 63 250 249 64 2] sent 16 B write 86 us
+11:26:28,A,after_c1N_80k,0,P,,,141613.61,0.37,all lines
+11:26:28,A,after_c1N_80k,0,N,,,77175.61,0.3652,all lines
+11:26:28,A,after_c1N_80k,1,P,,,114084.97,0.3735,all lines
+11:26:28,A,after_c1N_80k,1,N,,,77167.87,0.3649,all lines
+11:26:28,A,after_c1N_80k,2,P,,,143277.48,0.3737,all lines
+11:26:28,A,after_c1N_80k,2,N,,,77228.98,0.3686,all lines
+11:26:28,A,after_c1N_80k,3,P,,,142705.18,0.3737,all lines
+11:26:28,A,after_c1N_80k,3,N,,,76630.92,0.3714,all lines
+11:26:28,A,rhythm_c1P_148k,1,P,2,148395.2,,,target 148400.0 caps [255 255 4 115 249 249 120 4] sent 14 B write 82 us
+11:26:28,A,after_c1P_148k,0,P,,,146636.07,0.3706,all lines
+11:26:28,A,after_c1P_148k,0,N,,,80038.71,0.365,all lines
+11:26:28,A,after_c1P_148k,1,P,,,146629.25,0.3707,all lines
+11:26:28,A,after_c1P_148k,1,N,,,80024.52,0.3648,all lines
+11:26:28,A,after_c1P_148k,2,P,,,148317.26,0.3738,all lines
+11:26:28,A,after_c1P_148k,2,N,,,80101.58,0.3686,all lines
+11:26:28,A,after_c1P_148k,3,P,,,148368.67,0.3737,all lines
+11:26:28,A,after_c1P_148k,3,N,,,80181.79,0.3719,all lines
+11:26:30,A,rhythm_c2N_100k,2,N,3,100004.7,,,target 100000.0 caps [254 253 3 78 253 252 81 3] sent 16 B write 86 us
+11:26:30,A,after_c2N_100k,0,P,,,146682.15,0.3704,all lines
+11:26:30,A,after_c2N_100k,0,N,,,80040.06,0.3656,all lines
+11:26:30,A,after_c2N_100k,1,P,,,146641.5,0.3703,all lines
+11:26:30,A,after_c2N_100k,1,N,,,80027.52,0.3654,all lines
+11:26:30,A,after_c2N_100k,2,P,,,148313.05,0.3738,all lines
+11:26:30,A,after_c2N_100k,2,N,,,99119.33,0.3624,all lines
+11:26:30,A,after_c2N_100k,3,P,,,148382.95,0.3737,all lines
+11:26:30,A,after_c2N_100k,3,N,,,80178.48,0.3717,all lines
+11:26:31,A,rhythm_c2P_120k,2,P,2,119999.6,,,target 120000.0 caps [255 255 3 94 249 249 96 3] sent 15 B write 87 us
+11:26:31,A,after_c2P_120k,0,P,,,147383.36,0.3707,all lines
+11:26:31,A,after_c2P_120k,0,N,,,80046.76,0.3653,all lines
+11:26:31,A,after_c2P_120k,1,P,,,147383.36,0.3705,all lines
+11:26:31,A,after_c2P_120k,1,N,,,80030.09,0.3648,all lines
+11:26:31,A,after_c2P_120k,2,P,,,118949.11,0.3747,all lines
+11:26:31,A,after_c2P_120k,2,N,,,99620.19,0.3631,all lines
+11:26:31,A,after_c2P_120k,3,P,,,148415.22,0.3737,all lines
+11:26:31,A,after_c2P_120k,3,N,,,80181.01,0.372,all lines
+11:26:31,A,rhythm_c2N_80k,2,N,3,80131.8,,,target 80130.0 caps [255 255 2 63 250 249 64 2] sent 16 B write 88 us
+11:26:31,A,after_c2N_80k,0,P,,,145352.84,0.3706,all lines
+11:26:31,A,after_c2N_80k,0,N,,,79343.54,0.3654,all lines
+11:26:31,A,after_c2N_80k,1,P,,,145396.98,0.3705,all lines
+11:26:31,A,after_c2N_80k,1,N,,,78632.63,0.3654,all lines
+11:26:31,A,after_c2N_80k,2,P,,,117537.49,0.3748,all lines
+11:26:31,A,after_c2N_80k,2,N,,,78583.52,0.3799,all lines
+11:26:31,A,after_c2N_80k,3,P,,,146427.09,0.3738,all lines
+11:26:31,A,after_c2N_80k,3,N,,,78803.66,0.3715,all lines
+11:26:31,A,rhythm_c2P_148k,2,P,2,148395.2,,,target 148400.0 caps [255 255 4 115 249 249 120 4] sent 14 B write 83 us
+11:26:31,A,after_c2P_148k,0,P,,,147373.98,0.3703,all lines
+11:26:31,A,after_c2P_148k,0,N,,,80048.12,0.3651,all lines
+11:26:31,A,after_c2P_148k,1,P,,,147381.24,0.3704,all lines
+11:26:31,A,after_c2P_148k,1,N,,,80025.74,0.3651,all lines
+11:26:31,A,after_c2P_148k,2,P,,,147373.98,0.3703,all lines
+11:26:31,A,after_c2P_148k,2,N,,,79997.27,0.3801,all lines
+11:26:31,A,after_c2P_148k,3,P,,,148423.34,0.3735,all lines
+11:26:31,A,after_c2P_148k,3,N,,,80181.28,0.3716,all lines
+11:26:33,A,rhythm_c3N_100k,3,N,3,100004.7,,,target 100000.0 caps [254 253 3 78 253 252 81 3] sent 16 B write 89 us
+11:26:33,A,after_c3N_100k,0,P,,,146648.9,0.3705,all lines
+11:26:33,A,after_c3N_100k,0,N,,,80041.36,0.365,all lines
+11:26:33,A,after_c3N_100k,1,P,,,146648.9,0.3705,all lines
+11:26:33,A,after_c3N_100k,1,N,,,80031.32,0.3654,all lines
+11:26:33,A,after_c3N_100k,2,P,,,146648.9,0.3704,all lines
+11:26:33,A,after_c3N_100k,2,N,,,79996.44,0.3799,all lines
+11:26:33,A,after_c3N_100k,3,P,,,148398.29,0.3737,all lines
+11:26:33,A,after_c3N_100k,3,N,,,99290.49,0.3748,all lines
+11:26:33,A,rhythm_c3P_120k,3,P,2,119999.6,,,target 120000.0 caps [255 255 3 94 249 249 96 3] sent 15 B write 91 us
+11:26:33,A,after_c3P_120k,0,P,,,147374.26,0.3706,all lines
+11:26:33,A,after_c3P_120k,0,N,,,80054.44,0.3648,all lines
+11:26:33,A,after_c3P_120k,1,P,,,146655.44,0.3704,all lines
+11:26:33,A,after_c3P_120k,1,N,,,80028.07,0.3654,all lines
+11:26:33,A,after_c3P_120k,2,P,,,147374.26,0.3706,all lines
+11:26:33,A,after_c3P_120k,2,N,,,79999.61,0.3802,all lines
+11:26:33,A,after_c3P_120k,3,P,,,119046.04,0.3746,all lines
+11:26:33,A,after_c3P_120k,3,N,,,99996.17,0.3746,all lines
+11:26:33,A,rhythm_c3N_80k,3,N,3,80131.8,,,target 80130.0 caps [255 255 2 63 250 249 64 2] sent 16 B write 91 us
+11:26:34,A,after_c3N_80k,0,P,,,147382.41,0.3705,all lines
+11:26:34,A,after_c3N_80k,0,N,,,80056.97,0.3652,all lines
+11:26:34,A,after_c3N_80k,1,P,,,147379.86,0.3706,all lines
+11:26:34,A,after_c3N_80k,1,N,,,80031.24,0.365,all lines
+11:26:34,A,after_c3N_80k,2,P,,,147382.41,0.3705,all lines
+11:26:34,A,after_c3N_80k,2,N,,,79995.94,0.3807,all lines
+11:26:34,A,after_c3N_80k,3,P,,,119061.05,0.3741,all lines
+11:26:34,A,after_c3N_80k,3,N,,,80101.43,0.3682,all lines
+11:26:34,A,rhythm_c3P_148k,3,P,2,148395.2,,,target 148400.0 caps [255 255 4 115 249 249 120 4] sent 14 B write 1092 us
+11:26:34,A,after_c3P_148k,0,P,,,146658.3,0.3707,all lines
+11:26:34,A,after_c3P_148k,0,N,,,80049.58,0.3657,all lines
+11:26:34,A,after_c3P_148k,1,P,,,147375.83,0.3708,all lines
+11:26:34,A,after_c3P_148k,1,N,,,80025.63,0.365,all lines
+11:26:34,A,after_c3P_148k,2,P,,,146657.83,0.3707,all lines
+11:26:34,A,after_c3P_148k,2,N,,,79995.52,0.3805,all lines
+11:26:34,A,after_c3P_148k,3,P,,,147366.64,0.3709,all lines
+11:26:34,A,after_c3P_148k,3,N,,,80101.2,0.3684,all lines
+11:26:36,A,osc_c2N_60k,2,N,,60000.0,59923.28,,pass 1 aim 60000.0 caps [255 255 2 47 249 249 48 2] err -0.00128
+11:26:36,A,after_osc_c2N,0,P,,,148116.84,0.3707,all lines
+11:26:36,A,after_osc_c2N,0,N,,,80051.45,0.3655,all lines
+11:26:36,A,after_osc_c2N,1,P,,,147388.2,0.3706,all lines
+11:26:36,A,after_osc_c2N,1,N,,,80033.08,0.3651,all lines
+11:26:36,A,after_osc_c2N,2,P,,,148116.84,0.3707,all lines
+11:26:36,A,after_osc_c2N,2,N,,,59926.38,0.3602,all lines
+11:26:36,A,after_osc_c2N,3,P,,,147375.09,0.3707,all lines
+11:26:36,A,after_osc_c2N,3,N,,,80102.44,0.368,all lines
+11:26:37,A,osc_c2P_130k,2,P,,130000.0,128940.42,,pass 1 aim 130000.0 caps [252 252 3 102 248 247 102 3] err -0.00815
+11:26:37,A,osc_c2P_130k,2,P,,130000.0,129982.02,,pass 2 aim 131068.3 caps [255 255 4 105 255 255 105 4] err -0.00014
+11:26:37,A,after_osc_c2P,0,P,,,146665.37,0.3704,all lines
+11:26:37,A,after_osc_c2P,0,N,,,80054.66,0.3651,all lines
+11:26:37,A,after_osc_c2P,1,P,,,146683.8,0.3704,all lines
+11:26:37,A,after_osc_c2P,1,N,,,80028.24,0.3653,all lines
+11:26:37,A,after_osc_c2P,2,P,,,129981.3,0.3618,all lines
+11:26:37,A,after_osc_c2P,2,N,,,59925.11,0.36,all lines
+11:26:37,A,after_osc_c2P,3,P,,,147377.25,0.3704,all lines
+11:26:37,A,after_osc_c2P,3,N,,,80100.91,0.3684,all lines
+11:26:42,A,band_c0N,0,N,3,,,,clock 362.8 Hz codes (74;149) changed True parked 6.928
+11:26:42,A,band_c0P,0,P,2,,,,clock 362.8 Hz codes (74;149) changed False parked 6.928
+11:26:44,A,rhythm_c0N_8.0,0,N,3,8.0,,,target 8.0 caps [255 255 2 68 254 253 73 2] clocks [74 149] f_cab 362.8
+11:26:45,A,slow_c0_N8.0_readN,0,N,3,8.0,7.256,,asked pin=N cab=None
+11:26:47,A,slow_c0_N8.0_readN,0,N,3,8.0,7.22,,asked pin=N cab=None
+11:26:48,A,rhythm_c0P_6.0,0,P,2,6.0002,,,target 6.0 caps [255 255 2 53 255 255 53 2] clocks [74 149] f_cab 362.8
+11:26:50,A,slow_c0_P6.0_readN,0,N,3,8.0,7.2273,,asked pin=N cab=None
+11:26:51,A,slow_c0_P6.0_readP,0,P,2,6.0,5.9868,,asked pin=P cab=None
+11:26:53,A,slow_c0_P6.0_readN,0,N,3,8.0,7.2208,,asked pin=N cab=None
+11:26:54,A,slow_c0_P6.0_readP,0,P,2,6.0,5.9868,,asked pin=P cab=None
+11:26:55,A,rhythm_c0N_10.0,0,N,3,9.9999,,,target 10.0 caps [255 255 3 83 255 255 94 3] clocks [74 149] f_cab 362.8
+11:26:57,A,slow_c0_N10.0_readN,0,N,3,10.0,9.2549,,asked pin=N cab=None
+11:26:58,A,slow_c0_N10.0_readP,0,P,2,6.0,6.0065,,asked pin=P cab=None
+11:26:59,A,slow_c0_N10.0_readN,0,N,3,10.0,9.2549,,asked pin=N cab=None
+11:27:00,A,slow_c0_N10.0_readP,0,P,2,6.0,5.9868,,asked pin=P cab=None
+11:49:26,B,slots,,,,,,,0P=CAB2;0N=CAB3;1P=CAB2;1N=CAB3;2P=CAB2;2N=CAB3;3P=CAB2;3N=CAB3
+11:49:26,B,base_all,0,P,,,149091.79,0.3744,all lines
+11:49:26,B,base_all,0,N,,,80124.26,0.369,all lines
+11:49:26,B,base_all,1,P,,,149007.2,0.3737,all lines
+11:49:26,B,base_all,1,N,,,80147.3,0.3706,all lines
+11:49:26,B,base_all,2,P,,,149018.49,0.3737,all lines
+11:49:26,B,base_all,2,N,,,80091.88,0.3687,all lines
+11:49:26,B,base_all,3,P,,,149095.97,0.3738,all lines
+11:49:26,B,base_all,3,N,,,80168.1,0.3717,all lines
+11:49:26,B,nominal_N52k,0,N,3,52001.0,,,target 52000.0 caps [255 255 1 35 252 252 49 2] gain 1.00000 clocks [0 2]
+11:49:26,B,nominal_N52k_read,0,N,3,52000.0,51447.9326,,asked pin=N cab=None
+11:49:26,B,nominal_N52k_read,0,N,3,52000.0,51447.4803,,asked pin=N cab=None
+11:49:27,B,nominal_N67k,0,N,3,67002.3,,,target 67000.0 caps [254 253 2 52 250 250 54 2] gain 1.00000 clocks [0 2]
+11:49:28,B,nominal_N67k_read,0,N,3,67000.0,66930.806,,asked pin=N cab=None
+11:49:28,B,nominal_N67k_read,0,N,3,67000.0,66927.535,,asked pin=N cab=None
+11:49:29,B,nominal_N91k,0,N,3,90999.3,,,target 91000.0 caps [255 255 2 68 255 254 78 3] gain 1.00000 clocks [0 2]
+11:49:29,B,nominal_N91k_read,0,N,3,91000.0,90260.5475,,asked pin=N cab=None
+11:49:29,B,nominal_N91k_read,0,N,3,91000.0,90302.2728,,asked pin=N cab=None
+11:49:30,B,nominal_N117k,0,N,3,117004.1,,,target 117000.0 caps [255 255 3 92 251 251 94 3] gain 1.00000 clocks [0 2]
+11:49:31,B,nominal_N117k_read,0,N,3,117000.0,114665.5298,,asked pin=N cab=None
+11:49:31,B,nominal_N117k_read,0,N,3,117000.0,116110.146,,asked pin=N cab=None
+11:49:32,B,nominal_N143k,0,N,3,143006.0,,,target 143000.0 caps [255 255 4 114 253 252 114 4] gain 1.00000 clocks [0 2]
+11:49:32,B,nominal_N143k_read,0,N,3,143000.0,141177.4121,,asked pin=N cab=None
+11:49:32,B,nominal_N143k_read,0,N,3,143000.0,140588.5062,,asked pin=N cab=None
+11:49:34,B,nominal_P_unchanged,0,P,2,148400.0,147017.1583,,asked pin=P cab=None
+11:52:02,B,calibrate_c0N,0,N,3,,141896.8,,points 755 failed 13 max_dev [1.5473 0.5289 0.0 0.0683 1.0711 1.0317 0.2361 0.0] drift 0.00981 clock 4000000.0 elapsed 133.5 s
+11:52:12,B,table_N52k,0,N,3,51999.6,,,target 52000.0 caps [255 255 1 35 253 253 49 2] gain 1.00000 clocks [0 2]
+11:52:13,B,table_N52k_read,0,N,3,52000.0,51349.9225,,asked pin=N cab=None
+11:52:13,B,table_N52k_read,0,N,3,52000.0,50698.1756,,asked pin=N cab=None
+11:52:14,B,table_N67k,0,N,3,66999.3,,,target 67000.0 caps [255 255 2 53 252 252 53 2] gain 1.00000 clocks [0 2]
+11:52:14,B,table_N67k_read,0,N,3,67000.0,66514.6167,,asked pin=N cab=None
+11:52:14,B,table_N67k_read,0,N,3,67000.0,66509.7023,,asked pin=N cab=None
+11:52:15,B,table_N91k,0,N,3,91000.5,,,target 91000.0 caps [255 255 2 68 252 251 77 3] gain 1.00000 clocks [0 2]
+11:52:16,B,table_N91k_read,0,N,3,91000.0,90227.4615,,asked pin=N cab=None
+11:52:16,B,table_N91k_read,0,N,3,91000.0,90239.9202,,asked pin=N cab=None
+11:52:17,B,table_N117k,0,N,3,117002.5,,,target 117000.0 caps [255 255 3 94 255 254 92 3] gain 1.00000 clocks [0 2]
+11:52:17,B,table_N117k_read,0,N,3,117000.0,116019.443,,asked pin=N cab=None
+11:52:17,B,table_N117k_read,0,N,3,117000.0,115353.0869,,asked pin=N cab=None
+11:52:18,B,table_N143k,0,N,3,142998.1,,,target 143000.0 caps [255 255 4 114 254 254 115 4] gain 1.00000 clocks [0 2]
+11:52:19,B,table_N143k_read,0,N,3,143000.0,142077.7524,,asked pin=N cab=None
+11:52:19,B,table_N143k_read,0,N,3,143000.0,142061.125,,asked pin=N cab=None
+11:52:20,B,table_P_unchanged,0,P,2,148400.0,148324.9958,,asked pin=P cab=None
+11:52:31,B,band_c0N,0,N,3,,,,clock 362.8 Hz codes (74;149) changed True parked 6.928
+11:52:34,B,slow_rhythm_c0N_8.0,0,N,3,8.0001,,,target 8.0 caps [255 255 2 68 251 250 72 2] gain 1.00000 clocks [74 149] f_cab 362.8
+11:52:36,B,slow_c0N8.0_readN,0,N,3,8.0,7.1987,,asked pin=N cab=None
+11:52:40,B,slow_c0N8.0_readN,0,N,3,8.0,7.1843,,asked pin=N cab=None
+11:52:45,B,slow_rhythm_c0N_10.0,0,N,3,10.0001,,,target 10.0 caps [255 255 3 90 249 249 86 3] gain 1.00000 clocks [74 149] f_cab 362.8
+11:52:46,B,slow_c0N10.0_readN,0,N,3,10.0,9.449,,asked pin=N cab=None
+11:52:51,B,slow_c0N10.0_readN,0,N,3,10.0,9.4481,,asked pin=N cab=None
+11:52:55,B,slow_rhythm_c0P_8.0,0,P,2,8.0,,,target 8.0 caps [255 255 2 68 254 253 73 2] gain 1.00000 clocks [74 149] f_cab 362.8
+11:52:57,B,slow_c0P8.0_readP,0,P,2,8.0,7.9911,,asked pin=P cab=None
+11:53:01,B,slow_c0P8.0_readP,0,P,2,8.0,7.9911,,asked pin=P cab=None
+11:53:06,B,slow_c0P8.0_readN,0,N,3,10.0,9.4481,,asked pin=N cab=None
+12:15:33,C,band_c0N,0,N,3,,,,clock 362.8 Hz codes (74;149) changed True parked 6.928
+12:15:39,C,slow_osc_c0N_8,0,N,,8.0,7.4647,,pass 1 aim 8.0000 caps [252 252 2 71 252 251 70 2] err -0.06691
+12:15:39,C,slow_osc_c0N_8,0,N,,8.0,8.0619,,pass 2 aim 8.5737 caps [251 251 3 75 248 248 75 3] err +0.00774
+12:15:45,C,slow_rhythm_c0N_10.0,0,N,3,10.0001,,,target 10.0 caps [255 255 3 90 249 249 86 3] gain 1.00000 clocks [74 149] f_cab 362.8
+12:15:46,C,slow_c0N10.0_readN,0,N,3,10.0,9.4975,,asked pin=N cab=None
+12:15:51,C,slow_rhythm_c0N_6.0,0,N,3,6.0002,,,target 6.0 caps [255 255 2 53 250 249 52 2] gain 1.00000 clocks [74 149] f_cab 362.8
+12:15:53,C,slow_c0N6.0_readN,0,N,3,6.0,5.2769,,asked pin=N cab=None
+12:15:59,C,slow_rhythm_c0N_11.0,0,N,3,11.0004,,,target 11.0 caps [255 255 3 98 255 254 96 3] gain 1.00000 clocks [74 149] f_cab 362.8
+12:16:00,C,slow_c0N11.0_readN,0,N,3,11.0,10.3659,,asked pin=N cab=None

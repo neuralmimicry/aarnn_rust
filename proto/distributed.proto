@@ -43,6 +43,11 @@ service DistributedNeuromorphic {
   // total network size is not constrained by a gRPC message limit.
   rpc StreamNetworkSnapshot(NetworkSnapshotRequest) returns (stream NetworkSnapshotChunk);
 
+  // Stream the payload of a LoadNetwork command that a heartbeat delivered by
+  // reference (NetworkCommand.payload_bytes > 0). Large checkpoints never ride
+  // in a heartbeat: they exceed the RPC deadline and the gRPC message limit.
+  rpc FetchLoadPayload(LoadPayloadRequest) returns (stream LoadPayloadChunk);
+
   // Return only a bounded, read-only display projection. The biological
   // execution remains independent of presentation and no weights are sent.
   rpc GetDisplayProjection(DisplayProjectionRequest) returns (DisplayProjectionResponse);
@@ -161,6 +166,14 @@ message NetworkSnapshotRequest {
   // Non-zero values request a marker-captured snapshot for this asynchronous
   // consistent-cut epoch. Zero preserves the legacy single-node projection.
   uint64 cut_epoch = 2;
+  // Serialise the snapshot without indentation (several times smaller than
+  // the pretty form; central owner backups ask for it). Additive: an
+  // older node ignores it and sends the pretty form, which decodes the same.
+  bool compact_json = 3;
+  // Stop the network on this node before the export so the snapshot is its
+  // final state: a migration hands it to the new owner with no lost or
+  // repeated steps. The orchestrator restarts it here if the handoff fails.
+  bool pause_for_handoff = 4;
 }
 
 message NetworkSnapshotResponse {
@@ -294,6 +307,22 @@ message NetworkActivityResponse {
   uint32 sensory_target_layer = 12;
   // Global neuromodulator state of this worker's runner (latest sample).
   NeuromodState neuromod = 13;
+  // Newest first, the same bounded window as output_history: per-step
+  // digests of this worker's hidden, output and sensory spikes, so a reader
+  // can compare whole activity trajectories step by step.
+  repeated StepActivityDigest step_digests = 14;
+}
+
+message StepActivityDigest {
+  uint64 step = 1;
+  repeated uint32 hidden_spike_counts = 2;
+  fixed64 hidden_digest = 3;
+  fixed64 output_digest = 4;
+  fixed64 sensory_digest = 5;
+  uint32 aarnn_depth = 6;
+  // Digest of the external frame fed into this step (injected or probe
+  // stimulus; 0 when none), as opposed to the sensory neurons' own spikes.
+  fixed64 input_digest = 7;
 }
 
 // Global neuromodulator levels against external stimuli and synaptic energy
@@ -330,6 +359,24 @@ message NetworkResources {
   // Lets the orchestrator distinguish a warm worker from one that needs a
   // changed checkpoint or placement without retransmitting large snapshots.
   uint64 load_fingerprint = 4;
+  // Average computation time of one step (the AARNN depth controller's own
+  // measure: Runner work only, no lock waits), the network's AARNN depth now
+  // and as configured, and its step counter. The orchestrator's capacity
+  // policy reads these to add compute before any depth is lowered.
+  float compute_ms = 5;
+  uint32 current_aarnn_depth = 6;
+  uint32 desired_aarnn_depth = 7;
+  uint64 steps = 8;
+  // Cumulative step computation on this node (ms) and the number of depth
+  // reductions the worker made or held back for the capacity policy.
+  double compute_ms_total = 9;
+  uint64 depth_reductions = 10;
+  uint64 depth_holds = 11;
+  bool playing = 12;
+  // The worker's step watchdog over its last window (NM_STEP_WATCH_SECS):
+  // 99th percentile and longest wall time between two completed steps (ms).
+  float step_gap_p99_ms = 13;
+  float step_gap_max_ms = 14;
 }
 message JoinRequest {
   string node_id = 1;
@@ -418,6 +465,87 @@ message Resources {
   float load1 = 54;
   uint32 threads = 55;
   uint64 disk_free_bytes = 56;         // filesystem of the working directory
+  // Spike batches this node's network workers sent to peers (encoded bytes,
+  // counted once per destination), in total and per second since the
+  // previous heartbeat.
+  uint64 spike_out_bytes_total = 57;
+  double spike_out_bytes_per_s = 58;
+  // Loads in progress on this node: the large loads its load budget admitted
+  // (fetch, decode and import) or the imports of any size, whichever are
+  // more, and the estimated peak bytes the admitted loads hold. After a
+  // heartbeat that reports loads running, the orchestrator excuses a short
+  // silence (NM_ORCHESTRATOR_EVICT_LOAD_GRACE_SECS). Absent from older
+  // workers: no load grace.
+  uint32 loads_running = 59;
+  uint64 load_bytes_running = 60;
+  // Outbound spike queues of this node's network workers (free-running
+  // mode: one queue and sender task per peer, NM_SPIKE_OUT_QUEUE), since
+  // the node started: batches replaced by a newer batch of the same layer
+  // before a slow peer took them, batches a full queue refused, batches of
+  // the workers' own output no transport delivered (every mode; the
+  // orchestrator's relays are not included), and the batches queued now.
+  // Absent (zero) from older nodes.
+  uint64 spike_out_superseded_total = 61;
+  uint64 spike_out_refused_total = 62;
+  uint64 spike_out_failed_total = 63;
+  uint64 spike_out_queued = 64;
+  // Loads this node's load budget refused because their estimated peak did
+  // not fit in what the node can still allocate beside the networks it runs
+  // (node_loads): reported for NM_LOAD_REFUSAL_REPORT_SECS after the
+  // refusal, until a later load of the network is applied. The orchestrator
+  // drops the refused load, places the network elsewhere and keeps it off
+  // this node while the node lacks room for it. Absent from older workers.
+  repeated LoadRefusal load_refusals = 65;
+  // Control commands this node refused (a Reset whose configured network did
+  // not fit in its load budget beside what it runs), reported like
+  // load_refusals. A refused Reset leaves this shard as it was while the
+  // others reset: the orchestrator stops the network on every node. Absent
+  // from older workers; older orchestrators ignore it.
+  repeated ControlRefusal control_refusals = 66;
+}
+
+// A control command a worker refused, rather than risk the networks it runs.
+message ControlRefusal {
+  string network_id = 1;
+  NetworkCommand.CommandType command_type = 2;
+  // Why, with the sizes, as the worker logged it.
+  string reason = 3;
+  // When it refused, in milliseconds since the Unix epoch: the orchestrator
+  // acts once per refusal.
+  uint64 refused_at_ms = 4;
+  // The refused command's NetworkCommand.control_issued_at_ms. The
+  // orchestrator ignores a refused Reset older than its own last rebuild
+  // of the network (a Reset or a New). A later Start, Stop or Repeat never
+  // supersedes one, and nor does a checkpoint a configuration update sends
+  // every node.
+  uint64 command_issued_at_ms = 5;
+}
+
+// A load a worker refused, rather than risk the networks it runs.
+message LoadRefusal {
+  string network_id = 1;
+  // The refused command's load_fingerprint (0: an inline load).
+  uint64 load_fingerprint = 2;
+  // The load's estimated peak, and what the node could still allocate for
+  // loads when it refused it (its usable share above the memory pacer's
+  // Warn band, less the loads running).
+  uint64 peak_bytes = 3;
+  uint64 available_bytes = 4;
+  // Networks the node ran when it refused (the refused one included, for a
+  // reload beside its running copy).
+  uint32 networks_running = 5;
+  // When it refused, in milliseconds since the Unix epoch: the orchestrator
+  // acts once per refusal.
+  uint64 refused_at_ms = 6;
+  // Not a refused load: the node dropped its warm (backup-only) copy of this
+  // network to make room for an owner load of another network. It no longer
+  // runs the copy, and is no candidate for it while it reports this (peak
+  // and available bytes are those of the owner load that needed the room).
+  bool evicted = 7;
+  // The refused load would have made the node an owner (active layers) of
+  // the network: the orchestrator alerts, and places a layer pinned to this
+  // node elsewhere while the refusal holds.
+  bool owner_load = 8;
 }
 message HeartbeatRequest {
   string node_id = 1;
@@ -429,6 +557,22 @@ message HeartbeatRequest {
   // Stable-worker activation results are digest-bound and may be replayed
   // safely when the response carrying them is lost.
   repeated NetworkCommandResult command_results = 6;
+  // The worker can fetch LoadNetwork payloads with FetchLoadPayload, so the
+  // orchestrator may deliver large load commands by reference.
+  bool load_payload_fetch = 7;
+  // The view_generation of the last full cluster view (peers and
+  // network_peers) this worker applied; 0 or absent: none. An orchestrator
+  // that still has that view answers with view_unchanged instead of
+  // sending it again. Older workers never send it and always get the whole
+  // view.
+  uint64 known_view_generation = 8;
+  // The LoadNetwork path this worker takes, as bits of the memory model the
+  // orchestrator charges loads by (LOAD_MEMORY_MODEL_* in the runner): 1 =
+  // every snapshot imports into an import shell, without building the
+  // configured network first; 2 = a nearly empty dense matrix loads sparse
+  // by its density. Zero or absent: an older worker, which is declared the
+  // legacy charge (the costliest path).
+  uint32 load_memory_model = 9;
 }
 
 message HeartbeatResponse {
@@ -438,6 +582,24 @@ message HeartbeatResponse {
   map<string, string> peers = 3;
   // network_id -> participating node ids
   map<string, NetworkPeerList> network_peers = 4;
+  // Networks whose automatic AARNN depth reduction must wait: the
+  // orchestrator's capacity policy is adding or freeing compute for them
+  // (another node, the FPAA pool). Absent or empty: the worker's own depth
+  // controller decides, as before.
+  repeated string aarnn_depth_hold_networks = 5;
+  // The capacity policy acts: hold every network's depth except those in
+  // aarnn_depth_permit_networks. False: only the networks listed above.
+  bool aarnn_depth_hold_all = 6;
+  repeated string aarnn_depth_permit_networks = 7;
+  // A hash of the cluster view (peers, network_peers) this response is
+  // about; 0 or absent (an older orchestrator, or the view cache off): no
+  // generation, apply the response as it comes.
+  uint64 view_generation = 8;
+  // The worker already holds view view_generation (it sent it as
+  // known_view_generation): peers and network_peers are left empty and the
+  // worker applies its copy again. Only sent to a worker that sent a
+  // matching known_view_generation, so older workers never see it.
+  bool view_unchanged = 9;
 }
 
 message NetworkPeerList {
@@ -445,6 +607,23 @@ message NetworkPeerList {
   // Direct sensory-I/O bridge for this network. The workstation resolves this
   // route through the orchestrator, then sends frame payloads to this node.
   string sensory_ingress_node_id = 2;
+  // Placement role (active and warm backup layers, no neuron counts) of each
+  // node hosting this network, for routed spike delivery
+  // (NM_SPIKE_ROUTING=consumers). A worker routes a peer's batches by its
+  // role and sends every batch to a peer without one.
+  map<string, LayerRange> peer_layers = 3;
+  // Active owner of each execution layer (layer -> node id). A warm copy is
+  // not stepped; it refreshes its state from the owner of its layers.
+  // Additive: older workers ignore it, and a worker that receives none from
+  // an older orchestrator keeps its warm copy without refreshing it.
+  map<uint32, string> layer_owners = 4;
+  // The orchestrator refreshes this network's warm copies from the central
+  // owner backups (D7) with LoadNetwork commands; a worker then does not ask
+  // the owner for exports of its own. Older workers ignore it.
+  bool copies_refresh_from_backups = 5;
+  // Age of the oldest per-layer restore point in the central owner backups
+  // (0 when the network has none or backups are off).
+  uint64 backup_worst_age_ms = 6;
 }
 
 message NetworkCommand {
@@ -472,6 +651,73 @@ message NetworkCommand {
   // For ACTIVATE_STABLE_WORKER, config_json carries the bounded UTF-8
   // StableWorkerActivationCommand JSON. Other command types retain the
   // existing network configuration meaning of this field.
+
+  // A LOAD_NETWORK delivered by reference: config_json is empty and the
+  // worker fetches this many payload bytes with FetchLoadPayload. Zero means
+  // config_json is the payload.
+  uint64 payload_bytes = 9;
+  // Fingerprint of the complete load command (payload, layers, depth, model
+  // and rule) that a by-reference payload must reproduce. Set with
+  // payload_bytes.
+  uint64 load_fingerprint = 10;
+  // Estimated memory high-water mark of applying this load on a worker
+  // (the payload text, its decoded copy and the runner built from it), from
+  // the orchestrator's prepared checkpoint metadata. The worker admits large
+  // loads against its node-wide load budget with it. Zero: unknown, the
+  // worker estimates it from payload_bytes.
+  uint64 load_memory_bytes = 11;
+  // The load path load_memory_bytes was estimated for (the bits of
+  // HeartbeatRequest.load_memory_model); zero: the legacy path.
+  uint32 load_memory_model = 12;
+  // The estimate for the legacy path, the costliest: a worker whose path
+  // lacks a bit of load_memory_model charges at least this. Zero: unknown.
+  uint64 legacy_load_memory_bytes = 13;
+  // A START, STOP, RESET or REPEAT the orchestrator issued to every node of
+  // the network, or a LOAD_NETWORK of a NEW: when, by the issuing
+  // orchestrator's clock, in milliseconds since the Unix epoch, strictly
+  // increasing per network. A worker echoes it in a ControlRefusal. It
+  // clears that refusal once it applies a later RESET (by receipt order),
+  // or a NEW's load stamped later than the refused command that replaces
+  // the shard's runner (by this stamp: loads may arrive out of issue
+  // order). Zero: a node-local control (a migration's pause or resume), any
+  // other load, or an older orchestrator.
+  uint64 control_issued_at_ms = 14;
+  // The point-only reconstruction the checkpoint's import routes, and what
+  // load_memory_bytes and legacy_load_memory_bytes charge for it. A worker
+  // whose own NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS routes more charges
+  // itself the difference. Absent: it routes none, or the figure is not
+  // known (an older orchestrator or catalog entry), and the declared peaks
+  // stand.
+  PointReconstructionDemand point_reconstruction = 15;
+}
+
+// The point-only reconstruction a checkpoint's import routes (derived
+// anatomy, kept for display and export): runner::PointReconstructionCharge.
+message PointReconstructionDemand {
+  // Connections it routes with no limit: its non-zero weights between
+  // known cells (every cell of a matrix whose synapses are not counted).
+  uint64 connections = 1;
+  // Whether every matrix's synapses are counted: above a budget, the
+  // import then routes none.
+  bool counted = 2;
+  // The budget its network recorded (connections; 0, no limit), if any.
+  optional uint64 recorded_budget = 3;
+  // The connections the declared peaks charge: what the estimating
+  // process's own budget routes.
+  uint64 charged = 4;
+}
+
+message LoadPayloadRequest {
+  string node_id = 1;
+  string network_id = 2;
+  uint64 load_fingerprint = 3;
+}
+
+message LoadPayloadChunk {
+  uint64 offset = 1;
+  uint64 total_bytes = 2;
+  bytes payload = 3;
+  bool final_chunk = 4;
 }
 
 message NetworkCommandResult {
@@ -592,8 +838,21 @@ message ControlUpdate {
     REPEAT = 2;
     RESET = 3;
     NEW = 4;
+    // Retire the network for good (orchestrator only). It needs a confirmed
+    // central owner backup; then every node holding the network is sent
+    // UNLOAD_NETWORK, the orchestrator forgets it and writes the tombstone
+    // owner-backups/<network>/retired.json, so no restart and no worker
+    // report brings it back. Additive: an orchestrator that predates it
+    // refuses it as an invalid control action (prost keeps the unknown
+    // value and `Action::try_from` fails), and no worker is ever sent a
+    // command it does not know (a worker reads an unknown command type as
+    // STOP, never as an unload).
+    RETIRE = 5;
   }
   Action action = 1;
+  // RETIRE: why the network is retired, recorded in its tombstone. Older
+  // orchestrators ignore it.
+  string reason = 2;
 }
 
 message ConfigUpdate {
@@ -615,6 +874,29 @@ message WeightUpdate {
 
 message NetworkUpdateResponse {
   bool success = 1;
+  // What the update did, for the operator (empty from older orchestrators).
+  string detail = 2;
+  // RETIRE only: how the network was retired.
+  NetworkRetirement retirement = 3;
+}
+
+// The outcome of a RETIRE (`ControlUpdate.Action.RETIRE`).
+message NetworkRetirement {
+  // "final": a backup this retire took and confirmed (or the owner was found
+  // still at its last backup's step); "latest": the newest confirmed backups
+  // already in the store, because no final backup covered every layer.
+  string backup_used = 1;
+  // The newest restore point recorded in the tombstone.
+  uint64 last_backup_seq = 2;
+  string last_backup_sha256 = 3;
+  // Nodes sent UNLOAD_NETWORK (owners, warm copies, replicas and any node
+  // that reported the network).
+  repeated string unloaded_nodes = 4;
+  // The tombstone the orchestrator wrote.
+  string tombstone_path = 5;
+  // The network was already retired: no backup was taken and its tombstone
+  // is unchanged (any node still holding it is sent the unload again).
+  bool already_retired = 6;
 }
 
 message StatusRequest {}
@@ -622,6 +904,100 @@ message StatusRequest {}
 message StatusResponse {
   repeated NodeStatus nodes = 1;
   repeated NetworkStatus networks = 2;
+  // Capacity policy state (orchestrator only; absent when disabled).
+  AutoscaleStatus autoscale = 3;
+  // Orchestrator: startup networks not registered yet, and why.
+  repeated StartupPendingNetwork startup_pending = 4;
+  // Control updates (UpdateNetwork) received without a valid bearer, by
+  // action and verdict. Audit only: RETIRE alone is refused without one.
+  repeated ControlAuthAudit control_auth_audit = 5;
+  // Whether this node has a control bearer configured
+  // (NM_ORCHESTRATOR_BEARER_TOKEN or NM_MANAGEMENT_BEARER_TOKEN).
+  bool control_bearer_configured = 6;
+  // Orchestrator: networks retired here (each has a tombstone). A web UI
+  // never steps or saves its own copy of one, as for a network the
+  // cluster runs.
+  repeated string retired_networks = 7;
+  // Orchestrator: every startup network is registered or pending, so
+  // `networks` and `startup_pending` together name them all. False while it
+  // starts, before it has read them (a web UI decides nothing from such an
+  // answer). Absent from other nodes and from releases before it.
+  optional bool startup_networks_known = 8;
+  // Orchestrator: networks it holds owner-backup catalogs of (retired ones
+  // excluded), registered yet or not: one that is not registers when a
+  // worker reports it. A web UI leaves them to the cluster too.
+  repeated string backed_up_networks = 9;
+}
+
+// Control updates of one action that lacked a valid bearer.
+message ControlAuthAudit {
+  // start, stop, reset, repeat, new, retire, unknown_control, growth,
+  // weights, config or empty.
+  string action = 1;
+  // missing (no authorization metadata), invalid (not a configured bearer)
+  // or unconfigured (this node has no bearer configured).
+  string verdict = 2;
+  uint64 count = 3;
+  // The last such caller: its address and its node id header, if any.
+  string last_peer = 4;
+  string last_node_id = 5;
+  uint64 last_seen_ms = 6;
+}
+
+// A startup network the orchestrator has not registered yet: still being
+// prepared, waiting for its forced restores, or whose build failed.
+message StartupPendingNetwork {
+  string network_id = 1;
+  // Failed builds so far (0: none failed yet).
+  uint32 attempts = 2;
+  string last_error = 3;
+  uint64 last_failure_ms = 4;
+  // When it is built again, or its files are next checked for a change (0:
+  // it is not; it runs once the orchestrator restarts).
+  uint64 next_retry_ms = 5;
+  // What it waits for: "build" (not failed yet: being built, or waiting
+  // for its share of the startup memory budget), "files" (its files could
+  // not be read: built again with backoff), "change" (what it read does
+  // not build: built again once its files change), "restart" (never built
+  // again by this orchestrator).
+  string waiting = 6;
+  // The last failure's category (empty: none failed yet): files_missing,
+  // io, decode, contract, migration, spawn, panic or builder. The full
+  // text is last_error.
+  string reason = 7;
+}
+
+// Orchestrator capacity policy: what it measured, what it decided and why.
+message AutoscaleStatus {
+  bool enabled = 1;
+  string provider = 2;
+  uint32 nodes = 3;
+  uint32 min_nodes = 4;
+  uint32 max_nodes = 5;
+  // Networks over their step-compute target right now.
+  repeated string overloaded_networks = 6;
+  // Networks whose depth reduction is held while capacity is added.
+  repeated string depth_hold_networks = 7;
+  // Outstanding capacity requests (provider tickets) and draining nodes.
+  repeated string pending_tickets = 8;
+  repeated string draining_nodes = 9;
+  repeated string provisioned_nodes = 10;
+  // Most recent decisions, newest last.
+  repeated AutoscaleEvent events = 11;
+  double cluster_utilisation = 12;
+  uint64 scale_out_requests = 13;
+  uint64 scale_in_releases = 14;
+  uint64 migrations = 15;
+  uint64 depth_reductions_permitted = 16;
+}
+
+message AutoscaleEvent {
+  uint64 ts_ms = 1;
+  // rebalance | migrate | scale_out | fpaa | depth_permit | scale_in | drain | error
+  string action = 2;
+  string network_id = 3;
+  string node_id = 4;
+  string reason = 5;
 }
 
 message NodeStatus {
@@ -629,6 +1005,9 @@ message NodeStatus {
   string address = 2;
   Resources resources = 3;
   repeated string active_networks = 4;
+  // Latest per-network observations from this node's heartbeat
+  // (compute, depth, steps), for placement and capacity accounting.
+  map<string, NetworkResources> network_resources = 7;
   // Last accepted stable executor capability observations for this node.
   // Their presence never authorises a writer or makes a plan active.
   repeated StableExecutorRegistration stable_executors = 5;
@@ -718,6 +1097,11 @@ message NetworkStatus {
   // render the area -> layer -> sub-shard hierarchy and use distribution as
   // the compatibility projection for older consumers.
   repeated HierarchicalPlacementShard hierarchical_shards = 19;
+  // Central owner backups (D7): age of the oldest per-layer restore point
+  // (0 when the network has none or backups are off), and whether it is
+  // older than the staleness bound or some execution layer has none.
+  uint64 backup_worst_age_ms = 20;
+  bool backup_stale = 21;
 }
 
 message LayerRange {

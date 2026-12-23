@@ -14,6 +14,9 @@
 use std::collections::BTreeMap;
 use tonic::{Request, Status, metadata::MetadataMap};
 
+/// Metadata key that names the sending node on internal requests.
+pub(crate) const NODE_ID_METADATA: &str = "x-aarnn-node-id";
+
 pub(crate) fn live_causal_transport_enabled() -> bool {
     match std::env::var("NM_CAUSAL_TRANSPORT_LIVE")
         .ok()
@@ -125,6 +128,38 @@ pub(crate) fn authenticated_request<T>(payload: T, node_id: &str) -> Result<Requ
     let mut request = Request::new(payload);
     attach_node_metadata(&mut request, node_id)?;
     Ok(request)
+}
+
+/// Name the sending node on a legacy spike stream as a plain hint, unless
+/// the live profile has already attached the authenticated node session.
+///
+/// The hint carries no credential and is not identity proof. The
+/// orchestrator only uses it to avoid relaying a sender's own batches back
+/// to that sender, and only when the named node is registered at the
+/// stream's remote IP. A false hint can therefore at most withhold the
+/// sender's own batches from the node it names.
+pub(crate) fn attach_node_id_hint<T>(request: &mut Request<T>, node_id: &str) {
+    if request.metadata().contains_key(NODE_ID_METADATA) {
+        return;
+    }
+    let node_id = node_id.trim();
+    if node_id.is_empty() {
+        return;
+    }
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(node_id) {
+        request.metadata_mut().insert(NODE_ID_METADATA, value);
+    }
+}
+
+/// The sender's node ID as claimed in request metadata. Outside the live
+/// profile nothing authenticates this claim; treat it as a hint only.
+pub(crate) fn node_id_hint(metadata: &MetadataMap) -> Option<String> {
+    metadata
+        .get(NODE_ID_METADATA)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// Validate the node session attached to an internal RPC whose protobuf body
@@ -288,6 +323,45 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("secret-a")
         );
+    }
+
+    #[test]
+    fn node_id_hint_names_the_sender_without_a_credential() {
+        let mut request = Request::new(());
+        attach_node_id_hint(&mut request, " worker-a ");
+        assert_eq!(
+            node_id_hint(request.metadata()).as_deref(),
+            Some("worker-a")
+        );
+        assert!(!request.metadata().contains_key("x-aarnn-node-token"));
+    }
+
+    #[test]
+    fn node_id_hint_keeps_an_attached_node_session() {
+        let mut request = Request::new(());
+        attach_node_metadata_with_token(&mut request, "worker-a", "secret-a")
+            .expect("valid local node metadata");
+        attach_node_id_hint(&mut request, "worker-b");
+        assert_eq!(
+            node_id_hint(request.metadata()).as_deref(),
+            Some("worker-a")
+        );
+        assert_eq!(
+            request
+                .metadata()
+                .get("x-aarnn-node-token")
+                .and_then(|value| value.to_str().ok()),
+            Some("secret-a")
+        );
+    }
+
+    #[test]
+    fn empty_or_invalid_node_id_hint_is_absent() {
+        for node_id in ["", "   ", "worker\na"] {
+            let mut request = Request::new(());
+            attach_node_id_hint(&mut request, node_id);
+            assert_eq!(node_id_hint(request.metadata()), None, "{node_id:?}");
+        }
     }
 
     fn enrolled() -> (BTreeMap<String, String>, BTreeMap<String, String>) {

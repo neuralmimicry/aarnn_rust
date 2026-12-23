@@ -45,6 +45,66 @@ pub enum SimMode {
     SwitchedCapacitor,
 }
 
+/// Which quantisation classes are simulated when quantisation is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuantisationClasses {
+    /// Integrator capacitor ratios (8-bit) and their range clamps.
+    pub ratios: bool,
+    /// The SAR in multipliers (products such as the driving force).
+    pub sar: bool,
+    /// The SAR in the soma's squarer.
+    pub sar_squarer: bool,
+    /// The SAR in active-dendrite gain products (a subset of `sar`).
+    pub sar_dendrite: bool,
+    /// Lookup-table gates (input SAR and output codes).
+    pub lut: bool,
+    /// Event amplitudes.
+    pub events: bool,
+    /// DAC/ADC crossings between FPAA and FPGA.
+    pub converters: bool,
+    /// FPGA fixed point.
+    pub fixed_point: bool,
+}
+
+impl Default for QuantisationClasses {
+    fn default() -> Self {
+        Self {
+            ratios: true,
+            sar: true,
+            sar_squarer: true,
+            sar_dendrite: true,
+            lut: true,
+            events: true,
+            converters: true,
+            fixed_point: true,
+        }
+    }
+}
+
+impl QuantisationClasses {
+    /// Switches one class off by its CLI name; false if the name is unknown.
+    pub fn disable(&mut self, name: &str) -> bool {
+        let f = match name {
+            "ratios" => &mut self.ratios,
+            "sar" => {
+                self.sar = false;
+                &mut self.sar_squarer
+            }
+            "sar-products" => &mut self.sar,
+            "sar-squarer" => &mut self.sar_squarer,
+            "sar-dendrite" => &mut self.sar_dendrite,
+            "lut" => &mut self.lut,
+            "events" => &mut self.events,
+            "converters" => &mut self.converters,
+            "fixed-point" => &mut self.fixed_point,
+            _ => return false,
+        };
+        *f = false;
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CircuitSimConfig {
     pub mode: SimMode,
@@ -61,6 +121,9 @@ pub struct CircuitSimConfig {
     /// Capacitor-ratio, SAR, LUT, converter, fixed-point and event
     /// quantisation (and clamping of unrealisable ratios).
     pub quantisation: bool,
+    /// Per-class switches under `quantisation`, for attribution.
+    #[serde(default)]
+    pub quantisation_classes: QuantisationClasses,
     pub ideal_dt_ms: f64,
     pub min_dt_ms: f64,
     pub max_dt_ms: f64,
@@ -80,6 +143,7 @@ impl CircuitSimConfig {
             mismatch: false,
             offsets: false,
             quantisation: false,
+            quantisation_classes: QuantisationClasses::default(),
             ideal_dt_ms: 0.05,
             min_dt_ms: 0.01,
             max_dt_ms: 0.05,
@@ -150,6 +214,8 @@ pub fn simulate(
     circuit.validate()?;
     stim.validate(spec)?;
     let sc = cfg.mode == SimMode::SwitchedCapacitor;
+    let qc = cfg.quantisation_classes;
+    let q = |class_on: bool| cfg.quantisation && class_on;
     let dev = if sc {
         Some(cfg.device.as_ref().ok_or_else(|| {
             AmesError::invalid("switched-capacitor simulation needs a device model")
@@ -190,6 +256,10 @@ pub fn simulate(
         let x = util::normal(r) * cap_sigma;
         if cfg.mismatch { x } else { 0.0 }
     };
+    // Self-feedback ratios and constant (reference) inputs draw from their
+    // own stream, so the device instance of every other coefficient is the
+    // same as before they were modelled.
+    let mut rng_self = fastrand::Rng::with_seed(util::mix(cfg.mismatch_seed, 0x5E1F));
     let mut prep: Vec<Prep> = Vec::with_capacity(nb);
     for i in 0..nb {
         let b = &circuit.blocks[i];
@@ -215,8 +285,16 @@ pub fn simulate(
         let mut offset = 0.0;
         let mut noise_sigma = 0.0;
         let mut q_step = 0.0;
+        let mut constant = b.constant;
         if let (true, Some(d)) = (sc, dev) {
             if analogue {
+                // A constant input is a reference voltage through a
+                // capacitor ratio: it is mismatched like any other ratio
+                // (its 8-bit level is not modelled: the reference is
+                // programmable too).
+                if b.constant != 0.0 && !b.prim.is_comparator() {
+                    constant *= 1.0 + mm_draw(&mut rng_self);
+                }
                 let is_int = b.prim.is_integrator();
                 // Realise coefficients as capacitor ratios at this clock.
                 let tclk = if period > 0.0 { period } else { step_ms };
@@ -225,11 +303,21 @@ pub fn simulate(
                 if is_int {
                     for (k, t) in b.inputs.iter().enumerate() {
                         if t.from == i {
-                            continue; // self feedback realised with the leak network
+                            // Self feedback is a capacitor ratio on the
+                            // block's own output (scale ratio 1).
+                            let c = t.gain.abs() * tclk;
+                            let (cq, _) = if q(qc.ratios) {
+                                best_ratio(c, d.cap_units_max)
+                            } else {
+                                (c, false)
+                            };
+                            let mm = 1.0 + mm_draw(&mut rng_self);
+                            gains[k] = t.gain.signum() * cq * mm / tclk;
+                            continue;
                         }
                         let s_ratio = circuit.blocks[t.from].scale.units_per_volt / s_y;
                         let c = (t.gain * s_ratio).abs() * tclk;
-                        let (cq, _) = if cfg.quantisation {
+                        let (cq, _) = if q(qc.ratios) {
                             best_ratio(c, d.cap_units_max)
                         } else {
                             (c, false)
@@ -239,7 +327,7 @@ pub fn simulate(
                         cmax = cmax.max(cq);
                     }
                     if leak > 0.0 {
-                        let (cq, _) = if cfg.quantisation {
+                        let (cq, _) = if q(qc.ratios) {
                             best_ratio(leak * tclk, d.cap_units_max)
                         } else {
                             (leak * tclk, false)
@@ -291,11 +379,19 @@ pub fn simulate(
                         * b.scale.units_per_volt
                         * if cfg.offsets { 1.0 } else { 0.0 };
                 }
-            } else if let (true, Domain::Digital { bits, .. }) = (cfg.quantisation, b.domain) {
+            } else if let (true, Domain::Digital { bits, .. }) = (q(qc.fixed_point), b.domain) {
                 let (l, u) = rails(circuit, i, Some(d));
                 q_step = (u - l) / ((1u64 << bits.min(30)) as f64 - 1.0);
             }
         }
+        // Calibration trims programmed into the circuit (a small extra
+        // reference input on the block; its own mismatch is negligible).
+        constant += circuit
+            .calibration
+            .iter()
+            .filter(|c| c.block == i && c.name == crate::fpaa_calibration::TONIC_TRIM)
+            .map(|c| c.value)
+            .sum::<f64>();
         let self_term = b.inputs.iter().any(|t| t.from == i);
         let oversampled = period <= h;
         let euler = leak <= 0.0 || self_term || (sc && analogue && !oversampled);
@@ -303,7 +399,7 @@ pub fn simulate(
             every,
             gains,
             leak,
-            constant: b.constant,
+            constant,
             offset,
             noise_sigma,
             euler,
@@ -391,7 +487,7 @@ pub fn simulate(
             return x;
         }
         let (sa, da) = (prep[src].analogue, prep[dst].analogue);
-        if sa == da || !cfg.quantisation {
+        if sa == da || !q(qc.converters) {
             return x;
         }
         let (l, u) = rails(circuit, src, dev);
@@ -412,7 +508,7 @@ pub fn simulate(
             let e = &circuit.events[sched[next_ev].1];
             next_ev += 1;
             let mut jump = e.jump;
-            if sc && cfg.quantisation && max_jump[e.block] > 0.0 {
+            if sc && q(qc.events) && max_jump[e.block] > 0.0 {
                 let m = max_jump[e.block];
                 jump = quantise(jump, -m, m, e.amplitude_bits);
             }
@@ -446,8 +542,11 @@ pub fn simulate(
                 Primitive::Product => {
                     let a = p.gains[0] * read(&out, b.inputs[0].from, i);
                     let mut c = p.gains[1] * read(&out, b.inputs[1].from, i);
+                    let dendrite =
+                        matches!(b.role, crate::circuit_ir::BioRole::ActiveDendrite { .. });
                     if sc
-                        && cfg.quantisation
+                        && q(qc.sar)
+                        && (!dendrite || qc.sar_dendrite)
                         && p.analogue
                         && let Some(d) = dev
                     {
@@ -463,9 +562,9 @@ pub fn simulate(
                     for (k, tm) in b.inputs.iter().enumerate() {
                         x += p.gains[k] * read(&out, tm.from, i);
                     }
-                    match (sc && cfg.quantisation && p.analogue, implementation, dev) {
+                    match (sc && p.analogue, implementation, dev) {
                         (true, NonlinearImpl::Multiplier, Some(d))
-                            if matches!(f, NonlinearFn::Square) =>
+                            if matches!(f, NonlinearFn::Square) && q(qc.sar_squarer) =>
                         {
                             let s = b
                                 .inputs
@@ -478,7 +577,7 @@ pub fn simulate(
                                 + 2.0 * s.units_per_volt * s.offset * xv
                                 + s.offset * s.offset
                         }
-                        (true, NonlinearImpl::Lut, Some(d)) => {
+                        (true, NonlinearImpl::Lut, Some(d)) if q(qc.lut) => {
                             let s = b
                                 .inputs
                                 .first()
@@ -723,6 +822,45 @@ mod tests {
             rep.bio_mismatch, rep.functional_mismatch, rep.biological.failures
         );
         assert!(rep.biological.pass, "{:?}", rep.biological.failures);
+    }
+
+    #[test]
+    fn quantisation_classes_partition_the_master_switch() {
+        let r = canonical(&CanonicalOptions::default()).unwrap();
+        let suite = build_suite(&r.spec, Split::Train, SuiteSize::Small, 3).unwrap();
+        let dev = An231e04::default();
+        let c = generate(
+            &r,
+            &Genome::all_analogue(&r.spec),
+            &GeneratorOptions::default(),
+            Some(dev.model()),
+            "b",
+        )
+        .unwrap();
+        let base = CircuitSimConfig::switched_capacitor(dev.model().clone(), 11);
+        let mut off = base.clone();
+        off.quantisation = false;
+        let mut classes = base.clone();
+        for name in [
+            "ratios",
+            "sar",
+            "lut",
+            "events",
+            "converters",
+            "fixed-point",
+        ] {
+            assert!(classes.quantisation_classes.disable(name), "{name}");
+        }
+        assert!(!classes.quantisation_classes.disable("bogus"));
+        // The attribution subsets of `sar` are named too.
+        let mut subsets = base.quantisation_classes;
+        assert!(subsets.disable("sar-squarer") && subsets.disable("sar-dendrite"));
+        let s = &suite.stimuli[0];
+        let a = simulate(&c, &r.spec, s, &off).unwrap();
+        let b = simulate(&c, &r.spec, s, &classes).unwrap();
+        assert_eq!(a, b);
+        let q = simulate(&c, &r.spec, s, &base).unwrap();
+        assert_ne!(a, q);
     }
 
     #[test]

@@ -706,6 +706,7 @@ impl FpaaPool {
                             cab: s.cab,
                         },
                         rank: rank + occupancy,
+                        pin: seen.and_then(|x| x.pin),
                     });
                 }
             }
@@ -795,8 +796,16 @@ impl FpaaBoard for FpaaPool {
         })
     }
 
-    fn measure(&mut self, chip: usize, expected_hz: f64) -> Result<Measurement, BoardError> {
-        self.with_member(chip, |b, local| b.measure(local, expected_hz))
+    fn measure(&mut self, slot: FpaaSlot, expected_hz: f64) -> Result<Measurement, BoardError> {
+        self.with_member(slot.chip, |b, local| {
+            b.measure(
+                FpaaSlot {
+                    chip: local,
+                    cab: slot.cab,
+                },
+                expected_hz,
+            )
+        })
     }
 
     fn describe(&self) -> String {

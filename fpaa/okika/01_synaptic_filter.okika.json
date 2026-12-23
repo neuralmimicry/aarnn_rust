@@ -10,7 +10,10 @@
     "gaba_tau_ms": 10.0,
     "nmda_ratio": 0.25,
     "synaptic_gain": 1.0,
-    "nmda_voltage_sensitivity": 0.04,
+    "nmda_gate_model": "mg_block",
+    "nmda_mg_mm": 1.0,
+    "nmda_mg_slope_per_mv": 0.062,
+    "nmda_e_rev_mv": 0.0,
     "acetylcholine_gain": 1.0
   },
   "xcos_workspace": {
@@ -46,11 +49,11 @@
       "Slow low-pass branch for NMDA",
       "Inhibitory low-pass branch for GABA",
       "Weighted summing node",
-      "Bias-controlled nonlinear gate for NMDA voltage sensitivity",
+      "Voltage-controlled Mg2+ block and driving-force gain on the NMDA branch (Jahr-Stevens, normalised to a peak of 1)",
       "Output buffer / measurement stage"
     ],
     "limitations": [
-      "The voltage-sensitive NMDA term is best treated as an analog approximation, not a full conductance model.",
+      "The NMDA Mg2+ block needs an exponential and a multiplier; on an FPAA it is a piecewise or lookup approximation of B(V)(E-V). The legacy input sigmoid (nmda_gate_model legacy_input_sigmoid) remains available for older circuit exports.",
       "Time constants are local analog states; online retuning requires host supervision."
     ]
   }

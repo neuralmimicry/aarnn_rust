@@ -58,6 +58,9 @@ pub struct CircuitEntry {
     pub id: String,
     pub record: CircuitRecord,
     pub hash: String,
+    /// The content without the identity (`circuit::body_hash`): one logged
+    /// event has one body hash whatever id it arrived under.
+    pub body: String,
     pub file: PathBuf,
     pub mtime: Option<SystemTime>,
     pub size: u64,
@@ -82,6 +85,9 @@ pub struct CircuitSummary {
     pub error_vs_requested_pct: f64,
     pub spice_ok: Option<bool>,
     pub content_hash: String,
+    /// The node and host that logged it (absent for legacy records).
+    pub node_id: Option<String>,
+    pub origin_host: Option<String>,
 }
 
 impl CircuitEntry {
@@ -105,6 +111,8 @@ impl CircuitEntry {
             error_vs_requested_pct: r.behaviour.error_vs_requested_pct,
             spice_ok: r.spice_check.as_ref().map(|c| c.ok),
             content_hash: self.hash.clone(),
+            node_id: r.origin.as_ref().and_then(|o| o.node_id.clone()),
+            origin_host: r.origin.as_ref().and_then(|o| o.host.clone()),
         }
     }
 }
@@ -238,6 +246,13 @@ pub fn validate_record(r: &CircuitRecord) -> Result<(), String> {
         finite("spice.ideal_hz", s.ideal_hz)?;
         finite("spice.predicted_hz", s.predicted_hz)?;
     }
+    match &r.interwoven {
+        Some(section) => crate::discovery::interweave::validate_section(section)?,
+        None if r.aarnn.kernel == crate::discovery::interweave::KIND => {
+            return Err("an interwoven record needs its interwoven section".into());
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -267,6 +282,7 @@ fn load(path: &Path) -> Result<Arc<CircuitEntry>, String> {
     Ok(Arc::new(CircuitEntry {
         id: stem,
         hash: content_hash(&record),
+        body: aarnn_fpaa_orchestrator::circuit::body_hash(&record),
         record,
         file: path.to_path_buf(),
         mtime: meta.modified().ok(),
@@ -302,6 +318,11 @@ impl Store {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Drops a record whose file storage pruning deleted.
+    pub fn forget(&self, id: &str) -> Option<Arc<CircuitEntry>> {
+        self.circuits.write().expect("store lock").remove(id)
     }
 
     pub fn len(&self) -> usize {
@@ -464,17 +485,19 @@ impl Store {
     }
 
     /// Store a validated record atomically (blocking; hold `ingest_lock`).
-    /// Returns the entry and whether it was new; identical content already
-    /// present is not written again.
+    /// Returns the entry and whether it was new. The same logged event
+    /// already present is not written again, whatever id either copy has
+    /// (a node pushing a legacy record under its global id after it was
+    /// backfilled by hand under the old one stores it once).
     pub fn ingest(&self, record: CircuitRecord) -> Result<(Arc<CircuitEntry>, bool), String> {
         validate_record(&record)?;
-        let hash = content_hash(&record);
+        let body = aarnn_fpaa_orchestrator::circuit::body_hash(&record);
         if let Some(existing) = self
             .circuits
             .read()
             .expect("store lock")
             .values()
-            .find(|e| e.hash == hash)
+            .find(|e| e.body == body)
         {
             return Ok((existing.clone(), false));
         }

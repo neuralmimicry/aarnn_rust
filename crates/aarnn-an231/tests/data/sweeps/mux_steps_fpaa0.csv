@@ -1,0 +1,397 @@
+utc,window,step,temp_c,base_temp_c,throttled,pins_ok
+06:56:19,1,program muxA.ahf,53.0,53.0,0x0,true
+06:56:19,1,poke bank 10 byte 29 = 0x10,54.5,53.0,0x0,true
+06:56:20,1,poke bank 10 byte 29 = 0x1A,53.5,53.0,0x0,true
+06:56:20,1,poke bank 10 byte 29 = 0x11,54.0,53.0,0x0,true
+06:56:20,1,poke bank 10 byte 29 = 0x1A,53.5,53.0,0x0,true
+06:56:21,1,poke bank 10 byte 29 = 0x12,54.0,53.0,0x0,true
+06:56:21,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+06:56:21,1,poke bank 10 byte 29 = 0x13,55.0,53.0,0x0,true
+06:56:22,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+06:56:22,1,poke bank 10 byte 29 = 0x14,54.0,53.0,0x0,true
+06:56:22,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+06:56:22,1,poke bank 10 byte 29 = 0x15,55.0,53.0,0x0,true
+06:56:23,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+06:56:23,1,poke bank 10 byte 29 = 0x16,56.4,53.0,0x0,true
+06:56:23,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+06:56:24,1,poke bank 10 byte 29 = 0x17,55.0,53.0,0x0,true
+06:56:24,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+06:56:24,1,poke bank 10 byte 29 = 0x18,55.0,53.0,0x0,true
+06:56:25,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+06:56:25,1,poke bank 10 byte 29 = 0x19,55.5,53.0,0x0,true
+06:56:25,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+06:56:25,1,poke bank 10 byte 29 = 0x1B,55.5,53.0,0x0,true
+06:56:26,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+06:56:26,1,poke bank 10 byte 29 = 0x1C,55.5,53.0,0x0,true
+06:56:26,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+06:56:27,1,poke bank 10 byte 29 = 0x1D,55.5,53.0,0x0,true
+06:56:27,1,poke bank 10 byte 29 = 0x1A,56.0,53.0,0x0,true
+06:56:27,1,poke bank 10 byte 29 = 0x1E,55.5,53.0,0x0,true
+06:56:28,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+06:56:28,1,poke bank 10 byte 29 = 0x1F,55.5,53.0,0x0,true
+06:56:28,1,poke bank 10 byte 29 = 0x1A,56.4,53.0,0x0,true
+06:57:26,1,poke bank 7 byte 3 = 0x50,54.5,53.0,0x0,true
+06:57:26,1,poke bank 7 byte 3 = 0x3C,55.0,53.0,0x0,true
+06:57:26,1,poke bank 9 byte 3 = 0x60,55.0,53.0,0x0,true
+06:57:27,1,poke bank 9 byte 3 = 0x99,55.0,53.0,0x0,true
+06:57:27,1,poke bank 5 byte 3 = 0x90,55.0,53.0,0x0,true
+06:57:27,1,poke bank 5 byte 3 = 0x78,55.0,53.0,0x0,true
+06:58:51,1,program muxB.ahf,54.5,53.0,0x0,true
+06:58:52,1,poke bank 4 byte 29 = 0x10,55.0,53.0,0x0,true
+06:58:52,1,poke bank 4 byte 29 = 0x1C,55.0,53.0,0x0,true
+06:58:52,1,poke bank 4 byte 29 = 0x11,54.0,53.0,0x0,true
+06:58:53,1,poke bank 4 byte 29 = 0x1C,55.0,53.0,0x0,true
+06:58:53,1,poke bank 4 byte 29 = 0x12,54.5,53.0,0x0,true
+06:58:53,1,poke bank 4 byte 29 = 0x1C,54.5,53.0,0x0,true
+06:58:54,1,poke bank 4 byte 29 = 0x13,55.0,53.0,0x0,true
+06:58:54,1,poke bank 4 byte 29 = 0x1C,54.5,53.0,0x0,true
+06:58:54,1,poke bank 4 byte 29 = 0x14,54.5,53.0,0x0,true
+06:58:55,1,poke bank 4 byte 29 = 0x1C,55.0,53.0,0x0,true
+06:58:55,1,poke bank 4 byte 29 = 0x15,55.5,53.0,0x0,true
+06:58:56,1,poke bank 4 byte 29 = 0x1C,56.0,53.0,0x0,true
+06:58:56,1,poke bank 4 byte 29 = 0x16,55.0,53.0,0x0,true
+06:58:56,1,poke bank 4 byte 29 = 0x1C,54.5,53.0,0x0,true
+06:58:56,1,poke bank 4 byte 29 = 0x17,55.0,53.0,0x0,true
+06:58:57,1,poke bank 4 byte 29 = 0x1C,55.5,53.0,0x0,true
+06:58:57,1,poke bank 4 byte 29 = 0x18,55.0,53.0,0x0,true
+06:58:57,1,poke bank 4 byte 29 = 0x1C,55.0,53.0,0x0,true
+06:58:57,1,poke bank 4 byte 29 = 0x19,55.0,53.0,0x0,true
+06:58:58,1,poke bank 4 byte 29 = 0x1C,55.5,53.0,0x0,true
+06:58:58,1,poke bank 4 byte 29 = 0x1A,55.5,53.0,0x0,true
+06:58:59,1,poke bank 4 byte 29 = 0x1C,55.0,53.0,0x0,true
+06:58:59,1,poke bank 4 byte 29 = 0x1B,54.5,53.0,0x0,true
+06:58:59,1,poke bank 4 byte 29 = 0x1C,55.0,53.0,0x0,true
+06:58:59,1,poke bank 4 byte 29 = 0x1D,55.0,53.0,0x0,true
+06:59:00,1,poke bank 4 byte 29 = 0x1C,55.0,53.0,0x0,true
+06:59:00,1,poke bank 4 byte 29 = 0x1E,55.0,53.0,0x0,true
+06:59:00,1,poke bank 4 byte 29 = 0x1C,54.5,53.0,0x0,true
+06:59:01,1,poke bank 4 byte 29 = 0x1F,56.4,53.0,0x0,true
+06:59:01,1,poke bank 4 byte 29 = 0x1C,54.5,53.0,0x0,true
+06:59:48,1,program muxD.ahf,54.5,53.0,0x0,true
+06:59:49,1,poke bank 3 byte 17 = 0x10,55.0,53.0,0x0,true
+06:59:49,1,poke bank 3 byte 17 = 0x1C,54.5,53.0,0x0,true
+06:59:49,1,poke bank 3 byte 17 = 0x11,55.5,53.0,0x0,true
+06:59:50,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+06:59:50,1,poke bank 3 byte 17 = 0x12,54.5,53.0,0x0,true
+06:59:50,1,poke bank 3 byte 17 = 0x1C,56.0,53.0,0x0,true
+06:59:50,1,poke bank 3 byte 17 = 0x13,55.0,53.0,0x0,true
+06:59:51,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+06:59:51,1,poke bank 3 byte 17 = 0x14,54.5,53.0,0x0,true
+06:59:51,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+06:59:52,1,poke bank 3 byte 17 = 0x15,54.5,53.0,0x0,true
+06:59:52,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+06:59:52,1,poke bank 3 byte 17 = 0x16,55.0,53.0,0x0,true
+06:59:53,1,poke bank 3 byte 17 = 0x1C,55.0,53.0,0x0,true
+06:59:53,1,poke bank 3 byte 17 = 0x17,55.5,53.0,0x0,true
+06:59:53,1,poke bank 3 byte 17 = 0x1C,54.5,53.0,0x0,true
+06:59:54,1,poke bank 3 byte 17 = 0x18,55.5,53.0,0x0,true
+06:59:54,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+06:59:54,1,poke bank 3 byte 17 = 0x19,55.0,53.0,0x0,true
+06:59:55,1,poke bank 3 byte 17 = 0x1C,54.5,53.0,0x0,true
+06:59:55,1,poke bank 3 byte 17 = 0x1A,56.0,53.0,0x0,true
+06:59:55,1,poke bank 3 byte 17 = 0x1C,54.5,53.0,0x0,true
+06:59:55,1,poke bank 3 byte 17 = 0x1B,55.0,53.0,0x0,true
+06:59:56,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+06:59:56,1,poke bank 3 byte 17 = 0x1D,55.0,53.0,0x0,true
+06:59:56,1,poke bank 3 byte 17 = 0x1C,55.0,53.0,0x0,true
+06:59:56,1,poke bank 3 byte 17 = 0x1E,55.0,53.0,0x0,true
+06:59:57,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+06:59:57,1,poke bank 3 byte 17 = 0x1F,55.0,53.0,0x0,true
+06:59:58,1,poke bank 3 byte 17 = 0x1C,55.0,53.0,0x0,true
+07:00:46,1,program muxA.ahf,54.5,53.0,0x0,true
+07:00:46,1,poke bank 10 byte 6 = 0x01,54.0,53.0,0x0,true
+07:00:47,1,poke bank 10 byte 6 = 0x08,55.0,53.0,0x0,true
+07:00:47,1,poke bank 10 byte 6 = 0x02,54.0,53.0,0x0,true
+07:00:47,1,poke bank 10 byte 6 = 0x08,54.0,53.0,0x0,true
+07:00:47,1,poke bank 10 byte 6 = 0x04,55.0,53.0,0x0,true
+07:00:48,1,poke bank 10 byte 6 = 0x08,56.4,53.0,0x0,true
+07:00:48,1,poke bank 10 byte 6 = 0x10,55.0,53.0,0x0,true
+07:00:48,1,poke bank 10 byte 6 = 0x08,54.5,53.0,0x0,true
+07:00:49,1,poke bank 10 byte 6 = 0x20,55.5,53.0,0x0,true
+07:00:49,1,poke bank 10 byte 6 = 0x08,55.0,53.0,0x0,true
+07:00:49,1,poke bank 10 byte 6 = 0x40,56.0,53.0,0x0,true
+07:00:50,1,poke bank 10 byte 6 = 0x08,55.0,53.0,0x0,true
+07:00:50,1,poke bank 10 byte 6 = 0x80,55.0,53.0,0x0,true
+07:00:50,1,poke bank 10 byte 6 = 0x08,54.5,53.0,0x0,true
+07:00:51,1,program muxB.ahf,54.0,53.0,0x0,true
+07:00:51,1,poke bank 4 byte 6 = 0x01,54.5,53.0,0x0,true
+07:00:51,1,poke bank 4 byte 6 = 0x20,55.0,53.0,0x0,true
+07:00:51,1,poke bank 4 byte 6 = 0x02,55.0,53.0,0x0,true
+07:00:52,1,poke bank 4 byte 6 = 0x20,54.5,53.0,0x0,true
+07:00:52,1,poke bank 4 byte 6 = 0x04,55.5,53.0,0x0,true
+07:00:53,1,poke bank 4 byte 6 = 0x20,56.4,53.0,0x0,true
+07:00:53,1,poke bank 4 byte 6 = 0x08,56.0,53.0,0x0,true
+07:00:53,1,poke bank 4 byte 6 = 0x20,55.0,53.0,0x0,true
+07:00:53,1,poke bank 4 byte 6 = 0x10,55.0,53.0,0x0,true
+07:00:54,1,poke bank 4 byte 6 = 0x20,54.5,53.0,0x0,true
+07:00:54,1,poke bank 4 byte 6 = 0x40,55.5,53.0,0x0,true
+07:00:54,1,poke bank 4 byte 6 = 0x20,56.0,53.0,0x0,true
+07:00:54,1,poke bank 4 byte 6 = 0x80,55.0,53.0,0x0,true
+07:00:55,1,poke bank 4 byte 6 = 0x20,55.0,53.0,0x0,true
+07:01:43,1,program muxA.ahf,53.5,53.0,0x0,true
+07:01:43,1,poke bank 10 byte 6 = 0x01,54.0,53.0,0x0,true
+07:01:43,1,poke bank 10 byte 29 = 0x18,55.5,53.0,0x0,true
+07:01:43,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:01:44,1,poke bank 10 byte 29 = 0x19,54.5,53.0,0x0,true
+07:01:44,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:01:44,1,poke bank 10 byte 29 = 0x1B,54.0,53.0,0x0,true
+07:01:45,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:01:45,1,poke bank 10 byte 29 = 0x1C,54.5,53.0,0x0,true
+07:01:45,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+07:01:45,1,poke bank 10 byte 29 = 0x1D,55.0,53.0,0x0,true
+07:01:46,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:01:46,1,poke bank 10 byte 29 = 0x1E,55.5,53.0,0x0,true
+07:01:46,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:01:47,1,poke bank 10 byte 29 = 0x1F,54.5,53.0,0x0,true
+07:01:47,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:01:47,1,poke bank 10 byte 6 = 0x02,55.5,53.0,0x0,true
+07:01:47,1,poke bank 10 byte 29 = 0x18,55.0,53.0,0x0,true
+07:01:48,1,poke bank 10 byte 29 = 0x1A,56.0,53.0,0x0,true
+07:01:48,1,poke bank 10 byte 29 = 0x19,55.0,53.0,0x0,true
+07:01:49,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+07:01:49,1,poke bank 10 byte 29 = 0x1B,54.0,53.0,0x0,true
+07:01:49,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:01:49,1,poke bank 10 byte 29 = 0x1C,55.5,53.0,0x0,true
+07:01:50,1,poke bank 10 byte 29 = 0x1A,56.4,53.0,0x0,true
+07:01:50,1,poke bank 10 byte 29 = 0x1D,53.5,53.0,0x0,true
+07:01:50,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:01:50,1,poke bank 10 byte 29 = 0x1E,55.0,53.0,0x0,true
+07:01:51,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+07:01:51,1,poke bank 10 byte 29 = 0x1F,55.0,53.0,0x0,true
+07:01:51,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+07:01:52,1,poke bank 10 byte 6 = 0x08,56.0,53.0,0x0,true
+07:02:42,1,program muxG.ahf,54.0,53.0,0x0,true
+07:02:43,1,update muxG_cab2_120k.ahf,54.0,53.0,0x0,true
+07:02:43,1,update muxG_cab2_180k.ahf,53.5,53.0,0x0,true
+07:02:43,1,update muxG.ahf,54.5,53.0,0x0,true
+07:02:43,1,update muxG_cab3_60k.ahf,54.0,53.0,0x0,true
+07:02:44,1,update muxG_cab3_100k.ahf,54.0,53.0,0x0,true
+07:02:44,1,update muxG.ahf,54.5,53.0,0x0,true
+07:02:44,1,program muxK.ahf,54.5,53.0,0x0,true
+07:02:44,1,update muxK_cab2_120k.ahf,55.0,53.0,0x0,true
+07:02:45,1,update muxK_cab2_180k.ahf,54.5,53.0,0x0,true
+07:02:45,1,update muxK.ahf,55.5,53.0,0x0,true
+07:02:45,1,update muxK_cab3_60k.ahf,54.5,53.0,0x0,true
+07:02:45,1,update muxK_cab3_100k.ahf,55.5,53.0,0x0,true
+07:02:46,1,update muxK.ahf,55.0,53.0,0x0,true
+07:02:55,1,program muxF.ahf,54.5,53.0,0x0,true
+07:02:56,1,poke bank 10 byte 29 = 0x18,55.0,53.0,0x0,true
+07:02:56,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:02:56,1,poke bank 10 byte 29 = 0x19,54.5,53.0,0x0,true
+07:02:57,1,poke bank 10 byte 29 = 0x1A,56.0,53.0,0x0,true
+07:02:57,1,poke bank 10 byte 29 = 0x1B,54.5,53.0,0x0,true
+07:02:57,1,poke bank 10 byte 29 = 0x1A,53.5,53.0,0x0,true
+07:02:57,1,poke bank 10 byte 29 = 0x1C,54.5,53.0,0x0,true
+07:02:58,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+07:02:58,1,poke bank 10 byte 29 = 0x1D,54.5,53.0,0x0,true
+07:02:59,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:02:59,1,poke bank 10 byte 29 = 0x1E,55.0,53.0,0x0,true
+07:02:59,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:02:59,1,poke bank 10 byte 29 = 0x1F,55.5,53.0,0x0,true
+07:03:00,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+07:03:00,1,poke bank 3 byte 17 = 0x1D,55.5,53.0,0x0,true
+07:03:00,1,poke bank 10 byte 29 = 0x18,55.0,53.0,0x0,true
+07:03:01,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:03:01,1,poke bank 10 byte 29 = 0x19,55.0,53.0,0x0,true
+07:03:01,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:01,1,poke bank 10 byte 29 = 0x1B,54.0,53.0,0x0,true
+07:03:02,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:03:02,1,poke bank 10 byte 29 = 0x1C,54.0,53.0,0x0,true
+07:03:02,1,poke bank 10 byte 29 = 0x1A,56.0,53.0,0x0,true
+07:03:02,1,poke bank 10 byte 29 = 0x1D,55.0,53.0,0x0,true
+07:03:03,1,poke bank 10 byte 29 = 0x1A,56.4,53.0,0x0,true
+07:03:03,1,poke bank 10 byte 29 = 0x1E,55.5,53.0,0x0,true
+07:03:04,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:04,1,poke bank 10 byte 29 = 0x1F,55.5,53.0,0x0,true
+07:03:04,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:04,1,poke bank 3 byte 17 = 0x1C,54.5,53.0,0x0,true
+07:03:14,1,poke bank 3 byte 1 = 0x20,54.5,53.0,0x0,true
+07:03:14,1,poke bank 10 byte 29 = 0x18,54.5,53.0,0x0,true
+07:03:15,1,poke bank 10 byte 29 = 0x1A,55.0,53.0,0x0,true
+07:03:15,1,poke bank 10 byte 29 = 0x19,56.4,53.0,0x0,true
+07:03:15,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:15,1,poke bank 10 byte 29 = 0x1B,54.5,53.0,0x0,true
+07:03:16,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:03:16,1,poke bank 10 byte 29 = 0x1C,54.0,53.0,0x0,true
+07:03:16,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:17,1,poke bank 10 byte 29 = 0x1D,55.5,53.0,0x0,true
+07:03:17,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:17,1,poke bank 10 byte 29 = 0x1E,55.5,53.0,0x0,true
+07:03:18,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:18,1,poke bank 10 byte 29 = 0x1F,55.0,53.0,0x0,true
+07:03:18,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:18,1,poke bank 3 byte 17 = 0x1D,54.5,53.0,0x0,true
+07:03:19,1,poke bank 10 byte 29 = 0x18,55.5,53.0,0x0,true
+07:03:19,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:19,1,poke bank 10 byte 29 = 0x1C,55.5,53.0,0x0,true
+07:03:20,1,poke bank 10 byte 29 = 0x1A,54.5,53.0,0x0,true
+07:03:20,1,poke bank 10 byte 29 = 0x1E,56.0,53.0,0x0,true
+07:03:20,1,poke bank 10 byte 29 = 0x1A,55.5,53.0,0x0,true
+07:03:21,1,poke bank 3 byte 17 = 0x1C,55.5,53.0,0x0,true
+07:03:21,1,poke bank 3 byte 1 = 0xBD,55.5,53.0,0x0,true
+07:07:19,1,program bq_f040k.ahf,55.5,53.0,0x0,true
+07:07:19,1,update bq_f016k.ahf,56.0,53.0,0x0,true
+07:07:20,1,update bq_f020k.ahf,56.0,53.0,0x0,true
+07:07:20,1,update bq_f025k.ahf,56.0,53.0,0x0,true
+07:07:21,1,update bq_f030k.ahf,56.0,53.0,0x0,true
+07:07:22,1,update bq_f035k.ahf,56.9,53.0,0x0,true
+07:07:22,1,update bq_f040k.ahf,56.4,53.0,0x0,true
+07:07:23,1,update bq_f045k.ahf,56.0,53.0,0x0,true
+07:07:24,1,update bq_f050k.ahf,56.4,53.0,0x0,true
+07:07:24,1,update bq_f055k.ahf,56.4,53.0,0x0,true
+07:07:25,1,update bq_f060k.ahf,55.0,53.0,0x0,true
+07:07:26,1,update bq_f070k.ahf,55.5,53.0,0x0,true
+07:07:26,1,update bq_f080k.ahf,55.5,53.0,0x0,true
+07:07:27,1,update bq_f090k.ahf,56.4,53.0,0x0,true
+07:07:28,1,update bq_f100k.ahf,56.4,53.0,0x0,true
+07:07:28,1,update bq_f120k.ahf,56.0,53.0,0x0,true
+07:07:29,1,update bq_f040k.ahf,56.9,53.0,0x0,true
+07:07:29,1,poke bank 7 byte 4 = 0x08,56.0,53.0,0x0,true
+07:07:30,1,poke bank 7 byte 4 = 0x0D,56.9,53.0,0x0,true
+07:07:30,1,poke bank 7 byte 4 = 0x0A,57.4,53.0,0x0,true
+07:28:27,2,program bq_f040k.ahf,53.0,53.5,0x0,true
+07:28:30,2,poke bank 7 byte 3 = 0x03,54.0,53.5,0x0,true
+07:28:32,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:28:33,2,poke bank 7 byte 3 = 0x04,55.0,53.5,0x0,true
+07:28:35,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:28:37,2,poke bank 7 byte 3 = 0x05,54.0,53.5,0x0,true
+07:28:39,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:28:40,2,poke bank 7 byte 3 = 0x06,53.0,53.5,0x0,true
+07:28:42,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:28:44,2,poke bank 7 byte 3 = 0x07,54.5,53.5,0x0,true
+07:28:46,2,poke bank 7 byte 3 = 0x09,53.5,53.5,0x0,true
+07:28:48,2,poke bank 7 byte 3 = 0x08,54.0,53.5,0x0,true
+07:28:49,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:28:51,2,poke bank 7 byte 3 = 0x0A,54.5,53.5,0x0,true
+07:28:53,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:28:55,2,poke bank 7 byte 3 = 0x0C,53.5,53.5,0x0,true
+07:28:56,2,poke bank 7 byte 3 = 0x09,52.1,53.5,0x0,true
+07:28:58,2,poke bank 7 byte 3 = 0x0E,53.5,53.5,0x0,true
+07:29:00,2,poke bank 7 byte 3 = 0x09,54.5,53.5,0x0,true
+07:29:02,2,poke bank 7 byte 3 = 0x10,54.0,53.5,0x0,true
+07:29:04,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:29:05,2,poke bank 7 byte 3 = 0x14,53.5,53.5,0x0,true
+07:29:07,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:29:09,2,poke bank 7 byte 3 = 0x19,53.5,53.5,0x0,true
+07:29:11,2,poke bank 7 byte 3 = 0x09,54.0,53.5,0x0,true
+07:29:12,2,poke bank 7 byte 3 = 0x1E,54.0,53.5,0x0,true
+07:29:14,2,poke bank 7 byte 3 = 0x09,54.5,53.5,0x0,true
+07:29:16,2,poke bank 7 byte 7 = 0x06,54.5,53.5,0x0,true
+07:29:18,2,poke bank 7 byte 7 = 0x13,54.0,53.5,0x0,true
+07:29:19,2,poke bank 7 byte 7 = 0x08,54.5,53.5,0x0,true
+07:29:21,2,poke bank 7 byte 7 = 0x13,54.0,53.5,0x0,true
+07:29:23,2,poke bank 7 byte 7 = 0x0A,53.5,53.5,0x0,true
+07:29:25,2,poke bank 7 byte 7 = 0x13,53.5,53.5,0x0,true
+07:29:26,2,poke bank 7 byte 7 = 0x0D,53.5,53.5,0x0,true
+07:29:28,2,poke bank 7 byte 7 = 0x13,55.0,53.5,0x0,true
+07:29:30,2,poke bank 7 byte 7 = 0x10,55.0,53.5,0x0,true
+07:29:32,2,poke bank 7 byte 7 = 0x13,54.0,53.5,0x0,true
+07:29:33,2,poke bank 7 byte 7 = 0x18,54.5,53.5,0x0,true
+07:29:35,2,poke bank 7 byte 7 = 0x13,54.0,53.5,0x0,true
+07:29:37,2,poke bank 7 byte 7 = 0x1E,53.0,53.5,0x0,true
+07:29:39,2,poke bank 7 byte 7 = 0x13,54.0,53.5,0x0,true
+07:29:41,2,poke bank 7 byte 7 = 0x26,54.0,53.5,0x0,true
+07:29:42,2,poke bank 7 byte 7 = 0x13,55.0,53.5,0x0,true
+07:29:44,2,poke bank 7 byte 7 = 0x30,55.5,53.5,0x0,true
+07:29:46,2,poke bank 7 byte 7 = 0x13,54.5,53.5,0x0,true
+07:29:48,2,poke bank 7 byte 7 = 0x3C,54.5,53.5,0x0,true
+07:29:50,2,poke bank 7 byte 7 = 0x13,55.0,53.5,0x0,true
+07:29:51,2,poke bank 7 byte 4 = 0x06,54.0,53.5,0x0,true
+07:29:53,2,poke bank 7 byte 4 = 0x0D,54.5,53.5,0x0,true
+07:29:55,2,poke bank 7 byte 4 = 0x0A,54.0,53.5,0x0,true
+07:29:57,2,poke bank 7 byte 4 = 0x0D,54.5,53.5,0x0,true
+07:29:58,2,poke bank 7 byte 4 = 0x10,54.0,53.5,0x0,true
+07:30:00,2,poke bank 7 byte 4 = 0x0D,54.5,53.5,0x0,true
+07:30:02,2,poke bank 7 byte 4 = 0x14,54.5,53.5,0x0,true
+07:30:04,2,poke bank 7 byte 4 = 0x0D,54.5,53.5,0x0,true
+07:30:05,2,poke bank 7 byte 4 = 0x18,54.5,53.5,0x0,true
+07:30:07,2,poke bank 7 byte 4 = 0x0D,54.0,53.5,0x0,true
+07:30:09,2,poke bank 7 byte 2 = 0x08,53.5,53.5,0x0,true
+07:30:11,2,poke bank 7 byte 2 = 0x0D,55.0,53.5,0x0,true
+07:30:12,2,poke bank 7 byte 2 = 0x0A,54.0,53.5,0x0,true
+07:30:14,2,poke bank 7 byte 2 = 0x0D,54.0,53.5,0x0,true
+07:30:16,2,poke bank 7 byte 2 = 0x10,54.5,53.5,0x0,true
+07:30:18,2,poke bank 7 byte 2 = 0x0D,54.0,53.5,0x0,true
+07:30:19,2,poke bank 7 byte 2 = 0x14,53.5,53.5,0x0,true
+07:30:21,2,poke bank 7 byte 2 = 0x0D,54.5,53.5,0x0,true
+07:30:23,2,poke bank 7 byte 2 = 0x1A,53.5,53.5,0x0,true
+07:30:25,2,poke bank 7 byte 2 = 0x0D,53.5,53.5,0x0,true
+07:30:27,2,poke bank 7 byte 0 = 0x23,53.5,53.5,0x0,true
+07:30:28,2,poke bank 7 byte 0 = 0x46,55.0,53.5,0x0,true
+07:30:30,2,poke bank 7 byte 0 = 0x8C,54.0,53.5,0x0,true
+07:30:32,2,poke bank 7 byte 0 = 0x46,54.5,53.5,0x0,true
+07:30:34,2,poke bank 7 byte 6 = 0x4A,54.5,53.5,0x0,true
+07:30:35,2,poke bank 7 byte 6 = 0x94,54.0,53.5,0x0,true
+07:30:37,2,poke bank 7 byte 6 = 0xD0,53.5,53.5,0x0,true
+07:30:39,2,poke bank 7 byte 6 = 0x94,53.5,53.5,0x0,true
+07:30:42,2,update bqr_f016k.ahf,54.5,53.5,0x0,true
+07:30:45,2,update bqr_f025k.ahf,55.0,53.5,0x0,true
+07:30:48,2,update bqr_f030k.ahf,53.0,53.5,0x0,true
+07:30:51,2,update bqr_f035k.ahf,53.5,53.5,0x0,true
+07:30:54,2,update bqr_f040k.ahf,53.5,53.5,0x0,true
+07:30:56,2,update bqr_f050k.ahf,54.5,53.5,0x0,true
+07:30:59,2,update bqr_f080k.ahf,54.5,53.5,0x0,true
+07:31:02,2,update bqr_f090k.ahf,54.5,53.5,0x0,true
+07:31:05,2,update bqr_f120k.ahf,54.5,53.5,0x0,true
+07:31:08,2,update bqo_f016k.ahf,54.0,53.5,0x0,true
+07:31:11,2,update bqo_f025k.ahf,54.0,53.5,0x0,true
+07:31:14,2,update bqo_f040k.ahf,53.5,53.5,0x0,true
+07:31:16,2,update bqo_f060k.ahf,53.5,53.5,0x0,true
+07:31:19,2,update bqo_f100k.ahf,54.0,53.5,0x0,true
+07:31:22,2,update bq_f040k.ahf,54.0,53.5,0x0,true
+07:31:24,2,poke bank 0 byte 9 = 250 --clk --experimental,55.0,53.5,0x0,true
+07:31:24,2,poke bank 0 byte 7 = 4 --clk --experimental,54.5,53.5,0x0,true
+07:31:29,2,poke bank 7 byte 3 = 0x05,55.0,53.5,0x0,true
+07:31:32,2,poke bank 7 byte 3 = 0x09,55.5,53.5,0x0,true
+07:31:35,2,poke bank 7 byte 3 = 0x10,55.5,53.5,0x0,true
+07:31:38,2,poke bank 7 byte 3 = 0x09,56.0,53.5,0x0,true
+07:31:41,2,poke bank 7 byte 4 = 0x08,54.5,53.5,0x0,true
+07:31:45,2,poke bank 7 byte 4 = 0x0D,56.0,53.5,0x0,true
+07:31:47,2,poke bank 0 byte 9 = 250 --clk --experimental,55.0,53.5,0x0,true
+07:31:47,2,poke bank 0 byte 7 = 20 --clk --experimental,55.5,53.5,0x0,true
+07:31:55,2,poke bank 7 byte 3 = 0x05,55.5,53.5,0x0,true
+07:32:02,2,poke bank 7 byte 3 = 0x09,54.5,53.5,0x0,true
+07:32:06,2,poke bank 7 byte 3 = 0x10,54.0,53.5,0x0,true
+07:32:13,2,poke bank 7 byte 3 = 0x09,54.5,53.5,0x0,true
+07:32:17,2,poke bank 7 byte 4 = 0x08,54.0,53.5,0x0,true
+07:32:24,2,poke bank 7 byte 4 = 0x0D,54.5,53.5,0x0,true
+07:32:29,2,poke bank 0 byte 7 = 2 --clk --experimental,54.0,53.5,0x0,true
+07:32:29,2,poke bank 0 byte 9 = 0 --clk --experimental,54.5,53.5,0x0,true
+07:32:31,2,program muxG.ahf,54.0,53.5,0x0,true
+07:32:33,2,poke bank 0 byte 9 = 250 --clk --experimental,55.0,53.5,0x0,true
+07:32:33,2,poke bank 0 byte 7 = 16 --clk --experimental,55.0,53.5,0x0,true
+07:32:38,2,poke bank 7 byte 3 = 0x50,55.5,53.5,0x0,true
+07:32:42,2,poke bank 7 byte 3 = 0x3C,55.5,53.5,0x0,true
+07:32:44,2,poke bank 5 byte 3 = 0x5A,56.4,53.5,0x0,true
+07:32:48,2,poke bank 5 byte 3 = 0x78,56.0,53.5,0x0,true
+07:32:51,2,poke bank 0 byte 7 = 64 --clk --experimental,55.0,53.5,0x0,true
+07:33:00,2,poke bank 7 byte 3 = 0x50,55.5,53.5,0x0,true
+07:33:08,2,poke bank 7 byte 3 = 0x3C,54.5,53.5,0x0,true
+07:33:12,2,poke bank 0 byte 7 = 2 --clk --experimental,55.0,53.5,0x0,true
+07:33:12,2,poke bank 0 byte 9 = 0 --clk --experimental,56.4,53.5,0x0,true
+07:54:21,3,program muxP.ahf,52.5,52.5,0x0,true
+07:54:23,3,poke bank 0 byte 9 = 250 --clk --experimental,53.5,52.5,0x0,true
+07:54:23,3,poke bank 0 byte 7 = 16 --clk --experimental,53.5,52.5,0x0,true
+07:54:33,3,poke bank 9 byte 5 = 0x2E,55.5,52.5,0x0,true
+07:54:42,3,poke bank 9 byte 5 = 0xB9,56.4,52.5,0x0,true
+07:54:47,3,poke bank 9 byte 5 = 0x5C,56.0,52.5,0x0,true
+07:54:56,3,poke bank 9 byte 5 = 0xB9,56.4,52.5,0x0,true
+07:55:01,3,poke bank 9 byte 5 = 0xFF,56.0,52.5,0x0,true
+07:55:11,3,poke bank 9 byte 5 = 0xB9,57.4,52.5,0x0,true
+08:16:21,4,program muxP.ahf,52.5,53.5,0x0,true
+08:16:23,4,poke bank 0 byte 9 = 250 --clk --experimental,53.0,53.5,0x0,true
+08:16:23,4,poke bank 0 byte 7 = 16 --clk --experimental,53.5,53.5,0x0,true
+08:16:27,4,poke bank 3 byte 1 = 0x10,54.5,53.5,0x0,true
+08:16:29,4,poke bank 3 byte 1 = 0x20,53.5,53.5,0x0,true
+08:16:29,4,poke bank 3 byte 1 = 0x40,54.5,53.5,0x0,true
+08:16:32,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:32,4,poke bank 3 byte 1 = 0x60,54.5,53.5,0x0,true
+08:16:34,4,poke bank 3 byte 1 = 0x20,54.5,53.5,0x0,true
+08:16:34,4,poke bank 3 byte 1 = 0x80,54.5,53.5,0x0,true
+08:16:36,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:36,4,poke bank 3 byte 1 = 0xA0,55.0,53.5,0x0,true
+08:16:39,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:39,4,poke bank 3 byte 1 = 0xBD,55.5,53.5,0x0,true
+08:16:41,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:42,4,poke bank 0 byte 7 = 2 --clk --experimental,56.0,53.5,0x0,true
+08:16:42,4,poke bank 0 byte 9 = 0 --clk --experimental,56.0,53.5,0x0,true

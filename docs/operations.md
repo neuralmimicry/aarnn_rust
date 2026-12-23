@@ -92,6 +92,302 @@ NM_LOG_DISK_STOP_FREE_BYTES=268435456 \
 target/debug/aarnn_rust --ui
 ```
 
+## GPU sharing: nm-gpu
+
+`nm-gpu` (crate `crates/nm-gpu`, installed by the aarnn-rust package and also
+released as its own `nm-gpu-<version>-<platform>.tar.gz`) decides whether a GPU
+is spare for a purpose without taking VRAM that Gail's llama.cpp servers hold
+or will need. AARNN, Webots, dphys and the other simulators ask it before
+using a GPU.
+
+```bash
+nm-gpu status                                  # GPUs, users, Gail, leases, spare MiB
+nm-gpu lease --purpose webots --need-mib 1024 --pid "$PID"   # exit 0/3/4
+nm-gpu unlease --purpose webots --pid "$PID"
+nm-gpu release-request                         # ask every holder to give its GPU back
+nm-gpu decide --purpose webots --need-mib 1024 # advisory: would it be spare now?
+```
+
+Launchers use `lease`: it decides and records the reservation under the
+arbiter lock, exits 0 and prints `vendor=nvidia device=<index> uuid=<uuid>`
+when a GPU is spare, exits 3 and prints `reason=<why>` when none is, and exits
+4 when the host has no GPU (a host without the NVIDIA driver answers at once
+without running anything). The pid must be running and the caller's (any pid
+for root). `decide` takes no lock and records nothing, so two launchers that
+both `decide` would be handed the same VRAM; use it for status checks and for
+a holder re-checking its own GPU (`--holder-pid`). `unlease` without `--pid`
+drops every lease the caller holds for that purpose.
+
+Detection reads `/proc/driver/nvidia/gpus/*` and runs `nvidia-smi` queries
+bounded by a timeout (`NM_GPU_SMI_TIMEOUT_MS`, default 5000); it keeps no NVML
+handle. A GPU is spare only when Gail's resident VRAM, Gail's reservation,
+other leases and a margin (`margin_mib`, default 1024) still leave the
+requested MiB free. Gail's reservation is `gail_reserve_mib` plus whichever is
+larger, its floor or the peak it held in the last `gail_memory_secs` (900),
+minus what it holds now. Only that 900 s peak is remembered, in `/run`, so it
+is gone after a reboot or a long rotation; the floor is what protects Gail
+when a simulator starts before llama-server (after a reboot, during a
+rotation, while the failover watchdog has Gail on the CPU, while a server
+loads). **The floor is required.** A detected GPU is not spare until
+`gail_floor_mib` is set, including when the policy file is missing (reason
+`gail_floor_mib not configured; set 0 explicitly on hosts without Gail`). Set
+it to the VRAM Gail's largest model needs on every GPU host that runs Gail
+(sm00, sm01, n1sdp) and to an explicit `0` on GPU hosts without Gail; the
+swarmhpc role writes it. A floor of `0` on a GPU where Gail runs or ran in
+the last `gail_memory_secs` makes it not spare (`gail_floor_mib is 0 but
+Gail runs on this GPU; set its model size`), so a template default such as
+`{{ floor | default(0) }}` cannot satisfy the requirement unnoticed. A host may instead give a floor per GPU in
+`gail_floor_mib_by_gpu`, keyed by UUID or index: once that table has an entry
+the global floor is not used, every detected GPU needs its own entry, and a
+key that matches no detected GPU (a mistyped UUID) makes nothing spare.
+Leases count per pid: a pid's leases reserve what it has not allocated yet,
+and a holder re-checking its GPU is credited only VRAM it leased for that
+purpose, never VRAM it took without a lease. MiB figures read from the shared
+directory are capped at the GPU's size.
+
+A GPU is also not spare when its mean utilisation is above `max_util_pct`
+(default 80); when a llama-server (any `llama-server*` program, PR builds
+included) may resize itself at its next start (`--fit`, or `-ngl`/`--ctx-size`
+left to llama.cpp's default fit, including `-ngl -1`, `-ngl auto` and `-c 0`)
+or ollama runs on it (it sizes its layers to the VRAM free when it reloads a
+model), unless `allow_with_fit = true`; when more than `max_unaccounted_mib`
+(1024) of used VRAM belongs to no process nvidia-smi lists (an owner in
+another namespace may be Gail's); and for `release_hold_secs` (600) after a
+release request for it, unless Gail holds its full reservation again first,
+so VRAM freed for a rotation is not handed to the next lease. llama.cpp's
+`LLAMA_ARG_FIT`, `LLAMA_ARG_N_GPU_LAYERS` and `LLAMA_ARG_CTX_SIZE` count too
+when the server's environment is readable (the same user, or root); otherwise
+only its command line is known. `--query-compute-apps` leaves out graphics
+processes (Xorg, a Webots or other OpenGL window), so when compute processes
+leave more than `max_unaccounted_mib` unexplained nm-gpu also reads
+`nvidia-smi -q -x` and counts the graphics processes it lists; one whose
+memory the driver reports as N/A stays unexplained, so that GPU fails safe.
+The report is parsed as strict XML: output that is not well-formed (a
+process name with an unescaped `<` or `&`, a truncated report), a field
+repeated within a process or GPU, an element inside a field, or a process
+or GPU listed twice leaves the graphics processes unknown, and the GPU stays
+blocked. Because a name that closes its own entry can still add well-formed
+fake ones, the whole report is also rejected when a listed process has `<`
+or `>` in its name or command line, or its command line cannot be read.
+A compute process nm-gpu cannot identify (no
+pid or no process name from nvidia-smi, and no readable proc entry) counts as
+a resizing server. llama-server and ollama processes are always Gail's; so is
+any process whose name or command line contains an entry of
+`gail_process_match`. A holder's own VRAM counts as available to it only for
+the caller's own processes (any for root) and never for Gail's. Inside a
+container nothing is spare: nvidia-smi reports host pids, which cannot be
+matched with the container's, so decide on the host and pass the GPU in
+(`NM_GPU_CONTAINER=0` declares a `--pid=host` container). podman, docker,
+systemd-nspawn, LXC and Kubernetes (k3s/containerd) containers are
+recognised, as is any overlay root filesystem. A container on another root
+filesystem with a private cgroup namespace (`0::/`), its own `/proc` and no
+marker is not: there the unaccounted-VRAM check protects Gail only while
+Gail's servers are resident, so run simulators that ask nm-gpu on the host or
+in a recognised container. The policy file is `/etc/neuralmimicry/nm-gpu.toml`
+(example in `/usr/share/doc/aarnn-rust/nm-gpu.toml.example`); it must be
+readable by the programs that ask, because an unreadable or invalid file makes
+nothing spare. `NM_GPU_CONFIG`, `NM_GPU_RUN_DIR`, `NM_GPU_PROC_ROOT`,
+`NM_GPU_NVIDIA_SMI` and `NM_GPU_CONTAINER` replace a policy input (test
+fixtures, and the container declaration above); whenever one is set, nm-gpu
+names it once on stderr and in `nm-gpu status`, so a value a service
+inherited cannot change the policy unnoticed.
+
+Leases and release requests live in `/run/nm-gpu` (mode 1777, created with a
+root-owned 0644 `arbiter.lock` by `/usr/lib/tmpfiles.d/nm-gpu.conf`; the
+tarball ships `nm-gpu.tmpfiles.conf` without installing it: copy it to
+`/etc/tmpfiles.d/nm-gpu.conf` and run `systemd-tmpfiles --create`). A
+directory that is missing and cannot be created, cannot be read, or where
+Gail's VRAM cannot be recorded makes nothing spare. A lease records its pid's
+start time and counts only while that process runs, so a reused pid does not
+inherit it. The directory is writable by everyone, so a file counts only when
+it is a regular file owned by the uid in its name (opened without following
+links, at most 1 MiB), and an ordinary user's lease only while its pid is
+that user's (root's may name any pid). A lease written by an older nm-gpu has
+no start time: it still reserves while its pid runs, but its pid is never
+signalled. When another user has planted a file under the caller's name,
+which the caller cannot remove from the sticky directory, the caller writes
+an alternate `<prefix>-<uid>.<random><suffix>` instead, trusted on the same
+terms. Services run with `ProtectSystem=strict` need
+`ReadWritePaths=/run/nm-gpu`, or their leases and Gail records fail and
+nothing is spare. Holders poll the request files (each
+user's requests of the last 10 minutes are kept, so a second request does not
+hide the first); holders that leased with `--notify signal` also receive
+SIGUSR2, only on a pid the lease's owner may claim and never on a process
+that is or may be Gail's. Timestamps more than a minute in the future are
+ignored. A caller waits at most 10 s for the arbiter lock, then fails instead
+of hanging; `release-request` takes no lock, so Gail's model rotation can run
+`nm-gpu release-request` before it loads a model without waiting behind a
+lease.
+
+### AARNN on a shared GPU
+
+On a host with an NVIDIA GPU an AARNN process asks nm-gpu (purpose `aarnn`)
+before it touches the GPU; when the GPU is not spare it runs on the CPU. The
+lease asks for the device contexts the probe opens (`NM_GPU_AARNN_CONTEXT_MIB`,
+default 640: a CUDA and an OpenCL context) plus an estimate of the device
+buffers of every network that follows the global manager, and grows at the
+next poll when the networks grow (the GPU is given back if it is not spare for
+the grown need). `NM_GPU_AARNN_NEED_MIB` fixes the need instead.
+
+The accelerator starts (the latency probe, the gate below and the lease) on a
+background thread at the first step of a network that follows it; no step
+waits for it, and the networks step on the CPU until it is ready (up to about
+a minute). A spiking-simulator run that starts before then stays on the CPU.
+
+A background thread gives the GPU back when nm-gpu no longer finds it spare or
+a release request names `aarnn` (polled every `NM_GPU_AARNN_POLL_SECS`, default
+5), and takes it again after `NM_GPU_AARNN_REACQUIRE_CHECKS` (6) spare checks
+and at least `NM_GPU_AARNN_MIN_CPU_SECS` (120) on the CPU. A reacquire that
+fails (no usable manager, or a release request during the probe) waits twice
+as long each time, up to `NM_GPU_AARNN_RETRY_CAP_SECS` (3600). Giving the GPU
+back is immediate for new work; the lease itself is removed only once every
+holder has dropped the old manager, because its contexts and buffers take VRAM
+until then. Runners drop it at their next step boundary, and every loop that
+can keep a runner without stepping it drops it at the top of each pass, never
+waiting for a lock (the distributed node loop, held or paced included; the
+UI's sim thread; the workspace scheduler, per network; once a second for a
+runner stepped through the C interface (`nm_step`), such as a paused Webots or
+MuJoCo controller); the spiking simulator drops it at its next step. Device
+buffers are freed before the manager, so the lease never returns before the
+VRAM is free, and the context is torn down off the step thread (also when a
+runner is dropped). A holder that is slow to
+drop it is logged every minute (`[compute.lease] draining=1`). GA evaluations
+never use the GPU on such a host: their launches would share the main
+networks' queue and kernel locks and stall them, and an evaluation can run
+for minutes. If the lease thread cannot start or panics, the GPU is given back
+the same way and the process stays on the CPU.
+
+A lease that cannot be taken or recorded (a busy arbiter lock, or no usable
+`/run/nm-gpu`, as on a host without the package's tmpfiles entry) means the
+CPU. So does a GPU host whose `/etc/neuralmimicry/nm-gpu.toml` does not set
+Gail's floor (`gail_floor_mib`, an explicit `0` where Gail does not run): the
+`[compute.lease]` line then gives the reason `gail_floor_mib not configured`.
+A floor of `0` on a GPU where Gail runs keeps AARNN on the CPU too
+(`gail_floor_mib is 0 but Gail runs on this GPU`). So does a host with NVIDIA
+device nodes (`/dev/nvidiactl`, `/dev/nvidiaN`) whose GPUs nm-gpu cannot see
+(no `/proc/driver/nvidia/gpus`, as in a container without the driver's proc
+tree), WSL2 (whose GPU is `/dev/dxg`), and a host with more than one NVIDIA
+GPU. A device that does not
+certify the whole core pipeline (below) is not worth the VRAM: its context
+and lease are released. An `NM_GPU_*` hook inherited by the AARNN process is
+named once on its stderr. `NM_GPU_LEASE=0` turns arbitration off: the GPU is
+then used without a lease (plain device selection).
+
+Every device runs a bit-exact gate at start-up: a kernel is used only when its
+check ran and its results equal the CPU's bit for bit (NaN and the sign of
+zero aside); a kernel without a check is never certified. The checks compare
+with the runner's own CPU functions over IEEE edge cases (NaN, infinities,
+signed zeros, subnormals, extremes) and many values: every Izhikevich preset
+at several time steps, every plasticity rule and clamp form, homeostasis and
+growth eligibility. The
+`[compute.gate]` log line lists the certified kernels per backend; the core
+pipeline (neuron step, accumulation, filter, STP, plasticity) runs on the
+device only when all of it is certified. Plasticity still takes the CPU
+reference for a network the kernel cannot reproduce (a plastic-cell mask,
+graded activity, its own matrix rule or clamp, a layer shard), and a matrix
+whose launch fails falls back to that same reference. The device input stages
+(dense and morphology accumulation into the first hidden layer, learning of
+`w_in`) feed layer 0: a network whose sensory input targets another layer (the
+Human profile with two or more hidden layers feeds layer 1) gets its input and
+its `w_in` learning on the CPU, as the reference does. Accumulation over
+morphology synapses (the sparse routes into every hidden layer and the output)
+always runs on the CPU: those device routes scale each synapse by the current
+short-term-plasticity release instead of the release of the frame its delay
+reads, filter layer 0's synaptic current without its drives, give layer-0 cells
+without a sensory route no input and sum in another order, so they stay off
+until a bitwise test over real delayed synapses certifies them. The slow
+maintenance pass (synaptic scaling, Dale) and the structural Dale pass mark the
+device weight copies stale, so device learning continues from the maintained
+matrices. AARNN hidden-layer
+accumulation without morphology always runs on the CPU: the dense device route has no term for the recurrent
+currents or layer 0's theta, perceptual-error and random-energy drives. So
+does its output accumulation without morphology, which reads the last hidden
+layer's spikes of this step through the delay history. The dense device sums
+of LIF and Izhikevich networks upload the presynaptic spikes the reference
+reads from host state before each sum: the step-start spikes for backward
+sums and for the forward and output sums of the reference's parallel
+branches, this step's spikes on its sequential branches. The
+device synaptic filter takes the static acetylcholine gain; the dynamic ACh
+level is applied on the host after either filter, as on the CPU. A neuron
+step leaves the adaptive threshold and the refractory counter as they were
+while their branch is off. A network whose cells
+have different biology (a per-cell type profile) runs its AARNN transition
+stages (neuron step, accumulation, STP) on the CPU. A shard that stores only
+its own matrix rows, or whose matrices do not match its populations, never
+takes the device (nor starts it). Release decisions use
+the neuromodulated release probability, built after the neuromodulator update
+as on the CPU. Neuromodulation and morphology energy always run on the CPU. The backend that won the start-up latency probe
+is remembered in `~/.cache/aarnn/gpu-probe-*.json` (`NM_GPU_PROBE_CACHE=0`
+turns that off); the gate still runs every time.
+
+A device stage that cannot run falls back to the CPU and logs
+`transition=CPU_reference_fallback stage=...` (the first 8, then at powers of
+two). Stages skipped by design while a device serves the core pipeline (the
+cases above) count as fallbacks too, so the counts show every stage that does
+not reach the device. `NM_COMPUTE_FALLBACK_LOG_ALL=1` logs every one, so a per-stage tally
+shows which stages never reach the device.
+
+## Step cost: dense passes and slow maintenance
+
+`Runner::step` touches every dense weight matrix in a few places: long-term
+plasticity, the rate homeostat (every 10 ms), row-sum synaptic scaling, the
+Dale pass and the connection-presence counters. They are scheduled as follows.
+
+- **Layer ownership.** A layer shard (`layer_range` set by the distributed
+  worker) learns, scales, enforces Dale and counts presence only in matrices
+  whose rows are cells it computes: `w_in` and the recurrent and backward
+  matrices of layer `l` belong to `l`, forward matrix `l` to `l + 1`, `w_out`
+  to the output stage. A warm backup layer is not processed. An unsliced
+  runner (single node, web UI) owns every matrix.
+- **Row parallelism.** Every dense pass runs one matrix row at a time on the
+  Rayon pool when the matrix has at least `NM_SIM_PAR_MATRIX_COLD`/`_HOT`
+  cells. A row is always processed by the same sequential code, so results do
+  not depend on thread count or scheduling.
+- **Slow maintenance.** Synaptic scaling and the Dale pass are slow homeostatic
+  processes. They run every `NM_SLOW_MAINTENANCE_INTERVAL_MS` of simulated time
+  (default 5 ms; 5 steps at `dt` = 1 ms) as the closed form of that many
+  per-step passes, so their effect per second is unchanged: scaling multiplies
+  each row by the product of the per-step factors (a row that grows into the
+  `w_max` cap is scaled step by step), and a Dale blend with strictness at
+  least 0.5 (every shipped profile) is complete after one pass. Scaling on the
+  shipped profiles has a ~50 ms time constant; longer intervals are cheaper
+  but measurably change rates (on a 1200-cell test network the low-rate layer
+  fired ~18 % faster at 10 ms and ~43 % faster at 20 ms; 5 ms stayed within
+  run-to-run spread).
+  Learning and the rate homeostat stay on their own per-step cadences. A value
+  at or below `dt` restores the per-step schedule exactly; signed plasticity
+  bounds (`w_min < 0`) always use it.
+- **Dale at the point of change.** Between passes only sign-preserving rules
+  change weights. Synapses written by structural rules get Dale's principle
+  where they are written (the I/O and L2/3 to L4 floors) or in a Dale pass at
+  the end of the step (growth, pruning, morphology results, resizes), so no
+  step reads a wrong-signed synapse.
+- **Connection presence** is credited lazily per row and stays exact: at the
+  end of a step that changed structure, for the rows a floor or a maintenance
+  pass changed, and in full every 100 ms. Snapshots and the long-term
+  connection count include the pending steps.
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `NM_SLOW_MAINTENANCE_INTERVAL_MS` | `5` | Simulated ms between synaptic-scaling/Dale passes. `0` (or anything at or below `dt`) runs them every step exactly as before. |
+| `NM_SIM_PAR_MATRIX_COLD` / `NM_SIM_PAR_MATRIX_HOT` | `65536` / `4096` | Smallest matrix (rows x cols) that runs its dense passes on Rayon. |
+| `NM_SIM_PAR_MAX_WORKERS`, `RAYON_NUM_THREADS` | all cores | Rayon parallelism of the step. |
+| `NM_METRICS_REPORT_INTERVAL_MS` | `2000` | Window of the `[METRICS REPORT]` phase timings. |
+
+`Runner::step/*` metrics break the step down by phase
+(`learning`, `rate_homeostasis`, `weight_maintenance`, `structural_dale`,
+`connection_presence`, `connection_presence_rows`, `structure_barrier`), and
+the `structure_changed/*` counters say which structural rule forced an
+end-of-step pass. To profile a snapshot offline:
+
+```bash
+cargo run --release --features growth3d,morpho --example runner_step_bench -- \
+  --snapshot latest.snapshot.json --steps 200 --warmup 3 --state-out state.json
+```
+
+Two runs with the same arguments print the same `digest`; `--check-dale`
+records the largest number of Dale violations seen after any step.
+
 ## Large networks: preload, load commands and launch health
 
 Connectome-scale networks (the 20,048-neuron FAFB fly: a 693 MB compact or
@@ -513,6 +809,22 @@ error instead of holding the request open: connecting is bounded by
 `NM_WEB_UI_CLUSTER_RPC_TIMEOUT_MS` (default 120000). Snapshot downloads that
 stream a whole network keep their own 6 h bound.
 
+### Request body limits
+
+Each route class has its own body limit. A body over the limit gets `413`
+before the gateway reads the rest of it.
+
+| Routes | Default | Setting |
+|---|---|---|
+| Network and snapshot uploads: workspace create, workspace import, `/api/update_network` | 512 MiB | `NM_GRPC_MAX_MESSAGE_BYTES`, because these bodies are forwarded as one gRPC message |
+| AER inject and infer, `/api/aer/stream`, `/api/llm/mirror`, FPV jobs | 64 MiB | `NM_WEB_UI_DATA_BODY_LIMIT_BYTES` |
+| Every other `/api` route | 2 MiB | `NM_WEB_UI_BODY_LIMIT_BYTES` |
+
+Values below 64 KiB are ignored. `/api/aer/stream` checks the caller's grant
+for the brain before it reads the body when the query names `network_id`.
+Otherwise it reads at most the first frame (1 MiB), checks the grant for the
+network that frame names, and only then reads further.
+
 With hosted tenancy enabled (`NM_TENANCY_ENTITLEMENTS_URL`), the cluster
 routes are also scoped to the caller. Operators holding `aarnn:control` keep
 cluster-wide access. For everyone else:
@@ -537,6 +849,44 @@ The web UI's runtime scheduler saves each running workspace while it steps. A la
 Explicit saves and stops still write a snapshot immediately. On SIGTERM or Ctrl-C the web UI stops accepting connections, then saves every running workspace before exiting; each save is bounded by `NM_RUNTIME_SHUTDOWN_SAVE_TIMEOUT_SECS` (default 20 s, inside Kubernetes' default 30 s grace period). Only a crash or a kill can lose progress, and then at most one autosave interval.
 
 A save or control action (save, reset, repeat, import, delete) first pauses the workspace's scheduler, waits up to 30 s for the in-flight step to finish, and then takes the workspace lease. Before this, a workspace that stepped on every tick could re-take the lease ahead of each retry and starve a manual save until it timed out.
+
+## Cluster gRPC transport
+
+Every internal gRPC connection uses the same settings. This covers the
+orchestrator, nodes, web UI and management CLI. A peer that goes silent is
+found by HTTP/2 keepalive pings. With the defaults, its connection closes
+after about 70 s (ping interval plus timeout) instead of staying half-open
+until the OS gives up, which can take hours.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `NM_GRPC_KEEPALIVE_SECS` | `10` | HTTP/2 ping interval, client and server. `0` turns pings off. |
+| `NM_GRPC_KEEPALIVE_TIMEOUT_SECS` | the peer eviction window (`NM_ORCHESTRATOR_PEER_EVICT_SECS`, 60) | A connection whose ping is not answered within this time is closed. |
+| `NM_GRPC_TCP_KEEPALIVE_SECS` | `30` | TCP keepalive on every socket. `0` turns it off. The kernel answers these probes, so a busy node does not fail them. |
+| `NM_GRPC_SERVER_CONCURRENCY_PER_CONNECTION` | `256` | The most requests one connection runs at once on a server. Further requests queue. The limit counts a stream only until its handler returns, so open spike streams do not use it up. `0` removes the limit. |
+| `NM_GRPC_COMPRESSION` | off | `zstd` compresses this process's cluster gRPC traffic: the requests it sends to the orchestrator and nodes, and the responses it receives, including snapshot and warm-copy exports. |
+
+Keepalive must never close a connection sooner than the orchestrator would
+evict the peer behind it. Until simulation steps move off the tokio runtime
+(audit F01), a node whose workers are busy stepping can be slow to ack pings,
+because its connection tasks share that runtime. The eviction window was
+raised to 60 s on 12 Dec 2026 so that such nodes are not evicted in the middle
+of a multi-GB payload fetch. A ping timeout shorter than that window would cut
+the same snapshot and warm-refresh streams. The timeout therefore defaults to
+the eviction window. If `NM_GRPC_KEEPALIVE_SECS` plus
+`NM_GRPC_KEEPALIVE_TIMEOUT_SECS` comes to less than the window, the process
+warns at startup.
+
+Servers in this release accept zstd and answer in zstd when the caller asks
+for it. Older servers reject a compressed request with `Unimplemented`. For
+that reason:
+
+- Set `NM_GRPC_COMPRESSION=zstd` only after every orchestrator, node and web
+  UI runs this release or later.
+- Before rolling any of them back, unset the variable and restart the
+  clients.
+
+A client without the flag works with servers of either version.
 
 ## Promotion
 

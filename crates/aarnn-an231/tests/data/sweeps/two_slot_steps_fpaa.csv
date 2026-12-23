@@ -1,0 +1,133 @@
+utc,window,step,temp_c,base_temp_c,throttled,pins_ok
+11:26:16,A,program two_slot_primary.ahf,53.0,52.5,0x0,true
+11:26:17,A,fast measure after program,53.5,52.5,0x0,true
+11:26:19,A,status,53.5,52.5,0x0,true
+11:26:20,A,base_all,53.5,52.5,0x0,true
+11:26:20,A,base_pinP,53.5,52.5,0x0,true
+11:26:20,A,base_pinN,53.0,52.5,0x0,true
+11:26:20,A,base_pinP,53.5,52.5,0x0,true
+11:26:20,A,base_pinN,54.5,52.5,0x0,true
+11:26:20,A,base_pinP,54.5,52.5,0x0,true
+11:26:20,A,base_pinN,54.5,52.5,0x0,true
+11:26:21,A,base_pinP,54.5,52.5,0x0,true
+11:26:21,A,base_pinN,54.5,52.5,0x0,true
+11:26:21,A,base_cab,54.5,52.5,0x0,true
+11:26:21,A,base_cab,54.0,52.5,0x0,true
+11:26:25,A,rhythm_c0N_100k,52.5,52.5,0x0,true
+11:26:25,A,after_c0N_100k,53.5,52.5,0x0,true
+11:26:25,A,rhythm_c0P_120k,54.0,52.5,0x0,true
+11:26:25,A,after_c0P_120k,53.5,52.5,0x0,true
+11:26:25,A,rhythm_c0N_80k,53.5,52.5,0x0,true
+11:26:25,A,after_c0N_80k,53.5,52.5,0x0,true
+11:26:25,A,rhythm_c0P_148k,53.0,52.5,0x0,true
+11:26:26,A,after_c0P_148k,53.5,52.5,0x0,true
+11:26:28,A,rhythm_c1N_100k,52.5,52.5,0x0,true
+11:26:28,A,after_c1N_100k,53.0,52.5,0x0,true
+11:26:28,A,rhythm_c1P_120k,53.0,52.5,0x0,true
+11:26:28,A,after_c1P_120k,53.5,52.5,0x0,true
+11:26:28,A,rhythm_c1N_80k,53.5,52.5,0x0,true
+11:26:28,A,after_c1N_80k,53.0,52.5,0x0,true
+11:26:28,A,rhythm_c1P_148k,54.0,52.5,0x0,true
+11:26:28,A,after_c1P_148k,53.0,52.5,0x0,true
+11:26:30,A,rhythm_c2N_100k,53.5,52.5,0x0,true
+11:26:31,A,after_c2N_100k,53.5,52.5,0x0,true
+11:26:31,A,rhythm_c2P_120k,52.5,52.5,0x0,true
+11:26:31,A,after_c2P_120k,53.5,52.5,0x0,true
+11:26:31,A,rhythm_c2N_80k,53.5,52.5,0x0,true
+11:26:31,A,after_c2N_80k,54.0,52.5,0x0,true
+11:26:31,A,rhythm_c2P_148k,53.0,52.5,0x0,true
+11:26:31,A,after_c2P_148k,53.0,52.5,0x0,true
+11:26:33,A,rhythm_c3N_100k,52.5,52.5,0x0,true
+11:26:33,A,after_c3N_100k,54.0,52.5,0x0,true
+11:26:33,A,rhythm_c3P_120k,52.5,52.5,0x0,true
+11:26:33,A,after_c3P_120k,54.0,52.5,0x0,true
+11:26:33,A,rhythm_c3N_80k,54.5,52.5,0x0,true
+11:26:34,A,after_c3N_80k,54.0,52.5,0x0,true
+11:26:34,A,rhythm_c3P_148k,54.5,52.5,0x0,true
+11:26:34,A,after_c3P_148k,54.0,52.5,0x0,true
+11:26:36,A,osc_c2N,53.5,52.5,0x0,true
+11:26:36,A,after_osc_c2N,53.5,52.5,0x0,true
+11:26:37,A,osc_c2P,54.0,52.5,0x0,true
+11:26:37,A,after_osc_c2P,54.0,52.5,0x0,true
+11:26:42,A,band_c0N,52.5,52.5,0x0,true
+11:26:42,A,band_c0P,54.0,52.5,0x0,true
+11:26:44,A,rhythm_c0N_8.0,54.0,52.5,0x0,true
+11:26:45,A,slow_c0_N8.0_readN,54.0,52.5,0x0,true
+11:26:47,A,slow_c0_N8.0_readN,55.0,52.5,0x0,true
+11:26:48,A,rhythm_c0P_6.0,54.0,52.5,0x0,true
+11:26:50,A,slow_c0_P6.0_readN,55.5,52.5,0x0,true
+11:26:51,A,slow_c0_P6.0_readP,56.0,52.5,0x0,true
+11:26:53,A,slow_c0_P6.0_readN,56.0,52.5,0x0,true
+11:26:54,A,slow_c0_P6.0_readP,56.4,52.5,0x0,true
+11:26:55,A,rhythm_c0N_10.0,53.5,52.5,0x0,true
+11:26:57,A,slow_c0_N10.0_readN,54.0,52.5,0x0,true
+11:26:58,A,slow_c0_N10.0_readP,55.0,52.5,0x0,true
+11:26:59,A,slow_c0_N10.0_readN,55.0,52.5,0x0,true
+11:27:00,A,slow_c0_N10.0_readP,56.9,52.5,0x0,true
+11:27:01,A,clock0 back to 2 (--clk),54.5,52.5,0x0,true
+11:27:01,A,sys1 back to 0 (--clk),56.0,52.5,0x0,true
+11:49:23,B,program two_slot_primary.ahf,54.0,53.0,0x0,true
+11:49:24,B,fast measure after program,54.5,53.0,0x0,true
+11:49:26,B,status,54.0,53.0,0x0,true
+11:49:26,B,base_all,54.0,53.0,0x0,true
+11:49:26,B,nominal_N52k,53.0,53.0,0x0,true
+11:49:26,B,nominal_N52k_read,54.0,53.0,0x0,true
+11:49:26,B,nominal_N52k_read,54.0,53.0,0x0,true
+11:49:27,B,nominal_N67k,53.0,53.0,0x0,true
+11:49:28,B,nominal_N67k_read,53.5,53.0,0x0,true
+11:49:28,B,nominal_N67k_read,54.0,53.0,0x0,true
+11:49:29,B,nominal_N91k,54.0,53.0,0x0,true
+11:49:29,B,nominal_N91k_read,54.0,53.0,0x0,true
+11:49:29,B,nominal_N91k_read,52.5,53.0,0x0,true
+11:49:30,B,nominal_N117k,54.0,53.0,0x0,true
+11:49:31,B,nominal_N117k_read,53.0,53.0,0x0,true
+11:49:31,B,nominal_N117k_read,55.0,53.0,0x0,true
+11:49:32,B,nominal_N143k,53.0,53.0,0x0,true
+11:49:32,B,nominal_N143k_read,52.5,53.0,0x0,true
+11:49:32,B,nominal_N143k_read,55.0,53.0,0x0,true
+11:49:34,B,nominal_P_unchanged,54.5,53.0,0x0,true
+11:49:49,B,before calibrate,53.0,53.0,0x0,true
+11:52:02,B,calibrate_c0N,56.0,53.0,0x0,true
+11:52:12,B,table_N52k,55.0,53.0,0x0,true
+11:52:13,B,table_N52k_read,55.5,53.0,0x0,true
+11:52:13,B,table_N52k_read,56.4,53.0,0x0,true
+11:52:14,B,table_N67k,55.0,53.0,0x0,true
+11:52:14,B,table_N67k_read,55.5,53.0,0x0,true
+11:52:14,B,table_N67k_read,55.0,53.0,0x0,true
+11:52:15,B,table_N91k,54.5,53.0,0x0,true
+11:52:16,B,table_N91k_read,55.0,53.0,0x0,true
+11:52:16,B,table_N91k_read,56.0,53.0,0x0,true
+11:52:17,B,table_N117k,54.5,53.0,0x0,true
+11:52:17,B,table_N117k_read,55.5,53.0,0x0,true
+11:52:17,B,table_N117k_read,56.9,53.0,0x0,true
+11:52:18,B,table_N143k,55.5,53.0,0x0,true
+11:52:19,B,table_N143k_read,55.0,53.0,0x0,true
+11:52:19,B,table_N143k_read,56.0,53.0,0x0,true
+11:52:20,B,table_P_unchanged,56.4,53.0,0x0,true
+11:52:31,B,band_c0N,55.0,53.0,0x0,true
+11:52:34,B,slow_rhythm_c0N_8.0,54.0,53.0,0x0,true
+11:52:36,B,slow_c0N8.0_readN,54.5,53.0,0x0,true
+11:52:40,B,slow_c0N8.0_readN,55.5,53.0,0x0,true
+11:52:45,B,slow_rhythm_c0N_10.0,55.5,53.0,0x0,true
+11:52:46,B,slow_c0N10.0_readN,55.0,53.0,0x0,true
+11:52:51,B,slow_c0N10.0_readN,56.0,53.0,0x0,true
+11:52:55,B,slow_rhythm_c0P_8.0,54.0,53.0,0x0,true
+11:52:57,B,slow_c0P8.0_readP,55.0,53.0,0x0,true
+11:53:01,B,slow_c0P8.0_readP,54.5,53.0,0x0,true
+11:53:06,B,slow_c0P8.0_readN,56.0,53.0,0x0,true
+11:53:11,B,watcher_kill,57.9,53.0,0x0,false
+11:53:11,B,clock0 back to 2 (--clk),56.4,53.0,0x0,true
+11:53:11,B,sys1 back to 0 (--clk),57.4,53.0,0x0,true
+12:15:29,C,program two_slot_primary.ahf,53.5,53.0,0x0,true
+12:15:30,C,fast measure after program,53.0,53.0,0x0,true
+12:15:32,C,status,53.0,53.0,0x0,true
+12:15:33,C,band_c0N,53.5,53.0,0x0,true
+12:15:39,C,slow_osc_c0N_8,54.5,53.0,0x0,true
+12:15:45,C,slow_rhythm_c0N_10.0,52.5,53.0,0x0,true
+12:15:46,C,slow_c0N10.0_readN,55.0,53.0,0x0,true
+12:15:51,C,slow_rhythm_c0N_6.0,53.0,53.0,0x0,true
+12:15:53,C,slow_c0N6.0_readN,54.5,53.0,0x0,true
+12:15:59,C,slow_rhythm_c0N_11.0,53.0,53.0,0x0,true
+12:16:00,C,slow_c0N11.0_readN,54.5,53.0,0x0,true
+12:16:06,C,clock0 back to 2 (--clk),55.0,53.0,0x0,true
+12:16:06,C,sys1 back to 0 (--clk),53.5,53.0,0x0,true

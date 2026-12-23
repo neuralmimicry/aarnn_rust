@@ -22,7 +22,9 @@ use crate::events::Event;
 use crate::fleet::{DemandReport, FleetError, Heartbeat, live};
 use crate::jobs::{JobError, Lookup};
 use crate::store::{CircuitEntry, now_unix, substrate_name, valid_id};
+use crate::usefulness::{self, Order};
 use crate::{App, capacity, comparison, metrics, pcb, spice};
+use aarnn_fpaa_orchestrator::working::{self, Use};
 
 type AppState = State<Arc<App>>;
 
@@ -62,6 +64,93 @@ fn circuit(app: &App, id: &str) -> ApiResult<Arc<CircuitEntry>> {
     app.store
         .get(id)
         .ok_or_else(|| ApiError::not_found("circuit_not_found", format!("no circuit '{id}'")))
+}
+
+// ---------------------------------------------------------------------------
+// the working gate
+
+/// Consumer-facing paths return only working circuits. `include=all` lists
+/// everything (AMES-internal views: the GUI and research APIs); `use`
+/// names the use the caller needs (`functional`, `biological`,
+/// `hardware`, `hardware_biological`).
+#[derive(Deserialize, Default)]
+pub struct GateQuery {
+    include: Option<String>,
+    #[serde(rename = "use")]
+    use_: Option<String>,
+}
+
+fn include_all(raw: Option<&str>) -> ApiResult<bool> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("working") => Ok(false),
+        Some("all") => Ok(true),
+        Some(other) => Err(ApiError::bad_request(
+            "invalid_include",
+            format!("include '{other}': use working (default) or all"),
+        )),
+    }
+}
+
+fn parse_use(raw: Option<&str>, default: Use) -> ApiResult<Use> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(default),
+        Some(u) => Use::parse(u).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_use",
+                format!("use '{u}': functional, biological, hardware or hardware_biological"),
+            )
+        }),
+    }
+}
+
+/// The hardware form of a use: fabrication and physical FPAAs.
+fn hardware_form(u: Use) -> Use {
+    if u.biological() {
+        Use::HardwareBiological
+    } else {
+        Use::Hardware
+    }
+}
+
+/// 409 `not_working` with the reasons, unless the record works for `u`.
+fn require_working(e: &CircuitEntry, u: Use) -> ApiResult<()> {
+    let why = working::record_refusals(&working::RecordEvidence::of(&e.record), u);
+    if why.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "not_working",
+        format!(
+            "circuit '{}' is not working for {} use: {}",
+            e.id,
+            u.name(),
+            why.join("; ")
+        ),
+    )
+    .with_detail(json!({
+        "circuit": e.id,
+        "use": u.name(),
+        "reasons": why,
+        "working_for": working::record_uses(&e.record).into_iter().map(Use::name).collect::<Vec<_>>(),
+        "hint": "only working circuits leave AMES; AMES-internal views may pass include=all",
+    })))
+}
+
+/// A circuit a consumer may use: working for the use asked (functional by
+/// default; the hardware form of it when `fabrication`), unless
+/// `include=all`.
+fn gated(app: &App, id: &str, q: &GateQuery, fabrication: bool) -> ApiResult<Arc<CircuitEntry>> {
+    let e = circuit(app, id)?;
+    if include_all(q.include.as_deref())? {
+        return Ok(e);
+    }
+    let mut u = parse_use(q.use_.as_deref(), Use::Functional)?;
+    if fabrication {
+        u = hardware_form(u);
+    }
+    require_working(&e, u)?;
+    Ok(e)
 }
 
 // ---------------------------------------------------------------------------
@@ -126,7 +215,14 @@ pub async fn metrics(State(app): AppState) -> Response {
                     .scan_errors
                     .load(std::sync::atomic::Ordering::Relaxed),
             },
-        )
+        ) + &crate::discovery::metrics(&app2)
+            + &metrics::render_storage(&app2.storage)
+            + &metrics::render_usefulness(&usefulness::rows(
+                &app2.store.all(),
+                &crate::discovery::storage_view(&app2).0,
+                &[],
+                &app2.cfg.usefulness,
+            ))
     })
     .await
     .unwrap_or_default();
@@ -141,12 +237,39 @@ pub struct ListQuery {
     substrate: Option<String>,
     layer: Option<String>,
     limit: Option<String>,
+    /// `usefulness` (default: interleaved across kernels and circuit
+    /// types), `global` or `newest`.
+    sort: Option<String>,
+    kernel: Option<String>,
+    #[serde(rename = "type")]
+    circuit_type: Option<String>,
 }
 
+fn parse_order(raw: Option<&str>) -> ApiResult<Order> {
+    Order::parse(raw.unwrap_or("")).ok_or_else(|| {
+        ApiError::bad_request(
+            "invalid_sort",
+            "sort must be usefulness (interleaved, default), global or newest",
+        )
+    })
+}
+
+fn opt(raw: &Option<String>) -> Option<&str> {
+    raw.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Circuit provenance records. Default: only records working for `use`
+/// (functional), ordered by usefulness (PROPOSED) interleaved across
+/// kernels and circuit types; `include=all`, `sort=global|newest`,
+/// `kernel` and `type` filters.
 pub async fn list_circuits(
     State(app): AppState,
     Query(q): Query<ListQuery>,
+    Query(g): Query<GateQuery>,
 ) -> ApiResult<Response> {
+    let all = include_all(g.include.as_deref())?;
+    let u = parse_use(g.use_.as_deref(), Use::Functional)?;
+    let how = parse_order(q.sort.as_deref())?;
     let substrate = match q
         .substrate
         .as_deref()
@@ -177,25 +300,153 @@ pub async fn list_circuits(
             .filter(|n| (1..=1000).contains(n))
             .ok_or_else(|| ApiError::bad_request("invalid_limit", "limit must be 1..1000"))?,
     };
-    let mut items: Vec<_> = app
-        .store
-        .all()
-        .iter()
-        .map(|e| e.summary())
-        .filter(|s| substrate.is_none_or(|w| s.substrate == w))
-        .filter(|s| layer.is_none_or(|l| s.layer == l))
-        .collect();
-    items.sort_by(|a, b| {
-        b.logged_unix_s
-            .total_cmp(&a.logged_unix_s)
-            .then(a.id.cmp(&b.id))
-    });
-    items.truncate(limit);
+    let kernel = opt(&q.kernel).map(str::to_string);
+    let ctype = opt(&q.circuit_type).map(str::to_string);
+    let app2 = app.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        let entries = app2.store.all();
+        let by_id: std::collections::HashMap<&str, &Arc<CircuitEntry>> =
+            entries.iter().map(|e| (e.id.as_str(), e)).collect();
+        let rows: Vec<usefulness::Row> = entries
+            .iter()
+            .filter(|e| all || working::record_working(&e.record, u))
+            .filter(|e| substrate.is_none_or(|w| substrate_name(e.record.substrate) == w))
+            .filter(|e| layer.is_none_or(|l| e.record.aarnn.layer == l))
+            .map(|e| usefulness::record_row(e, &app2.cfg.usefulness))
+            .filter(|r| kernel.as_deref().is_none_or(|k| r.kernel == k))
+            .filter(|r| ctype.as_deref().is_none_or(|t| r.circuit_type == t))
+            .collect();
+        usefulness::order(rows, how)
+            .into_iter()
+            .take(limit)
+            .filter_map(|r| {
+                let e = by_id.get(r.id.as_str())?;
+                let mut v = json!(e.summary());
+                v["circuit_type"] = json!(r.circuit_type);
+                v["working_for"] = json!(r.working_for);
+                v["usefulness"] = json!(r.usefulness);
+                v["rank"] = json!(r.rank);
+                v["kernel_rank"] = json!(r.kernel_rank);
+                Some(v)
+            })
+            .collect::<Vec<Value>>()
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("list worker: {e}")))?;
     Ok(json_no_store(StatusCode::OK, json!(items)))
 }
 
-pub async fn get_circuit(State(app): AppState, Path(id): Path<String>) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+#[derive(Deserialize)]
+pub struct UsefulnessQuery {
+    sort: Option<String>,
+    kernel: Option<String>,
+    #[serde(rename = "type")]
+    circuit_type: Option<String>,
+    /// `record` or `design`.
+    kind: Option<String>,
+    limit: Option<String>,
+}
+
+/// Every circuit permutation AMES holds (provenance records and kernel
+/// designs) with its usefulness (PROPOSED) and the uses it is working for,
+/// ordered by usefulness interleaved across kernels and circuit types.
+/// Only working circuits unless `include=all`.
+pub async fn usefulness_table(
+    State(app): AppState,
+    Query(q): Query<UsefulnessQuery>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let all = include_all(g.include.as_deref())?;
+    let u = match opt(&g.use_) {
+        None => None,
+        Some(x) => Some(parse_use(Some(x), Use::Functional)?),
+    };
+    let how = parse_order(q.sort.as_deref())?;
+    let kind = match opt(&q.kind) {
+        None => None,
+        Some(k @ ("record" | "design")) => Some(k.to_string()),
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                "invalid_kind",
+                format!("kind '{other}': record or design"),
+            ));
+        }
+    };
+    let limit = match opt(&q.limit) {
+        None => 2000,
+        Some(l) => l
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=20_000).contains(n))
+            .ok_or_else(|| ApiError::bad_request("invalid_limit", "limit must be 1..20000"))?,
+    };
+    let kernel = opt(&q.kernel).map(str::to_string);
+    let ctype = opt(&q.circuit_type).map(str::to_string);
+    let app2 = app.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let (results, _, _, promotions) = crate::discovery::storage_view(&app2);
+        let w = app2.cfg.usefulness;
+        let every = usefulness::rows(&app2.store.all(), &results, &promotions, &w);
+        let total = every.len();
+        let working_total = every.iter().filter(|r| r.working()).count();
+        let mut kernels: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        let mut types: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        for r in &every {
+            let k = kernels.entry(r.kernel.clone()).or_default();
+            k.0 += 1;
+            k.1 += usize::from(r.working());
+            let t = types.entry(r.circuit_type.clone()).or_default();
+            t.0 += 1;
+            t.1 += usize::from(r.working());
+        }
+        let rows: Vec<usefulness::Row> = every
+            .into_iter()
+            .filter(|r| match u {
+                Some(u) => r.works_for(u) || all,
+                None => r.working() || all,
+            })
+            .filter(|r| kind.as_deref().is_none_or(|k| r.kind == k))
+            .filter(|r| kernel.as_deref().is_none_or(|k| r.kernel == k))
+            .filter(|r| ctype.as_deref().is_none_or(|t| r.circuit_type == t))
+            .collect();
+        let shown = rows.len();
+        let rows: Vec<usefulness::Row> = usefulness::order(rows, how).into_iter().take(limit).collect();
+        let count = |m: std::collections::BTreeMap<String, (usize, usize)>| -> Vec<Value> {
+            m.into_iter()
+                .map(|(k, (n, w))| json!({"name": k, "circuits": n, "working": w}))
+                .collect()
+        };
+        json!({
+            "label": usefulness::LABEL,
+            "weights": w,
+            "include": if all { "all" } else { "working" },
+            "use": u.map(Use::name),
+            "order": match how { Order::Interleaved => "usefulness_interleaved", Order::Global => "usefulness_global", Order::Newest => "newest" },
+            "total": total,
+            "working": working_total,
+            "matching": shown,
+            "kernels": count(kernels),
+            "types": count(types),
+            "rows": rows,
+            "formula": "usefulness = weighted mean of possible, effective, practical, efficient and lowest cost (each 0..1); see docs/ames/hub-retention-and-ranking.md. PROPOSED: it orders and retains, it never changes a verdict.",
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("usefulness worker: {e}")))?;
+    Ok(json_no_store(StatusCode::OK, body))
+}
+
+/// Storage accounting, pressure and the pruning audit.
+pub async fn storage(State(app): AppState) -> Response {
+    json_no_store(StatusCode::OK, app.storage.view())
+}
+
+pub async fn get_circuit(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let e = gated(&app, &id, &g, false)?;
     let mut r = json_no_store(StatusCode::OK, json!(e.record));
     if let Ok(v) = HeaderValue::from_str(&format!("\"{}\"", e.hash)) {
         r.headers_mut().insert(header::ETAG, v);
@@ -203,8 +454,12 @@ pub async fn get_circuit(State(app): AppState, Path(id): Path<String>) -> ApiRes
     Ok(r)
 }
 
-pub async fn netlist(State(app): AppState, Path(id): Path<String>) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+pub async fn netlist(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let e = gated(&app, &id, &g, false)?;
     let spice = e
         .record
         .spice
@@ -222,8 +477,9 @@ pub async fn waveforms(
     State(app): AppState,
     Path(id): Path<String>,
     Query(q): Query<WaveQuery>,
+    Query(g): Query<GateQuery>,
 ) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+    let e = gated(&app, &id, &g, false)?;
     let periods = match q
         .periods
         .as_deref()
@@ -304,15 +560,22 @@ fn layout_lookup(app: &Arc<App>, e: &Arc<CircuitEntry>) -> ApiResult<Lookup<pcb:
         .layouts
         .get_or_start(&app.pool, &e.hash, &e.id, move |cancel| {
             let spice = entry.record.spice.as_ref().expect("checked above");
-            pcb::build_layout(&entry.id, &entry.hash, spice, cancel).map_err(|m| JobError {
-                cache: m != "cancelled",
-                message: m,
+            let combined = entry.record.interwoven.is_some();
+            pcb::build_layout(&entry.id, &entry.hash, spice, combined, cancel).map_err(|m| {
+                JobError {
+                    cache: m != "cancelled",
+                    message: m,
+                }
             })
         }))
 }
 
-pub async fn pcb_layout(State(app): AppState, Path(id): Path<String>) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+pub async fn pcb_layout(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let e = gated(&app, &id, &g, true)?;
     Ok(match layout_lookup(&app, &e)? {
         Lookup::Ready(l) => json_no_store(StatusCode::OK, json!(*l)),
         Lookup::Failed(m) => {
@@ -323,8 +586,12 @@ pub async fn pcb_layout(State(app): AppState, Path(id): Path<String>) -> ApiResu
     })
 }
 
-pub async fn pcb_svg(State(app): AppState, Path(id): Path<String>) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+pub async fn pcb_svg(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let e = gated(&app, &id, &g, true)?;
     Ok(match layout_lookup(&app, &e)? {
         Lookup::Ready(l) => {
             let svg = pcb::svg::render(&l);
@@ -365,14 +632,18 @@ fn iso8601(unix: f64) -> String {
     )
 }
 
-pub async fn kicad(State(app): AppState, Path(id): Path<String>) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+pub async fn kicad(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let e = gated(&app, &id, &g, true)?;
     let spice = e
         .record
         .spice
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no_netlist", "the record has no SPICE netlist"))?;
-    let (pkgs, _) = pcb::packages(spice)
+    let (pkgs, _) = pcb::packages(spice, e.record.interwoven.is_some())
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "pcb_failed", m))?;
     let body = pcb::kicad::netlist(
         &e.id,
@@ -387,20 +658,28 @@ pub async fn kicad(State(app): AppState, Path(id): Path<String>) -> ApiResult<Re
     Ok(r)
 }
 
-pub async fn bom(State(app): AppState, Path(id): Path<String>) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+pub async fn bom(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let e = gated(&app, &id, &g, true)?;
     let spice = e
         .record
         .spice
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no_netlist", "the record has no SPICE netlist"))?;
-    let b = crate::bom::bom(&e.id, spice)
+    let b = crate::bom::bom(&e.id, spice, e.record.interwoven.is_some())
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "pcb_failed", m))?;
     Ok(json_no_store(StatusCode::OK, json!(b)))
 }
 
-pub async fn comparison(State(app): AppState, Path(id): Path<String>) -> ApiResult<Response> {
-    let e = circuit(&app, &id)?;
+pub async fn comparison(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let e = gated(&app, &id, &g, false)?;
     let v = comparison::compare(&e, &app.results.decision_logs(), &app.results.experiments());
     Ok(json_no_store(StatusCode::OK, v))
 }
@@ -743,4 +1022,125 @@ mod tests {
         assert_eq!(super::iso8601(0.0), "1970-01-01T00:00:00Z");
         assert_eq!(super::iso8601(1_796_465_885.2), "2026-12-05T10:18:05Z");
     }
+}
+
+// ---------------------------------------------------------------------------
+// autonomous discovery
+
+async fn discovery_view(app: Arc<App>, f: fn(&App) -> Value) -> Response {
+    match tokio::task::spawn_blocking(move || f(&app)).await {
+        Ok(v) => json_no_store(StatusCode::OK, v),
+        Err(e) => ApiError::internal(format!("discovery worker: {e}")).into_response(),
+    }
+}
+
+/// The loop's state: mode, gates, priorities, queue, decisions with
+/// reasons, promotions, hardware windows waiting for a person, adviser
+/// notes.
+pub async fn discovery(State(app): AppState) -> Response {
+    discovery_view(app, crate::discovery::overview).await
+}
+
+/// Ranked candidates per kernel, context and device (Pareto fronts):
+/// working candidates only unless `include=all` (research view).
+pub async fn discovery_fronts(
+    State(app): AppState,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let all = include_all(g.include.as_deref())?;
+    match tokio::task::spawn_blocking(move || crate::discovery::fronts(&app, all)).await {
+        Ok(v) => Ok(json_no_store(StatusCode::OK, v)),
+        Err(e) => Err(ApiError::internal(format!("discovery worker: {e}"))),
+    }
+}
+
+/// The best-known design per kernel and context: what orchestrators pull.
+/// Only circuits working for `use` (functional by default) unless
+/// `include=all`.
+pub async fn discovery_best(
+    State(app): AppState,
+    Query(g): Query<GateQuery>,
+) -> ApiResult<Response> {
+    let all = include_all(g.include.as_deref())?;
+    let u = parse_use(g.use_.as_deref(), Use::Functional)?;
+    match tokio::task::spawn_blocking(move || crate::discovery::best_known(&app, u, all)).await {
+        Ok(v) => Ok(json_no_store(StatusCode::OK, v)),
+        Err(e) => Err(ApiError::internal(format!("discovery worker: {e}"))),
+    }
+}
+
+/// Interwoven merging: mode, the last pass (candidates, exclusions with
+/// reasons, groups), every recent evaluation with its selection physics,
+/// verification and benefit numbers, and the combined records.
+pub async fn discovery_interweave(State(app): AppState) -> Response {
+    discovery_view(app, crate::discovery::interweave::view).await
+}
+
+/// Measured-over-predicted history and drift from hardware records.
+pub async fn discovery_calibration(State(app): AppState) -> Response {
+    discovery_view(app, |a| {
+        json!(crate::discovery::calibration::compute(&a.store.all()))
+    })
+    .await
+}
+
+/// The kernel registry the loop plans from.
+pub async fn discovery_registry(State(app): AppState) -> Response {
+    json_no_store(
+        StatusCode::OK,
+        json!({
+            "registry": app.discovery.registry,
+            "error": app.discovery.registry_error,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct ApprovalBody {
+    decision: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// A person approves or rejects a hardware window (needs `ames:control`;
+/// refused when auth is off). Approval records the decision: an operator
+/// runs the window with the Pi.Ka tooling, AMES never does.
+pub async fn discovery_approval(
+    State(app): AppState,
+    access: Option<axum::Extension<crate::auth::Access>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let Some(axum::Extension(access)) = access.filter(|a| a.can_control) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ames_control_required",
+            "Approving a hardware window needs ames:control access (never granted with auth off).",
+        ));
+    };
+    let b: ApprovalBody = parse_json(&headers, &body, "approval")?;
+    let approve = match b.decision.as_str() {
+        "approve" => true,
+        "reject" => false,
+        _ => {
+            return Err(ApiError::bad_request(
+                "bad_decision",
+                "decision must be approve or reject",
+            ));
+        }
+    };
+    let a = crate::discovery::decide_approval(&app.discovery, &id, approve, &access.user, b.note)
+        .map_err(|e| {
+        if e == "no such approval" {
+            ApiError::not_found("not_found", e)
+        } else {
+            ApiError::new(StatusCode::CONFLICT, "conflict", e)
+        }
+    })?;
+    let _ = app.events.send(Event::discovery(
+        "approval",
+        json!({"id": a.id, "state": a.state}),
+    ));
+    Ok(json_no_store(StatusCode::OK, json!(a)))
 }

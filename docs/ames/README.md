@@ -8,6 +8,19 @@ Related documents:
 
 - [gap-assessment.md](gap-assessment.md): what existed, what this phase adds, the AN231E04's real limits, the estate hardware and follow-ups.
 - [first-experiment.md](first-experiment.md): spec section 8, with results (SIMULATED).
+- [kernel-synaptic-filter.md](kernel-synaptic-filter.md): the engine's AMPA/NMDA/GABA synaptic filter on the AN231E04, with results (SIMULATED).
+- [kernel-active-dendrite.md](kernel-active-dendrite.md): the engine's calcium/plateau active dendrite on the AN231E04, with results (SIMULATED).
+- [kernel-adaptive-threshold.md](kernel-adaptive-threshold.md): the engine's adaptive threshold and rate homeostasis on the AN231E04, open loop and with a neuron in the loop, with results (SIMULATED).
+- [kernel-nmda-gate.md](kernel-nmda-gate.md): the engine's NMDA voltage gate on the AN231E04, how far it departs from the Mg2+ block of real neurons, and a chip design for the biological form, with results (SIMULATED).
+- [kernel-stp.md](kernel-stp.md): the engine's short-term plasticity (Tsodyks–Markram) on the AN231E04, and how far the depression-only reduction departs from it, with results (SIMULATED).
+- [kernel-gap-junction-field.md](kernel-gap-junction-field.md): the engine's gap-junction coupling and volume-transmission field on the AN231E04, how far they depart from ohmic reciprocal junctions and a cleared field, and where the host is their honest home, with results (SIMULATED).
+- [kernel-triplet-scaling-dale.md](kernel-triplet-scaling-dale.md): the engine's triplet metaplastic gain, pair STDP, row-sum scaling and Dale blend on the AN231E04, how far they depart from the triplet rule, synaptic scaling and Dale's principle, and where the host is their honest home, with results (SIMULATED).
+- [autonomous-discovery.md](autonomous-discovery.md): how AMES picks, runs, ranks and promotes kernel circuit searches on its own, with the infrastructure it draws on (pool demand, Slurm, Prometheus, Gail, Conductor), the safety rules and the rollout.
+- [hub-retention-and-ranking.md](hub-retention-and-ranking.md): the AMES hub gives the rest of the infrastructure only working circuits (the gate per use, on every consumer path, rechecked by consumers); it accounts for the storage circuit permutations and logs take and prunes the least useful only under tight pressure; and it orders the circuit table by a usefulness score (PROPOSED) spread across kernels and circuit types.
+- [kernel-soma.md](kernel-soma.md): the engine's Izhikevich soma with its adaptive threshold on the AN231E04, how far it departs from a conductance-based neuron (Pospischil et al. 2008), and that model on chips, with results (SIMULATED).
+- [time-multiplex.md](time-multiplex.md): running the six kernels faster than biological time, how many neurons one circuit can serve once state save and restore are costed, and a human-brain bill of materials, with results (SIMULATED).
+- [subthreshold-fpaa.md](subthreshold-fpaa.md): the same kernels plus a conductance-based soma as weak-inversion circuits on a floating-gate FPAA (RASP 3.0 class), compared with the AN231E04, with the device fact table and hardware options (SIMULATED).
+- [whole-brain.md](whole-brain.md): the whole brain in hardware circuits: where to cut a neuron's circuit on the stimulus path, which stages share exactly, a neuron's kernels fused into one analogue chain judged end to end, synapses, and a bill of materials with a derived chip spec, with results (SIMULATED).
 
 ## Pipeline
 
@@ -101,6 +114,15 @@ cargo run -p aarnn-ames --bin ames -- optimise --checkpoint-dir D --population 3
 cargo run -p aarnn-ames --bin ames -- compile --variant b --backend an231e04 --out D
 cargo run -p aarnn-ames --bin ames -- experiment first --budget full --out D --registry R
 cargo run -p aarnn-ames --bin ames -- registry --root R list|verify|show ID|rebuild-index
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel synaptic-filter --out D [--tau-ms 5,300,10]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel active-dendrite --out D [--tau-ms 400,1200] [--ca-range training|input|both]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel adaptive-threshold --out D [--tau-ms 1000,3500]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel nmda-gate --out D [--sensitivity 0.04] [--tau-ms 100]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel stp --out D [--tau-ms 200,3500] [--u 0.2]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel soma --out D [--preset RS|FS|IB]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured experiment time-multiplex --out D [--kernel soma] [--from-report D/report.json]
+cargo run -p aarnn-ames --bin ames -- --device rasp-subthreshold experiment subthreshold --out D [--kernels stp,soma] [--temp-delta-k 10]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured experiment whole-brain --out D [--pinned]
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
@@ -126,3 +148,13 @@ Heavy runs belong in a memory-capped scope, for example `systemd-run --user --sc
 | distributed-scheduler | `src/distributed_scheduler.rs` | local working; Slurm scaffolded |
 | phenotype-registry | `src/phenotype_registry.rs` | working |
 | first experiment | `src/experiment.rs`, `tests/first_experiment.rs` | working |
+| synaptic-filter kernel | `src/kernel_synaptic_filter.rs` | working (simulated) |
+| active-dendrite kernel | `src/kernel_active_dendrite.rs` | working (simulated) |
+| adaptive-threshold kernel | `src/kernel_adaptive_threshold.rs` | working (simulated) |
+| NMDA voltage-gate kernel | `src/kernel_nmda_gate.rs` | working (simulated) |
+| short-term plasticity kernel | `src/kernel_stp.rs` | working (simulated) |
+| soma kernel | `src/kernel_soma.rs` | working (simulated) |
+| subthreshold FG FPAA device | `src/fpaa_subthreshold.rs` | RASP 3.0 class model with cited facts (many assumed) |
+| subthreshold primitives and simulator | `src/circuit_ir.rs` (`SubthresholdPrimitive`), `src/subthreshold_simulator.rs` | working (simulated) |
+| subthreshold kernel harness | `src/kernel_subthreshold.rs`, `src/kernel_subthreshold_soma.rs` | working (simulated) |
+| whole-brain study (fused neuron chain) | `src/whole_brain.rs` | working (simulated) |

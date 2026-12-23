@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 
 use aarnn_rust::aarnn::transmission::{DelayAttenuationSpec, compute_delay_and_attenuation};
 use aarnn_rust::config::{
-    AarnnBioParams, IzhikevichParams, NetworkConfig, apply_aarnn_human_biomimicry_defaults,
+    AarnnBioParams, IzhikevichParams, NetworkConfig, NmdaGateModel,
+    apply_aarnn_human_biomimicry_defaults,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -72,7 +73,9 @@ pub struct SomaSpec {
 
 /// AARNN synaptic filter (`aarnn::dynamics::apply_synaptic_filter`):
 /// AMPA/NMDA/GABA traces, NMDA routed by `nmda_ratio` and gated by a
-/// sigmoid of the local membrane potential.
+/// sigmoid of the local membrane potential. This is the engine's legacy NMDA
+/// form; AMES does not model the Mg2+ block, which is now the engine's
+/// default, in this reference yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SynapseKinetics {
     pub ampa_tau_ms: f64,
@@ -463,7 +466,15 @@ fn kinetics_from(bio: &AarnnBioParams, net: &NetworkConfig) -> SynapseKinetics {
         gaba_tau_ms: bio.gaba_tau_ms,
         nmda_ratio: bio.nmda_ratio.clamp(0.0, 1.0),
         synaptic_gain: bio.synaptic_gain,
-        nmda_voltage_sensitivity: f64::from(net.aarnn_nmda_voltage_sensitivity).max(0.0),
+        // The legacy slope; an ungated network has none. A network on the
+        // Mg2+ block keeps its legacy slope here as the nearest form AMES
+        // models (the block itself is not represented yet).
+        nmda_voltage_sensitivity: match net.aarnn_nmda_gate_model {
+            NmdaGateModel::Ungated => 0.0,
+            NmdaGateModel::MgBlock | NmdaGateModel::LegacyInputSigmoid => {
+                f64::from(net.aarnn_nmda_voltage_sensitivity).max(0.0)
+            }
+        },
         excitability_gain: if bio.neuromodulation_enabled {
             bio.acetylcholine_gain.max(0.0)
         } else {

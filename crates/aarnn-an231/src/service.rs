@@ -6,17 +6,28 @@
 //! line; a connection may send many, one reply line each) and keeps the
 //! board healthy.
 //!
-//! Requests: `{"op":"status"}`, `{"op":"measure"}` (every IO5 line, fast
-//! signals) or `{"op":"measure","chip":0,"expected_hz":8}` (one chip, any
-//! rate), `{"op":"state"}`,
+//! Requests: `{"op":"status"}` (also lists the measured slots: which
+//! oscillator CAB each chip's IO5P and IO5N carry), `{"op":"measure"}` (every
+//! IO5 line, fast signals) or `{"op":"measure","chip":0,"expected_hz":8}`
+//! (one chip's IO5P, any rate; `"pin":"n"` reads IO5N, `"cab":3` the pin
+//! that CAB's oscillator is routed to), `{"op":"state"}`,
 //! `{"op":"osc","chip":0,"freq":5000,"allow_clock":true}` (closed loop),
 //! `{"op":"band","chip":0,"lo":1,"hi":100}` (one clock for a band, slow) then
 //! `{"op":"rhythm","chip":0,"freq":8.5}` (open loop, capacitor-only, fast),
 //! `{"op":"duty","chip":0,"duty":0.25}` (comparator pulse width),
 //! `{"op":"calibrate","chip":0}` (measure the oscillator's capacitor arrays,
-//! about 2 min; stored in `caps.json` beside the record and used by
+//! about 2 min; `"step":2` measures every other code, `"pause_ms":60` rests
+//! the sampler between points; stored in `caps.json` beside the record and used by
 //! band/rhythm/osc for that chip and CAB from then on),
 //! `{"op":"program","file":"/path/design.ahf"}`, `{"op":"heal"}`.
+//!
+//! A slot is a chip's oscillator CAB. band, rhythm, osc and calibrate take
+//! it as `"cab"` (default 1) or as the pin it is measured on (`"pin":"p"` /
+//! `"n"`, resolved through the record's routes); given both, they must name
+//! the same slot. Closed-loop operations measure the pin the CAB's
+//! oscillator is routed to (IO5P for a design without routes, such as Okika
+//! `4osc`), and replies name that pin. Requests without `pin` behave as
+//! before.
 //!
 //! A connection is closed after 2 s without a request or after 30 s in all,
 //! so one client streaming rhythms cannot starve the others or the health
@@ -55,6 +66,7 @@ use crate::config::{ConfigStream, ahf_bytes};
 use crate::control::{self, ControlError};
 use crate::manager::BoardState;
 use crate::pika::{ClockSource, PikaBoard};
+use crate::routing::Io5Pin;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -65,26 +77,39 @@ pub enum Request {
         chip: Option<usize>,
         #[serde(default)]
         expected_hz: Option<f64>,
+        /// The pin to read (default: the pin `cab`'s oscillator is routed
+        /// to, else IO5P).
+        #[serde(default)]
+        pin: Option<Io5Pin>,
+        /// Read the pin that shows this CAB's oscillator.
+        #[serde(default)]
+        cab: Option<u8>,
     },
     State,
     Band {
         chip: usize,
-        #[serde(default = "one")]
-        cab: u8,
+        #[serde(default)]
+        cab: Option<u8>,
+        #[serde(default)]
+        pin: Option<Io5Pin>,
         lo: f64,
         hi: f64,
     },
     Rhythm {
         chip: usize,
-        #[serde(default = "one")]
-        cab: u8,
+        #[serde(default)]
+        cab: Option<u8>,
+        #[serde(default)]
+        pin: Option<Io5Pin>,
         freq: f64,
     },
     Osc {
         chip: usize,
         freq: f64,
-        #[serde(default = "one")]
-        cab: u8,
+        #[serde(default)]
+        cab: Option<u8>,
+        #[serde(default)]
+        pin: Option<Io5Pin>,
         #[serde(default)]
         allow_clock: bool,
         #[serde(default = "three")]
@@ -106,11 +131,84 @@ pub enum Request {
     Heal,
     Calibrate {
         chip: usize,
-        #[serde(default = "one")]
-        cab: u8,
+        #[serde(default)]
+        cab: Option<u8>,
+        #[serde(default)]
+        pin: Option<Io5Pin>,
         #[serde(default = "one")]
         step: u8,
+        /// Sleep after each point, so the sampler does not spin a core for
+        /// the whole sweep (0 = no pause, as before).
+        #[serde(default)]
+        pause_ms: u64,
     },
+}
+
+/// The oscillator CAB a request names: `cab`, else the CAB the route on
+/// `pin` ends at, else CAB1 (the only slot before routes). Given both, they
+/// must name the same slot.
+fn slot_cab(
+    state: Option<&BoardState>,
+    chip: usize,
+    cab: Option<u8>,
+    pin: Option<Io5Pin>,
+) -> Result<u8, String> {
+    let Some(pin) = pin else {
+        return Ok(cab.unwrap_or(1));
+    };
+    let state = state.ok_or("no board state: program the board first")?;
+    match cab {
+        Some(cab) => match state.pin_for_oscillator(chip, cab) {
+            Some(p) if p == pin => Ok(cab),
+            other => Err(format!(
+                "chip {chip} CAB{cab} is measured on {}, not {pin}",
+                other.map_or("no pin".to_string(), |p| p.to_string())
+            )),
+        },
+        None => match state.oscillator_on_pin(chip, pin) {
+            Some(cab) => Ok(cab),
+            None if pin == Io5Pin::P && state.routes(chip).is_empty() => Ok(1),
+            None => Err(format!(
+                "chip {chip} has no oscillator routed to {pin} in this design"
+            )),
+        },
+    }
+}
+
+/// The pin a measurement reads and the oscillator CAB it shows (when the
+/// record knows): `pin`, else the pin `cab`'s oscillator is routed to, else
+/// IO5P (the reading before pins could be chosen).
+fn measured_slot(
+    state: Option<&BoardState>,
+    chip: usize,
+    cab: Option<u8>,
+    pin: Option<Io5Pin>,
+) -> Result<(Io5Pin, Option<u8>), String> {
+    match (state, cab) {
+        (None, Some(c)) if c != 1 || pin.is_some_and(|p| p != Io5Pin::P) => {
+            Err("no board state: program the board first".into())
+        }
+        (None, _) => Ok((pin.unwrap_or(Io5Pin::P), cab)),
+        (Some(_), Some(c)) => {
+            let c = slot_cab(state, chip, Some(c), pin)?;
+            let pin = match pin {
+                Some(p) => p,
+                None => state
+                    .and_then(|s| s.pin_for_oscillator(chip, c))
+                    .ok_or(format!(
+                        "chip {chip} CAB{c} reaches no IO5 pin in this design"
+                    ))?,
+            };
+            Ok((pin, Some(c)))
+        }
+        (Some(s), None) => {
+            let pin = pin.unwrap_or(Io5Pin::P);
+            let shown = s
+                .oscillator_on_pin(chip, pin)
+                .or_else(|| (pin == Io5Pin::P && s.routes(chip).is_empty()).then_some(1));
+            Ok((pin, shown))
+        }
+    }
 }
 
 fn one() -> u8 {
@@ -192,6 +290,24 @@ fn recover<T>(
         }
         other => other,
     }
+}
+
+/// The measured slots of a record, for `status`: one entry per chip and
+/// pin that carries an oscillator.
+fn slots_json(state: &BoardState) -> Value {
+    json!(
+        state
+            .measured_slots()
+            .iter()
+            .map(|(chip, r)| json!({
+                "chip": chip,
+                "pin": r.pin,
+                "cab": r.path.oscillator_cab,
+                "comparator_cab": r.path.comparator_cab,
+                "relay_cab": r.path.relay_cab,
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 impl Service {
@@ -365,25 +481,50 @@ impl Service {
                 "auto_heals": self.auto_heals,
                 "needs_heal": self.state.as_ref().map(|s| s.needs_heal),
                 "primary": self.state.as_ref().map(|s| s.primary_fingerprint.clone()),
+                "slots": self.state.as_ref().map(slots_json),
             })),
             Request::Measure {
                 chip: None,
+                pin: None,
+                cab: None,
                 expected_hz: _,
             } => Ok(json!(self.board.measure_io5(40, 20_000, 3))),
+            Request::Measure { chip: None, .. } => {
+                Err("measure: pin and cab need a chip".to_string())
+            }
             Request::Measure {
                 chip: Some(chip),
                 expected_hz,
+                pin,
+                cab,
             } => {
                 let expected = expected_hz.unwrap_or(10_000.0);
                 if !(expected.is_finite() && expected >= MIN_SERVED_HZ) {
                     return Err(format!("expected_hz must be at least {MIN_SERVED_HZ}"));
                 }
+                if self.state.as_ref().is_some_and(|s| chip >= s.chips.len()) {
+                    return Err(format!("chip {chip} is not on this board"));
+                }
+                let (pin, shown) = measured_slot(self.state.as_ref(), chip, cab, pin)?;
                 let t = Instant::now();
-                let hz = control::measure_chip(&self.board, chip, expected).map_err(err)?;
-                Ok(json!({"chip": chip, "freq_hz": hz, "elapsed_ms": t.elapsed().as_millis()}))
+                let hz = control::measure_pin(&self.board, chip, pin, expected).map_err(err)?;
+                Ok(json!({
+                    "chip": chip,
+                    "pin": pin,
+                    "cab": shown,
+                    "freq_hz": hz,
+                    "elapsed_ms": t.elapsed().as_millis(),
+                }))
             }
             Request::State => Ok(json!(self.state)),
-            Request::Band { chip, cab, lo, hi } => {
+            Request::Band {
+                chip,
+                cab,
+                pin,
+                lo,
+                hi,
+            } => {
+                let cab = slot_cab(self.state.as_ref(), chip, cab, pin)?;
                 self.begin_writes()?;
                 let state = self
                     .state
@@ -400,10 +541,16 @@ impl Service {
                 self.save()?;
                 Ok(json!(result.map_err(err)?))
             }
-            Request::Rhythm { chip, cab, freq } => {
+            Request::Rhythm {
+                chip,
+                cab,
+                pin,
+                freq,
+            } => {
                 if self.state.is_none() {
                     return Err("no board state: program the board first".into());
                 }
+                let cab = slot_cab(self.state.as_ref(), chip, cab, pin)?;
                 self.begin_deferred()?;
                 let state = self.state.as_mut().ok_or("no board state")?;
                 let table = self.caps.iter().find(|t| t.chip == chip && t.cab == cab);
@@ -431,10 +578,12 @@ impl Service {
                 chip,
                 freq,
                 cab,
+                pin,
                 allow_clock,
                 passes,
                 tolerance,
             } => {
+                let cab = slot_cab(self.state.as_ref(), chip, cab, pin)?;
                 self.begin_writes()?;
                 let state = self
                     .state
@@ -512,15 +661,24 @@ impl Service {
                 let report = programmed.map_err(|e| e.to_string())?;
                 Ok(json!(report))
             }
-            Request::Calibrate { chip, cab, step } => {
+            Request::Calibrate {
+                chip,
+                cab,
+                pin,
+                step,
+                pause_ms,
+            } => {
+                let cab = slot_cab(self.state.as_ref(), chip, cab, pin)?;
+                let pause = Duration::from_millis(pause_ms.min(2_000));
                 self.begin_writes()?;
                 let state = self
                     .state
                     .as_mut()
                     .ok_or("no board state: program the board first")?;
-                let result = control::calibrate_caps(&self.board, state, chip, cab, step, |m| {
-                    eprintln!("pika serve: calibrate chip {chip} CAB{cab}: {m}")
-                });
+                let result =
+                    control::calibrate_caps(&self.board, state, chip, cab, step, pause, |m| {
+                        eprintln!("pika serve: calibrate chip {chip} CAB{cab}: {m}")
+                    });
                 self.save()?;
                 let (table, report) = result.map_err(err)?;
                 self.caps.retain(|t| !(t.chip == chip && t.cab == cab));
@@ -729,7 +887,9 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, Service};
+    use super::{
+        BoardState, ConfigStream, Io5Pin, Request, Service, measured_slot, slot_cab, slots_json,
+    };
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
 
@@ -822,13 +982,14 @@ mod tests {
                 chip,
                 freq,
                 cab,
+                pin,
                 allow_clock,
                 passes,
                 tolerance,
             } => {
                 assert_eq!(
-                    (chip, freq, cab, allow_clock, passes),
-                    (1, 5000.0, 1, false, 3)
+                    (chip, freq, cab, pin, allow_clock, passes),
+                    (1, 5000.0, None, None, false, 3)
                 );
                 assert!((tolerance - 0.001).abs() < 1e-12);
             }
@@ -843,7 +1004,9 @@ mod tests {
             serde_json::from_str::<Request>(r#"{"op":"measure"}"#).unwrap(),
             Request::Measure {
                 chip: None,
-                expected_hz: None
+                expected_hz: None,
+                pin: None,
+                cab: None,
             }
         ));
         assert!(matches!(
@@ -851,22 +1014,130 @@ mod tests {
                 .unwrap(),
             Request::Measure {
                 chip: Some(2),
-                expected_hz: Some(_)
+                expected_hz: Some(_),
+                pin: None,
+                cab: None,
             }
         ));
         assert!(matches!(
             serde_json::from_str::<Request>(r#"{"op":"band","chip":0,"lo":1,"hi":100}"#).unwrap(),
-            Request::Band { cab: 1, .. }
+            Request::Band {
+                cab: None,
+                pin: None,
+                ..
+            }
         ));
         assert!(matches!(
             serde_json::from_str::<Request>(r#"{"op":"rhythm","chip":3,"cab":2,"freq":8.5}"#)
                 .unwrap(),
             Request::Rhythm {
                 chip: 3,
-                cab: 2,
+                cab: Some(2),
+                pin: None,
                 ..
             }
         ));
         assert!(serde_json::from_str::<Request>(r#"{"op":"rhythm","chip":0}"#).is_err());
+        // Slots by pin.
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"rhythm","chip":1,"pin":"n","freq":8}"#)
+                .unwrap(),
+            Request::Rhythm {
+                chip: 1,
+                cab: None,
+                pin: Some(Io5Pin::N),
+                ..
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(
+                r#"{"op":"measure","chip":0,"pin":"IO5N","expected_hz":8}"#
+            )
+            .unwrap(),
+            Request::Measure {
+                chip: Some(0),
+                pin: Some(Io5Pin::N),
+                cab: None,
+                ..
+            }
+        ));
+        assert!(serde_json::from_str::<Request>(r#"{"op":"measure","chip":0,"pin":"x"}"#).is_err());
+        // Calibration of a slot, resting the sampler between points; the
+        // old form keeps step 1 and no pause.
+        assert!(matches!(
+            serde_json::from_str::<Request>(
+                r#"{"op":"calibrate","chip":0,"pin":"n","step":2,"pause_ms":80}"#
+            )
+            .unwrap(),
+            Request::Calibrate {
+                chip: 0,
+                cab: None,
+                pin: Some(Io5Pin::N),
+                step: 2,
+                pause_ms: 80,
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"calibrate","chip":1}"#).unwrap(),
+            Request::Calibrate {
+                chip: 1,
+                cab: None,
+                pin: None,
+                step: 1,
+                pause_ms: 0,
+            }
+        ));
+    }
+
+    fn record(file: &str) -> BoardState {
+        let text =
+            std::fs::read_to_string(format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
+        let raw = crate::config::ahf_bytes(&text).unwrap();
+        BoardState::from_primary(&ConfigStream::parse(&raw).unwrap(), &raw).unwrap()
+    }
+
+    #[test]
+    fn slots_resolve_through_the_record() {
+        use Io5Pin::{N, P};
+        // Okika 4osc: no comparator routes; CAB1 on IO5P as before.
+        let osc = record("okika_4osc.ahf");
+        let s = Some(&osc);
+        assert_eq!(slot_cab(s, 0, None, None), Ok(1));
+        assert_eq!(slot_cab(s, 0, Some(3), None), Ok(3));
+        assert_eq!(slot_cab(s, 0, None, Some(P)), Ok(1));
+        assert!(slot_cab(s, 0, None, Some(N)).is_err());
+        assert_eq!(measured_slot(s, 2, None, None), Ok((P, Some(1))));
+        assert_eq!(measured_slot(s, 2, Some(1), None), Ok((P, Some(1))));
+        assert_eq!(measured_slot(s, 2, None, Some(N)), Ok((N, None)));
+        // IO5P shows CAB1 only: another CAB's oscillator is not measured
+        // there (a gateway configured for two slots on a 4osc board is
+        // refused instead of reading CAB1).
+        assert!(measured_slot(s, 0, Some(2), None).is_err());
+        assert!(measured_slot(s, 0, Some(2), Some(P)).is_err());
+        // The two-slot primary: CAB2 on IO5P, CAB3 on IO5N on every chip.
+        let two = record("two_slot_primary.ahf");
+        let s = Some(&two);
+        for chip in 0..4 {
+            assert_eq!(slot_cab(s, chip, None, Some(N)), Ok(3));
+            assert_eq!(slot_cab(s, chip, None, Some(P)), Ok(2));
+            assert_eq!(slot_cab(s, chip, Some(3), Some(N)), Ok(3));
+            assert!(slot_cab(s, chip, Some(2), Some(N)).is_err());
+            assert_eq!(measured_slot(s, chip, Some(3), None), Ok((N, Some(3))));
+            assert_eq!(measured_slot(s, chip, None, Some(N)), Ok((N, Some(3))));
+            assert_eq!(measured_slot(s, chip, None, None), Ok((P, Some(2))));
+            // CAB1 holds a comparator, not an oscillator on a pin.
+            assert!(measured_slot(s, chip, Some(1), None).is_err());
+        }
+        let slots = slots_json(&two);
+        assert_eq!(slots.as_array().unwrap().len(), 8);
+        assert_eq!(slots[1]["pin"], "N");
+        assert_eq!(slots[1]["cab"], 3);
+        assert_eq!(slots[1]["comparator_cab"], 4);
+        // Without a record only the old default is served.
+        assert_eq!(measured_slot(None, 0, None, None), Ok((P, None)));
+        assert!(measured_slot(None, 0, Some(3), None).is_err());
+        assert!(slot_cab(None, 0, None, Some(N)).is_err());
+        assert_eq!(slot_cab(None, 0, Some(2), None), Ok(2));
     }
 }

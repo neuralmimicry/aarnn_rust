@@ -24,6 +24,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::routing::Io5Pin;
+
 /// Where `pika serve` listens by default.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7979";
 
@@ -186,6 +188,89 @@ impl PikaClient {
             .and_then(Value::as_f64)
             .ok_or_else(|| ClientError::Protocol(r.to_string()))
     }
+
+    /// Measured frequency (Hz) of one slot: the IO5 pin that shows `cab`'s
+    /// oscillator on `chip`, which the service looks up in its record, and
+    /// that pin. A service older than routes ignores `cab`, reads IO5P and
+    /// names no pin (`None`).
+    pub fn measure_cab(
+        &mut self,
+        chip: usize,
+        cab: u8,
+        expected_hz: f64,
+    ) -> Result<(f64, Option<Io5Pin>), ClientError> {
+        let r = self.request(
+            &json!({"op": "measure", "chip": chip, "cab": cab, "expected_hz": expected_hz}),
+        )?;
+        let hz = r
+            .get("freq_hz")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| ClientError::Protocol(r.to_string()))?;
+        Ok((hz, reply_pin(&r)))
+    }
+
+    /// Measured frequency (Hz) of `pin` of `chip`. Refused as a protocol
+    /// error when the reply does not confirm the pin (a service older than
+    /// pins reads IO5P whatever was asked).
+    pub fn measure_pin(
+        &mut self,
+        chip: usize,
+        pin: Io5Pin,
+        expected_hz: f64,
+    ) -> Result<f64, ClientError> {
+        let r = self.request(
+            &json!({"op": "measure", "chip": chip, "pin": pin, "expected_hz": expected_hz}),
+        )?;
+        if reply_pin(&r) != Some(pin) {
+            return Err(ClientError::Protocol(format!(
+                "asked for {pin}, the reply names {:?} (pika serve too old for pins?)",
+                r.get("pin")
+            )));
+        }
+        r.get("freq_hz")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| ClientError::Protocol(r.to_string()))
+    }
+
+    /// Open-loop move of the oscillator `pin` of `chip` carries (the service
+    /// resolves the CAB from its record).
+    pub fn rhythm_pin(
+        &mut self,
+        chip: usize,
+        pin: Io5Pin,
+        freq: f64,
+    ) -> Result<Value, ClientError> {
+        self.request(&json!({"op": "rhythm", "chip": chip, "pin": pin, "freq": freq}))
+    }
+
+    /// The measured slots the service's record lists: (chip, pin, oscillator
+    /// CAB). Empty for a design without comparator routes (Okika `4osc`) or
+    /// a service older than routes.
+    pub fn slots(&mut self) -> Result<Vec<(usize, Io5Pin, u8)>, ClientError> {
+        Ok(parse_slots(&self.status()?))
+    }
+}
+
+/// The pin a reply names (`"pin": "P"` / `"N"`).
+pub fn reply_pin(v: &Value) -> Option<Io5Pin> {
+    serde_json::from_value(v.get("pin")?.clone()).ok()
+}
+
+/// The `slots` list of a `status` reply: (chip, pin, oscillator CAB).
+pub fn parse_slots(status: &Value) -> Vec<(usize, Io5Pin, u8)> {
+    status
+        .get("slots")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    let chip = usize::try_from(s.get("chip")?.as_u64()?).ok()?;
+                    let cab = u8::try_from(s.get("cab")?.as_u64()?).ok()?;
+                    Some((chip, reply_pin(s)?, cab))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The connection was closed by the service (EOF or reset) rather than the
@@ -221,6 +306,9 @@ mod tests {
                     }
                     let req: Value = serde_json::from_str(line.trim()).unwrap();
                     let reply = match req["op"].as_str() {
+                        Some("measure") if req.get("pin").is_some() => {
+                            json!({"ok": true, "result": {"freq_hz": 4.2, "pin": req["pin"]}})
+                        }
                         Some("measure") => json!({"ok": true, "result": {"freq_hz": 8.01}}),
                         Some("rhythm") => json!({"ok": false, "error": "outside band"}),
                         _ => json!({"ok": true, "result": {"ready": true}}),
@@ -249,6 +337,29 @@ mod tests {
         }
         drop(client);
         assert_eq!(server.join().unwrap(), 4);
+    }
+
+    #[test]
+    fn pins_are_confirmed_by_the_reply() {
+        let (addr, server) = fake_service(3, 1);
+        let mut client = PikaClient::new(&addr, Duration::from_secs(5));
+        assert_eq!(client.measure_pin(0, Io5Pin::N, 4.0).unwrap(), 4.2);
+        // A reply without a pin (an older service) is not taken for IO5N.
+        let (hz, pin) = client.measure_cab(0, 3, 8.0).unwrap();
+        assert_eq!((hz, pin), (8.01, None));
+        assert!(client.ready().unwrap());
+        drop(client);
+        assert_eq!(server.join().unwrap(), 3);
+        let status = json!({"ready": true, "slots": [
+            {"chip": 0, "pin": "P", "cab": 2, "comparator_cab": 1},
+            {"chip": 0, "pin": "N", "cab": 3, "comparator_cab": 4},
+            {"chip": 1, "pin": "?", "cab": 3}
+        ]});
+        assert_eq!(
+            parse_slots(&status),
+            vec![(0, Io5Pin::P, 2), (0, Io5Pin::N, 3)]
+        );
+        assert!(parse_slots(&json!({"ready": true})).is_empty());
     }
 
     #[test]

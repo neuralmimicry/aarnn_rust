@@ -1,0 +1,39 @@
+{
+  "by_side": {
+    "L": {
+      "cartridges": 875,
+      "r1r6_expected": 5250,
+      "r1r6_fragments_assigned": 0,
+      "r1r6_reconstructed": 4755,
+      "r1r6_traced_assigned": 495
+    },
+    "R": {
+      "cartridges": 892,
+      "r1r6_expected": 5352,
+      "r1r6_fragments_assigned": 0,
+      "r1r6_reconstructed": 4464,
+      "r1r6_traced_assigned": 888
+    }
+  },
+  "method": "six R1-R6 terminals per lamina cartridge (L1 column); traced terminals assigned to the cartridge of their strongest L1/L2/L3 partner; each missing terminal gets the median synapses of traced terminals onto each lamina type; untraced fragments in a cartridge are replaced by its reconstructed terminals (not added to them)",
+  "r1r6_bodies": 3377,
+  "r1r6_traced": 1394,
+  "r1r6_unassigned": 7,
+  "r1r6_with_lamina_output": 1390,
+  "schema": "aarnn-malecns-r1r6-reconstruction-v1",
+  "status": "reconstruction, not connectome",
+  "template": {
+    "C2": 0,
+    "C3": 0,
+    "L1": 40,
+    "L2": 42,
+    "L3": 10,
+    "L4": 0,
+    "L5": 0,
+    "Lawf1": 0,
+    "Lawf2": 0,
+    "T1": 1
+  },
+  "template_min_lamina_synapses": 20,
+  "template_terminals": 1364
+}

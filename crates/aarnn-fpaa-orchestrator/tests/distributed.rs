@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use aarnn_fpaa_orchestrator::board::{FpaaBoard, FpaaSlot};
 use aarnn_fpaa_orchestrator::demand::DemandReportConfig;
 use aarnn_fpaa_orchestrator::gateway::{self, Backend, GatewayConfig, PikaTarget, RunningGateway};
-use aarnn_fpaa_orchestrator::lease::LeaseMode;
+use aarnn_fpaa_orchestrator::lease::{Io5Pin, LeaseMode};
 use aarnn_fpaa_orchestrator::mock_pika::{MockPika, MockPikaConfig};
 use aarnn_fpaa_orchestrator::orchestrator::{
     Command, Decision, DecisionEvent, Orchestrator, OrchestratorConfig, RhythmSource,
@@ -671,9 +671,12 @@ fn client(token: &str, quantum_ms: f64) -> ClientConfig {
 #[test]
 fn remote_board_leases_renews_measures_and_gives_back() {
     let pika = mock(9);
+    // The lease must outlive a late renewal on a loaded CI runner: with a
+    // 600 ms TTL and 150 ms renewals, a renewal more than 450 ms late lost
+    // the lease (two concurrent test processes, 11 Dec 2026).
     let gw = gateway(&pika, "crowpi2", |c| {
-        c.lease.ttl_ms = 600;
-        c.lease.renew_ms = 150;
+        c.lease.ttl_ms = 2000;
+        c.lease.renew_ms = 250;
     });
     let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
         endpoint: gw.url(),
@@ -694,11 +697,11 @@ fn remote_board_leases_renews_measures_and_gives_back() {
     b.prepare(slot, 1.0, 100.0).unwrap();
     let applied = b.set_rhythm(slot, 10.0).unwrap();
     assert!(applied.config.is_some(), "codes and clocks come back");
-    let m = b.measure(3, 10.0).unwrap();
+    let m = b.measure(slot, 10.0).unwrap();
     assert!((m.hz / 10.0 - 1.0).abs() < 0.03);
     assert!(m.age_ms >= 5.0 && m.age_ms % 5.0 == 0.0, "age {}", m.age_ms);
     // Held well past the TTL by the background renewals.
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(4500));
     b.set_rhythm(slot, 11.0).unwrap();
     assert!(b.stats().renewals >= 3, "{:?}", b.stats());
     let loc = b.locate(3).unwrap();
@@ -785,13 +788,189 @@ fn delay_proxy(upstream: SocketAddr, delay: Duration) -> (SocketAddr, Arc<Atomic
     (addr, stop)
 }
 
+fn two_slot_mock(seed: u64, legacy: bool) -> MockPika {
+    MockPika::start(MockPikaConfig {
+        seed,
+        cabs: vec![2, 3],
+        routes: if legacy {
+            Vec::new()
+        } else {
+            vec![(2, Io5Pin::P), (3, Io5Pin::N)]
+        },
+        legacy,
+        ..MockPikaConfig::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_two_slot_gateway_measures_both_outputs_of_a_chip_apart() {
+    let pika = two_slot_mock(31, false);
+    let gw = gateway(&pika, "crowpi2", |c| {
+        c.cabs = gateway::two_slot_cabs(4);
+        c.lease.max_slots_per_node = 8;
+    });
+    let api = Api::new(&gw);
+    // Eight measured slots, each naming the pin a measurement reads.
+    let (code, st) = api.get("/fpaa/v1/status", Some(OBSERVER));
+    assert_eq!(code, 200, "{st}");
+    let slots = st["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 8);
+    assert!(slots.iter().all(|s| s["measurable"] == true));
+    assert_eq!(slots.iter().filter(|s| s["pin"] == "N").count(), 4);
+    assert_eq!(slots.iter().filter(|s| s["pin"] == "P").count(), 4);
+
+    // A node drives both outputs of chip 0, each measured on its own pin.
+    let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
+        endpoint: gw.url(),
+        node_id: "qc01".into(),
+        node_host: "qc01".into(),
+        kernel: "fpaa_rhythm".into(),
+        client: client(NODE_A, 5.0),
+        mode: LeaseMode::Exclusive,
+        tolerance_pct: 2.0,
+    });
+    assert!(b.status().unwrap().usable().is_ok());
+    let (p, n) = (FpaaSlot { chip: 0, cab: 2 }, FpaaSlot { chip: 0, cab: 3 });
+    for (slot, hz) in [(p, 10.0), (n, 40.0)] {
+        b.prepare(slot, 1.0, 100.0).unwrap();
+        b.set_rhythm(slot, hz).unwrap();
+    }
+    let (mp, mn) = (b.measure(p, 10.0).unwrap(), b.measure(n, 40.0).unwrap());
+    assert!((mp.hz / 10.0 - 1.0).abs() < 0.03, "IO5P {}", mp.hz);
+    assert!((mn.hz / 40.0 - 1.0).abs() < 0.03, "IO5N {}", mn.hz);
+    let tp = pika.true_hz(0).unwrap();
+    assert!((tp / 10.0 - 1.0).abs() < 0.03, "chip 0 CAB 2 runs at {tp}");
+
+    // One lease holding both outputs of a chip must say which it measures.
+    let (code, l) = api.post(
+        "/fpaa/v1/leases",
+        Some(NODE_B),
+        json!({"node_id": "qc05", "host": "qc05-host",
+               "slots": [{"chip": 2, "cab": 2}, {"chip": 2, "cab": 3}],
+               "band_hz": [1.0, 100.0], "kernel": "fpaa_rhythm"}),
+    );
+    assert_eq!(code, 201, "{l}");
+    let id = l["lease_id"].as_str().unwrap().to_string();
+    for (cab, hz) in [(2, 12.0), (3, 30.0)] {
+        let (code, r) = api.post(
+            &format!("/fpaa/v1/leases/{id}/rhythm"),
+            Some(NODE_B),
+            json!({"chip": 2, "cab": cab, "hz": hz}),
+        );
+        assert_eq!(code, 200, "{r}");
+    }
+    let measure =
+        |body: Value| api.post(&format!("/fpaa/v1/leases/{id}/measure"), Some(NODE_B), body);
+    let (code, e) = measure(json!({"chip": 2, "expected_hz": 30.0}));
+    assert_eq!(code, 400, "{e}");
+    let (code, m) = measure(json!({"chip": 2, "cab": 3, "expected_hz": 30.0}));
+    assert_eq!(code, 200, "{m}");
+    assert_eq!((m["cab"].as_u64(), m["pin"].as_str()), (Some(3), Some("N")));
+    assert!((m["hz"].as_f64().unwrap() / 30.0 - 1.0).abs() < 0.03, "{m}");
+    let (code, m) = measure(json!({"chip": 2, "cab": 2, "expected_hz": 12.0}));
+    assert_eq!(code, 200, "{m}");
+    assert_eq!(m["pin"].as_str(), Some("P"));
+    assert!((m["hz"].as_f64().unwrap() / 12.0 - 1.0).abs() < 0.03, "{m}");
+    let (code, _) = measure(json!({"chip": 2, "cab": 4, "expected_hz": 12.0}));
+    assert_eq!(code, 403, "CAB 4 is not in the lease");
+
+    // A pika serve older than pins reads IO5P whatever is asked and names
+    // no pin: the gateway refuses rather than report the wrong oscillator.
+    let old = two_slot_mock(32, true);
+    let gw_old = gateway(&old, "crowpi2", |c| {
+        c.cabs = gateway::two_slot_cabs(4);
+        c.lease.max_slots_per_node = 8;
+    });
+    let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
+        endpoint: gw_old.url(),
+        node_id: "qc01".into(),
+        node_host: "qc01".into(),
+        kernel: "fpaa_rhythm".into(),
+        client: client(NODE_A, 5.0),
+        mode: LeaseMode::Exclusive,
+        tolerance_pct: 2.0,
+    });
+    assert!(b.status().unwrap().usable().is_ok());
+    for (slot, hz) in [(p, 10.0), (n, 40.0)] {
+        b.prepare(slot, 1.0, 100.0).unwrap();
+        b.set_rhythm(slot, hz).unwrap();
+    }
+    let e = b.measure(n, 40.0).unwrap_err().to_string();
+    assert!(e.contains("IO5N"), "{e}");
+    assert!(
+        b.measure(p, 10.0).is_err(),
+        "a pin cannot be confirmed either"
+    );
+
+    // A current pika serve whose board still runs Okika 4osc (no routes:
+    // IO5P shows CAB 1 only) refuses to measure CAB 2 or 3 on any pin.
+    let four = MockPika::start(MockPikaConfig {
+        seed: 33,
+        cabs: vec![2, 3],
+        ..MockPikaConfig::default()
+    })
+    .unwrap();
+    let gw_four = gateway(&four, "crowpi2", |c| {
+        c.cabs = gateway::two_slot_cabs(4);
+        c.lease.max_slots_per_node = 8;
+    });
+    let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
+        endpoint: gw_four.url(),
+        node_id: "qc01".into(),
+        node_host: "qc01".into(),
+        kernel: "fpaa_rhythm".into(),
+        client: client(NODE_A, 5.0),
+        mode: LeaseMode::Exclusive,
+        tolerance_pct: 2.0,
+    });
+    assert!(b.status().unwrap().usable().is_ok());
+    for (slot, hz) in [(p, 10.0), (n, 40.0)] {
+        b.prepare(slot, 1.0, 100.0).unwrap();
+        b.set_rhythm(slot, hz).unwrap();
+        let e = b.measure(slot, hz).unwrap_err().to_string();
+        assert!(e.contains("reaches no IO5 pin"), "{e}");
+    }
+}
+
+#[test]
+fn one_node_runs_two_layers_on_one_chip_with_a_two_slot_gateway() {
+    let pika = two_slot_mock(41, false);
+    let gw = gateway(&pika, "crowpi2", |c| {
+        c.cabs = gateway::two_slot_cabs(4);
+        c.lease.max_slots_per_node = 8;
+    });
+    // The node may use chip 0 only: two layers fit, one per pin.
+    let run = run_node(&gw.url(), NODE_A, "node-a", "0", 41, 25_000);
+    let mut used = BTreeSet::new();
+    for c in &run.commands {
+        if let Command::SetLayerRhythm {
+            layer,
+            source: RhythmSource::Fpaa { chip, cab, .. },
+            ..
+        } = c
+        {
+            assert_eq!(*chip, 0);
+            used.insert((*layer, *cab));
+        }
+    }
+    let cabs: BTreeSet<u8> = used.iter().map(|(_, c)| *c).collect();
+    let layers: BTreeSet<u32> = used.iter().map(|(l, _)| *l).collect();
+    assert_eq!(cabs, BTreeSet::from([2, 3]), "{used:?}");
+    assert_eq!(layers.len(), 2, "{used:?}");
+}
+
 #[test]
 fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
     let (p1, p2, p3) = (mock(11), mock(12), mock(13));
     let near = gateway(&p1, "qc01", |_| {});
     let fast = gateway(&p2, "qc02", |_| {});
     let slow_gw = gateway(&p3, "qc03", |_| {});
-    let (slow_addr, stop) = delay_proxy(slow_gw.addr, Duration::from_millis(40));
+    // Chips are numbered once, from each gateway's first probe, and that
+    // probe includes connection setup. On a loaded CI runner a loopback
+    // first probe has taken more than 40 ms (sm00, 11 Dec 2026), which ranked
+    // the "fast" gateway behind the slow one, so the margin is wide.
+    let (slow_addr, stop) = delay_proxy(slow_gw.addr, Duration::from_millis(250));
     let mut cfg = PoolConfig::new("qc01_node", "qc01");
     cfg.client = client(NODE_A, 5.0);
     // Listed worst first: the order must not matter.
@@ -1247,34 +1426,33 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
         let _ = dead.offer(f2);
         net2.apply(dead.drain_commands());
     }
+    // A report says what the node knew when it was sent: the layers are
+    // assessed from the frames, the board's round trip is known once the
+    // pool has polled the gateway, each on its own thread. Wait for a report
+    // with both, rather than take whichever came last.
+    let latest = |complete: bool| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|(p, _)| p == "/api/ames/v1/fpaa/demand")
+            .find(|(_, v)| {
+                !complete
+                    || (v["layers_total"] == 3
+                        && v["rtt_ms_to_boards"]["crowpi2:0"].as_f64().is_some())
+            })
+            .map(|(_, v)| v.clone())
+    };
     assert!(
-        wait_for(
-            || seen
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(p, v)| p == "/api/ames/v1/fpaa/demand" && v["layers_total"] == 3),
-            15.0
-        ),
-        "no demand report with the assessed layers"
+        wait_for(|| latest(true).is_some(), 15.0),
+        "no demand report with the assessed layers and the board's round trip; the last: {:?}",
+        latest(false).map(|v| (v["layers_total"].clone(), v["boards"].clone()))
     );
-    let report = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(p, _)| p == "/api/ames/v1/fpaa/demand")
-        .unwrap()
-        .1
-        .clone();
+    let report = latest(true).unwrap();
     assert_eq!(report["node_id"], "qc01_mpi0");
     assert_eq!(report["host"], "qc01");
     assert_eq!(report["network_id"], "brain-7");
     assert!(report.get("brain_id").is_none(), "one name for the network");
-    assert!(
-        report["rtt_ms_to_boards"]["crowpi2:0"].as_f64().is_some(),
-        "{report}"
-    );
     assert!(report["kernels_wanted"]["fpaa_rhythm"].as_u64().is_some());
     assert_eq!(report["kernels_wanted"]["synaptic_filter"], 2);
     assert_eq!(report["kernels_wanted"]["active_dendrite"], 0);
@@ -1286,10 +1464,35 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
             .unwrap(),
         served
     );
-    assert!(h.stats().demand_reports_sent > 0);
+    // The hub keeps a report while it handles the POST, before it answers;
+    // the node counts the report as sent only once the answer is back, on its
+    // reporting thread. The hub having it does not mean the count has moved:
+    // wait for the count itself.
+    assert!(
+        wait_for(|| h.stats().demand_reports_sent > 0, 10.0),
+        "the hub has demand reports but the node never counted one as sent: {:?}",
+        h.stats()
+    );
+    // Only answered reports are counted: never more than the hub received.
+    let sent = h.stats().demand_reports_sent;
+    let received = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "/api/ames/v1/fpaa/demand")
+        .count() as u64;
+    assert!(
+        sent <= received,
+        "{sent} reports counted as sent, {received} received"
+    );
     // The node whose hub is missing ran on, counting the failures.
-    assert!(wait_for(|| dead.stats().demand_report_errors > 0, 10.0));
+    assert!(
+        wait_for(|| dead.stats().demand_report_errors > 0, 10.0),
+        "the node without a hub never counted a failed report: {:?}",
+        dead.stats()
+    );
     assert!(dead.stats().worker_alive);
+    // A failure is recorded before it is counted, so its reason is there.
     assert!(dead.stats().demand_last_error.is_some());
 }
 
@@ -1517,8 +1720,8 @@ fn shared_leases_multiplex_one_circuit_across_nodes() {
     n2.prepare(slot, 1.0, 100.0).unwrap();
     // 20.2 is within both tolerances: applied.
     n2.set_rhythm(slot, 20.2).unwrap();
-    let m1 = n1.measure(other, 20.2).unwrap();
-    let m2 = n2.measure(other, 20.2).unwrap();
+    let m1 = n1.measure(slot, 20.2).unwrap();
+    let m2 = n2.measure(slot, 20.2).unwrap();
     assert_eq!(m1.hz, m2.hz, "both consumers receive the measured value");
     assert!(m2.age_ms >= m1.age_ms.min(5.0));
     let (_, st) = api.get("/fpaa/v1/status", Some(OBSERVER));

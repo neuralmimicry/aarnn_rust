@@ -20,16 +20,30 @@ use aarnn_ames::electrophysiology_model::{SimConfig, simulate as ref_sim};
 use aarnn_ames::error::{AmesError, Result};
 use aarnn_ames::experiment::{self, CircuitEvaluator, ExperimentConfig, reduced_seed};
 use aarnn_ames::fidelity_evaluator::{AcceptanceThresholds, EvalContext, evaluate};
+use aarnn_ames::fpaa_calibration::{self, TonicTrim};
 use aarnn_ames::fpaa_resource_model::{An231e04, FpaaDevice};
+use aarnn_ames::fpaa_subthreshold::RaspSubthreshold;
 use aarnn_ames::gnat_analysis::{self, GnatConfig};
 use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
+use aarnn_ames::kernel_active_dendrite;
+use aarnn_ames::kernel_adaptive_threshold;
+use aarnn_ames::kernel_gap_junction;
+use aarnn_ames::kernel_nmda_gate;
+use aarnn_ames::kernel_registry;
+use aarnn_ames::kernel_soma;
+use aarnn_ames::kernel_stp;
+use aarnn_ames::kernel_subthreshold;
+use aarnn_ames::kernel_synaptic_filter;
+use aarnn_ames::kernel_triplet;
 use aarnn_ames::morphology_extractor::ProceduralLayout;
 use aarnn_ames::optimisation_engine::{self, ConstraintMode, NoSurrogate, OptimiserConfig};
 use aarnn_ames::phenotype_registry::Registry;
 use aarnn_ames::resource_estimator::{EnergyModel, estimate};
 use aarnn_ames::rhythm_hil::{self, PikaServeBoard, RhythmBand, RhythmConfig};
 use aarnn_ames::stimulus::{Split, SuiteSize, build_suite};
+use aarnn_ames::time_multiplex::{self, Kernel as TmKernel, TmExperimentConfig};
 use aarnn_ames::util::{self, CancelToken};
+use aarnn_ames::whole_brain;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -51,6 +65,9 @@ struct Cli {
 enum DeviceProfile {
     Datasheet,
     PikaMeasured,
+    /// Subthreshold floating-gate FPAA (RASP 3.0 class): `device` and
+    /// `experiment subthreshold` only.
+    RaspSubthreshold,
 }
 
 #[derive(Args, Clone)]
@@ -131,12 +148,23 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Budget::Small)]
         budget: Budget,
         /// Switch off switched-capacitor non-idealities (comma list of
-        /// quantisation, mismatch, offsets, noise) to attribute errors.
+        /// quantisation, mismatch, offsets, noise, or one quantisation
+        /// class: ratios, sar, lut, events, converters, fixed-point) to
+        /// attribute errors.
         #[arg(long, value_delimiter = ',')]
         disable: Vec<String>,
         /// Simulate the genome as an ideal continuous-time circuit.
         #[arg(long)]
         ideal: bool,
+        /// Give each FPGA source its own DAC channel instead of summing the
+        /// FPGA inputs of an analogue block in the FPGA (attribution).
+        #[arg(long)]
+        no_fpga_presum: bool,
+        /// Calibrate this device instance first: search a soma tonic trim
+        /// on the training split, then score the calibrated circuit (on the
+        /// held-out split with --heldout; in-sample otherwise).
+        #[arg(long)]
+        calibrate: bool,
     },
     /// GNAT analysis inside the neuron and AMES verification of candidates.
     Gnat {
@@ -187,6 +215,12 @@ enum Cmd {
     Experiment {
         #[command(subcommand)]
         which: ExperimentCmd,
+    },
+    /// Standalone kernel syntheses: one AARNN kernel as an FPAA circuit,
+    /// scored against the Runner's own kernel function (SIMULATED).
+    Kernel {
+        #[command(subcommand)]
+        which: KernelCmd,
     },
     /// Phenotype registry.
     Registry {
@@ -257,6 +291,337 @@ enum ExperimentCmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Faster than biological time and time-multiplexing (SIMULATED): each
+    /// kernel harness reruns unchanged on the time-scaled device for
+    /// K = 1, 2, 4, ...; then state save/restore and temporal batching are
+    /// costed, and a human-brain bill of materials is drawn up. Use with
+    /// `--device pika-measured`.
+    TimeMultiplex {
+        /// Directory for report.json and summary.md (default: print the
+        /// summary only).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Largest acceleration tried (powers of two from 1).
+        #[arg(long, default_value_t = time_multiplex::K_MAX)]
+        k_max: f64,
+        /// Kernels to sweep (repeatable; default: all six).
+        #[arg(long = "kernel")]
+        kernels: Vec<String>,
+        /// Re-analyse the sweeps of a saved report.json (multiplexing,
+        /// scale-up, summary) instead of running them.
+        #[arg(long)]
+        from_report: Option<PathBuf>,
+    },
+    /// The whole brain in hardware circuits (SIMULATED): where to cut a
+    /// neuron's circuit on the traversal path, which stages share exactly,
+    /// the harnesses' designs fused into one chain per neuron (filters, NMDA
+    /// gate, adaptive threshold, soma) judged end to end on held-out
+    /// instances, synapse bounds and a human-brain bill of materials. Use
+    /// with `--device pika-measured`.
+    WholeBrain {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Use the pinned harness genomes instead of rerunning the soma and
+        /// synaptic-filter harnesses.
+        #[arg(long)]
+        pinned: bool,
+    },
+    /// The AARNN kernels (synaptic filter, NMDA gate, active dendrite,
+    /// adaptive threshold, STP, a conductance-based soma) as weak-inversion
+    /// circuits on a floating-gate FPAA (RASP 3.0 class): tuned on training
+    /// instances, judged on held-out instances, with time scale, kernels per
+    /// chip, power and temperature sensitivity. SIMULATED; select the
+    /// device with --device rasp-subthreshold (the default device is also
+    /// accepted).
+    Subthreshold {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        /// NMDA gate sensitivity per mV.
+        #[arg(long, default_value_t = 0.04)]
+        nmda_sensitivity: f64,
+        /// Active dendrite branching gain in [1, 3].
+        #[arg(long, default_value_t = 1.0)]
+        branching_gain: f64,
+        /// Temperature step either side of the programming temperature (K).
+        #[arg(long, default_value_t = 10.0)]
+        temp_delta_k: f64,
+        /// Kernels (comma separated; default all): synaptic-filter,
+        /// nmda-gate, active-dendrite, adaptive-threshold, stp, soma.
+        #[arg(long, value_delimiter = ',')]
+        kernels: Option<Vec<String>>,
+    },
+}
+
+#[derive(Subcommand)]
+enum KernelCmd {
+    /// The synaptic filter (`aarnn::dynamics::apply_synaptic_filter`) as
+    /// FilterBilinear branch sections: clock plans, NMDA gate and summing
+    /// sites, converters; tuned on a training suite, judged on held-out
+    /// inputs over several device instances.
+    SynapticFilter {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        /// Slope per mV of the engine's legacy NMDA input sigmoid (0.04 in
+        /// the human preset; 0 is the ungated section the Mg2+ block reads).
+        #[arg(long, default_value_t = 0.04)]
+        nmda_sensitivity: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// AMPA,NMDA,GABA time constants in ms, overriding the engine
+        /// defaults (5,100,10); for example the GA's NMDA range reaches 300.
+        #[arg(long, value_delimiter = ',')]
+        tau_ms: Option<Vec<f64>>,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// The active dendritic compartment
+    /// (`aarnn::dynamics::apply_active_dendritic_compartment`): a calcium
+    /// FilterBilinear section with the plateau trigger on the host, in a
+    /// LUT, at a comparator or at a dithered comparator; tuned on a
+    /// training suite, judged on held-out inputs over several device
+    /// instances.
+    ActiveDendrite {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Calcium,plateau time constants in ms, overriding the engine
+        /// defaults (120,350); the GA's ranges reach 400 and 1200.
+        #[arg(long, value_delimiter = ',')]
+        tau_ms: Option<Vec<f64>>,
+        /// Morphology's branching factor in [1, 3] (1 without morphology).
+        #[arg(long, default_value_t = 1.0)]
+        branching_gain: f64,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+        /// Calcium full scale: from the training maximum, from the input
+        /// full scale (steady state of a held full-scale input), or both
+        /// (each class twice, the second suffixed /ca-input).
+        #[arg(long, value_enum, default_value_t = CaRangeArg::Both)]
+        ca_range: CaRangeArg,
+    },
+    /// The adaptive threshold and rate homeostasis (the Runner's decay,
+    /// `izh_transition` and record phases): FilterBilinear sections for the
+    /// threshold offset and the rate EMA in cascade, in parallel (host or
+    /// analogue sum) or with the rate on the host; open-loop spike trains and
+    /// a closed loop with an Izhikevich neuron; tuned on a training suite,
+    /// judged on held-out inputs over several device instances.
+    AdaptiveThreshold {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Threshold,homeostasis time constants in ms, overriding the engine
+        /// defaults (200,2000); the GA's ranges reach 1000 and 10000.
+        #[arg(long, value_delimiter = ',')]
+        tau_ms: Option<Vec<f64>>,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// Short-term plasticity (`aarnn::plasticity::stp_step`, Tsodyks-
+    /// Markram): FilterBilinear sections for the utilisation and the
+    /// resources with the release and the jumps on the host, either state
+    /// on the host, or the depression-only reduced kernel; tuned on a
+    /// training suite, judged on held-out spike trains over several device
+    /// instances.
+    Stp {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Facilitation,recovery time constants in ms, overriding the
+        /// engine defaults (200,800); the GA's ranges reach 2000 and 5000.
+        #[arg(long, value_delimiter = ',')]
+        tau_ms: Option<Vec<f64>>,
+        /// Baseline utilisation U, overriding the engine default (0.2).
+        #[arg(long)]
+        u: Option<f64>,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// The NMDA voltage (Mg2+ block) gate of the synaptic filter's NMDA
+    /// branch: the engine's gate on the host, in the LUT with a multiplier,
+    /// as a clipped-linear or comparator stage, or omitted; and the
+    /// biological form `g B(V) (E - V)` (Jahr-Stevens) on the host or in
+    /// the LUT, with the engine's divergence from it; tuned on a training
+    /// suite, judged on held-out inputs over several device instances.
+    NmdaGate {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        /// Gate sensitivity per mV (the biomimicry profile's 0.04; the GA
+        /// draws 0.01-0.15).
+        #[arg(long, default_value_t = 0.04)]
+        sensitivity: f64,
+        /// NMDA time constant in ms, overriding the engine default (100).
+        #[arg(long)]
+        tau_ms: Option<f64>,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// Gap-junction coupling and the volume-transmission field
+    /// (`aarnn::dynamics::apply_local_gap_junction_coupling`,
+    /// `volume_transmission_factors_from_positions`) for a three-cell
+    /// cluster: SumInv coupling stages, field clearance sections or both;
+    /// functional against the engine, biological against ohmic reciprocal
+    /// junctions and a cleared field; tuned on a training suite, judged on
+    /// held-out inputs over several device instances.
+    GapJunctionField {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Gap-junction strength g (the human profile's 0.02; the GA draws
+        /// 0-0.08).
+        #[arg(long, default_value_t = 0.02)]
+        strength: f64,
+        /// Volume-transmission strength s (the human profile's 0.1; the GA
+        /// draws 0-0.3).
+        #[arg(long, default_value_t = 0.1)]
+        field_strength: f64,
+        /// Clearance time constant of the biological field (ms).
+        #[arg(long, default_value_t = 50.0)]
+        clearance_ms: f64,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// Triplet metaplasticity, STDP, row-sum scaling and Dale's principle
+    /// (`triplet_eta_scale`, `weight_delta`, `slow_maintenance_rows`) for
+    /// one excitatory and one inhibitory synapse: the traces as
+    /// FilterBilinear sections, the supervisory rest on the host;
+    /// functional against the engine, biological against the minimal
+    /// triplet rule (Pfister & Gerstner 2006); tuned on a training suite,
+    /// judged on held-out spike trains over several device instances.
+    TripletScalingDale {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Triplet LTP gain (the human profile's 0.25; the GA draws
+        /// 0.05-1).
+        #[arg(long, default_value_t = 0.25)]
+        ltp_gain: f64,
+        /// Triplet LTD gain (the human profile's 0.15; the GA draws
+        /// 0.03-0.8).
+        #[arg(long, default_value_t = 0.15)]
+        ltd_gain: f64,
+        /// Row-sum scaling strength per step (the human profile's 0.02;
+        /// the GA draws 0.002-0.12).
+        #[arg(long, default_value_t = 0.02)]
+        scaling_strength: f64,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// The soma membrane (the engine's Izhikevich neuron with its
+    /// adaptive-threshold offset): host baselines, the quadratic in the LUT
+    /// (whole range or subthreshold with PWL upstroke), PWL quadratics and
+    /// a LIF-like control, with on-chip or host reset; judged against the
+    /// engine and the converged model, and compared with conductance-based
+    /// (Pospischil 2008) RS/FS cells, including FPAA realisations of those.
+    Soma {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        /// Izhikevich preset (RS, FS, IB, CH, LTS).
+        #[arg(long, default_value = "RS")]
+        preset: String,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CaRangeArg {
+    Training,
+    Input,
+    Both,
 }
 
 #[derive(Subcommand)]
@@ -343,11 +708,42 @@ fn reference_traces(
         .collect()
 }
 
+/// The `--device` profile as the kernel registry names it.
+fn profile_name(p: DeviceProfile) -> &'static str {
+    match p {
+        DeviceProfile::Datasheet => "datasheet",
+        DeviceProfile::PikaMeasured => "pika-measured",
+        DeviceProfile::RaspSubthreshold => "rasp-subthreshold",
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
+    let profile = profile_name(cli.device);
     let device = match cli.device {
-        DeviceProfile::Datasheet => An231e04::default(),
+        DeviceProfile::Datasheet | DeviceProfile::RaspSubthreshold => An231e04::default(),
         DeviceProfile::PikaMeasured => An231e04::pika_measured(),
     };
+    if matches!(cli.device, DeviceProfile::RaspSubthreshold) {
+        match &cli.cmd {
+            Cmd::Device => {
+                let d = RaspSubthreshold::default();
+                return print_json(&serde_json::json!({
+                    "model": d.sub,
+                    "generic_model": d.model(),
+                    "facts": d.facts(),
+                    "status": "RASP 3.0 class subthreshold FG FPAA; figures as cited, many ASSUMED; all AMES results SIMULATED",
+                }));
+            }
+            Cmd::Experiment {
+                which: ExperimentCmd::Subthreshold { .. },
+            } => {}
+            _ => {
+                return Err(AmesError::invalid(
+                    "--device rasp-subthreshold supports `device` and `experiment subthreshold` (e.g. `ames experiment subthreshold --kernels stp --out DIR`)",
+                ));
+            }
+        }
+    }
     match cli.cmd {
         Cmd::Reference { r, out } => {
             let rf = reference(&r)?;
@@ -356,6 +752,402 @@ fn run(cli: Cli) -> Result<()> {
                 None => print_json(&rf)?,
             }
         }
+        Cmd::Kernel { which } => match which {
+            KernelCmd::SynapticFilter {
+                out,
+                seed,
+                dt_ms,
+                nmda_sensitivity,
+                device_seeds,
+                threads,
+                tau_ms,
+                host_jitter_us,
+            } => {
+                let mut bio = aarnn_rust::config::AarnnBioParams::default();
+                if let Some(t) = tau_ms {
+                    if t.len() != 3
+                        || t.iter()
+                            .any(|x| !(x.is_finite() && *x > 0.0 && *x <= 10_000.0))
+                    {
+                        return Err(AmesError::invalid(
+                            "--tau-ms takes three values in (0, 10000], e.g. 5,100,10",
+                        ));
+                    }
+                    (bio.ampa_tau_ms, bio.nmda_tau_ms, bio.gaba_tau_ms) = (t[0], t[1], t[2]);
+                }
+                let cfg = kernel_synaptic_filter::SfExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ..Default::default()
+                };
+                let rep = kernel_synaptic_filter::run(
+                    &bio,
+                    dt_ms,
+                    nmda_sensitivity,
+                    &device.model,
+                    &cfg,
+                    &mut |m| eprintln!("[ames] {m}"),
+                )?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::synaptic_filter(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            (
+                                "tau_ms",
+                                vec![bio.ampa_tau_ms, bio.nmda_tau_ms, bio.gaba_tau_ms],
+                            ),
+                            ("nmda_sensitivity", vec![nmda_sensitivity]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_synaptic_filter::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::ActiveDendrite {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                tau_ms,
+                branching_gain,
+                host_jitter_us,
+                ca_range,
+            } => {
+                use kernel_active_dendrite::CaRange;
+                let mut bio = aarnn_rust::config::AarnnBioParams::default();
+                if let Some(t) = tau_ms {
+                    if t.len() != 2
+                        || t.iter()
+                            .any(|x| !(x.is_finite() && *x > 0.0 && *x <= 10_000.0))
+                    {
+                        return Err(AmesError::invalid(
+                            "--tau-ms takes two values in (0, 10000], e.g. 120,350",
+                        ));
+                    }
+                    (bio.dendritic_ca_tau_ms, bio.dendritic_plateau_tau_ms) = (t[0], t[1]);
+                }
+                let cfg = kernel_active_dendrite::AdExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ca_ranges: match ca_range {
+                        CaRangeArg::Training => vec![CaRange::Training],
+                        CaRangeArg::Input => vec![CaRange::InputFs],
+                        CaRangeArg::Both => vec![CaRange::Training, CaRange::InputFs],
+                    },
+                    ..Default::default()
+                };
+                let rep = kernel_active_dendrite::run(
+                    &bio,
+                    dt_ms,
+                    branching_gain,
+                    &device.model,
+                    &cfg,
+                    &mut |m| eprintln!("[ames] {m}"),
+                )?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::active_dendrite(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            (
+                                "tau_ms",
+                                vec![bio.dendritic_ca_tau_ms, bio.dendritic_plateau_tau_ms],
+                            ),
+                            ("branching_gain", vec![branching_gain]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_active_dendrite::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::AdaptiveThreshold {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                tau_ms,
+                host_jitter_us,
+            } => {
+                let mut bio = aarnn_rust::config::AarnnBioParams::default();
+                if let Some(t) = tau_ms {
+                    if t.len() != 2
+                        || t.iter()
+                            .any(|x| !(x.is_finite() && *x > 0.0 && *x <= 10_000.0))
+                    {
+                        return Err(AmesError::invalid(
+                            "--tau-ms takes two values in (0, 10000], e.g. 200,2000",
+                        ));
+                    }
+                    (bio.adaptive_threshold_tau_ms, bio.homeostasis_tau_ms) = (t[0], t[1]);
+                }
+                let cfg = kernel_adaptive_threshold::AtExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ..Default::default()
+                };
+                let rep =
+                    kernel_adaptive_threshold::run(&bio, dt_ms, &device.model, &cfg, &mut |m| {
+                        eprintln!("[ames] {m}")
+                    })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::adaptive_threshold(
+                        &rep,
+                        profile,
+                        seed,
+                        &[(
+                            "tau_ms",
+                            vec![bio.adaptive_threshold_tau_ms, bio.homeostasis_tau_ms],
+                        )],
+                    ),
+                )?;
+                let md = kernel_adaptive_threshold::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::Stp {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                tau_ms,
+                u,
+                host_jitter_us,
+            } => {
+                let mut bio = aarnn_rust::config::AarnnBioParams::default();
+                if let Some(t) = tau_ms {
+                    if t.len() != 2
+                        || t.iter()
+                            .any(|x| !(x.is_finite() && *x > 0.0 && *x <= 10_000.0))
+                    {
+                        return Err(AmesError::invalid(
+                            "--tau-ms takes two values in (0, 10000], e.g. 200,800",
+                        ));
+                    }
+                    (bio.stp_tau_facil_ms, bio.stp_tau_rec_ms) = (t[0], t[1]);
+                }
+                if let Some(u) = u {
+                    bio.stp_u = u;
+                }
+                let cfg = kernel_stp::StpExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ..Default::default()
+                };
+                let rep = kernel_stp::run(&bio, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::stp(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("tau_ms", vec![bio.stp_tau_facil_ms, bio.stp_tau_rec_ms]),
+                            ("u", vec![bio.stp_u]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_stp::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::NmdaGate {
+                out,
+                seed,
+                dt_ms,
+                sensitivity,
+                tau_ms,
+                device_seeds,
+                threads,
+                host_jitter_us,
+            } => {
+                let mut bio = aarnn_rust::config::AarnnBioParams::default();
+                if let Some(t) = tau_ms {
+                    if !(t.is_finite() && t > 0.0 && t <= 10_000.0) {
+                        return Err(AmesError::invalid("--tau-ms takes one value in (0, 10000]"));
+                    }
+                    bio.nmda_tau_ms = t;
+                }
+                let cfg = kernel_nmda_gate::NgExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ..Default::default()
+                };
+                let rep = kernel_nmda_gate::run(
+                    &bio,
+                    dt_ms,
+                    sensitivity,
+                    &device.model,
+                    &cfg,
+                    &mut |m| eprintln!("[ames] {m}"),
+                )?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::nmda_gate(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("sensitivity", vec![sensitivity]),
+                            ("tau_ms", vec![bio.nmda_tau_ms]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_nmda_gate::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::GapJunctionField {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                strength,
+                field_strength,
+                clearance_ms,
+                host_jitter_us,
+            } => {
+                let p = kernel_gap_junction::GjParams {
+                    strength,
+                    field_strength,
+                    clearance_ms,
+                    ..Default::default()
+                };
+                let cfg = kernel_gap_junction::GjExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                };
+                let rep = kernel_gap_junction::run(&p, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::gap_junction_field(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("strength", vec![strength]),
+                            ("field_strength", vec![field_strength]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_gap_junction::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::TripletScalingDale {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                ltp_gain,
+                ltd_gain,
+                scaling_strength,
+                host_jitter_us,
+            } => {
+                let p = kernel_triplet::TpParams {
+                    ltp_gain,
+                    ltd_gain,
+                    scaling_strength,
+                    ..Default::default()
+                };
+                let cfg = kernel_triplet::TpExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                };
+                let rep = kernel_triplet::run(&p, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::triplet_scaling_dale_hybrid(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("ltp_gain", vec![ltp_gain]),
+                            ("ltd_gain", vec![ltd_gain]),
+                            ("scaling_strength", vec![scaling_strength]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_triplet::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::Soma {
+                out,
+                seed,
+                dt_ms,
+                preset,
+                device_seeds,
+                threads,
+                host_jitter_us,
+            } => {
+                let bio = aarnn_rust::config::AarnnBioParams {
+                    izh_preset: preset,
+                    ..Default::default()
+                };
+                let cfg = kernel_soma::SomaExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ..Default::default()
+                };
+                let rep = kernel_soma::run(&bio, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                let md = kernel_soma::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+        },
         Cmd::Device => print_json(&serde_json::json!({
             "model": device.model(),
             "facts": device.facts(),
@@ -370,6 +1162,8 @@ fn run(cli: Cli) -> Result<()> {
             budget,
             disable,
             ideal: ideal_flag,
+            no_fpga_presum,
+            calibrate,
         } => {
             let rf = reference(&r)?;
             let split = if heldout {
@@ -395,13 +1189,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             let g = genome_for(&rf, variant, &genome)?;
             let ideal = matches!(variant, Variant::Ideal) || ideal_flag;
-            let c = generate(
-                &rf,
-                &g,
-                &GeneratorOptions::default(),
-                (!ideal).then(|| device.model()),
-                "cli",
-            )?;
+            let opts = GeneratorOptions {
+                fpga_presum: !no_fpga_presum,
+                ..GeneratorOptions::default()
+            };
+            let mut c = generate(&rf, &g, &opts, (!ideal).then(|| device.model()), "cli")?;
             let mut cfg = if ideal {
                 CircuitSimConfig::ideal()
             } else {
@@ -413,6 +1205,7 @@ fn run(cli: Cli) -> Result<()> {
                     "mismatch" => cfg.mismatch = false,
                     "offsets" => cfg.offsets = false,
                     "noise" => cfg.noise = false,
+                    other if cfg.quantisation_classes.disable(other) => {}
                     other => {
                         return Err(AmesError::invalid(format!(
                             "unknown non-ideality `{other}`"
@@ -420,6 +1213,27 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
+            let calibration = if calibrate {
+                if ideal {
+                    return Err(AmesError::invalid("--calibrate needs a device instance"));
+                }
+                let cal = build_suite(&rf.spec, Split::Train, size(budget), seed)?;
+                let cal_refs = reference_traces(&rf, &cal)?;
+                let r = fpaa_calibration::calibrate_tonic(
+                    &c,
+                    &rf.spec,
+                    &cal,
+                    &cal_refs,
+                    &cfg,
+                    &ctx,
+                    &th,
+                    &TonicTrim::default(),
+                )?;
+                r.apply(&mut c);
+                Some(r)
+            } else {
+                None
+            };
             let t: Vec<_> = suite
                 .stimuli
                 .iter()
@@ -430,6 +1244,7 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&serde_json::json!({
                 "hardware_status": if ideal { "IDEAL (continuous-time, no device)" } else { "SIMULATED" },
                 "split": split, "fidelity": rep, "resources": est, "census": c.census(),
+                "calibration": calibration,
             }))?;
         }
         Cmd::Gnat {
@@ -571,6 +1386,45 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Experiment { which } => match which {
+            ExperimentCmd::Subthreshold {
+                out,
+                seed,
+                device_seeds,
+                threads,
+                dt_ms,
+                nmda_sensitivity,
+                branching_gain,
+                temp_delta_k,
+                kernels,
+            } => {
+                let kernels = match kernels {
+                    None => kernel_subthreshold::SubKernel::ALL.to_vec(),
+                    Some(v) => v
+                        .iter()
+                        .map(|k| kernel_subthreshold::SubKernel::from_name(k.trim()))
+                        .collect::<Result<Vec<_>>>()?,
+                };
+                let cfg = kernel_subthreshold::SubthConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    dt_ms,
+                    nmda_sensitivity,
+                    branching_gain,
+                    temp_delta_k,
+                    kernels,
+                };
+                let bio = aarnn_rust::config::AarnnBioParams::default();
+                let dev = RaspSubthreshold::default();
+                let rep = kernel_subthreshold::run(&bio, &dev.sub, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                let md = kernel_subthreshold::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
             ExperimentCmd::First {
                 r,
                 out,
@@ -594,6 +1448,7 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.neuron = r.neuron.clone();
                 cfg.functional_search = !bio_only;
                 cfg.command = std::env::args().collect();
+                cfg.pika_measured_device = matches!(cli.device, DeviceProfile::PikaMeasured);
                 if let Budget::Full = budget {
                     cfg.population = 32;
                     cfg.generations = 24;
@@ -663,6 +1518,85 @@ fn run(cli: Cli) -> Result<()> {
                 println!("functional: {}", rep.functional_verdict);
                 println!("fidelity:   {}", rep.fidelity_verdict);
                 println!("report: {}", out.display());
+            }
+            ExperimentCmd::WholeBrain {
+                out,
+                seed,
+                device_seeds,
+                threads,
+                pinned,
+            } => {
+                let cfg = whole_brain::WbExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    harness: !pinned,
+                };
+                let bio = aarnn_rust::config::AarnnBioParams::default();
+                let rep =
+                    whole_brain::run(&bio, &device.model, &cfg, &mut |m| eprintln!("[ames] {m}"))?;
+                let md = whole_brain::summary(&rep);
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            ExperimentCmd::TimeMultiplex {
+                out,
+                seed,
+                device_seeds,
+                threads,
+                k_max,
+                kernels,
+                from_report,
+            } => {
+                let kernels = if kernels.is_empty() {
+                    TmKernel::ALL.to_vec()
+                } else {
+                    kernels
+                        .iter()
+                        .map(|k| {
+                            TmKernel::from_name(k).ok_or_else(|| {
+                                AmesError::invalid(format!(
+                                    "unknown kernel {k}; one of: {}",
+                                    TmKernel::ALL.map(TmKernel::name).join(", ")
+                                ))
+                            })
+                        })
+                        .collect::<Result<_>>()?
+                };
+                let cfg = TmExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    kernels,
+                    k_max,
+                };
+                let rep: time_multiplex::TmReport = match from_report {
+                    Some(p) => {
+                        let saved: time_multiplex::TmReport = util::read_json(&p, 64 << 20)?;
+                        if saved.device != device.model.name {
+                            return Err(AmesError::invalid(format!(
+                                "the report is for {}, not {}",
+                                saved.device, device.model.name
+                            )));
+                        }
+                        time_multiplex::analyse(&device.model, saved.hosts, saved.sweeps)
+                    }
+                    None => {
+                        let bio = aarnn_rust::config::AarnnBioParams::default();
+                        time_multiplex::run(&bio, &device.model, &cfg, &mut |m| {
+                            eprintln!("[ames] {m}")
+                        })?
+                    }
+                };
+                let md = time_multiplex::summary(&rep);
+                if let Some(out) = out {
+                    std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                    util::write_json(&out.join("report.json"), &rep)?;
+                    util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                }
+                print!("{md}");
             }
         },
         Cmd::Registry { root, op } => {

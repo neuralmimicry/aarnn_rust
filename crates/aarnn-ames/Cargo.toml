@@ -35,7 +35,8 @@ clap = { version = "4.6", features = ["derive"] }
 thiserror = "2.0"
 fastrand = "2"
 signal-hook = "0.3"
+# The engine kernels take ndarray vectors (`aarnn::dynamics`).
+ndarray = "0.17"
 
 [dev-dependencies]
 tempfile = "3"
-ndarray = "0.17"

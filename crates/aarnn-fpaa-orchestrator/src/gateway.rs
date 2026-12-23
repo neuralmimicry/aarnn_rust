@@ -59,7 +59,7 @@ use crate::access::{AuthError, AuthMode, Authenticator, Level, Principal, parse_
 use crate::board::FpaaSlot;
 use crate::catalogue::{Catalogue, FPAA_MEASURE_SD_FRACTION, SINE_OSCILLATOR};
 use crate::lease::{
-    CABS_PER_CHIP, CabSpec, LeaseError, LeaseMode, LeasePolicy, LeaseRequest, LeaseTable,
+    CABS_PER_CHIP, CabSpec, Io5Pin, LeaseError, LeaseMode, LeasePolicy, LeaseRequest, LeaseTable,
 };
 use crate::mock_pika::{MockPika, MockPikaConfig};
 
@@ -208,6 +208,23 @@ pub fn default_cabs() -> Vec<CabSpec> {
             slot: FpaaSlot { chip, cab: 1 },
             circuit: SINE_OSCILLATOR.into(),
             measurable: true,
+            pin: None,
+        })
+        .collect()
+}
+
+/// The two-slot primary (`aarnn_an231::routing::two_slot_primary`): on
+/// each of `chips` chips a measured sine oscillator in CAB 2 on IO5P and
+/// one in CAB 3 on IO5N, so a Pi.Ka offers eight measured rhythms.
+pub fn two_slot_cabs(chips: usize) -> Vec<CabSpec> {
+    (0..chips)
+        .flat_map(|chip| {
+            [(2, Io5Pin::P), (3, Io5Pin::N)].map(|(cab, pin)| CabSpec {
+                slot: FpaaSlot { chip, cab },
+                circuit: SINE_OSCILLATOR.into(),
+                measurable: true,
+                pin: Some(pin),
+            })
         })
         .collect()
 }
@@ -247,9 +264,14 @@ impl Default for GatewayConfig {
     }
 }
 
-/// `chip:cab[=circuit[:measured]]`, comma-separated (a bare `chip:cab` is a
-/// measured sine oscillator).
+/// `chip:cab[=circuit[:measured|:io5p|:io5n]]`, comma-separated (a bare
+/// `chip:cab` is a measured sine oscillator; `io5p`/`io5n` name the pin a
+/// measured CAB is read on, needed for a second measured CAB on a chip), or
+/// `two-slot` for [`two_slot_cabs`] on four chips.
 pub fn parse_cabs(raw: &str) -> Result<Vec<CabSpec>, String> {
+    if matches!(raw.trim(), "two-slot" | "two_slot") {
+        return Ok(two_slot_cabs(4));
+    }
     let mut out = Vec::new();
     for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (pos, circuit) = match item.split_once('=') {
@@ -268,14 +290,19 @@ pub fn parse_cabs(raw: &str) -> Result<Vec<CabSpec>, String> {
         if chip >= 64 || !(1..=CABS_PER_CHIP as u8).contains(&cab) {
             return Err(format!("CAB {item:?}: chip 0-63, CAB 1-4"));
         }
-        let (circuit, measurable) = match circuit {
-            None => (SINE_OSCILLATOR.to_string(), true),
+        let (circuit, measurable, pin) = match circuit {
+            None => (SINE_OSCILLATOR.to_string(), true, None),
             Some(c) => match c.trim().split_once(':') {
-                Some((name, "measured")) => (name.to_string(), true),
-                Some((_, flag)) => {
-                    return Err(format!("CAB {item:?}: unknown flag {flag:?} (measured)"));
-                }
-                None => (c.trim().to_string(), false),
+                Some((name, "measured")) => (name.to_string(), true, None),
+                Some((name, flag)) => match flag.parse::<Io5Pin>() {
+                    Ok(pin) => (name.to_string(), true, Some(pin)),
+                    Err(_) => {
+                        return Err(format!(
+                            "CAB {item:?}: unknown flag {flag:?} (measured, io5p, io5n)"
+                        ));
+                    }
+                },
+                None => (c.trim().to_string(), false, None),
             },
         };
         if !valid_name(&circuit, 64) {
@@ -285,6 +312,7 @@ pub fn parse_cabs(raw: &str) -> Result<Vec<CabSpec>, String> {
             slot: FpaaSlot { chip, cab },
             circuit,
             measurable,
+            pin,
         });
     }
     Ok(out)
@@ -589,10 +617,12 @@ impl GatewayConfig {
                     c.slot.chip, c.slot.cab
                 ));
             }
-            if c.measurable && !measured.insert(c.slot.chip) {
+            if let Some((chip, pin)) = c.output()
+                && !measured.insert((chip, pin))
+            {
                 return Err(format!(
-                    "chip {} has two measured CABs; pika serve measures one output per chip",
-                    c.slot.chip
+                    "chip {chip} has two measured CABs on {pin}; pika serve measures one \
+                     oscillator per output (name the other's pin, io5n, for a two-slot primary)"
                 ));
             }
         }
@@ -723,6 +753,13 @@ enum PikaOp {
     },
     Measure {
         chip: usize,
+        /// The CAB whose oscillator is measured; the service reads the pin
+        /// its record routes that CAB to (a service older than routes
+        /// ignores it and reads IO5P).
+        cab: u8,
+        /// The pin the gateway's configuration expects; the service refuses
+        /// when its record disagrees.
+        pin: Option<Io5Pin>,
         expected_hz: f64,
     },
 }
@@ -746,8 +783,18 @@ impl PikaOp {
             Self::Rhythm { chip, cab, hz } => {
                 json!({"op": "rhythm", "chip": chip, "cab": cab, "freq": hz})
             }
-            Self::Measure { chip, expected_hz } => {
-                json!({"op": "measure", "chip": chip, "expected_hz": expected_hz})
+            Self::Measure {
+                chip,
+                cab,
+                pin,
+                expected_hz,
+            } => {
+                let mut v =
+                    json!({"op": "measure", "chip": chip, "cab": cab, "expected_hz": expected_hz});
+                if let (Some(pin), Some(o)) = (pin, v.as_object_mut()) {
+                    o.insert("pin".into(), json!(pin));
+                }
+                v
             }
         };
         if let (Some(b), Some(o)) = (board, v.as_object_mut()) {
@@ -1145,6 +1192,10 @@ impl GatewayState {
             "local_chip": b.map(|b| c.slot.chip - b.chip_offset),
             "circuit": c.circuit,
             "measurable": c.measurable,
+            // The output a measurement of this CAB reads (IO5P unless the
+            // configuration names IO5N); its presence also tells clients
+            // that this gateway takes `cab` in a measure request.
+            "pin": c.output().map(|(_, pin)| pin),
             "state": if holders.is_empty() {
                 "free"
             } else if holders.iter().any(|l| l.mode == LeaseMode::Shared) {
@@ -1794,6 +1845,12 @@ struct RhythmBody {
 #[serde(deny_unknown_fields)]
 struct MeasureBody {
     chip: usize,
+    /// Which measured CAB of the lease on `chip` (needed when the lease
+    /// holds both of a chip's measured outputs; a gateway older than pins
+    /// refuses the field, so clients send it only to one whose status
+    /// lists pins).
+    #[serde(default)]
+    cab: Option<u8>,
     expected_hz: f64,
 }
 
@@ -2223,22 +2280,38 @@ async fn lease_measure(
     if !finite_in(b.expected_hz, st.cfg.reach_hz) {
         return Err(ApiError::invalid("expected_hz outside the board's reach"));
     }
-    // The chip's measured output is its measurable CAB's.
-    let slot = {
+    // The measured CAB of the lease on this chip: the one named, or the
+    // only one.
+    let measured: Vec<CabSpec> = {
         let t = st.table();
         lease
             .slots
             .iter()
-            .copied()
-            .find(|s| s.chip == b.chip && t.cab(*s).is_some_and(|c| c.measurable))
+            .filter(|s| s.chip == b.chip && b.cab.is_none_or(|cab| s.cab == cab))
+            .filter_map(|s| t.cab(*s).filter(|c| c.measurable).cloned())
+            .collect()
     };
-    let Some(slot) = slot else {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "not_leased",
-            format!("the lease holds no measured CAB on chip {}", b.chip),
-        ));
+    let spec = match measured.as_slice() {
+        [one] => one.clone(),
+        [] => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_leased",
+                match b.cab {
+                    Some(cab) => {
+                        format!("the lease holds no measured CAB {cab} on chip {}", b.chip)
+                    }
+                    None => format!("the lease holds no measured CAB on chip {}", b.chip),
+                },
+            ));
+        }
+        _ => {
+            return Err(ApiError::invalid(
+                "the lease holds two measured CABs on this chip: name one with cab",
+            ));
+        }
     };
+    let slot = spec.slot;
     let unit = board_for(&st, b.chip)?;
     let reuse = st.table().reusable_measurement(slot, st.now_ms());
     if let Some((hz, unc, age_ms)) = reuse {
@@ -2254,6 +2327,8 @@ async fn lease_measure(
         .call(
             PikaOp::Measure {
                 chip: b.chip - unit.chip_offset,
+                cab: slot.cab,
+                pin: spec.pin,
                 expected_hz: b.expected_hz,
             },
             Some(id),
@@ -2262,6 +2337,23 @@ async fn lease_measure(
         )
         .await;
     let mut v = finish(&st, "measure", &unit.board_id, r, t0)?;
+    // A configured pin must be the one the service read: a service older
+    // than pins reads IO5P whatever was asked.
+    if let Some(pin) = spec.pin
+        && aarnn_an231::client::reply_pin(&v) != Some(pin)
+    {
+        st.metrics.op("measure", "wrong_pin");
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "board_refused",
+            format!(
+                "chip {} CAB {} is configured on {pin}, the service read {} (pika serve too old for pins?)",
+                b.chip,
+                slot.cab,
+                v.get("pin").map_or("no pin".to_string(), Value::to_string)
+            ),
+        ));
+    }
     let hz = v.get("freq_hz").and_then(Value::as_f64).unwrap_or(f64::NAN);
     if !(hz.is_finite() && hz > 0.0) {
         return Err(ApiError::new(
@@ -2274,6 +2366,7 @@ async fn lease_measure(
     st.table().record_measurement(slot, hz, unc, st.now_ms());
     if let Some(o) = v.as_object_mut() {
         o.insert("chip".into(), json!(b.chip));
+        o.insert("cab".into(), json!(slot.cab));
         o.insert("hz".into(), json!(hz));
         o.insert("uncertainty_hz".into(), json!(unc));
     }
@@ -2347,6 +2440,13 @@ pub fn build(cfg: GatewayConfig, endpoint: String) -> Result<Shared, String> {
         Backend::Pika => (Vec::new(), cfg.pika.clone(), true),
         Backend::Simulated { seed, .. } => {
             let cabs: BTreeSet<u8> = cfg.cabs.iter().map(|c| c.slot.cab).collect();
+            // The simulated record routes the CABs the configuration names
+            // a pin for (the same on every chip).
+            let routes: BTreeSet<(u8, Io5Pin)> = cfg
+                .cabs
+                .iter()
+                .filter_map(|c| Some((c.slot.cab, c.pin.filter(|_| c.measurable)?)))
+                .collect();
             let mut mocks = Vec::new();
             for i in 0..n {
                 mocks.push(
@@ -2354,6 +2454,7 @@ pub fn build(cfg: GatewayConfig, endpoint: String) -> Result<Shared, String> {
                         seed: seed.wrapping_add(i as u64 * 7919),
                         chips,
                         cabs: cabs.iter().copied().collect(),
+                        routes: routes.iter().copied().collect(),
                         ..MockPikaConfig::default()
                     })
                     .map_err(|e| format!("simulated pika serve: {e}"))?,
@@ -2710,11 +2811,35 @@ mod tests {
             ])
             .is_err()
         );
-        // One measured output per chip.
+        // One measured CAB per output: two on one chip only on two pins.
         assert!(
             with(&[("FPAA_GATEWAY_CABS", "0:1,0:2=sine_oscillator:measured")])
                 .unwrap_err()
-                .contains("measures one output per chip")
+                .contains("two measured CABs on IO5P")
+        );
+        assert!(
+            with(&[(
+                "FPAA_GATEWAY_CABS",
+                "0:2=sine_oscillator:io5p,0:3=sine_oscillator:io5p"
+            )])
+            .is_err()
+        );
+        let two = with(&[(
+            "FPAA_GATEWAY_CABS",
+            "0:2=sine_oscillator:io5p,0:3=sine_oscillator:io5n",
+        )])
+        .unwrap();
+        assert_eq!(
+            two.cabs.iter().map(CabSpec::output).collect::<Vec<_>>(),
+            vec![Some((0, Io5Pin::P)), Some((0, Io5Pin::N))]
+        );
+        let preset = with(&[("FPAA_GATEWAY_CABS", "two-slot")]).unwrap();
+        assert_eq!(preset.cabs, two_slot_cabs(4));
+        assert_eq!(preset.cabs.len(), 8);
+        assert!(
+            with(&[("FPAA_GATEWAY_CABS", "0:2=sine_oscillator:io5x")])
+                .unwrap_err()
+                .contains("unknown flag")
         );
         // No auth only on loopback.
         assert!(
@@ -2771,11 +2896,26 @@ mod tests {
         assert!(parse_pika_targets("127.0.0.1:1#b=3").is_err());
         let req = PikaOp::Measure {
             chip: 2,
+            cab: 1,
+            pin: None,
             expected_hz: 8.0,
         }
         .request(Some(1));
         assert_eq!(req["board"], 1);
         assert_eq!(req["op"], "measure");
+        assert_eq!(req["cab"], 1);
+        assert!(req.get("pin").is_none());
+        let req = PikaOp::Measure {
+            chip: 0,
+            cab: 3,
+            pin: Some(Io5Pin::N),
+            expected_hz: 8.0,
+        }
+        .request(None);
+        assert_eq!(
+            (req["cab"].as_u64(), req["pin"].as_str()),
+            (Some(3), Some("N"))
+        );
         assert!(PikaOp::Status.request(None).get("board").is_none());
     }
 

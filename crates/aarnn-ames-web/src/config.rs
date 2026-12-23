@@ -44,6 +44,12 @@ pub struct Config {
     pub pack_threshold: f64,
     pub unmet_window_s: f64,
     pub auth_cache_ttl: Duration,
+    /// Autonomous discovery (`AMES_DISCOVERY*`; off by default).
+    pub discovery: crate::discovery::DiscoveryConfig,
+    /// Storage accounting and pressure pruning (`AMES_STORAGE_*`).
+    pub storage: crate::storage::StorageConfig,
+    /// Usefulness weights, PROPOSED (`AMES_USEFULNESS_WEIGHTS`).
+    pub usefulness: crate::usefulness::Weights,
 }
 
 pub fn normalise_base(p: &str) -> Result<String, String> {
@@ -109,6 +115,9 @@ impl Config {
             pack_threshold: 0.85,
             unmet_window_s: 120.0,
             auth_cache_ttl: Duration::from_secs(10),
+            discovery: crate::discovery::DiscoveryConfig::default(),
+            storage: crate::storage::StorageConfig::default(),
+            usefulness: crate::usefulness::Weights::default(),
         }
     }
 
@@ -191,6 +200,13 @@ impl Config {
             None => 120.0,
         };
         c.auth_cache_ttl = Duration::from_secs_f64(num("AMES_AUTH_CACHE_S", 10.0)?);
+        c.discovery = crate::discovery::DiscoveryConfig::from_env(c.state_dir.as_deref())?;
+        c.storage = crate::storage::StorageConfig::from_env()?;
+        if let Some(v) = var("AMES_USEFULNESS_WEIGHTS") {
+            c.usefulness = crate::usefulness::Weights::parse(&v)
+                .map_err(|e| format!("AMES_USEFULNESS_WEIGHTS: {e}"))?;
+        }
+        c.discovery.weights = c.usefulness;
         c.validate()?;
         Ok(c)
     }

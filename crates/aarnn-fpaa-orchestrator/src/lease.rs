@@ -14,8 +14,11 @@
 //! identical ones for parallelism, for different nodes at once.
 //!
 //! - **Matching.** A lease names the circuit its kernel needs, and whether
-//!   it needs the chip's measured output (one per chip today, so at most one
-//!   measurable CAB per chip).
+//!   it needs a measured output. A chip has one measured output per IO5
+//!   pin the primary routes a comparator to: one (IO5P) with Okika `4osc`,
+//!   two (IO5P and IO5N) with a two-slot primary
+//!   (`aarnn_an231::routing::two_slot_primary`). Each measurable CAB names
+//!   its pin, and at most one measured instance per output is handed out.
 //! - **Packing.** A lease may ask for a number of CABs instead of naming
 //!   them; the table picks free matching CABs best-fit (on the chips
 //!   already most used), keeping whole chips free for circuits that need
@@ -42,6 +45,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+pub use aarnn_an231::routing::Io5Pin;
+
 use crate::board::FpaaSlot;
 use crate::catalogue::TdmProfile;
 
@@ -53,8 +58,21 @@ pub const CABS_PER_CHIP: usize = 4;
 pub struct CabSpec {
     pub slot: FpaaSlot,
     pub circuit: String,
-    /// Its output is the one the chip's measurement reads.
+    /// Its output is one the chip's measurement reads.
     pub measurable: bool,
+    /// The IO5 pin a measurable CAB's oscillator is read on (`None`: the
+    /// chip's only measured output, IO5P, as before pins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Io5Pin>,
+}
+
+impl CabSpec {
+    /// The measured output this CAB occupies: (chip, pin), for a
+    /// measurable CAB.
+    pub fn output(&self) -> Option<(usize, Io5Pin)> {
+        self.measurable
+            .then(|| (self.slot.chip, self.pin.unwrap_or_default()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -360,6 +378,7 @@ impl LeaseTable {
                     slot,
                     circuit: crate::catalogue::SINE_OSCILLATOR.into(),
                     measurable: true,
+                    pin: None,
                 })
                 .collect(),
             policy,
@@ -682,13 +701,17 @@ impl LeaseTable {
         }
         free.sort_by_key(|s| (std::cmp::Reverse(used_on_chip(s.chip)), *s));
         let mut out = Vec::new();
-        let mut measured_chips = BTreeSet::new();
+        let mut outputs = BTreeSet::new();
         for s in joins.into_iter().chain(free) {
             if out.len() == req.count {
                 break;
             }
-            // One measured output per chip: one measured instance per chip.
-            if req.needs_measured_output && !measured_chips.insert(s.chip) {
+            // One measured instance per measured output (a chip has one per
+            // routed IO5 pin), so each can be told apart.
+            if req.needs_measured_output
+                && let Some(o) = self.cab(s).and_then(CabSpec::output)
+                && !outputs.insert(o)
+            {
                 continue;
             }
             out.push(s);
@@ -1170,6 +1193,7 @@ mod tests {
             slot: FpaaSlot { chip, cab },
             circuit: circuit.into(),
             measurable,
+            pin: None,
         };
         LeaseTable::with_cabs(
             vec![
@@ -1181,6 +1205,88 @@ mod tests {
             ],
             LeasePolicy::default(),
         )
+    }
+
+    /// The two-slot primary: on every chip an oscillator in CAB 2 measured
+    /// on IO5P and one in CAB 3 measured on IO5N.
+    fn two_slot(chips: usize) -> LeaseTable {
+        LeaseTable::with_cabs(
+            (0..chips)
+                .flat_map(|chip| {
+                    [(2, Io5Pin::P), (3, Io5Pin::N)].map(|(cab, pin)| CabSpec {
+                        slot: FpaaSlot { chip, cab },
+                        circuit: SINE_OSCILLATOR.into(),
+                        measurable: true,
+                        pin: Some(pin),
+                    })
+                })
+                .collect(),
+            LeasePolicy::default(),
+        )
+    }
+
+    #[test]
+    fn two_measured_outputs_per_chip_are_leased_one_per_pin() {
+        let mut t = two_slot(4);
+        // Eight measured rhythms on four chips: both pins of every chip.
+        let mut all = req("a", &[]);
+        all.count = 8;
+        let a = t.grant(&all, "pa", "La".into(), 0, 0.0).unwrap();
+        assert_eq!(a.slots.len(), 8);
+        for chip in 0..4 {
+            for cab in [2, 3] {
+                assert!(a.slots.contains(&FpaaSlot { chip, cab }));
+            }
+        }
+        t.release("La", "pa", false, 1).unwrap();
+        // Two nodes on one chip, one per pin, named explicitly.
+        let mut p = req("p", &[]);
+        p.slots = vec![FpaaSlot { chip: 0, cab: 2 }];
+        let mut n = req("n", &[]);
+        n.slots = vec![FpaaSlot { chip: 0, cab: 3 }];
+        t.grant(&p, "pp", "Lp".into(), 2, 0.0).unwrap();
+        t.grant(&n, "pn", "Ln".into(), 3, 0.0).unwrap();
+        // Both of chip 0's outputs are held, so a third node asking for
+        // two by count gets the pair of the next chip.
+        let mut c = req("c", &[]);
+        c.count = 2;
+        let got = t.grant(&c, "pc", "Lc".into(), 4, 0.0).unwrap();
+        assert!(got.slots.iter().all(|s| s.chip != 0), "{:?}", got.slots);
+        assert_eq!(got.slots.len(), 2);
+        assert_eq!(
+            t.cab(FpaaSlot { chip: 0, cab: 3 })
+                .and_then(CabSpec::output),
+            Some((0, Io5Pin::N))
+        );
+
+        // Two measurable CABs that share one output (no pins: both IO5P)
+        // still give one measured instance per chip.
+        let shared_output = LeaseTable::with_cabs(
+            [1, 2]
+                .map(|cab| CabSpec {
+                    slot: FpaaSlot { chip: 0, cab },
+                    circuit: SINE_OSCILLATOR.into(),
+                    measurable: true,
+                    pin: None,
+                })
+                .to_vec(),
+            LeasePolicy::default(),
+        );
+        let mut t = shared_output;
+        let mut two = req("a", &[]);
+        two.count = 2;
+        assert!(matches!(
+            t.grant(&two, "pa", "L2".into(), 0, 0.0),
+            Err(LeaseError::NoCircuit(_))
+        ));
+        two.count = 1;
+        assert_eq!(
+            t.grant(&two, "pa", "L1".into(), 1, 0.0)
+                .unwrap()
+                .slots
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -1035,6 +1035,7 @@ impl Orchestrator {
             prior_sd: self.cfg.prior_sd,
             noise_floor: self.cfg.es.noise_floor,
             switch_margin: self.cfg.switch_margin,
+            hardware_board: self.board.is_hardware(),
         };
         let sel = selection::select(&input, &mut self.rng);
         let chosen = sel.chosen;
@@ -1258,7 +1259,7 @@ impl Orchestrator {
         self.board
             .prepare(slot, self.cfg.fpaa_band_hz.0, self.cfg.fpaa_band_hz.1)?;
         let applied = self.board.set_rhythm(slot, hz)?;
-        let m = self.board.measure(slot.chip, hz)?;
+        let m = self.board.measure(slot, hz)?;
         self.slots.chip_ok(slot.chip);
         Ok((
             RhythmSource::Fpaa {
@@ -1450,6 +1451,10 @@ impl Orchestrator {
             },
             spice,
             spice_check: None,
+            // The runtime gives the record its global id and origin when
+            // it is written (the decision log keeps this local id).
+            origin: None,
+            interwoven: None,
         };
         let mut d = Decision::new(
             self.now,
@@ -1511,7 +1516,10 @@ impl Orchestrator {
         if let Some(c) = self.layers.get_mut(&layer) {
             c.last_measure_tick = self.now;
         }
-        let m = match self.board.measure(chip, active.requested_hz) {
+        let m = match self
+            .board
+            .measure(FpaaSlot { chip, cab }, active.requested_hz)
+        {
             Ok(m) => m,
             Err(e) => {
                 self.fail_chip(chip);

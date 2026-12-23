@@ -36,15 +36,45 @@ fn replica_paths(root: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// The two processes only hand off through marker files, so the test checks
+/// ordering, not speed.  The deadline is long enough that a loaded CI host
+/// (load averages of 12-29 have been seen) cannot turn scheduling delay into
+/// a failure, and the wait sleeps between polls so the waiting process does
+/// not compete for CPU with the process it is waiting for.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const HANDSHAKE_POLL: Duration = Duration::from_millis(5);
+
 fn wait_for(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_marker(path, || None);
+}
+
+/// Waits for the child's marker, failing at once if the child has exited:
+/// the child parks after its last marker, so an exit before then is a crash.
+fn wait_for_child_marker(path: &Path, child: &mut Child) {
+    wait_for_marker(path, || {
+        child
+            .try_wait()
+            .expect("poll active owner process")
+            .map(|status| format!("the active owner process exited ({status})"))
+    });
+}
+
+fn wait_for_marker(path: &Path, mut peer_failure: impl FnMut() -> Option<String>) {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     while !path.exists() {
+        if let Some(failure) = peer_failure() {
+            // The peer may have published the marker just before exiting.
+            if path.exists() {
+                return;
+            }
+            panic!("{} was never published: {failure}", path.display());
+        }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {}",
+            "timed out after {HANDSHAKE_TIMEOUT:?} waiting for {}",
             path.display()
         );
-        std::thread::yield_now();
+        std::thread::sleep(HANDSHAKE_POLL);
     }
 }
 
@@ -160,14 +190,14 @@ fn cross_process_failover_fences_killed_owner_and_rejoins_as_warm() {
         .expect("issue active lease");
 
     let mut child = ChildGuard(start_child(&root));
-    wait_for(&root.join("committed.snapshot"));
+    wait_for_child_marker(&root.join("committed.snapshot"), &mut child.0);
     let committed = fs::read_to_string(root.join("committed.snapshot")).expect("read committed");
 
     let replacement = authority
         .issue_lease(shard, REPLACEMENT_NODE)
         .expect("issue replacement lease");
     publish_marker(&root.join("release.stale"), b"release");
-    wait_for(&root.join("stale.result"));
+    wait_for_child_marker(&root.join("stale.result"), &mut child.0);
     assert_eq!(
         fs::read_to_string(root.join("stale.result")).expect("read fence result"),
         "true"
