@@ -1602,7 +1602,9 @@ fn unload_network_command(network_id: &str) -> NetworkCommand {
 
 /// What [`NodeState::forget_network`] removed that may be large (a runner,
 /// a multi-GB held payload, queued loads): dropped off the cluster lock.
+/// Its fields are held only to be freed there, never read.
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct ForgottenNetwork {
     pub local: Option<Arc<RwLock<ManagedNetwork>>>,
     pub held: Vec<Arc<HeldNetworkPayload>>,
