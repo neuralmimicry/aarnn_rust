@@ -2673,12 +2673,18 @@ fn the_point_only_reconstruction_is_charged_within_its_budget() {
             .sum::<u64>();
     assert!(connections > 1 && connections < 50_000, "{connections}");
     let value = serde_json::to_value(&snapshot).expect("json");
-    let charged = |edit: &dyn Fn(&mut serde_json::Value)| {
+    let meta_of = |edit: &dyn Fn(&mut serde_json::Value)| {
         let mut value = value.clone();
         edit(&mut value);
         let text = value.to_string();
-        let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
-        let breakdown = estimate_runner_memory_breakdown(&meta, text.len() as u64);
+        (
+            decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata"),
+            text.len() as u64,
+        )
+    };
+    let charged = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let (meta, bytes) = meta_of(edit);
+        let breakdown = estimate_runner_memory_breakdown(&meta, bytes);
         breakdown
             .steady
             .iter()
@@ -2709,4 +2715,45 @@ fn the_point_only_reconstruction_is_charged_within_its_budget() {
         value["procedural_reconstruction"] = serde_json::json!({});
     };
     assert_eq!(charged(&stored), 0, "a stored one is kept");
+
+    // Round 4, nit 13: what a load carries, so that a worker whose own
+    // budget routes more charges itself the difference. Set to 0 (no
+    // limit), the worker routes every connection.
+    let charge_of = |edit: &dyn Fn(&mut serde_json::Value)| {
+        PointReconstructionCharge::of_snapshot(&meta_of(edit).0)
+    };
+    let over = charge_of(&recorded(connections - 1));
+    assert_eq!(
+        (
+            over.connections,
+            over.counted,
+            over.recorded_budget,
+            over.charged
+        ),
+        (connections, true, Some(connections - 1), 0)
+    );
+    assert_eq!(over.routed_under(Some("0")), connections, "no limit here");
+    assert_eq!(over.shortfall_bytes_under(Some("0")), connections * per);
+    assert_eq!(over.shortfall_bytes_under(None), 0, "the same setting");
+    assert_eq!(over.routed_under(Some("1")), 0, "above this budget");
+    let default = charge_of(&none_stored);
+    assert_eq!(
+        (default.recorded_budget, default.charged),
+        (None, connections)
+    );
+    assert_eq!(
+        default.shortfall_bytes_under(Some("1")),
+        0,
+        "never below the charge"
+    );
+    let uncounted = PointReconstructionCharge {
+        counted: false,
+        ..over
+    };
+    assert_eq!(uncounted.routed_under(Some("1")), 1, "at most the budget");
+    assert_eq!(
+        charge_of(&stored),
+        PointReconstructionCharge::default(),
+        "a stored one is kept"
+    );
 }

@@ -2312,57 +2312,144 @@ const ESTIMATE_PRETTY_BYTES_PER_RECONSTRUCTED_CONNECTION: u64 = 512;
 
 /// Connections the import's point-only reconstruction routes, at most
 /// (`reconstruct_point_only_import`, the derived anatomy a load builds for
-/// a snapshot that stores none): its non-zero weights between known cells.
-/// None without `growth3d`, or when the snapshot stores its reconstruction
-/// (kept, its decode counted with the rest). The import counts them first
-/// and builds nothing above its budget: `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`,
-/// else the network's recorded request, else
-/// [`POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS`]; 0, no limit. Above
-/// it, none when every matrix's synapses are known; with a matrix not
-/// counted (charged every cell), at most the budget. The budget is read
-/// from this process's environment, as the importing worker's: a
-/// deployment sets it alike on every node, and its default (where neither
-/// sets it) builds at most 50,000.
+/// a snapshot that stores none), here: [`PointReconstructionCharge`]'s
+/// connections under this process's budget. The budget is read from this
+/// process's environment, as the importing worker's. A worker whose own
+/// setting routes more than the load it is sent was charged charges itself
+/// the difference ([`PointReconstructionCharge::shortfall_bytes_here`]).
 fn point_reconstruction_connections(meta: &SnapshotMetadata, shapes: &[(u64, u64)]) -> u64 {
-    #[cfg(feature = "growth3d")]
-    {
-        if meta.stores_point_reconstruction {
-            return 0;
+    PointReconstructionCharge::of(meta, shapes).charged
+}
+
+/// The point-only reconstruction a snapshot's import routes
+/// (`reconstruct_point_only_import`, derived anatomy kept for display and
+/// export), and what an estimate made in this process charges for it.
+/// Carried with a load, so that the importing worker charges itself what
+/// its own `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` routes: the setting may
+/// differ between nodes, and a worker set to 0 (no limit) routes the whole
+/// connectome.
+///
+/// The import counts the connections first, and builds nothing above its
+/// budget: `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`, else the network's
+/// recorded request, else [`POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS`];
+/// 0, no limit. Above the budget it builds none when every matrix's
+/// synapses are known, and at most the budget when a matrix is not counted
+/// (charged every cell).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointReconstructionCharge {
+    /// Connections it routes with no limit: its non-zero weights between
+    /// known cells (every cell of a matrix whose synapses are not counted).
+    /// 0 when the snapshot stores its reconstruction (kept, its decode
+    /// counted with the rest), or without `growth3d`.
+    pub connections: u64,
+    /// Whether every matrix's synapses are counted.
+    pub counted: bool,
+    /// The budget its network recorded (connections; 0, no limit), if any.
+    pub recorded_budget: Option<u64>,
+    /// Connections the estimate charges: what this process's budget routes.
+    pub charged: u64,
+}
+
+impl PointReconstructionCharge {
+    /// Of a snapshot import of `meta`, charged under this process's budget.
+    pub fn of_snapshot(meta: &SnapshotMetadata) -> Self {
+        let (shapes, _) = snapshot_weight_shapes(meta);
+        Self::of(meta, &shapes)
+    }
+
+    fn of(meta: &SnapshotMetadata, shapes: &[(u64, u64)]) -> Self {
+        #[cfg(feature = "growth3d")]
+        {
+            if meta.stores_point_reconstruction {
+                return Self::default();
+            }
+            let counts = meta.matrix_synapses(shapes.len() / 3);
+            let mut charge = Self {
+                connections: shapes
+                    .iter()
+                    .zip(&counts)
+                    .map(|(&(r, c), count)| {
+                        count
+                            .unwrap_or(r.saturating_mul(c))
+                            .min(r.saturating_mul(c))
+                    })
+                    .fold(0, u64::saturating_add),
+                counted: counts.iter().all(Option::is_some),
+                recorded_budget: meta
+                    .recorded_point_reconstruction_connections
+                    .map(|connections| connections as u64),
+                charged: 0,
+            };
+            charge.charged = charge.routed_here();
+            charge
         }
-        let recorded = meta
-            .recorded_point_reconstruction_connections
-            .map(|max_connections| PointReconstructionBudget {
-                tier: PointReconstructionTier::Resources,
-                max_connections,
-            });
-        let budget =
-            PointReconstructionBudget::max_connections_of(PointReconstructionBudget::requested(
-                std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
-                    .ok()
-                    .as_deref(),
-                recorded,
-            )) as u64;
-        let counts = meta.matrix_synapses(shapes.len() / 3);
-        let known = counts.iter().all(Option::is_some);
-        let connections = shapes
-            .iter()
-            .zip(&counts)
-            .map(|(&(r, c), count)| {
-                count
-                    .unwrap_or(r.saturating_mul(c))
-                    .min(r.saturating_mul(c))
-            })
-            .fold(0, u64::saturating_add);
-        match (budget, known) {
-            (0, _) => connections,
-            (budget, true) if connections > budget => 0,
-            (budget, _) => connections.min(budget),
+        #[cfg(not(feature = "growth3d"))]
+        {
+            let _ = (meta, shapes);
+            Self::default()
         }
     }
-    #[cfg(not(feature = "growth3d"))]
-    {
-        let _ = (meta, shapes);
-        0
+
+    /// Connections the import routes where
+    /// `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` is `env`.
+    pub fn routed_under(&self, env: Option<&str>) -> u64 {
+        #[cfg(feature = "growth3d")]
+        {
+            let recorded = self
+                .recorded_budget
+                .map(|max_connections| PointReconstructionBudget {
+                    tier: PointReconstructionTier::Resources,
+                    max_connections: usize::try_from(max_connections).unwrap_or(usize::MAX),
+                });
+            let budget = PointReconstructionBudget::max_connections_of(
+                PointReconstructionBudget::requested(env, recorded),
+            ) as u64;
+            match (budget, self.counted) {
+                (0, _) => self.connections,
+                (budget, true) if self.connections > budget => 0,
+                (budget, _) => self.connections.min(budget),
+            }
+        }
+        #[cfg(not(feature = "growth3d"))]
+        {
+            let _ = env;
+            0
+        }
+    }
+
+    /// [`Self::routed_under`] this process's environment.
+    #[cfg_attr(not(feature = "growth3d"), allow(dead_code))]
+    pub fn routed_here(&self) -> u64 {
+        self.routed_under(
+            std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// What routing it takes where the budget is `env`, beyond what the
+    /// estimate charged: 0 when it routes no more.
+    pub fn shortfall_bytes_under(&self, env: Option<&str>) -> u64 {
+        let more = self.routed_under(env).saturating_sub(self.charged);
+        #[cfg(feature = "growth3d")]
+        {
+            more.saturating_mul(ESTIMATE_POINT_RECONSTRUCTION_BYTES_PER_CONNECTION)
+        }
+        // Nothing is routed without `growth3d`.
+        #[cfg(not(feature = "growth3d"))]
+        {
+            more
+        }
+    }
+
+    /// [`Self::shortfall_bytes_under`] this process's environment: what an
+    /// import here takes beyond the charge.
+    pub fn shortfall_bytes_here(&self) -> u64 {
+        self.shortfall_bytes_under(
+            std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
+                .ok()
+                .as_deref(),
+        )
     }
 }
 

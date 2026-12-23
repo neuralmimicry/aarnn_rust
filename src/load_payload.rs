@@ -66,6 +66,8 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
         load_memory_model: command.load_memory_model,
         legacy_load_memory_bytes: command.legacy_load_memory_bytes,
         control_issued_at_ms: command.control_issued_at_ms,
+        // The worker charges itself what its own budget routes beyond this.
+        point_reconstruction: command.point_reconstruction.clone(),
     }
 }
 
@@ -307,6 +309,7 @@ mod tests {
             load_memory_model: 0,
             legacy_load_memory_bytes: 0,
             control_issued_at_ms: 0,
+            point_reconstruction: None,
         }
     }
 

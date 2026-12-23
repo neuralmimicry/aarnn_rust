@@ -93,6 +93,14 @@ pub struct BackupEntry {
     /// the build that wrote the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_memory_model: Option<u32>,
+    /// The point-only reconstruction the file's import routes, and what
+    /// its load peaks charge for it
+    /// ([`crate::runner::PointReconstructionCharge`]): sent with its load,
+    /// so that a worker whose own budget routes more charges itself the
+    /// difference. Absent when it routes none, and in older entries (the
+    /// peaks' own charge then stands).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_reconstruction: Option<crate::runner::PointReconstructionCharge>,
 }
 
 impl BackupEntry {
@@ -116,6 +124,9 @@ impl BackupEntry {
         self.load_memory_bytes = peaks.map(|peaks| peaks.legacy);
         self.current_load_memory_bytes = peaks.map(|peaks| peaks.current);
         self.load_memory_model = peaks.map(|_| crate::runner::LOAD_MEMORY_MODEL_CURRENT);
+        self.point_reconstruction = peaks
+            .map(|peaks| peaks.reconstruction)
+            .filter(|reconstruction| reconstruction.connections > 0);
     }
 }
 
@@ -125,6 +136,8 @@ impl BackupEntry {
 pub struct SnapshotLoadPeaks {
     pub legacy: u64,
     pub current: u64,
+    /// The point-only reconstruction both peaks charge.
+    pub reconstruction: crate::runner::PointReconstructionCharge,
 }
 
 impl SnapshotLoadPeaks {
@@ -144,6 +157,7 @@ impl SnapshotLoadPeaks {
                 build,
             ),
             current: snapshot_load_memory_bytes(metadata, bytes),
+            reconstruction: crate::runner::PointReconstructionCharge::of_snapshot(metadata),
         }
     }
 }
@@ -1264,6 +1278,7 @@ impl CopiedSnapshot {
             load_memory_bytes: None,
             current_load_memory_bytes: None,
             load_memory_model: None,
+            point_reconstruction: None,
         };
         entry.set_load_memory(Some(self.load_peaks));
         catalog.record(entry.clone());
@@ -3258,6 +3273,7 @@ mod tests {
             load_memory_bytes: None,
             current_load_memory_bytes: None,
             load_memory_model: None,
+            point_reconstruction: None,
         }
     }
 
@@ -3279,6 +3295,7 @@ mod tests {
         let peaks = SnapshotLoadPeaks {
             legacy: 45 << 30,
             current: 6 << 30,
+            reconstruction: Default::default(),
         };
         let mut written = entry(1, &[0], 1);
         written.set_load_memory(Some(peaks));
