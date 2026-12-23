@@ -1,5 +1,5 @@
 /* Generated from proto/management.proto by the management contract build.
- * management-schema-source-digest:cc4bd877a876500d
+ * management-schema-source-digest:cda6523c8d383cbb
  * Do not add policy or direct-worker calls here; the gateway remains the
  * authorisation and fencing boundary. */
 (function (global) {

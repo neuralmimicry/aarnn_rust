@@ -5,7 +5,7 @@
 [package]
 license = "MIT"
 name = "aarnn_rust"
-version = "0.1.74"
+version = "0.1.78"
 edition = "2024"
 
 [workspace]
@@ -81,6 +81,8 @@ tonic-prost-build = "0.14"
 # Router tests send requests through the production `build_app` in-process
 # (`ServiceExt::oneshot`); already in the tree through axum and tonic.
 tower = { version = "0.5", features = ["util"] }
+# Paused-clock tests (tokio::time::pause / start_paused); no new crates.
+tokio = { version = "1", features = ["test-util"] }
 
 [dependencies.eframe]
 version = "0.34"

@@ -18,7 +18,10 @@
 //!   weights, presence counters and membrane state, and the largest number
 //!   of Dale violations seen after any step (`--check-dale`).
 //!
-//! Two runs with the same arguments must print the same digest.
+//! Two runs with the same arguments must print the same digest, and so must
+//! a run with `--node-load`, which imports the snapshot into the runner a
+//! node's `LoadNetwork` builds (an import shell for a snapshot whose
+//! weights load sparse) rather than into a default-configured one.
 //!
 //! Usage:
 //!   cargo run --release --features growth3d,morpho --example runner_step_bench -- \
@@ -54,6 +57,12 @@ struct Args {
     /// run, how many changed sign, vanished, appeared or were pulled down to
     /// the plasticity bound (`--sign-check`).
     sign_check: bool,
+    /// Build the runner the snapshot is imported into as a node's
+    /// `LoadNetwork` does (`Runner::for_snapshot_import` of the snapshot's
+    /// configuration with the AARNN defaults; an import shell for a
+    /// snapshot that loads sparse) instead of from the default
+    /// configuration (`--node-load`). Both must give the same digest.
+    node_load: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -72,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
         overrides: Vec::new(),
         report_every: 0,
         write_snapshot: None,
+        node_load: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -106,6 +116,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--check-dale" => args.check_dale = true,
             "--sign-check" => args.sign_check = true,
+            "--node-load" => args.node_load = true,
             "--report-every" => {
                 args.report_every = value("--report-every")?
                     .parse()
@@ -123,7 +134,7 @@ fn parse_args() -> Result<Args, String> {
                      [--hidden-per-layer N]) [--steps N] [--warmup N] [--rate-hz R] \
                      [--seed S] [--layer-range a..b] [--state-out out.json] \
                      [--check-dale] [--sign-check] [--set key=json] [--report-every N] \
-                     [--write-snapshot out.json]"
+                     [--write-snapshot out.json] [--node-load]"
                     .to_string());
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -167,7 +178,42 @@ fn apply_overrides(
 }
 
 fn build(args: &Args) -> Result<Runner, String> {
-    let mut runner = if let Some(path) = &args.snapshot {
+    let mut runner = if let Some(path) = args.snapshot.as_ref().filter(|_| args.node_load) {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read snapshot: {e}"))?;
+        let snap = aarnn_rust::runner::decode_snapshot_with_profile_backfill(&raw)
+            .map_err(|e| format!("decode snapshot: {e}"))?;
+        drop(raw);
+        // As `LoadNetwork` for an AARNN network.
+        let loads_sparse = snap.loads_sparse();
+        let mut cfg = snap.net.clone();
+        cfg.growth_enabled = true;
+        cfg.use_morphology = true;
+        cfg.use_aarnn_delays = true;
+        cfg.morpho_growth_enabled = true;
+        if cfg.aarnn_velocity <= 0.0 {
+            cfg.aarnn_velocity = 10.0;
+        }
+        let mut runner = Runner::for_snapshot_import(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+            loads_sparse,
+        );
+        eprintln!(
+            "[bench] node load: loads_sparse={loads_sparse} pre-import resident_weight_bytes={} \
+             layers={:?}",
+            runner.resident_weight_bytes(),
+            (0..runner.net.num_hidden_layers)
+                .map(|l| runner.layer_size(l))
+                .collect::<Vec<_>>(),
+        );
+        runner
+            .import_snapshot(snap)
+            .map_err(|e| format!("import failed: {e}"))?;
+        runner
+    } else if let Some(path) = &args.snapshot {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("read snapshot: {e}"))?;
         let mut runner = Runner::new(
             LIFParams::default(),
@@ -244,13 +290,24 @@ impl Fnv {
 }
 
 fn matrix_summary(name: &str, m: &Array2<f64>) -> serde_json::Value {
+    matrix_summary_of(name, m.nrows(), m.ncols(), m.iter().copied())
+}
+
+/// [`matrix_summary`] of a matrix given by its weights (a sparse matrix
+/// gives only its stored synapses; absent zeros change no statistic).
+fn matrix_summary_of(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    weights: impl Iterator<Item = f64>,
+) -> serde_json::Value {
     let mut nnz = 0u64;
     let mut neg = 0u64;
     let mut sum = 0.0f64;
     let mut sum_abs = 0.0f64;
     let mut sum_sq = 0.0f64;
     let mut max_abs = 0.0f64;
-    for &w in m.iter() {
+    for w in weights {
         if w.abs() > 1e-8 {
             nnz += 1;
         }
@@ -265,8 +322,8 @@ fn matrix_summary(name: &str, m: &Array2<f64>) -> serde_json::Value {
     let n = nnz.max(1) as f64;
     serde_json::json!({
         "name": name,
-        "rows": m.nrows(),
-        "cols": m.ncols(),
+        "rows": rows,
+        "cols": cols,
         "nnz": nnz,
         "negative": neg,
         "sum": sum,
@@ -430,11 +487,45 @@ fn state_summary(
     let mut fnv = Fnv::new();
     let mut matrices = Vec::new();
     let mut presence = Vec::new();
-    matrices.push(matrix_summary("w_in", &r.w_in));
-    fnv.f64s(r.w_in.iter());
-    fnv.u32s(r.conn_presence_in.to_dense().iter());
-    presence.push(
-        serde_json::json!({"name": "w_in", "sum": presence_sum(&r.conn_presence_in.to_dense())}),
+    // A sparse matrix is summarised from its stored synapses and CSR
+    // presence (the digest then covers `(row, column, weight)` and differs
+    // from the dense one); densifying it here would cost the dense memory.
+    fn io(
+        out: (
+            &mut Fnv,
+            &mut Vec<serde_json::Value>,
+            &mut Vec<serde_json::Value>,
+        ),
+        name: &str,
+        m: &Array2<f64>,
+        sp: Option<&aarnn_rust::aarnn::sparse::SparseRows>,
+        p: &aarnn_rust::aarnn::maintenance::PresenceCounts,
+    ) {
+        let (fnv, matrices, presence) = out;
+        if let Some(sp) = sp {
+            let (rows, cols) = sp.dim();
+            matrices.push(matrix_summary_of(name, rows, cols, sp.iter().map(|e| e.2)));
+            for (j, i, w) in sp.iter() {
+                fnv.u32s([j as u32, i as u32].iter());
+                fnv.f64s(std::iter::once(&w));
+            }
+            let csr = p.to_csr();
+            fnv.u32s(csr.values.iter());
+            let sum: u64 = csr.values.iter().map(|&v| v as u64).sum();
+            presence.push(serde_json::json!({"name": name, "sum": sum}));
+        } else {
+            matrices.push(matrix_summary(name, m));
+            fnv.f64s(m.iter());
+            fnv.u32s(p.to_dense().iter());
+            presence.push(serde_json::json!({"name": name, "sum": presence_sum(&p.to_dense())}));
+        }
+    }
+    io(
+        (&mut fnv, &mut matrices, &mut presence),
+        "w_in",
+        &r.w_in,
+        r.sparse_in.as_ref(),
+        &r.conn_presence_in,
     );
     for (l, m) in r.w_hh_fwd.iter().enumerate() {
         matrices.push(matrix_summary(&format!("w_hh_fwd[{l}]"), m));
@@ -457,20 +548,40 @@ fn state_summary(
             .push(serde_json::json!({"name": format!("w_hh_bwd[{l}]"), "sum": presence_sum(m)}));
     }
     for (l, m) in r.w_hh_rec.iter().enumerate() {
-        matrices.push(matrix_summary(&format!("w_hh_rec[{l}]"), m));
+        let name = format!("w_hh_rec[{l}]");
+        if let Some(sp) = r.rec_sparse(l) {
+            // Sparse storage: the stored synapses (the digest then covers
+            // `(row, column, weight)` and differs from the dense one).
+            let (rows, cols) = sp.dim();
+            matrices.push(matrix_summary_of(&name, rows, cols, sp.iter().map(|e| e.2)));
+            for (j, i, w) in sp.iter() {
+                fnv.u32s([j as u32, i as u32].iter());
+                fnv.f64s(std::iter::once(&w));
+            }
+            continue;
+        }
+        matrices.push(matrix_summary(&name, m));
         fnv.f64s(m.iter());
     }
     for (l, m) in r.conn_presence_rec.iter().enumerate() {
+        if r.rec_is_sparse(l) {
+            let csr = m.to_csr();
+            fnv.u32s(csr.values.iter());
+            let sum: u64 = csr.values.iter().map(|&p| p as u64).sum();
+            presence.push(serde_json::json!({"name": format!("w_hh_rec[{l}]"), "sum": sum}));
+            continue;
+        }
         let m = &m.to_dense();
         fnv.u32s(m.iter());
         presence
             .push(serde_json::json!({"name": format!("w_hh_rec[{l}]"), "sum": presence_sum(m)}));
     }
-    matrices.push(matrix_summary("w_out", &r.w_out));
-    fnv.f64s(r.w_out.iter());
-    fnv.u32s(r.conn_presence_out.to_dense().iter());
-    presence.push(
-        serde_json::json!({"name": "w_out", "sum": presence_sum(&r.conn_presence_out.to_dense())}),
+    io(
+        (&mut fnv, &mut matrices, &mut presence),
+        "w_out",
+        &r.w_out,
+        r.sparse_out.as_ref(),
+        &r.conn_presence_out,
     );
     for v in &r.v_h {
         fnv.f64s(v.iter());
@@ -549,6 +660,10 @@ fn main() {
         return;
     }
     let bound = r.stdp.w_max.abs().max(r.stdp.w_min.abs());
+    if args.sign_check && r.any_sparse_weights() {
+        eprintln!("--sign-check reads dense weight matrices; this network stores sparse ones");
+        std::process::exit(2);
+    }
     let sign_base = args.sign_check.then(|| sign_base(&r, bound));
     let channels = r.net.num_sensory_neurons;
     let layer_sizes: Vec<usize> = (0..r.net.num_hidden_layers)
@@ -561,6 +676,26 @@ fn main() {
         r.layer_range,
         rayon_threads(),
     );
+    let sparse_layers: Vec<(usize, usize)> = (0..r.w_hh_rec.len())
+        .filter_map(|l| r.rec_sparse(l).map(|m| (l, m.nnz())))
+        .collect();
+    eprintln!(
+        "[bench] after load: {} resident_weight_bytes={} sparse_rec_layers(layer,nnz)={sparse_layers:?} \
+         sparse_in_nnz={:?} sparse_out_nnz={:?}",
+        proc_memory(),
+        r.resident_weight_bytes(),
+        r.sparse_in.as_ref().map(|m| m.nnz()),
+        r.sparse_out.as_ref().map(|m| m.nnz()),
+    );
+    // Where the load went (the phases timed during import).
+    let mut load_phases = aarnn_rust::obs::Metrics::global().drain();
+    load_phases.sort_by(|a, b| b.2.cmp(&a.2));
+    for (name, hits, total) in load_phases.iter().take(15) {
+        eprintln!(
+            "[bench] load phase {name:<45} total_ms={:>10.1} hits={hits}",
+            total.as_secs_f64() * 1000.0
+        );
+    }
     let mut rng = SplitMix(args.seed ^ 0xC0FFEE);
     let mut step_ms = Vec::with_capacity(args.steps);
     let mut spikes_h = vec![0u64; r.net.num_hidden_layers];
@@ -613,6 +748,7 @@ fn main() {
             );
         }
     }
+    eprintln!("[bench] after run: {}", proc_memory());
     let measured = step_ms.len();
     let mut sorted = step_ms.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
@@ -661,6 +797,17 @@ fn main() {
             .expect("write state summary");
         println!("digest={}", summary["digest"].as_str().unwrap_or(""));
     }
+}
+
+/// `VmRSS` and `VmHWM` (peak) of this process, from `/proc/self/status`.
+fn proc_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM"))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(feature = "parallel")]

@@ -34,5 +34,7 @@ pub mod neuromodulation;
 pub mod nmda_retune;
 /// Synaptic resource updates, release modeling, and long-timescale plasticity constraints.
 pub mod plasticity;
+/// Row-sparse weight storage (complete connectomes) and its row views.
+pub mod sparse;
 /// Morphology-aware conduction delay and attenuation utilities.
 pub mod transmission;

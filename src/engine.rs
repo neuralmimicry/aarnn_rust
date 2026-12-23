@@ -216,6 +216,16 @@ impl EngineSnapshot {
     pub fn to_json(&self) -> anyhow::Result<String> {
         Ok(serde_json::to_string_pretty(&self.0)?)
     }
+
+    /// [`EngineSnapshot::to_json`]'s bytes (or compact ones), written into
+    /// `out` as they are serialised, never held as one string.
+    pub fn write_json<W: std::io::Write>(
+        &self,
+        out: W,
+        style: crate::runner::SnapshotJsonStyle,
+    ) -> anyhow::Result<()> {
+        Ok(crate::runner::write_snapshot_json(out, &self.0, style)?)
+    }
 }
 
 pub struct RunnerEngine {
@@ -234,13 +244,14 @@ impl RunnerEngine {
     }
 
     pub fn new(spec: EngineSpec) -> anyhow::Result<Self> {
-        let runner = Runner::new(
+        // A network this model cannot run is refused as an error.
+        let runner = Runner::try_new(
             spec.lif.clone(),
             spec.stdp.clone(),
             spec.net.clone(),
             spec.neuron_model()?,
             spec.learning()?,
-        );
+        )?;
         Ok(Self::from_runner(spec, runner))
     }
 
@@ -830,8 +841,21 @@ impl RunnerEngine {
         self.last_step_error.as_deref()
     }
 
+    /// The snapshot as pretty JSON text, serialised from the runner's
+    /// state without copying it ([`Runner::export_network_json`]).
     pub fn export_snapshot_json(&self) -> anyhow::Result<String> {
-        self.capture_snapshot().to_json()
+        self.runner.export_network_json()
+    }
+
+    /// [`RunnerEngine::export_snapshot_json`]'s bytes (or compact ones),
+    /// written into `out` as they are serialised: no copy of the state and
+    /// no text in memory ([`Runner::write_network_json`]).
+    pub fn write_snapshot_json<W: std::io::Write>(
+        &self,
+        out: W,
+        style: crate::runner::SnapshotJsonStyle,
+    ) -> anyhow::Result<()> {
+        self.runner.write_network_json(out, style)
     }
 
     /// The engine's state as an owned snapshot. Capturing copies the state;
@@ -852,14 +876,24 @@ impl RunnerEngine {
         kind: EnginePayloadKind,
     ) -> anyhow::Result<EnginePayloadKind> {
         match kind {
-            EnginePayloadKind::Auto => {
-                if self.import_snapshot_json(payload_json).is_ok() {
-                    Ok(EnginePayloadKind::Snapshot)
-                } else {
+            EnginePayloadKind::Auto => match self.import_snapshot_json(payload_json) {
+                Ok(()) => Ok(EnginePayloadKind::Snapshot),
+                // A checkpoint (a top-level `net`) that does not import is
+                // refused, never read as a configuration: its defaults would
+                // replace the network with a fresh default one.
+                Err(e)
+                    if crate::distributed::json_slice_names_member(
+                        payload_json.as_bytes(),
+                        "net",
+                    ) =>
+                {
+                    Err(e)
+                }
+                Err(_) => {
                     self.import_config_json(payload_json)?;
                     Ok(EnginePayloadKind::Config)
                 }
-            }
+            },
             EnginePayloadKind::Config => {
                 self.import_config_json(payload_json)?;
                 Ok(EnginePayloadKind::Config)
@@ -895,16 +929,19 @@ impl RunnerEngine {
         } else {
             let mut spec = self.spec.clone();
             spec.net = cfg;
-            // An attached field source (e.g. the FPAA orchestrator) outlives
-            // the rebuilt runner rather than being restarted.
-            let source = self.runner.detach_layer_field_source();
-            self.runner = Runner::new(
+            // A network this model cannot run is refused as an error before
+            // anything changes: the running network stays as it is.
+            let runner = Runner::try_new(
                 spec.lif.clone(),
                 spec.stdp.clone(),
                 spec.net.clone(),
                 spec.neuron_model()?,
                 spec.learning()?,
-            );
+            )?;
+            // An attached field source (e.g. the FPAA orchestrator) outlives
+            // the rebuilt runner rather than being restarted.
+            let source = self.runner.detach_layer_field_source();
+            self.runner = runner;
             if let Some(source) = source {
                 self.runner.attach_layer_field_source(source);
             }
@@ -1013,7 +1050,11 @@ impl RunnerEngine {
     pub fn set_neuron_model_name(&mut self, model_name: &str) -> anyhow::Result<()> {
         let model = NeuronModel::from_str(model_name)
             .ok_or_else(|| anyhow::anyhow!("unsupported neuron model '{}'", model_name))?;
-        self.runner.set_model(model);
+        if !self.runner.set_model(model) {
+            let reason =
+                crate::runner::synaptic_refusal(&self.runner.net, model).unwrap_or_default();
+            anyhow::bail!("[synaptic] neuron model '{model_name}' refused: {reason}");
+        }
         self.spec.neuron_model = model.to_str().to_string();
         self.clear_activity();
         Ok(())
@@ -2178,6 +2219,34 @@ mod tests {
         assert_eq!(samples[0].last(), Some(&199));
     }
 
+    /// `Auto` reads a checkpoint that does not import as an error, not as a
+    /// configuration (its defaults would replace the network); a bare
+    /// configuration still imports.
+    #[test]
+    fn auto_import_refuses_a_checkpoint_that_does_not_import() {
+        let mut engine = RunnerEngine::new(EngineSpec::default()).expect("engine");
+        let before = serde_json::to_value(engine.spec().net.clone()).expect("net");
+        let mut snap = serde_json::to_value(engine.runner.snapshot()).expect("snapshot");
+        // A format newer than this binary reads.
+        snap["format_version"] = 999u32.into();
+        let err = engine
+            .import_payload_json(&snap.to_string(), EnginePayloadKind::Auto)
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("newer"), "{err:#}");
+        assert_eq!(
+            serde_json::to_value(engine.spec().net.clone()).expect("net"),
+            before
+        );
+        let cfg = serde_json::to_string(&engine.spec().net).expect("config json");
+        assert_eq!(
+            engine
+                .import_payload_json(&cfg, EnginePayloadKind::Auto)
+                .expect("config"),
+            EnginePayloadKind::Config
+        );
+    }
+
     #[test]
     fn config_import_rebuilds_changed_hidden_topology() {
         let mut engine = RunnerEngine::new(EngineSpec::default()).expect("engine");
@@ -2195,6 +2264,40 @@ mod tests {
             status.total_neurons,
             cfg.num_sensory_neurons + 6 + cfg.num_output_neurons
         );
+    }
+
+    /// A configuration the engine's AARNN model cannot run (an inhibitory
+    /// reversal above the RS rest) is refused as an error, not a panic, also
+    /// when it changes the network's shape and would rebuild the runner;
+    /// the running network stays. A LIF engine builds such a network (it
+    /// does not use the reversal) but refuses to switch it to AARNN.
+    #[test]
+    fn config_import_refuses_a_network_the_model_cannot_run() {
+        let mut engine = RunnerEngine::new(EngineSpec::default()).expect("engine");
+        let layers = engine.status().num_hidden_layers;
+        let mut cfg = engine.spec().net.clone();
+        cfg.num_hidden_layers = layers + 1;
+        cfg.aarnn_bio.izh_preset = "RS".into();
+        cfg.aarnn_bio.inhibitory_reversal_mv = Some(-60.0);
+        let error = engine
+            .import_config_json(&serde_json::to_string(&cfg).expect("config json"))
+            .expect_err("refused");
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert_eq!(engine.status().num_hidden_layers, layers);
+        let aarnn = EngineSpec {
+            net: cfg.clone(),
+            ..EngineSpec::default()
+        };
+        assert!(RunnerEngine::new(aarnn).is_err());
+        let lif = EngineSpec {
+            net: cfg,
+            neuron_model: "lif".into(),
+            learning_rule: "stdp".into(),
+            ..EngineSpec::default()
+        };
+        let mut lif = RunnerEngine::new(lif).expect("a LIF engine builds it");
+        assert!(lif.set_neuron_model_name("aarnn").is_err());
+        assert!(matches!(lif.runner.neuron_model, NeuronModel::Lif));
     }
 
     #[test]

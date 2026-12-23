@@ -46,7 +46,6 @@ pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<NoHasher>>;
 use rayon::prelude::*;
 #[cfg(feature = "opencl")]
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "opencl")]
 use crate::cl_compute::OpenCLManager;
@@ -2372,7 +2371,113 @@ struct MorphoStats {
     contact_tip_energy_count: usize,
 }
 
-#[derive(Clone, Copy)]
+/// How often, at most, the planned post-fallback migrations of one kind are
+/// logged: once a minute, with how many were planned since the last line.
+const MIGRATION_LOG_EVERY_MS: u64 = 60_000;
+
+/// The log of one kind of planned post-fallback migration (sensory or
+/// output), summarised. Logged once per migration, the output kind alone
+/// wrote about 78,000 lines in 43 minutes on one worker (20 Dec 2026), which
+/// rotated the systemd journal within hours and took the logs of an OOM
+/// with it. Process-wide: a node's networks share the journal too.
+struct MigrationLog {
+    kind: &'static str,
+    /// What moves: `post` for a sensory migration, `pre` for an output one.
+    end: &'static str,
+    planned: std::sync::atomic::AtomicU64,
+    /// Milliseconds since [`migration_log_epoch`] of the last line, plus
+    /// one (0: none yet).
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+fn migration_log_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+impl MigrationLog {
+    const fn new(kind: &'static str, end: &'static str) -> Self {
+        Self {
+            kind,
+            end,
+            planned: std::sync::atomic::AtomicU64::new(0),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Counts one planned migration (synapse `si`, its `end` moved from cell
+    /// `from` to `to`); returns the summary line when one is due.
+    fn note_at(
+        &self,
+        now_ms: u64,
+        si: usize,
+        from: usize,
+        to: usize,
+        d2: (f32, f32),
+    ) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        self.planned.fetch_add(1, Ordering::Relaxed);
+        let stamp = now_ms.saturating_add(1);
+        let last = self.last_ms.load(Ordering::Relaxed);
+        let due = last == 0 || stamp.saturating_sub(last) >= MIGRATION_LOG_EVERY_MS;
+        if !due
+            || self
+                .last_ms
+                .compare_exchange(last, stamp, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        let planned = self.planned.swap(0, Ordering::Relaxed).max(1);
+        Some(format!(
+            "[info] post-fallback planned {} migration(s): {} since the last line (at most one line a minute); latest si={} {} {}->{} (d2 {:.6}->{:.6})",
+            self.kind, planned, si, self.end, from, to, d2.0, d2.1
+        ))
+    }
+
+    fn note(&self, si: usize, from: usize, to: usize, d2: (f32, f32)) {
+        let now_ms = migration_log_epoch().elapsed().as_millis() as u64;
+        if let Some(line) = self.note_at(now_ms, si, from, to, d2) {
+            nm_log!("{}", line);
+        }
+    }
+}
+
+static SENSORY_MIGRATION_LOG: MigrationLog = MigrationLog::new("sensory", "post");
+static OUTPUT_MIGRATION_LOG: MigrationLog = MigrationLog::new("output", "pre");
+
+#[cfg(test)]
+mod migration_log_tests {
+    use super::{MIGRATION_LOG_EVERY_MS, MigrationLog};
+
+    /// 20 Dec 2026: one line per planned output migration filled a node's
+    /// journal. A burst of them gives one line, then one a minute with the
+    /// count since the last.
+    #[test]
+    fn planned_migrations_log_at_most_one_line_a_minute() {
+        let log = MigrationLog::new("output", "pre");
+        let first = log
+            .note_at(0, 7, 1, 2, (4.0, 1.0))
+            .expect("the first is logged");
+        assert!(first.contains("output migration(s): 1 since"), "{first}");
+        assert!(first.contains("si=7 pre 1->2"), "{first}");
+        let burst = (1..=1000u64)
+            .filter_map(|ms| log.note_at(ms * 30, 8, 2, 3, (4.0, 1.0)))
+            .count();
+        assert_eq!(burst, 0, "a burst within the minute logs nothing");
+        let summary = log
+            .note_at(MIGRATION_LOG_EVERY_MS + 1, 9, 3, 4, (4.0, 1.0))
+            .expect("a minute later: one summary");
+        assert!(summary.contains(": 1001 since the last line"), "{summary}");
+        assert!(summary.contains("si=9 pre 3->4"), "{summary}");
+        assert!(
+            log.note_at(MIGRATION_LOG_EVERY_MS + 2, 9, 3, 4, (4.0, 1.0))
+                .is_none()
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MorphoEnergyTuning {
     ema: f32,
     dev: f32,
@@ -2389,61 +2494,99 @@ impl MorphoEnergyTuning {
     };
 }
 
-/// The contact-search tuning that every 100th `Morphology::evolve` call
-/// adapts. Process-wide: every network evolving in the process reads and
-/// adapts the same tuning.
-fn morpho_energy_tuning() -> &'static Mutex<MorphoEnergyTuning> {
-    #[cfg(test)]
-    if let Some((tuning, _)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
-        return tuning;
-    }
-    static TUNING: OnceLock<Mutex<MorphoEnergyTuning>> = OnceLock::new();
-    TUNING.get_or_init(|| Mutex::new(MorphoEnergyTuning::INITIAL))
+/// A network's [`Morphology::evolve`] state: its evolve-call count, which
+/// paces the contact-search tuning updates and their log (every 100th
+/// call), and that tuning.
+///
+/// Each network (each `Runner`) owns one, so one network's growth never
+/// adapts another's: GA individuals, the networks of a multi-network node
+/// and a UI copy beside a worker each keep their own. It was process-wide
+/// before, so a network's growth depended on what else evolved in the
+/// process. A process with one network evolves exactly as it did then.
+/// Saved in the snapshot's runtime state, so a restored network evolves on
+/// as it would have (a durable worker re-imports its network before every
+/// step); a network without one (a config, an older snapshot) starts from
+/// the initial state.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EvolveState {
+    calls: u64,
+    tuning: MorphoEnergyTuning,
 }
 
-/// `Morphology::evolve` calls so far, which pace the tuning updates and
-/// their log (every 100th call). Process-wide, as the tuning.
-fn morpho_evolve_calls() -> &'static std::sync::atomic::AtomicU64 {
-    #[cfg(test)]
-    if let Some((_, calls)) = PRIVATE_EVOLVE_STATE.with(std::cell::Cell::get) {
-        return calls;
-    }
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    &CALLS
-}
-
-#[cfg(test)]
-type PrivateEvolveState = (
-    &'static Mutex<MorphoEnergyTuning>,
-    &'static std::sync::atomic::AtomicU64,
-);
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only evolve state of this thread ([`with_private_evolve_state`]).
-    static PRIVATE_EVOLVE_STATE: std::cell::Cell<Option<PrivateEvolveState>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test-only: run `f` with its own contact-search tuning and evolve-call
-/// count, fresh as at process start, in place of the process-wide ones that
-/// every network evolving at the same time (tests run in parallel) also
-/// advances. A bit-exact comparison of growing networks needs it, with
-/// morphology evolved on this thread (`Runner::set_morpho_async(false)`).
-#[cfg(test)]
-pub(crate) fn with_private_evolve_state<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<PrivateEvolveState>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PRIVATE_EVOLVE_STATE.with(|state| state.set(self.0));
+impl Default for EvolveState {
+    fn default() -> Self {
+        Self {
+            calls: 0,
+            tuning: MorphoEnergyTuning::INITIAL,
         }
     }
-    // Leaked: a few bytes per scope, test builds only.
-    let private: PrivateEvolveState = (
-        Box::leak(Box::new(Mutex::new(MorphoEnergyTuning::INITIAL))),
-        Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0))),
-    );
-    let _restore = Restore(PRIVATE_EVOLVE_STATE.with(|state| state.replace(Some(private))));
+}
+
+impl EvolveState {
+    /// `Morphology::evolve` calls so far.
+    pub fn calls(&self) -> u64 {
+        self.calls
+    }
+
+    /// Whether this is the state of a network that has never evolved.
+    pub fn is_initial(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The state to write to a snapshot: a non-finite tuning (JSON has no
+    /// NaN, and would write `null`, which no snapshot load accepts) goes
+    /// back to the initial one.
+    pub fn for_snapshot(self) -> Self {
+        let t = self.tuning;
+        if [t.ema, t.dev, t.cap_scale, t.skip_bias]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            self
+        } else {
+            Self {
+                calls: self.calls,
+                tuning: MorphoEnergyTuning::INITIAL,
+            }
+        }
+    }
+
+    /// Test-only: the initial tuning, `calls` calls in.
+    #[cfg(test)]
+    pub(crate) fn after_calls(calls: u64) -> Self {
+        Self {
+            calls,
+            ..Self::default()
+        }
+    }
+
+    /// Test-only: a state at call 0 with the given tuning.
+    #[cfg(test)]
+    pub(crate) fn with_tuning(ema: f32, dev: f32, cap_scale: f32, skip_bias: f32) -> Self {
+        Self {
+            calls: 0,
+            tuning: MorphoEnergyTuning {
+                ema,
+                dev,
+                cap_scale,
+                skip_bias,
+            },
+        }
+    }
+
+    /// Test-only: whether the tuning has moved from its initial value.
+    #[cfg(test)]
+    pub(crate) fn tuning_adapted(&self) -> bool {
+        self.tuning != MorphoEnergyTuning::INITIAL
+    }
+}
+
+/// Test-only: run `f`. Each runner now has its own evolve state
+/// ([`EvolveState`]), so a bit-exact comparison of growing networks no
+/// longer needs a private scope; kept for the tests that use it.
+#[cfg(test)]
+pub(crate) fn with_private_evolve_state<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
@@ -2910,8 +3053,8 @@ impl Morphology {
         topo_layers: &Vec<Vec<crate::topology::Node3D>>,
         sensory_nodes: &Vec<crate::topology::Node3D>,
         output_nodes: &Vec<crate::topology::Node3D>,
-        w_in: &ndarray::Array2<f64>,
-        w_out: &ndarray::Array2<f64>,
+        w_in: crate::aarnn::sparse::RowsRef<'_>,
+        w_out: crate::aarnn::sparse::RowsRef<'_>,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
     ) {
@@ -2979,27 +3122,17 @@ impl Morphology {
         // Existing matrix weights are not a substitute for the grown anatomy.
         // Excluding them avoids both the destructive star reconstruction and
         // its whole-connectome pairwise relaxation cost on an I/O resize.
-        let mut new_in = ndarray::Array2::zeros(w_in.raw_dim());
-        let mut new_out = ndarray::Array2::zeros(w_out.raw_dim());
-        for ((post, pre), weight) in w_in.indexed_iter() {
-            if pre >= old_sensory {
-                new_in[(post, pre)] = *weight;
-            }
-        }
-        for ((post, pre), weight) in w_out.indexed_iter() {
-            if post >= old_output {
-                new_out[(post, pre)] = *weight;
-            }
-        }
-        let mut fresh = Self::from_weights(
+        let new_in = w_in.filtered(|_, pre| pre >= old_sensory);
+        let new_out = w_out.filtered(|post, _| post >= old_output);
+        let mut fresh = Self::from_weights_rows(
             topo_layers,
             sensory_nodes,
             output_nodes,
-            &new_in,
+            new_in.rows(),
             &Vec::new(),
             &Vec::new(),
-            &Vec::new(),
-            &new_out,
+            &[],
+            new_out.rows(),
             config,
             is_aarnn,
         );
@@ -3089,6 +3222,39 @@ impl Morphology {
         w_hh_bwd: &Vec<ndarray::Array2<f64>>,
         w_hh_rec: &Vec<ndarray::Array2<f64>>,
         w_out: &ndarray::Array2<f64>,
+        config: &crate::config::NetworkConfig,
+        is_aarnn: bool,
+    ) -> Self {
+        let rec: Vec<crate::aarnn::sparse::RowsRef<'_>> = w_hh_rec
+            .iter()
+            .map(crate::aarnn::sparse::RowsRef::Dense)
+            .collect();
+        Self::from_weights_rows(
+            topo_layers,
+            sensory_nodes,
+            output_nodes,
+            crate::aarnn::sparse::RowsRef::Dense(w_in),
+            w_hh_fwd,
+            w_hh_bwd,
+            &rec,
+            crate::aarnn::sparse::RowsRef::Dense(w_out),
+            config,
+            is_aarnn,
+        )
+    }
+
+    /// [`Self::from_weights`] with the recurrent matrices in either storage
+    /// (row-sparse layers of a connectome); the same morphology.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_weights_rows(
+        topo_layers: &Vec<Vec<crate::topology::Node3D>>,
+        sensory_nodes: &Vec<crate::topology::Node3D>,
+        output_nodes: &Vec<crate::topology::Node3D>,
+        w_in: crate::aarnn::sparse::RowsRef<'_>,
+        w_hh_fwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_bwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_rec: &[crate::aarnn::sparse::RowsRef<'_>],
+        w_out: crate::aarnn::sparse::RowsRef<'_>,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
     ) -> Self {
@@ -3823,12 +3989,11 @@ impl Morphology {
         {
             if let Some(layer_in) = topo_layers.get(in_l) {
                 let h_in_count = layer_in.len();
+                let n_in = num_sensory_neurons.min(w_in.ncols());
                 for j in 0..h_in_count {
-                    for i in 0..num_sensory_neurons.min(w_in.ncols()) {
-                        let w = w_in[(j, i)];
-                        if w == 0.0 {
-                            continue;
-                        }
+                    // Stored synapses in ascending channel order (a dense
+                    // row skips its zeros).
+                    for (i, w) in w_in.row(j).iter().take_while(|&(i, _)| i < n_in) {
                         let pre_soma = sensory_pos.get(i).cloned().unwrap_or(Point3 {
                             x: -1.2,
                             y: 0.0,
@@ -4005,13 +4170,9 @@ impl Morphology {
             for l in 0..l_count_topo {
                 let matrix = w_hh_rec.get(l);
                 let rows = matrix.map(|a| a.nrows()).unwrap_or(0);
-                let cols = matrix.map(|a| a.ncols()).unwrap_or(0);
                 for j in 0..rows {
-                    for i in 0..cols {
-                        let w = matrix.map(|a| a[(j, i)]).unwrap_or(0.0);
-                        if w == 0.0 {
-                            continue;
-                        }
+                    // Non-zero synapses of row j, columns ascending.
+                    for (i, w) in matrix.map(|a| a.row(j).iter()).into_iter().flatten() {
                         let Some(node) = topo_layers.get(l).and_then(|layer| layer.get(j)) else {
                             continue;
                         };
@@ -4072,12 +4233,9 @@ impl Morphology {
         {
             if let Some(source_nodes) = topo_layers.get(out_l) {
                 let h_out_count = source_nodes.len();
+                let n_src = h_out_count.min(w_out.ncols());
                 for k in 0..num_output_neurons.min(w_out.nrows()) {
-                    for j in 0..h_out_count.min(w_out.ncols()) {
-                        let w = w_out[(k, j)];
-                        if w == 0.0 {
-                            continue;
-                        }
+                    for (j, w) in w_out.row(k).iter().take_while(|&(j, _)| j < n_src) {
                         let pre_node = &source_nodes[j];
                         let post_soma = out_pos.get(k).cloned().unwrap_or(Point3 {
                             x: 1.2,
@@ -5774,13 +5932,14 @@ impl Morphology {
     /// Evolve morphology: grow towards energy, detect axon contact, and shrink inactive components.
     pub fn evolve(
         &mut self,
+        state: &mut EvolveState,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
         dt: f32,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
-        let should_log =
-            morpho_evolve_calls().fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 99;
+        let should_log = state.calls % 100 == 99;
+        state.calls = state.calls.wrapping_add(1);
         let is_trace = std::env::var("NM_TRACE").is_ok();
         let mut stats = MorphoStats::default();
         let mut phase_start = std::time::Instant::now();
@@ -5799,9 +5958,7 @@ impl Morphology {
         }
 
         let (t_ema, t_dev, t_skip, t_cap) = if is_aarnn {
-            let tuning = morpho_energy_tuning()
-                .lock()
-                .expect("morpho tuning lock poisoned");
+            let tuning = state.tuning;
             (tuning.ema, tuning.dev, tuning.skip_bias, tuning.cap_scale)
         } else {
             (0.0, 0.0, 1.0, 1.0)
@@ -9205,14 +9362,7 @@ impl Morphology {
                             } else {
                                 self.somas[in_l][best_j].pos
                             };
-                            nm_log!(
-                                "[info] post-fallback planned sensory migration: si={} post {}->{} (d2 {:.6}->{:.6})",
-                                si,
-                                cur_post,
-                                best_j,
-                                cur_d2,
-                                best_d2
-                            );
+                            SENSORY_MIGRATION_LOG.note(si, cur_post, best_j, (cur_d2, best_d2));
                             res.migrations.push(MigrationInfo {
                                 syn_idx: si,
                                 new_pre_l: -1,
@@ -9318,14 +9468,7 @@ impl Morphology {
                             } else {
                                 self.somas[pre_l][best_i].pos
                             };
-                            nm_log!(
-                                "[info] post-fallback planned output migration: si={} pre {}->{} (d2 {:.6}->{:.6})",
-                                si,
-                                pre_id,
-                                best_i,
-                                cur_d2,
-                                best_d2
-                            );
+                            OUTPUT_MIGRATION_LOG.note(si, pre_id, best_i, (cur_d2, best_d2));
                             res.migrations.push(MigrationInfo {
                                 syn_idx: si,
                                 new_pre_l: pre_l as isize,
@@ -9356,9 +9499,7 @@ impl Morphology {
                 stats.contact_tip_energy_sum / stats.contact_tip_energy_count as f32
             };
             if is_aarnn && stats.contact_tip_energy_count > 0 {
-                let mut tuning = morpho_energy_tuning()
-                    .lock()
-                    .expect("morpho tuning lock poisoned");
+                let tuning = &mut state.tuning;
                 let alpha = 0.05;
                 let prev = tuning.ema;
                 tuning.ema = prev * (1.0 - alpha) + tip_avg * alpha;
@@ -9404,16 +9545,14 @@ impl Morphology {
                 }
             }
             let (t_ema, t_dev, t_cap, t_skip) = if is_aarnn {
-                let tuning = morpho_energy_tuning()
-                    .lock()
-                    .expect("morpho tuning lock poisoned");
+                let tuning = state.tuning;
                 (tuning.ema, tuning.dev, tuning.cap_scale, tuning.skip_bias)
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
             nm_log!(
                 "[morpho] evolve {} - Axons: {} (sprouted {}/{}), Dendrites: {} (sprouted {}/{}, too_near {}, low_e {}), Synapses: {} (checks {}, candidates {}, incompatible {}, too_far {}, successes {}, rejected_cap {}, rejected_close {}, self_skips {}, exist_skips {}, post_cap_skips {}, probe_checks {}, skipped_low_e {}, cap_hits {}, tip_e avg {:.3} min {:.3} max {:.3}, tune_ema {:.3} tune_dev {:.3} cap_scale {:.2} skip_bias {:.2}, pair_cap {})",
-                morpho_evolve_calls().load(std::sync::atomic::Ordering::Relaxed),
+                state.calls,
                 total_axons,
                 stats.axon_sprout_successes,
                 stats.axon_sprout_attempts,
@@ -10476,6 +10615,7 @@ mod tests {
             let old_axon = m.axons[0][0].segments[1].to;
             let old_dendrite = m.dendrites[0][0].tree.branches[1].from;
             m.evolve(
+                &mut EvolveState::default(),
                 &config,
                 false,
                 1000.0,

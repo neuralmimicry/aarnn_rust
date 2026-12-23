@@ -364,11 +364,23 @@ async fn measure_control_plane(
 /// F01: four networks whose every step holds its thread for 250 ms on a
 /// node with two async workers. The heartbeat loop, gRPC handlers and spike
 /// receive keep answering within bounds, and every network keeps stepping.
+///
+/// Up to three attempts, like the other timing comparisons here: with only
+/// a few dozen samples per series, p99 is close to the single slowest
+/// sample, so one scheduler stall on a loaded CI runner (the whole lib
+/// suite runs beside it) can cross a bound. A real regression (a step that
+/// holds a runtime worker) puts every series near the 250 ms hold on every
+/// attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_steps_never_starve_heartbeats_rpcs_or_spike_receive() {
+    passes_within(3, slow_steps_control_plane).await;
+}
+
+async fn slow_steps_control_plane(attempt: usize) -> anyhow::Result<()> {
     let hold = Duration::from_millis(250);
     let window = Duration::from_secs(3);
-    let measured = measure_control_plane(SimExecutor::Threads, "nb-threads", 4, hold, window).await;
+    let tag = format!("nb-threads-{attempt}");
+    let measured = measure_control_plane(SimExecutor::Threads, &tag, 4, hold, window).await;
     eprintln!("{}", measured.report("steps on threads of their own"));
 
     // Well under the 250 ms a step holds its thread (the waits it caused on
@@ -385,9 +397,9 @@ async fn slow_steps_never_starve_heartbeats_rpcs_or_spike_receive() {
             Duration::from_millis(400),
         ),
     ] {
-        assert!(!samples.is_empty(), "no {name} samples");
+        anyhow::ensure!(!samples.is_empty(), "no {name} samples");
         let p99 = percentile(samples, 0.99);
-        assert!(
+        anyhow::ensure!(
             p99 < limit,
             "{name} p99 {:.1} ms is over its {:.0} ms bound\n{}",
             ms(p99),
@@ -398,11 +410,12 @@ async fn slow_steps_never_starve_heartbeats_rpcs_or_spike_receive() {
     // Each network steps back to back: about window / hold steps each.
     let expected = (window.as_secs_f64() / hold.as_secs_f64()) as u64;
     for steps in &measured.steps {
-        assert!(
+        anyhow::ensure!(
             *steps * 10 >= expected * 6,
             "a slowed network took {steps} steps, expected about {expected}"
         );
     }
+    Ok(())
 }
 
 /// The same measurement with the steps on the runtime's workers (the
@@ -482,35 +495,190 @@ struct StepWindow {
     elapsed: Duration,
     /// Steps per second of each network.
     rates: Vec<f64>,
-    /// The longest time each network's step count stood still.
+    /// Steps per second of the reference network meanwhile.
+    reference_rate: f64,
+    /// The longest time each network's step count stood still (shown, not
+    /// judged: a loaded machine stalls every thread at times).
     longest_stall: Vec<Duration>,
+    /// The longest each network stood still, in steps the reference took
+    /// meanwhile (judged).
+    stall_steps: Vec<f64>,
 }
 
 impl StepWindow {
+    /// Each network's pace as a share of the reference's.
+    fn relative_rates(&self) -> Vec<f64> {
+        self.rates
+            .iter()
+            .map(|rate| rate / self.reference_rate.max(f64::EPSILON))
+            .collect()
+    }
+
     fn report(&self, label: &str) -> String {
         format!(
-            "{label} ({:.2} s): steps/s {:?}, longest stall (ms) {:?}",
+            "{label} ({:.2} s): steps/s {:?} (reference {:.1}), longest stall (ms) {:?}, in reference steps {:?}",
             self.elapsed.as_secs_f64(),
             self.rates
                 .iter()
                 .map(|rate| (rate * 10.0).round() / 10.0)
                 .collect::<Vec<_>>(),
+            self.reference_rate,
             self.longest_stall
                 .iter()
                 .map(|stall| ms(*stall).round())
+                .collect::<Vec<_>>(),
+            self.stall_steps
+                .iter()
+                .map(|steps| (steps * 10.0).round() / 10.0)
                 .collect::<Vec<_>>()
         )
     }
 }
 
-/// Awaits `work` while sampling the networks' step counts every 5 ms. A
-/// network held up by the work (a lock it holds, a thread it occupies)
-/// stands still for as long as that part of the work lasts; one that only
-/// shares the CPU with it keeps stepping, more slowly. A network whose lock
-/// is taken is skipped for that sample, so the sampler never waits on it.
+/// A network stepping on a node of its own, as the tested networks step,
+/// on a runtime of its own: it shares only the machine (and the process)
+/// with the node under test, so it shows what the machine alone lets a
+/// network do. On the test's runtime it would also stand still when work
+/// on that node blocks the runtime, and so hide that.
+///
+/// A task beside it records when each of its steps completes, so its steps
+/// between any two instants are known without sampling its lock (which
+/// its steps hold most of the time); another runs the heartbeat loop's
+/// timer, to show how late the machine alone makes it.
+struct ReferenceNetwork {
+    id: String,
+    /// `(when seen, steps by then)`, in time order.
+    seen: Arc<std::sync::Mutex<Vec<(Instant, u64)>>>,
+    /// `(when, how late)` of its timer.
+    lateness: Arc<std::sync::Mutex<Vec<(Instant, Duration)>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl ReferenceNetwork {
+    async fn start(attempt: usize, hold: Duration, shutdown: watch::Receiver<bool>) -> Self {
+        let node = DistributedNode::new(format!("nb-import-reference-{attempt}"), false);
+        let id = format!("nb-import-{attempt}-reference");
+        test_hooks::set_step_hold(&id, Some(hold));
+        let network = {
+            let mut state = node.state.write().await;
+            state.insert_managed_network(id.clone(), small_network(&id, true));
+            state.networks.get(&id).cloned().expect("reference hosted")
+        };
+        let seen = Arc::new(std::sync::Mutex::new(vec![(Instant::now(), 0)]));
+        let recorded = Arc::clone(&seen);
+        let lateness = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let timed = Arc::clone(&lateness);
+        let thread = std::thread::Builder::new()
+            .name("nb-reference".to_owned())
+            .spawn(move || {
+                let mut timing = shutdown.clone();
+                let time_heartbeats = async move {
+                    let period = Duration::from_millis(100);
+                    while !*timing.borrow() {
+                        let asked = Instant::now();
+                        tokio::select! {
+                            _ = timing.changed() => break,
+                            _ = tokio::time::sleep(period) => {}
+                        }
+                        let late = asked.elapsed().saturating_sub(period);
+                        timed
+                            .lock()
+                            .expect("reference lateness")
+                            .push((Instant::now(), late));
+                    }
+                };
+                let mut watching = shutdown.clone();
+                let record_steps = async move {
+                    let mut last = 0;
+                    while !*watching.borrow() {
+                        // Waits for a step in progress, then lets the next
+                        // one take the lock.
+                        let steps = network.read().await.runner.t as u64;
+                        if steps != last {
+                            last = steps;
+                            recorded
+                                .lock()
+                                .expect("reference steps")
+                                .push((Instant::now(), steps));
+                        }
+                        tokio::select! {
+                            _ = watching.changed() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                        }
+                    }
+                };
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("reference runtime")
+                    .block_on(async move {
+                        tokio::join!(
+                            node.run_simulation_on(shutdown, SimExecutor::Threads),
+                            record_steps,
+                            time_heartbeats
+                        )
+                    });
+            })
+            .expect("reference thread");
+        Self {
+            id,
+            seen,
+            lateness,
+            thread,
+        }
+    }
+
+    /// Its steps by `at`, as last seen then.
+    fn steps_at(&self, at: Instant) -> u64 {
+        let seen = self.seen.lock().expect("reference steps");
+        let index = seen.partition_point(|(when, _)| *when <= at);
+        index.checked_sub(1).map_or(0, |index| seen[index].1)
+    }
+
+    /// How late its timer fired at most, from `from` on.
+    fn latest_since(&self, from: Instant) -> Duration {
+        self.lateness
+            .lock()
+            .expect("reference lateness")
+            .iter()
+            .filter(|(at, _)| *at >= from)
+            .map(|(_, late)| *late)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Waits for its loop to end (after the shutdown it was started with).
+    async fn stopped(self) {
+        let thread = self.thread;
+        tokio::task::spawn_blocking(move || thread.join())
+            .await
+            .expect("join task")
+            .expect("reference loop");
+        test_hooks::set_step_hold(&self.id, None);
+    }
+}
+
+/// Awaits `work` while sampling the networks' step counts every 5 ms,
+/// beside the steps of the reference network.
+///
+/// A network held up by the work (a lock it holds, a thread it occupies)
+/// stands still while the reference keeps stepping; one that only shares
+/// the CPU with it keeps stepping beside the reference, both more slowly;
+/// and when the machine stalls the whole process (a loaded test runner),
+/// the reference stands still as well. So a stall is counted in reference
+/// steps: for each stretch between two observed steps of a network, the
+/// steps the reference took beyond those the network's own steps in it
+/// took at its pace. About one step's worth for a network stepping freely,
+/// however busy the machine or late the sampler; the reference's steps
+/// while it stood still for one held up.
+///
+/// A network whose lock is taken is skipped for that sample, so the
+/// sampler never waits on it.
 async fn watch_steps<T>(
     worker: &DistributedNode,
     ids: &[String],
+    reference: &ReferenceNetwork,
     work: tokio::task::JoinHandle<T>,
 ) -> (T, StepWindow) {
     let networks = {
@@ -525,6 +693,14 @@ async fn watch_steps<T>(
     let mut last = first.clone();
     let mut changed_at = vec![started; ids.len()];
     let mut longest_stall = vec![Duration::ZERO; ids.len()];
+    // Per network, `(reference steps, own steps)` between two of its
+    // observed steps.
+    let mut stretches = vec![Vec::new(); ids.len()];
+    let reference_steps = |from: Instant, to: Instant| {
+        reference
+            .steps_at(to)
+            .saturating_sub(reference.steps_at(from))
+    };
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     let out = loop {
         tokio::select! {
@@ -538,6 +714,10 @@ async fn watch_steps<T>(
                     let count = network.runner.t as u64;
                     if count != last[index] {
                         longest_stall[index] = longest_stall[index].max(now - changed_at[index]);
+                        stretches[index].push((
+                            reference_steps(changed_at[index], now),
+                            count.saturating_sub(last[index]),
+                        ));
                         changed_at[index] = now;
                         last[index] = count;
                     }
@@ -548,20 +728,40 @@ async fn watch_steps<T>(
     let counts = steps_of(worker, ids).await;
     let now = Instant::now();
     let elapsed = now - started;
-    for (index, at) in changed_at.iter().enumerate() {
-        longest_stall[index] = longest_stall[index].max(now - *at);
+    let reference_total = reference_steps(started, now);
+    let mut stall_steps = Vec::with_capacity(ids.len());
+    for index in 0..ids.len() {
+        longest_stall[index] = longest_stall[index].max(now - changed_at[index]);
+        // A stretch in which a network took k steps (the sampler sees only
+        // some of them: they hold its lock) spent k - 1 of them stepping,
+        // at its pace in the window in reference steps, and stood still
+        // for the rest. Still standing at the end: all of it.
+        let own_total = counts[index].saturating_sub(first[index]).max(1);
+        let pace = reference_total as f64 / own_total as f64;
+        let standing = reference_steps(changed_at[index], now) as f64;
+        stall_steps.push(
+            stretches[index]
+                .iter()
+                .map(|&(theirs, own)| {
+                    (theirs as f64 - own.saturating_sub(1) as f64 * pace).max(0.0)
+                })
+                .fold(standing, f64::max),
+        );
     }
     let rates = counts
         .iter()
         .zip(&first)
         .map(|(after, before)| (after - before) as f64 / elapsed.as_secs_f64())
         .collect();
+    let reference_rate = reference_total as f64 / elapsed.as_secs_f64();
     (
         out,
         StepWindow {
             elapsed,
             rates,
+            reference_rate,
             longest_stall,
+            stall_steps,
         },
     )
 }
@@ -611,6 +811,18 @@ fn import_off_the_node(payload: String) -> tokio::task::JoinHandle<()> {
 /// On a shared machine with few cores (the CI runner) the import's CPU use
 /// alone slowed the networks by 10 % at times, so the rates are judged
 /// against that, and each comparison may run three times from scratch.
+///
+/// The loaded CI runner also stalled all the networks at once for over a
+/// second at times, in any window, the one without work included (23 Dec),
+/// as cool-run's thermal freezes of the test's slice do on the laptop:
+/// such a stall in a control window raised the bound above the lock the
+/// control holds (the measurement lost its sensitivity), and in the
+/// `LoadNetwork` window it looked like the load holding the networks up.
+/// So every window also watches a reference network stepping on a node and
+/// a runtime of its own ([`ReferenceNetwork`]), which the load cannot hold
+/// up but the machine stalls alike: stalls and paces are judged in its
+/// steps ([`watch_steps`]), and the heartbeat timer's lateness beyond that
+/// of the same timer beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_import_never_slows_the_networks_already_stepping() {
     let payload = large_checkpoint_json();
@@ -637,6 +849,8 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         }
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let reference =
+        ReferenceNetwork::start(attempt, Duration::from_millis(15), shutdown_rx.clone()).await;
     let supervisor = {
         let worker = worker.clone();
         tokio::spawn(async move {
@@ -673,10 +887,17 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
     let ((), baseline) = watch_steps(
         &worker,
         &ids,
+        &reference,
         tokio::spawn(tokio::time::sleep(Duration::from_secs(2))),
     )
     .await;
-    let ((), off_node) = watch_steps(&worker, &ids, import_off_the_node(payload.clone())).await;
+    let ((), off_node) = watch_steps(
+        &worker,
+        &ids,
+        &reference,
+        import_off_the_node(payload.clone()),
+    )
+    .await;
 
     let import_started = Instant::now();
     let ((), load) = {
@@ -686,6 +907,7 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         watch_steps(
             &worker,
             &ids,
+            &reference,
             tokio::spawn(async move {
                 worker_for_load
                     .handle_command(NetworkCommand {
@@ -708,6 +930,7 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         .filter(|(at, _)| *at >= import_started)
         .map(|(_, late)| *late)
         .collect::<Vec<_>>();
+    let machine_late_during_import = reference.latest_since(import_started);
     assert!(
         worker.state.read().await.networks.contains_key(&large_id),
         "the large network was not loaded"
@@ -727,6 +950,7 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         watch_steps(
             &worker,
             &ids,
+            &reference,
             tokio::spawn(async move {
                 let _held = held.write().await;
                 import_off_the_node(payload).await.expect("import");
@@ -752,40 +976,40 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let late_while_large_steps = {
+    let (late_while_large_steps, machine_late_while_large_steps) = {
         let since = Instant::now();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        lateness
-            .lock()
-            .expect("lateness")
-            .iter()
-            .filter(|(at, _)| *at >= since)
-            .map(|(_, late)| *late)
-            .collect::<Vec<_>>()
+        (
+            lateness
+                .lock()
+                .expect("lateness")
+                .iter()
+                .filter(|(at, _)| *at >= since)
+                .map(|(_, late)| *late)
+                .collect::<Vec<_>>(),
+            reference.latest_since(since),
+        )
     };
 
     let _ = shutdown_tx.send(true);
     supervisor.await.expect("supervisor");
+    reference.stopped().await;
     heartbeat.await.expect("heartbeat");
     for id in &ids {
         test_hooks::set_step_hold(id, None);
     }
 
-    // Longer than any step on a loaded machine (the import done outside
-    // the node shows how long those get), far shorter than the import.
-    let stall_bound = Duration::from_millis(250).max(
-        off_node
-            .longest_stall
-            .iter()
-            .max()
-            .copied()
-            .unwrap_or_default()
-            * 4,
-    );
+    // In steps of the reference network: longer than any network falls
+    // behind it while it steps freely (the import done outside the node
+    // shows how far that gets), far shorter than the import. A stall the
+    // machine causes stalls the reference too, so it does not count, and
+    // the bound does not grow with it. The floor, 8 steps, was the former
+    // 250 ms in the tested networks' unloaded steps (about 32/s).
+    let stall_bound = 8.0f64.max(off_node.stall_steps.iter().copied().fold(0.0, f64::max) * 4.0);
     eprintln!(
-        "[nonblocking] {:.1} MB checkpoint; stall bound {:.0} ms\n  {}\n  {}\n  {}\n  {}\n  heartbeat lateness during the load p99 {:.1} ms max {:.1} ms (n={}); beside the large network p99 {:.1} ms",
+        "[nonblocking] {:.1} MB checkpoint; stall bound {:.1} reference steps\n  {}\n  {}\n  {}\n  {}\n  heartbeat lateness during the load p99 {:.1} ms max {:.1} ms (n={}, reference timer max {:.1} ms); beside the large network p99 {:.1} ms (reference timer max {:.1} ms)",
         payload_mb,
-        ms(stall_bound),
+        stall_bound,
         baseline.report("baseline"),
         off_node.report("import outside the node"),
         load.report("LoadNetwork"),
@@ -793,7 +1017,9 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         ms(percentile(&import_lateness, 0.99)),
         ms(percentile(&import_lateness, 1.0)),
         import_lateness.len(),
+        ms(machine_late_during_import),
         ms(percentile(&late_while_large_steps, 0.99)),
+        ms(machine_late_while_large_steps),
     );
     anyhow::ensure!(
         load.elapsed >= Duration::from_millis(500),
@@ -802,46 +1028,61 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
     );
     // The bound would catch an import that holds a network up.
     anyhow::ensure!(
-        in_lock.longest_stall[0] > stall_bound,
-        "an import holding a network's lock stalled it only {:.0} ms (bound {:.0} ms): the measurement lost its sensitivity",
-        ms(in_lock.longest_stall[0]),
-        ms(stall_bound)
+        in_lock.stall_steps[0] > stall_bound,
+        "an import holding a network's lock stalled it only {:.1} reference steps (bound {:.1}): the measurement lost its sensitivity",
+        in_lock.stall_steps[0],
+        stall_bound
     );
-    for (index, stall) in load.longest_stall.iter().enumerate() {
+    for (index, stall) in load.stall_steps.iter().enumerate() {
         anyhow::ensure!(
             *stall <= stall_bound,
-            "network {index} stood still for {:.0} ms during the LoadNetwork (bound {:.0} ms): the load held it up",
-            ms(*stall),
-            ms(stall_bound)
+            "network {index} stood still for {stall:.1} reference steps ({:.0} ms) during the LoadNetwork (bound {stall_bound:.1}): the load held it up",
+            ms(load.longest_stall[index])
         );
     }
-    for (index, (during, beside)) in load.rates.iter().zip(&off_node.rates).enumerate() {
-        // Against the slower of the two windows without the load: the
-        // machine's own load moves both.
-        let reference = beside.min(baseline.rates[index]);
+    // Paces as shares of the reference's in the same window: the machine's
+    // own load, and the import's CPU use, move the reference as well.
+    let (during, beside, before) = (
+        load.relative_rates(),
+        off_node.relative_rates(),
+        baseline.relative_rates(),
+    );
+    for index in 0..ids.len() {
+        // Against the slower of the two windows without the load.
+        let slower = beside[index].min(before[index]);
         anyhow::ensure!(
-            *during >= reference * 0.9,
-            "network {index} stepped {during:.1}/s during the LoadNetwork, {beside:.1}/s beside the same import outside the node, {:.1}/s before",
-            baseline.rates[index]
+            during[index] >= slower * 0.9,
+            "network {index} stepped at {:.2} of the reference's pace during the LoadNetwork ({:.1}/s), {:.2} beside the same import outside the node, {:.2} before",
+            during[index],
+            load.rates[index],
+            beside[index],
+            before[index]
         );
-        // The import pool's share of the CPU (half the threads, niced)
-        // cannot take most of a step's time, which is mostly its hold.
+        // Most of a step's time is its hold, so an import can halve a
+        // network's pace only by holding it up.
         anyhow::ensure!(
-            *during >= baseline.rates[index] * 0.5,
-            "network {index} stepped {during:.1}/s during the LoadNetwork, {:.1}/s before it: the import took the CPU from the steps",
-            baseline.rates[index]
+            during[index] >= before[index] * 0.5,
+            "network {index} stepped at {:.2} of the reference's pace during the LoadNetwork, {:.2} before it: the load held it up",
+            during[index],
+            before[index]
         );
     }
     anyhow::ensure!(!import_lateness.is_empty(), "no heartbeat during the load");
+    // Beyond what the machine alone did to the same timer on the
+    // reference's runtime meanwhile.
     anyhow::ensure!(
-        percentile(&import_lateness, 0.99) < Duration::from_millis(100),
-        "heartbeat timer up to {:.1} ms late during the import",
-        ms(percentile(&import_lateness, 0.99))
+        percentile(&import_lateness, 0.99)
+            < Duration::from_millis(100) + machine_late_during_import,
+        "heartbeat timer up to {:.1} ms late during the import (the reference's {:.1} ms)",
+        ms(percentile(&import_lateness, 0.99)),
+        ms(machine_late_during_import)
     );
     anyhow::ensure!(
-        percentile(&late_while_large_steps, 0.99) < Duration::from_millis(100),
-        "heartbeat timer up to {:.1} ms late beside the large network's steps",
-        ms(percentile(&late_while_large_steps, 0.99))
+        percentile(&late_while_large_steps, 0.99)
+            < Duration::from_millis(100) + machine_late_while_large_steps,
+        "heartbeat timer up to {:.1} ms late beside the large network's steps (the reference's {:.1} ms)",
+        ms(percentile(&late_while_large_steps, 0.99)),
+        ms(machine_late_while_large_steps)
     );
     Ok(())
 }
@@ -1732,4 +1973,728 @@ async fn slow_peer_comparison(attempt: usize) -> anyhow::Result<()> {
         baseline.lag_p99()
     );
     Ok(())
+}
+
+// The orchestrator's shared heartbeat view and eviction timer (audit F02).
+
+/// An orchestrator with `nodes` workers (heard now) and `networks`
+/// networks, each placed one layer per node on `per_network` consecutive
+/// workers with a warm backup of each layer on the next one.
+async fn orchestrator_with_cluster(
+    tag: &str,
+    nodes: usize,
+    networks: usize,
+    per_network: usize,
+) -> (DistributedNode, Vec<String>) {
+    let orchestrator = DistributedNode::new(format!("{tag}-orchestrator"), true);
+    let node_ids = (0..nodes)
+        .map(|index| format!("{tag}-w{index:03}"))
+        .collect::<Vec<_>>();
+    {
+        let mut state = orchestrator.state.write().await;
+        let now = Instant::now();
+        for (index, node_id) in node_ids.iter().enumerate() {
+            // Addresses as a joined worker's are held (advertised, and the
+            // normalised connect form), so a heartbeat does not change them;
+            // nothing listens there, so the orchestrator's connects are
+            // refused at once.
+            let address = format!("127.0.0.1:{}", 20_000 + index);
+            state.nodes.insert(
+                node_id.clone(),
+                NodeStatus {
+                    node_id: node_id.clone(),
+                    address: address.clone(),
+                    resources: Some(Resources::default()),
+                    ..Default::default()
+                },
+            );
+            state
+                .peers
+                .insert(node_id.clone(), format!("http://{address}"));
+            state.last_heartbeat.insert(node_id.clone(), now);
+        }
+        for network in 0..networks {
+            let network_id = format!("{tag}-net-{network:02}");
+            let distribution = (0..per_network)
+                .map(|layer| {
+                    let owner = &node_ids[(network * per_network + layer) % nodes];
+                    let backup = &node_ids[(network * per_network + layer + 1) % nodes];
+                    (owner.clone(), backup.clone(), layer as u32)
+                })
+                .fold(
+                    HashMap::<String, LayerRange>::new(),
+                    |mut distribution, (owner, backup, layer)| {
+                        distribution.entry(owner).or_default().layers.push(layer);
+                        distribution
+                            .entry(backup)
+                            .or_default()
+                            .backup_layers
+                            .push(layer);
+                        distribution
+                    },
+                );
+            state.network_registry.insert(
+                network_id.clone(),
+                NetworkStatus {
+                    network_id,
+                    distribution,
+                    num_layers: per_network as u32,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    (orchestrator, node_ids)
+}
+
+async fn heartbeat_with_view(
+    orchestrator: &DistributedNode,
+    node_id: &str,
+    known_view_generation: u64,
+) -> HeartbeatResponse {
+    orchestrator
+        .heartbeat(Request::new(HeartbeatRequest {
+            node_id: node_id.to_owned(),
+            resources: Some(Resources::default()),
+            load_payload_fetch: true,
+            known_view_generation,
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat")
+        .into_inner()
+}
+
+#[test]
+fn the_view_generation_is_its_content_not_its_order_or_backup_age() {
+    let route = |nodes: &[&str], age: u64| proto::NetworkPeerList {
+        node_ids: nodes.iter().map(|node| (*node).to_owned()).collect(),
+        layer_owners: HashMap::from([(0, "a".to_owned())]),
+        backup_worst_age_ms: age,
+        ..Default::default()
+    };
+    let peers = HashMap::from([
+        ("a".to_owned(), "10.0.0.1:1".to_owned()),
+        ("b".to_owned(), "10.0.0.2:1".to_owned()),
+    ]);
+    let one = heartbeat_view_generation(
+        &peers,
+        &HashMap::from([("net".to_owned(), route(&["a", "b"], 5))]),
+    );
+    // Host order and the backup age do not change it.
+    assert_eq!(
+        one,
+        heartbeat_view_generation(
+            &peers,
+            &HashMap::from([("net".to_owned(), route(&["b", "a"], 9_000))]),
+        )
+    );
+    assert_ne!(one, 0);
+    // A host, an owner or an address does.
+    assert_ne!(
+        one,
+        heartbeat_view_generation(
+            &peers,
+            &HashMap::from([("net".to_owned(), route(&["a"], 5))]),
+        )
+    );
+    let mut moved = peers.clone();
+    moved.insert("b".to_owned(), "10.0.0.3:1".to_owned());
+    assert_ne!(
+        one,
+        heartbeat_view_generation(
+            &moved,
+            &HashMap::from([("net".to_owned(), route(&["a", "b"], 5))]),
+        )
+    );
+}
+
+/// A worker that holds the current view is told it is unchanged; a worker
+/// that sends no generation (an older one) always gets the whole view; a
+/// placement change reaches every worker at its next heartbeat; and the
+/// worker's copy applies an unchanged response as the full view.
+#[tokio::test]
+async fn a_worker_holding_the_view_is_told_it_is_unchanged() {
+    let (orchestrator, nodes) = orchestrator_with_cluster("hv-unchanged", 4, 2, 2).await;
+    let full = heartbeat_with_view(&orchestrator, &nodes[0], 0).await;
+    assert!(!full.view_unchanged);
+    assert_ne!(full.view_generation, 0);
+    assert_eq!(full.peers.len(), 4);
+    assert_eq!(full.network_peers.len(), 2);
+
+    let mut copy = HeartbeatViewCopy::default();
+    let mut applied = full.clone();
+    assert!(copy.resolve(&mut applied));
+    assert_eq!(copy.known_generation(), full.view_generation);
+
+    let unchanged = heartbeat_with_view(&orchestrator, &nodes[1], full.view_generation).await;
+    assert!(unchanged.view_unchanged);
+    assert_eq!(unchanged.view_generation, full.view_generation);
+    assert!(unchanged.peers.is_empty() && unchanged.network_peers.is_empty());
+    assert!(
+        prost::Message::encoded_len(&unchanged) * 4 < prost::Message::encoded_len(&full),
+        "unchanged {} bytes, full {} bytes",
+        prost::Message::encoded_len(&unchanged),
+        prost::Message::encoded_len(&full)
+    );
+    let mut completed = unchanged.clone();
+    assert!(copy.resolve(&mut completed));
+    assert_eq!(completed.peers, full.peers);
+    assert_eq!(completed.network_peers, full.network_peers);
+
+    // An older worker sends no generation: the whole view, every time.
+    let legacy = heartbeat_with_view(&orchestrator, &nodes[2], 0).await;
+    assert!(!legacy.view_unchanged);
+    assert_eq!(legacy.network_peers, full.network_peers);
+
+    // A placement pass moves a layer: the next heartbeat of every worker
+    // carries the new view.
+    {
+        let mut state = orchestrator.state.write().await;
+        let network = state
+            .network_registry
+            .values_mut()
+            .next()
+            .expect("a network");
+        let (from, range) = network
+            .distribution
+            .iter()
+            .find(|(_, range)| !range.layers.is_empty())
+            .map(|(node, range)| (node.clone(), range.clone()))
+            .expect("an owner");
+        network.distribution.remove(&from);
+        network
+            .distribution
+            .entry(nodes[3].clone())
+            .or_default()
+            .layers
+            .extend(range.layers);
+    }
+    orchestrator.heartbeat_view.invalidate();
+    let moved = heartbeat_with_view(&orchestrator, &nodes[1], full.view_generation).await;
+    assert!(!moved.view_unchanged);
+    assert_ne!(moved.view_generation, full.view_generation);
+    assert_ne!(moved.network_peers, full.network_peers);
+
+    // A change no invalidation announced reaches the workers within the
+    // refresh period.
+    orchestrator
+        .state
+        .write()
+        .await
+        .peers
+        .insert(nodes[3].clone(), "10.9.9.9:50051".to_owned());
+    tokio::time::sleep(heartbeat_view_refresh() + Duration::from_millis(50)).await;
+    let refreshed = heartbeat_with_view(&orchestrator, &nodes[1], moved.view_generation).await;
+    assert!(!refreshed.view_unchanged);
+    assert_eq!(refreshed.peers[&nodes[3]], "10.9.9.9:50051");
+
+    // A response naming a view the copy does not hold is not applied, and
+    // the next heartbeat asks for the whole view.
+    let mut stray = HeartbeatResponse {
+        view_unchanged: true,
+        view_generation: 12345,
+        ..Default::default()
+    };
+    assert!(!copy.resolve(&mut stray));
+    assert_eq!(copy.known_generation(), 0);
+}
+
+/// With the timer running, a silent worker is evicted though no worker
+/// heartbeats, and the eviction reaches the view; with the timer stopped, a
+/// heartbeat judges again, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_eviction_timer_evicts_a_silent_worker_without_heartbeats() {
+    let (orchestrator, nodes) = orchestrator_with_cluster("hv-evict", 3, 1, 2).await;
+    let full = heartbeat_with_view(&orchestrator, &nodes[0], 0).await;
+    assert!(full.peers.contains_key(&nodes[2]));
+    let silent_since = Instant::now()
+        .checked_sub(peer_evict_after() + Duration::from_secs(5))
+        .expect("an instant before the eviction window");
+    orchestrator
+        .state
+        .write()
+        .await
+        .last_heartbeat
+        .insert(nodes[2].clone(), silent_since);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let timer = {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.run_eviction_judge(shutdown_rx).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !orchestrator
+            .state
+            .read()
+            .await
+            .nodes
+            .contains_key(&nodes[2])
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the silent worker was not evicted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let state = orchestrator.state.read().await;
+        assert!(state.recently_evicted.contains_key(&nodes[2]));
+        assert!(!state.peers.contains_key(&nodes[2]));
+        assert!(
+            state
+                .network_registry
+                .values()
+                .all(|network| !network.distribution.contains_key(&nodes[2]))
+        );
+    }
+    // The eviction reached the view.
+    let after = heartbeat_with_view(&orchestrator, &nodes[0], full.view_generation).await;
+    assert!(!after.view_unchanged);
+    assert!(!after.peers.contains_key(&nodes[2]));
+
+    shutdown_tx.send(true).expect("stop the timer");
+    timer.await.expect("timer");
+    assert!(
+        !orchestrator
+            .eviction_timer
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    // Timer stopped: the heartbeat judges again, as before.
+    orchestrator
+        .state
+        .write()
+        .await
+        .last_heartbeat
+        .insert(nodes[1].clone(), silent_since);
+    heartbeat_with_view(&orchestrator, &nodes[0], 0).await;
+    assert!(
+        !orchestrator
+            .state
+            .read()
+            .await
+            .nodes
+            .contains_key(&nodes[1])
+    );
+}
+
+#[derive(Debug, Default)]
+struct HeartbeatLoad {
+    heartbeats: usize,
+    /// Handler latency, lock wait included.
+    latency: Vec<Duration>,
+    /// How long a cluster-state read waited, sampled every 5 ms (what a
+    /// spike-target lookup or a status RPC waits).
+    read_wait: Vec<Duration>,
+    /// Mean and longest write hold of the heartbeat's own lock site.
+    write_hold_mean: Duration,
+    /// Encoded response sizes.
+    bytes: Vec<usize>,
+    unchanged: usize,
+}
+
+impl HeartbeatLoad {
+    fn report(&self, label: &str) -> String {
+        let mut bytes = self.bytes.clone();
+        bytes.sort_unstable();
+        format!(
+            "{label}: {} heartbeats ({} unchanged); handler p50 {:.2} ms p99 {:.2} ms max {:.2} ms; \
+             write hold mean {:.3} ms; read wait p99 {:.2} ms max {:.2} ms; response bytes p50 {} max {}",
+            self.heartbeats,
+            self.unchanged,
+            ms(percentile(&self.latency, 0.50)),
+            ms(percentile(&self.latency, 0.99)),
+            ms(percentile(&self.latency, 1.0)),
+            ms(self.write_hold_mean),
+            ms(percentile(&self.read_wait, 0.99)),
+            ms(percentile(&self.read_wait, 1.0)),
+            bytes.get(bytes.len() / 2).copied().unwrap_or(0),
+            bytes.last().copied().unwrap_or(0),
+        )
+    }
+}
+
+/// Every node heartbeats every `period` for `window`, as new workers do
+/// (keeping a view copy and sending its generation).
+async fn drive_heartbeats(
+    orchestrator: &DistributedNode,
+    nodes: &[String],
+    period: Duration,
+    window: Duration,
+) -> HeartbeatLoad {
+    let write_sites = |sites: Vec<crate::cluster_lock::SiteHolds>| {
+        sites
+            .into_iter()
+            .filter(|site| site.kind == crate::cluster_lock::LockKind::Write)
+            .map(|site| {
+                (
+                    (site.site.file(), site.site.line()),
+                    (site.count, site.total),
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let sites_before = write_sites(crate::cluster_lock::sites());
+    let deadline = Instant::now() + window;
+    let probe = {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move {
+            let mut waits = Vec::new();
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let asked = Instant::now();
+                let state = orchestrator.state.read().await;
+                waits.push(asked.elapsed());
+                drop(state);
+            }
+            waits
+        })
+    };
+    let mut tasks = Vec::new();
+    for (index, node_id) in nodes.iter().enumerate() {
+        let orchestrator = orchestrator.clone();
+        let node_id = node_id.clone();
+        // Spread over the period, as independent workers are.
+        let offset = period.mul_f64(index as f64 / nodes.len() as f64);
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(offset).await;
+            let mut copy = HeartbeatViewCopy::default();
+            let mut latency = Vec::new();
+            let mut bytes = Vec::new();
+            let mut unchanged = 0;
+            while Instant::now() < deadline {
+                let sent = Instant::now();
+                let mut response =
+                    heartbeat_with_view(&orchestrator, &node_id, copy.known_generation()).await;
+                latency.push(sent.elapsed());
+                bytes.push(prost::Message::encoded_len(&response));
+                if response.view_unchanged {
+                    unchanged += 1;
+                }
+                assert!(copy.resolve(&mut response));
+                tokio::time::sleep(period.saturating_sub(sent.elapsed())).await;
+            }
+            (latency, bytes, unchanged)
+        }));
+    }
+    let mut load = HeartbeatLoad::default();
+    for task in tasks {
+        let (latency, bytes, unchanged) = task.await.expect("node");
+        load.heartbeats += latency.len();
+        load.latency.extend(latency);
+        load.bytes.extend(bytes);
+        load.unchanged += unchanged;
+    }
+    load.read_wait = probe.await.expect("probe");
+    // The heartbeat's own write site: the one with the most new holds.
+    let sites_after = write_sites(crate::cluster_lock::sites());
+    if let Some((count, total)) = sites_after
+        .iter()
+        .map(|(site, (count, total))| {
+            let (count_before, total_before) = sites_before.get(site).copied().unwrap_or_default();
+            (count - count_before, total.saturating_sub(total_before))
+        })
+        .max_by_key(|(count, _)| *count)
+        .filter(|(count, _)| *count > 0)
+    {
+        load.write_hold_mean = total / count as u32;
+    }
+    load
+}
+
+/// Audit F02 acceptance: 300 workers and 50 networks, every worker
+/// heartbeating every second (five times the production rate). With the
+/// shared view the heartbeat holds the write lock only for its own
+/// bookkeeping, other readers barely wait, and a steady-state response is a
+/// few bytes; the view built under the lock (`NM_HEARTBEAT_VIEW_CACHE=0`,
+/// the behaviour before) is measured for comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeats_of_300_nodes_hold_the_cluster_lock_briefly() {
+    passes_within(3, heartbeat_view_comparison).await;
+}
+
+async fn heartbeat_view_comparison(attempt: usize) -> anyhow::Result<()> {
+    const NODES: usize = 300;
+    let period = Duration::from_secs(1);
+    let window = Duration::from_secs(4);
+    let (orchestrator, nodes) =
+        orchestrator_with_cluster(&format!("hv-load-{attempt}"), NODES, 50, 6).await;
+
+    orchestrator
+        .heartbeat_view
+        .legacy
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let legacy = drive_heartbeats(&orchestrator, &nodes, period, window).await;
+    orchestrator
+        .heartbeat_view
+        .legacy
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let shared = drive_heartbeats(&orchestrator, &nodes, period, window).await;
+    eprintln!(
+        "[heartbeat-view] {NODES} nodes, 50 networks x 6 hosts, heartbeat every {period:?}\n  {}\n  {}",
+        legacy.report("view under the write lock (before)"),
+        shared.report("shared view"),
+    );
+    anyhow::ensure!(
+        shared.heartbeats >= NODES * 3,
+        "{} heartbeats",
+        shared.heartbeats
+    );
+    // Each worker gets the whole view once, then "unchanged".
+    assert!(
+        shared.unchanged >= shared.heartbeats - NODES,
+        "{} of {} unchanged",
+        shared.unchanged,
+        shared.heartbeats
+    );
+    let mut bytes = shared.bytes.clone();
+    bytes.sort_unstable();
+    assert!(
+        bytes[bytes.len() / 2] < 64,
+        "steady-state response {} bytes",
+        bytes[bytes.len() / 2]
+    );
+    // The heartbeat's write hold no longer carries the view. (Bounds with
+    // room for a loaded test machine; the figures are printed above.)
+    anyhow::ensure!(
+        shared.write_hold_mean * 2 <= legacy.write_hold_mean,
+        "write hold {:?} with the shared view, {:?} without",
+        shared.write_hold_mean,
+        legacy.write_hold_mean
+    );
+    // Other readers' wait and the heartbeat's own latency: within the
+    // target on a quiet machine, or a quarter of the view-under-the-lock
+    // figure on one so loaded that every phase is slow.
+    let within = |shared: Duration, legacy: Duration, target: Duration| {
+        shared < target || shared * 4 <= legacy
+    };
+    anyhow::ensure!(
+        within(
+            percentile(&shared.read_wait, 0.99),
+            percentile(&legacy.read_wait, 0.99),
+            Duration::from_millis(20)
+        ),
+        "read wait: {}",
+        shared.report("shared view")
+    );
+    anyhow::ensure!(
+        within(
+            percentile(&shared.latency, 0.99),
+            percentile(&legacy.latency, 0.99),
+            Duration::from_millis(50)
+        ),
+        "latency: {}",
+        shared.report("shared view")
+    );
+    Ok(())
+}
+
+/// Move one layer of the first network to `to`, as a placement pass would.
+async fn move_a_layer(orchestrator: &DistributedNode, to: &str) {
+    let mut state = orchestrator.state.write().await;
+    let network = state
+        .network_registry
+        .values_mut()
+        .next()
+        .expect("a network");
+    let (from, range) = network
+        .distribution
+        .iter()
+        .find(|(node, range)| !range.layers.is_empty() && node.as_str() != to)
+        .map(|(node, range)| (node.clone(), range.clone()))
+        .expect("an owner");
+    network.distribution.remove(&from);
+    network
+        .distribution
+        .entry(to.to_owned())
+        .or_default()
+        .layers
+        .extend(range.layers);
+}
+
+/// Review regression: after an invalidation, a heartbeat never gets the
+/// view from before it, even while the rebuild waits for the state lock
+/// behind a writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_waiting_for_the_lock_never_hands_out_the_old_view() {
+    let (orchestrator, nodes) = orchestrator_with_cluster("hv-race", 4, 2, 2).await;
+    let old = orchestrator.current_heartbeat_view().await;
+    move_a_layer(&orchestrator, &nodes[3]).await;
+    orchestrator.heartbeat_view.invalidate();
+
+    let writer = orchestrator.state.write().await;
+    let rebuilding = {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.current_heartbeat_view().await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let meanwhile = {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.current_heartbeat_view().await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !meanwhile.is_finished(),
+        "a heartbeat was handed a view while the rebuild after an invalidation waited"
+    );
+    drop(writer);
+    let rebuilt = rebuilding.await.expect("rebuild");
+    let meanwhile = meanwhile.await.expect("second heartbeat");
+    assert_ne!(rebuilt.generation, old.generation);
+    assert_eq!(meanwhile.generation, rebuilt.generation);
+}
+
+/// A change to the orchestrator's own sensory ingress (playing, assigned
+/// layers) rebuilds the view: its readiness is in the routes.
+#[tokio::test]
+async fn a_local_ingress_readiness_change_rebuilds_the_view() {
+    let (orchestrator, _) = orchestrator_with_cluster("hv-ingress", 2, 1, 2).await;
+    let view = orchestrator.current_heartbeat_view().await;
+    let mut network = small_network("hv-ingress-net", false);
+    let playing = lock_external_sensory_ingress(&network.external_sensory_ingress).playing;
+    network.playing = !playing;
+    lock_external_sensory_ingress(&network.external_sensory_ingress)
+        .sync_network_metadata(&network);
+    assert!(
+        orchestrator
+            .heartbeat_view
+            .usable(
+                heartbeat_view_refresh(),
+                orchestrator.heartbeat_view.stamp()
+            )
+            .is_none()
+    );
+    let rebuilt = orchestrator.current_heartbeat_view().await;
+    assert!(!Arc::ptr_eq(&view, &rebuilt));
+}
+
+/// Review regression: an orchestrator that did not run for 90 s (a VM
+/// pause, SIGSTOP) wakes with every worker's last heartbeat 90 s old. The
+/// eviction timer's overdue tick journals that stall before judging, so the
+/// live workers are kept; judged without it, they would all be evicted.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_orchestrator_does_not_evict_live_workers() {
+    let stall = Duration::from_secs(90);
+    let (orchestrator, nodes) = orchestrator_with_cluster("hv-stall", 3, 1, 2).await;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let timer = {
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.run_eviction_judge(shutdown_rx).await })
+    };
+    for _ in 0..100 {
+        if orchestrator
+            .eviction_timer
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        orchestrator
+            .eviction_timer
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+
+    // The stall: no heartbeat was taken for 90 s (the workers' heartbeats
+    // wait in their sockets), and the timer's tick comes 89 s late.
+    let last_heard = std::time::Instant::now()
+        .checked_sub(stall + Duration::from_secs(2))
+        .expect("an instant before the stall");
+    let silenced = |orchestrator: &DistributedNode| {
+        let orchestrator = orchestrator.clone();
+        let nodes = nodes.clone();
+        async move {
+            let mut state = orchestrator.state.write().await;
+            for node in &nodes {
+                state.last_heartbeat.insert(node.clone(), last_heard);
+            }
+        }
+    };
+    silenced(&orchestrator).await;
+    tokio::time::advance(stall).await;
+    let now = std::time::Instant::now();
+    for _ in 0..100 {
+        if !orchestrator
+            .state
+            .stalls()
+            .overlap(last_heard, now + Duration::from_secs(1))
+            .0
+            .is_zero()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    // The next tick judges, with the stall journaled.
+    tokio::time::advance(eviction_judge_interval()).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    {
+        let state = orchestrator.state.read().await;
+        for node in &nodes {
+            assert!(
+                state.nodes.contains_key(node),
+                "{node} was evicted for the orchestrator's own stall"
+            );
+        }
+        assert!(state.recently_evicted.is_empty());
+        // Judged after the stall, and excused for it.
+        assert_eq!(state.eviction_discounts.len(), nodes.len());
+    }
+    shutdown_tx.send(true).expect("stop the timer");
+    timer.await.expect("timer");
+
+    // The same silence with no stall journaled evicts every worker.
+    let (control, _) = orchestrator_with_cluster("hv-stall", 3, 1, 2).await;
+    silenced(&control).await;
+    control.judge_silent_workers_now().await;
+    assert!(control.state.read().await.nodes.is_empty());
+}
+
+/// `NM_HEARTBEAT_VIEW_CACHE=0` restores the behaviour before the view
+/// cache in full: no eviction timer, and heartbeats judge evictions.
+#[tokio::test]
+async fn the_view_cache_rollback_judges_evictions_in_heartbeats() {
+    let (orchestrator, nodes) = orchestrator_with_cluster("hv-legacy", 3, 1, 2).await;
+    orchestrator
+        .heartbeat_view
+        .legacy
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        orchestrator.run_eviction_judge(shutdown_rx),
+    )
+    .await
+    .expect("no eviction timer runs in the rollback");
+    assert!(
+        !orchestrator
+            .eviction_timer
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    let silent_since = Instant::now()
+        .checked_sub(peer_evict_after() + Duration::from_secs(5))
+        .expect("an instant before the eviction window");
+    orchestrator
+        .state
+        .write()
+        .await
+        .last_heartbeat
+        .insert(nodes[2].clone(), silent_since);
+    let response = heartbeat_with_view(&orchestrator, &nodes[0], 0).await;
+    assert_eq!(response.view_generation, 0);
+    assert!(!response.view_unchanged);
+    assert!(
+        !orchestrator
+            .state
+            .read()
+            .await
+            .nodes
+            .contains_key(&nodes[2])
+    );
 }
