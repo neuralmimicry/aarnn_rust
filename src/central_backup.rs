@@ -477,26 +477,168 @@ pub fn safe_name(network_id: &str) -> String {
     }
 }
 
-/// Give the file `from` the new name `to` without ever replacing a file
-/// already there (a hard link, then `from` is unlinked; `AlreadyExists` when
-/// `to` exists). Blocking. Both names must be on one filesystem.
-pub fn link_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to)?;
-    if let Err(error) = std::fs::remove_file(from) {
-        // The file is in place under `to`; `from` is only a second name.
-        nm_err!(
-            "[warn] cannot unlink {} after linking it to {}: {}",
-            from.display(),
-            to.display(),
-            error
-        );
-    }
+/// How [`link_new`] gave a file its new name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewName {
+    /// A hard link, then the old name unlinked: never replaces a file.
+    Linked,
+    /// `renameat2(RENAME_NOREPLACE)`, where the filesystem has no hard
+    /// links: never replaces a file.
+    RenamedNoReplace,
+    /// Neither is supported: a check that `to` is free, then a rename. A
+    /// file created between the two would be replaced (logged once per
+    /// filesystem as an `[alert]`).
+    CheckedRename,
+}
+
+/// Give the file `from` the new name `to` without replacing a file already
+/// there (`AlreadyExists` when `to` exists). Blocking. Both names must be on
+/// one filesystem. Backups never stop for want of a filesystem feature:
+///
+/// 1. a hard link, then `from` is unlinked;
+/// 2. where hard links are refused (`EPERM`, `EXDEV`, `ENOTSUP`),
+///    `renameat2(RENAME_NOREPLACE)`;
+/// 3. where that flag is unsupported (`EINVAL`, as the NFS client answers,
+///    `ENOSYS`, `ENOTSUP`), a check that `to` is free and a rename, with an
+///    `[alert]` once per filesystem that the guarantee is weakened.
+pub fn link_new(from: &Path, to: &Path) -> std::io::Result<NewName> {
+    link_new_with(
+        from,
+        to,
+        |from, to| std::fs::hard_link(from, to),
+        rename_noreplace,
+    )
+}
+
+/// [`link_new`] with its two primitives given (tests force each fallback).
+fn link_new_with(
+    from: &Path,
+    to: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    rename_noreplace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<NewName> {
+    let how = match link(from, to) {
+        Ok(()) => {
+            if let Err(error) = std::fs::remove_file(from) {
+                // The file is in place under `to`; `from` is only a second
+                // name.
+                nm_err!(
+                    "[warn] cannot unlink {} after linking it to {}: {}",
+                    from.display(),
+                    to.display(),
+                    error
+                );
+            }
+            NewName::Linked
+        }
+        Err(error) if hard_links_refused(&error) => match rename_noreplace(from, to) {
+            Ok(()) => NewName::RenamedNoReplace,
+            Err(error) if no_replace_unsupported(&error) => {
+                if weakened_on(to) {
+                    nm_err!(
+                        "[alert] Owner backups: the filesystem of {} supports neither hard links nor RENAME_NOREPLACE; new files there are placed with a check, then a rename, so the guarantee that no file is ever replaced is weakened (a file created between the two would be replaced)",
+                        to.parent().unwrap_or(to).display()
+                    );
+                }
+                if std::fs::symlink_metadata(to).is_ok() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                }
+                std::fs::rename(from, to)?;
+                NewName::CheckedRename
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
     if let Some(parent) = to.parent()
         && let Ok(directory) = std::fs::File::open(parent)
     {
         let _ = directory.sync_all();
     }
-    Ok(())
+    Ok(how)
+}
+
+/// The filesystem refuses hard links (as opposed to `to` existing or
+/// `from` missing).
+fn hard_links_refused(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EPERM | libc::EXDEV | libc::EOPNOTSUPP)
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::CrossesDevices
+        )
+    }
+}
+
+/// `RENAME_NOREPLACE` is not supported here (the NFS client answers
+/// `EINVAL`): never a hard failure, the next step is taken.
+fn no_replace_unsupported(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+        ) || error.kind() == std::io::ErrorKind::Unsupported
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        error.kind() == std::io::ErrorKind::Unsupported
+    }
+}
+
+/// Rename `from` to `to` unless `to` exists (`renameat2`, Linux 3.15+).
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Whether the weakened guarantee is news for the filesystem of `to` (its
+/// first check-then-rename there).
+fn weakened_on(to: &Path) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<u64>>> = std::sync::OnceLock::new();
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(to.parent().unwrap_or(to)).map_or(0, |metadata| metadata.dev())
+    };
+    #[cfg(not(unix))]
+    let device = 0;
+    SEEN.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(device)
 }
 
 pub fn network_dir(root: &Path, network_id: &str) -> PathBuf {
@@ -826,7 +968,7 @@ pub fn retire_catalog(root: &Path, directory: &str) -> Result<bool, String> {
     let from = root.join(directory).join(CATALOG_FILE);
     let to = root.join(directory).join(RETIRED_CATALOG_FILE);
     match link_new(&from, &to) {
-        Ok(()) => Ok(true),
+        Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!(
             "cannot rename {} to {}: {error}",
@@ -1522,7 +1664,7 @@ impl CopiedSnapshot {
         let (seq, file) = catalog.reserve(layers);
         let target = network_dir(root, &catalog.network_id).join(&file);
         // Never over a file already there (a backup file is never replaced).
-        if let Err(error) = link_new(&self.temp, &target) {
+        if let Err(error) = link_new(&self.temp, &target).map(|_| ()) {
             self.discard();
             return Err(format!("cannot move to {}: {error}", target.display()));
         }
@@ -2021,6 +2163,26 @@ impl CatalogWrite {
     }
 }
 
+/// A retired network's catalog rename, taken from the store (see
+/// [`OwnerBackupStore::catalog_retire`]).
+#[derive(Debug)]
+pub struct CatalogRetire {
+    root: PathBuf,
+    directory: String,
+    written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+}
+
+impl CatalogRetire {
+    /// Rename it (blocking); returns whether a catalog was renamed.
+    pub fn rename(self) -> Result<bool, String> {
+        let _writes = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        retire_catalog(&self.root, &self.directory)
+    }
+}
+
 /// The orchestrator's view of the store: every network's catalog and the
 /// loads it issued, kept in memory and written back when they change.
 #[derive(Debug)]
@@ -2114,6 +2276,31 @@ impl OwnerBackupStore {
         // skipped above, and so is any other catalog naming them.
         let (retired, tombstone_errors) = load_tombstones(&config.root);
         errors.extend(tombstone_errors);
+        // A retire that stopped before its catalog rename (or a catalog a
+        // rolled-back release wrote beside the tombstone): finish it, so a
+        // release that predates tombstones does not restore the network.
+        for tombstone in retired.values() {
+            if tombstone.directory.is_empty()
+                || std::fs::symlink_metadata(
+                    config.root.join(&tombstone.directory).join(CATALOG_FILE),
+                )
+                .is_err()
+            {
+                continue;
+            }
+            match retire_catalog(&config.root, &tombstone.directory) {
+                Ok(true) => nm_err!(
+                    "[startup] Owner backups: retired network {}: its catalog is renamed to {} now",
+                    tombstone.network_id,
+                    RETIRED_CATALOG_FILE
+                ),
+                Ok(false) => {}
+                Err(error) => errors.push(format!(
+                    "retired network {}: {error}; both catalogs are kept",
+                    tombstone.network_id
+                )),
+            }
+        }
         catalogs.retain(|catalog| !retired.contains_key(&catalog.network_id));
         let mut load_sources = HashMap::new();
         let mut desired = HashMap::new();
@@ -2328,6 +2515,18 @@ impl OwnerBackupStore {
                     .flat_map(|tombstone| tombstone.restore_points.iter().map(|point| point.seq)),
             )
             .collect()
+    }
+
+    /// The rename of a retired network's catalog in `directory` (see
+    /// [`retire_catalog`]), serialised with every [`CatalogWrite`] of this
+    /// store: a write either lands before it (and is renamed with it) or
+    /// after it, when it finds the tombstone and is skipped.
+    pub fn catalog_retire(&self, directory: &str) -> CatalogRetire {
+        CatalogRetire {
+            root: self.config.root.clone(),
+            directory: directory.to_owned(),
+            written: Arc::clone(&self.catalogs_written),
+        }
     }
 
     /// The catalog of `network_id` to write (see [`CatalogWrite`]).
@@ -5502,9 +5701,104 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&taken).unwrap(), b"kept");
         assert_eq!(std::fs::read(&from).unwrap(), b"new");
-        link_new(&from, &free).unwrap();
+        assert_eq!(link_new(&from, &free).unwrap(), NewName::Linked);
         assert_eq!(std::fs::read(&free).unwrap(), b"new");
         assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Backups never stop for want of a filesystem feature: without hard
+    /// links the name is given by `renameat2(RENAME_NOREPLACE)`, and without
+    /// that flag (the NFS client answers EINVAL) by a check and a rename.
+    /// Each step still refuses a name that is taken; any other error is
+    /// returned as it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_name_falls_back_when_the_filesystem_lacks_a_feature() {
+        let root = temp_root("link-fallback");
+        let refused = |code| move |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(code));
+        let place = |name: &str, link_error: i32, rename_error: Option<i32>| {
+            let (from, to) = (root.join(format!("{name}.partial")), root.join(name));
+            std::fs::write(&from, name).unwrap();
+            let placed = match rename_error {
+                Some(code) => link_new_with(&from, &to, refused(link_error), refused(code)),
+                None => link_new_with(&from, &to, refused(link_error), rename_noreplace),
+            };
+            (placed, from, to)
+        };
+        // No hard links (EPERM, EXDEV, EOPNOTSUPP): the no-replace rename.
+        for (name, code) in [
+            ("eperm", libc::EPERM),
+            ("exdev", libc::EXDEV),
+            ("eopnotsupp", libc::EOPNOTSUPP),
+        ] {
+            let (placed, from, to) = place(name, code, None);
+            assert_eq!(placed.unwrap(), NewName::RenamedNoReplace, "{name}");
+            assert_eq!(std::fs::read(&to).unwrap(), name.as_bytes());
+            assert!(!from.exists());
+        }
+        // Nor RENAME_NOREPLACE (EINVAL on NFS, ENOSYS, EOPNOTSUPP): a check
+        // and a rename.
+        for (name, code) in [
+            ("einval", libc::EINVAL),
+            ("enosys", libc::ENOSYS),
+            ("enotsup", libc::EOPNOTSUPP),
+        ] {
+            let (placed, from, to) = place(name, libc::EPERM, Some(code));
+            assert_eq!(placed.unwrap(), NewName::CheckedRename, "{name}");
+            assert_eq!(std::fs::read(&to).unwrap(), name.as_bytes());
+            assert!(!from.exists());
+        }
+        // A taken name is refused at every step.
+        std::fs::write(root.join("taken"), b"kept").unwrap();
+        for rename_error in [None, Some(libc::EINVAL)] {
+            let (placed, from, to) = place("taken", libc::EXDEV, rename_error);
+            assert_eq!(
+                placed.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "{rename_error:?}"
+            );
+            assert_eq!(std::fs::read(&to).unwrap(), b"kept");
+            assert!(from.exists(), "the new file is left for its writer");
+            std::fs::remove_file(from).unwrap();
+        }
+        // Other errors are not a missing feature: no fallback.
+        let (placed, from, to) = place("enoent", libc::ENOENT, Some(libc::EINVAL));
+        assert_eq!(placed.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+        assert!(from.exists() && !to.exists());
+        let (placed, _, to) = place("eacces", libc::EXDEV, Some(libc::EACCES));
+        assert_eq!(placed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert!(!to.exists());
+        // The weakened guarantee is logged once per filesystem.
+        assert!(!weakened_on(&root.join("any")), "already logged above");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A retire that stopped before its catalog rename is finished at the
+    /// next start; a catalog beside one already renamed is kept (both).
+    #[test]
+    fn a_start_renames_a_retired_networks_catalog() {
+        let root = temp_root("redo-rename");
+        for network_id in ["stopped", "rolled-back"] {
+            let mut catalog = BackupCatalog::new(network_id);
+            catalog.record(entry(1, &[0], 10));
+            save_catalog(&root, &catalog).unwrap();
+            write_tombstone(&root, &retired(network_id)).unwrap();
+        }
+        let rolled_back = network_dir(&root, "rolled-back");
+        std::fs::write(rolled_back.join(RETIRED_CATALOG_FILE), b"retired").unwrap();
+        let (store, errors) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        let stopped = network_dir(&root, "stopped");
+        assert!(!stopped.join(CATALOG_FILE).exists());
+        assert!(stopped.join(RETIRED_CATALOG_FILE).exists());
+        assert!(rolled_back.join(CATALOG_FILE).exists());
+        assert_eq!(
+            std::fs::read(rolled_back.join(RETIRED_CATALOG_FILE)).unwrap(),
+            b"retired"
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(store.is_retired("stopped") && store.is_retired("rolled-back"));
+        assert!(store.catalogs.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

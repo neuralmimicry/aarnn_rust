@@ -577,6 +577,9 @@ where
         std::process::id(),
         fastrand::u32(..)
     ));
+    // A write that never finishes (a timeout or a cancel drops it) removes
+    // its partial file all the same: it can be as large as the snapshot.
+    let mut partial = PartialFile(Some(temp.clone()));
     let result = async {
         let mut file = tokio::fs::File::create(&temp)
             .await
@@ -635,15 +638,19 @@ where
                 .await
                 .map_err(|error| format!("cannot rename to {}: {error}", path.display()))?;
         } else {
-            // A hard link never replaces a file already at `path`.
-            tokio::fs::hard_link(&temp, path).await.map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!("{} already exists: it is never replaced", path.display())
-                } else {
-                    format!("cannot link to {}: {error}", path.display())
-                }
-            })?;
-            let _ = tokio::fs::remove_file(&temp).await;
+            // Never over a file already at `path` (a hard link, or a
+            // no-replace rename where the filesystem has none).
+            let (from, to) = (temp.clone(), path.to_path_buf());
+            tokio::task::spawn_blocking(move || crate::central_backup::link_new(&from, &to))
+                .await
+                .map_err(|error| format!("cannot place {}: {error}", path.display()))?
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!("{} already exists: it is never replaced", path.display())
+                    } else {
+                        format!("cannot place {}: {error}", path.display())
+                    }
+                })?;
         }
         // Make the rename itself durable.
         if let Ok(directory) = tokio::fs::File::open(parent).await {
@@ -652,11 +659,43 @@ where
         Ok(seed.finish())
     }
     .await;
-    match result {
+    let result = match result {
         Ok(seed) => Ok(Some((metadata, seed))),
         Err(error) => {
             let _ = tokio::fs::remove_file(&temp).await;
             Err(error)
+        }
+    };
+    partial.disarm();
+    result
+}
+
+/// A partial transfer file, removed when its write is dropped before it
+/// ends (see [`write_snapshot_stream`]).
+struct PartialFile(Option<std::path::PathBuf>);
+
+impl PartialFile {
+    /// The write ended (placed or removed): nothing left to remove.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        let remove = move || {
+            let _ = std::fs::remove_file(&path);
+        };
+        // Off the async workers where there are some: unlinking a large
+        // file takes a while.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(remove);
+            }
+            Err(_) => remove(),
         }
     }
 }
@@ -803,6 +842,39 @@ mod tests {
         assert!(error.contains("never replaced"), "{error}");
         assert_eq!(std::fs::read(&path).expect("file"), b"an existing backup");
         assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A transfer dropped part way (a timeout, a cancel) leaves no partial
+    /// file behind.
+    #[tokio::test]
+    async fn a_dropped_transfer_removes_its_partial_file() {
+        let expected = response("p".repeat(SNAPSHOT_TRANSFER_CHUNK_BYTES * 2 + 3));
+        let dir = temp_dir("dropped");
+        let path = dir.join("b00000002-l0.snapshot.json");
+        let first = SnapshotChunkEncoder::new(expected)
+            .map(Ok::<_, Status>)
+            .take(2)
+            .collect::<Vec<_>>();
+        // Two frames, then the owner never sends another.
+        let stream =
+            tokio_stream::StreamExt::chain(tokio_stream::iter(first), tokio_stream::pending());
+        let write = write_snapshot_stream_to_new_file_seeded(stream, &path, |_| false);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), write)
+                .await
+                .is_err(),
+            "the owner never finished"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_dir(&dir).expect("dir").count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the partial file is removed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

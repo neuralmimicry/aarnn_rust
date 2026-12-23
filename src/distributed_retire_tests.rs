@@ -8,7 +8,8 @@
 //! new release of the same id starts fresh beside the archived generation.
 
 use super::central_backup_tests::{
-    backup_owner, deliver_load, orchestrator_with_backups, register_network, temp_root, worker_join,
+    backup_owner, deliver_load, orchestrator_with_backups, queued_load, register_network,
+    temp_root, worker_join,
 };
 use super::*;
 use crate::central_backup::{
@@ -398,6 +399,64 @@ async fn a_retired_network_stays_retired_across_a_restart_and_worker_reports() {
     assert!(
         queued_for(&state, "qc02", "net").len() <= 1,
         "at most one unload is queued at a time"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// At a restart the tombstones are read before the status is first served
+/// (the owner backups open later): meanwhile the retired network is listed
+/// as retired and a worker reporting it does not register it again.
+#[tokio::test]
+async fn a_restarted_orchestrator_knows_its_retired_networks_before_its_store_opens() {
+    let root = temp_root("retire-early");
+    let (orchestrator, _owner, _) = running_network(&root).await;
+    unreachable(&orchestrator, "qc02").await;
+    orchestrator
+        .retire_network("net", "early")
+        .await
+        .expect("retired");
+    drop(orchestrator);
+
+    let restarted = DistributedNode::new("orch".to_owned(), true);
+    restarted.read_tombstones_early(root.clone()).await;
+    let status = || async {
+        restarted
+            .get_system_status(Request::new(StatusRequest {}))
+            .await
+            .expect("status")
+            .into_inner()
+            .retired_networks
+    };
+    assert_eq!(status().await, vec!["net".to_owned()]);
+    {
+        let state = restarted.state.read().await;
+        assert!(state.owner_backups.is_none(), "the store is not open yet");
+        assert!(state.network_retired("net"));
+        assert!(!state.auto_registers("net"));
+    }
+    let mut join = worker_join("qc02", "net");
+    join.network_resources
+        .insert("other".to_owned(), NetworkResources::default());
+    restarted.join(Request::new(join)).await.expect("joined");
+    {
+        let state = restarted.state.read().await;
+        assert!(!state.network_registry.contains_key("net"));
+        assert_eq!(queued_for(&state, "qc02", "net"), vec![unload_type()]);
+    }
+
+    restarted
+        .enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+        .await;
+    assert_eq!(status().await, vec!["net".to_owned()]);
+    let state = restarted.state.read().await;
+    assert!(state.early_tombstones.is_empty(), "handed to the store");
+    assert!(
+        state
+            .owner_backups
+            .as_ref()
+            .expect("store")
+            .is_retired("net")
     );
     drop(state);
     let _ = std::fs::remove_dir_all(root);
@@ -856,6 +915,7 @@ async fn exports_are_serialised_per_owner_node_and_parallel_across_nodes() {
         layers: vec![0],
         playing: true,
         prune: false,
+        for_retire: false,
     };
     // Each network's own gate is free: only the owner's slot can serialise.
     let export = |job: OwnerBackupJob, timeout: Duration| {
@@ -950,6 +1010,7 @@ async fn scheduled_job(orchestrator: &DistributedNode) -> OwnerBackupJob {
         layers: owned_layers(orchestrator, "qc02").await,
         playing: true,
         prune: true,
+        for_retire: false,
     }
 }
 
@@ -964,11 +1025,12 @@ fn contents(directory: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-/// Review B1: a scheduled backup that was waiting behind a retire finds the
+/// Review B1: a scheduled backup of a network being retired returns at once
+/// (it never waits behind the retire), and one after the retire finds the
 /// network retired and touches nothing: no fresh catalog (in memory or on
 /// disk), no backup file written or removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_scheduled_backup_queued_behind_a_retire_touches_nothing() {
+async fn a_scheduled_backup_during_or_after_a_retire_touches_nothing() {
     let root = temp_root("retire-queued");
     let (mut orchestrator, _owner, _) = running_network(&root).await;
     orchestrator.retire_backup_timeout = Duration::from_millis(800);
@@ -980,16 +1042,24 @@ async fn a_scheduled_backup_queued_behind_a_retire_touches_nothing() {
         orchestrator.network_backup_gate("net").try_lock().is_err()
     })
     .await;
-    let scheduler = orchestrator.clone();
-    let queued = tokio::spawn(async move { scheduler.run_owner_backup(&job).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!queued.is_finished(), "queued behind the retire");
+    let started = std::time::Instant::now();
+    assert_eq!(
+        orchestrator.run_owner_backup(&job).await,
+        None,
+        "left to the retire"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "never waits"
+    );
+    assert!(!retire.is_finished());
     retire.await.expect("task").expect("retired");
     let directory = crate::central_backup::network_dir(&root, "net");
     let retired = contents(&directory);
 
-    assert!(
-        !queued.await.expect("task"),
+    assert_eq!(
+        orchestrator.run_owner_backup(&job).await,
+        Some(false),
         "nothing backed up of a retired network"
     );
     assert_eq!(
@@ -1002,6 +1072,156 @@ async fn a_scheduled_backup_queued_behind_a_retire_touches_nothing() {
     let store = state.owner_backups.as_ref().expect("store");
     assert!(!store.catalogs.contains_key("net"));
     drop(state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Make every scheduled backup of `network_id` due now.
+fn due_now(schedule: &mut OwnerBackupSchedule, network_id: &str) {
+    for ((network, _), due) in schedule.due.iter_mut() {
+        if network == network_id {
+            *due = std::time::Instant::now();
+        }
+    }
+}
+
+/// Whether `net` is marked as being retired.
+async fn marked_retiring(orchestrator: &DistributedNode) -> bool {
+    orchestrator
+        .state
+        .read()
+        .await
+        .owner_backups
+        .as_ref()
+        .expect("store")
+        .retiring
+        .contains_key("net")
+}
+
+/// A retire marks its network before anything else, before it waits for
+/// a scheduled backup of it that is running: the scheduler passes the
+/// network by at once (never waiting behind the retire) and goes on with
+/// the other networks. A retire refused while it waited leaves its
+/// network scheduled as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scheduler_passes_a_network_being_retired_by() {
+    let root = temp_root("retire-skip");
+    let (mut orchestrator, owner, _) = running_network(&root).await;
+    let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+        .expect("fresh snapshot");
+    register_network(&orchestrator, "other", &payload, 1, &["qc05"], &[]).await;
+    orchestrator.rebalance_networks().await;
+    let other_owner = DistributedNode::new("qc05".to_owned(), false);
+    for (node_id, worker) in [("qc02", &owner), ("qc05", &other_owner)] {
+        for network_id in ["net", "other"] {
+            let queued = queued_load(&*orchestrator.state.read().await, node_id, network_id);
+            if queued.is_some() {
+                deliver_load(&orchestrator, worker, node_id, network_id).await;
+            }
+        }
+    }
+    let mut schedule = OwnerBackupSchedule::default();
+    let _ = orchestrator.next_owner_backup(&mut schedule).await;
+    due_now(&mut schedule, "net");
+    let job = orchestrator
+        .next_owner_backup(&mut schedule)
+        .await
+        .expect("net is due");
+    assert_eq!(job.network_id, "net");
+    let _silent = (
+        silent(&orchestrator, "qc02").await,
+        silent(&orchestrator, "qc05").await,
+    );
+
+    // A scheduled backup of net is running (its gate held) and the retire
+    // gives up waiting for it: refused, net is no longer marked.
+    let running = orchestrator.network_backup_gate("net").lock_owned().await;
+    orchestrator.retire_backup_timeout = Duration::from_millis(300);
+    let refused = orchestrator
+        .retire_network("net", "refused")
+        .await
+        .expect_err("the running backup outlasts the retire's bound");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert!(!marked_retiring(&orchestrator).await);
+    drop(running);
+    due_now(&mut schedule, "net");
+    let again = orchestrator.next_owner_backup(&mut schedule).await;
+    assert_eq!(
+        again.map(|job| job.network_id).as_deref(),
+        Some("net"),
+        "scheduled again"
+    );
+
+    // The same, with a retire that outlasts the running backup.
+    let running = orchestrator.network_backup_gate("net").lock_owned().await;
+    orchestrator.retire_backup_timeout = Duration::from_millis(1500);
+    let retiring = orchestrator.clone();
+    let retire = tokio::spawn(async move { retiring.retire_network("net", "skip").await });
+    eventually("the retire to mark net", async || {
+        marked_retiring(&orchestrator).await
+    })
+    .await;
+    due_now(&mut schedule, "net");
+    due_now(&mut schedule, "other");
+    let next = orchestrator.next_owner_backup(&mut schedule).await;
+    assert_eq!(
+        next.map(|job| job.network_id).as_deref(),
+        Some("other"),
+        "net is passed by, other goes on"
+    );
+    drop(running);
+    eventually("the retire to hold net's gate", async || {
+        orchestrator.network_backup_gate("net").try_lock().is_err()
+    })
+    .await;
+    let started = std::time::Instant::now();
+    assert_eq!(orchestrator.run_owner_backup(&job).await, None);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "never waits"
+    );
+    due_now(&mut schedule, "other");
+    let next = orchestrator.next_owner_backup(&mut schedule).await;
+    assert_eq!(next.map(|job| job.network_id).as_deref(), Some("other"));
+    assert!(!retire.is_finished(), "the final backup still waits");
+    retire.await.expect("task").expect("retired");
+    assert!(
+        !marked_retiring(&orchestrator).await,
+        "retired, not retiring"
+    );
+    assert!(orchestrator.state.read().await.network_retired("net"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A reserved backup name already taken on disk (a file the catalog does
+/// not list, as a half-done undo leaves) is kept, never replaced: the
+/// backup takes the next free name instead of exporting in vain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_name_taken_on_disk_is_kept_and_the_next_one_used() {
+    let root = temp_root("retire-name-taken");
+    let (orchestrator, owner, entry) = running_network(&root).await;
+    let _serving = serve(&orchestrator, &owner, "qc02").await;
+    {
+        let state = owner.state.read().await;
+        let _ = state.networks["net"].write().await.runner.step(None);
+    }
+    let job = scheduled_job(&orchestrator).await;
+    let directory = crate::central_backup::network_dir(&root, "net");
+    let taken = directory.join(crate::central_backup::backup_file_name(
+        entry.seq + 1,
+        &job.layers,
+    ));
+    std::fs::write(&taken, b"not a backup").expect("write");
+
+    assert_eq!(orchestrator.run_owner_backup(&job).await, Some(true));
+    assert_eq!(std::fs::read(&taken).expect("kept"), b"not a backup");
+    let state = orchestrator.state.read().await;
+    let latest = state.owner_backups.as_ref().expect("store").catalogs["net"]
+        .restore_point_for(&job.layers)
+        .expect("recorded")
+        .clone();
+    drop(state);
+    assert_eq!(latest.seq, entry.seq + 2, "the next free name");
+    crate::central_backup::verify_entry(&root, "net", &latest).expect("a sound backup");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -1084,7 +1304,7 @@ async fn a_retired_network_registered_again_retires_again_from_its_tombstone() {
         state.pending_commands.clear();
     }
 
-    assert!(!orchestrator.run_owner_backup(&job).await);
+    assert_eq!(orchestrator.run_owner_backup(&job).await, Some(false));
     assert_eq!(contents(&directory), retired, "no backup of it");
     let again = orchestrator
         .retire_network("net", "second")

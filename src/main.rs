@@ -7130,6 +7130,11 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     let checkpoint_transfer_service =
         crate::checkpoint_transfer::StableCheckpointTransferService::from_env(node_id.clone())
             .map_err(|error| anyhow::anyhow!(error))?;
+    if is_orchestrator && let Some(config) = crate::central_backup::OwnerBackupConfig::from_env() {
+        // Before anything is served: a worker reporting a retired network
+        // is refused, and the status lists it, while the store opens.
+        node.read_tombstones_early(config.root).await;
+    }
     let mut shutdown_rx_server = shutdown_rx.clone();
     tokio::spawn(async move {
         let grpc_max_msg_bytes = grpc_max_message_bytes();

@@ -778,15 +778,44 @@ id is a new release only when its deciding digest differs from the retired
 generation's. The deciding digest is `prepared_sha256` when the spec
 declares one, and `source_sha256` otherwise. In that case the old
 directory is moved to `owner-backups/_retired/<network>-<UTC>/` and the
-new release starts fresh. No file is deleted.
+new release starts fresh. No file is deleted. A preparation that is not
+deterministic gives a new `prepared_sha256` each time, so it counts as a
+new release.
+
+The orchestrator reads the tombstones before it first serves its status,
+so a restarted orchestrator lists its retired networks and refuses worker
+reports of them while the store is still opening. When the store opens it
+also renames the catalog of any tombstoned directory that still has
+`catalog.json`, which happens if the orchestrator stopped between the
+tombstone and the rename.
 
 Owner backups serialise per network, through a gate that each network has
 on its own. Exports also serialise per owner node: a node streams one
 backup at a time, so two export memory peaks never meet on one worker. A
-network's gate is always taken before the owner's export slot. A backup that starts or finishes while its network is retired,
-being retired or no longer registered touches nothing. A fresh catalog is
+network's gate is always taken before the owner's export slot. A retire
+marks its network as being retired before it takes the gate. The scheduler
+passes by any network whose gate is held (`try_lock`), so it never waits
+behind a retire and other networks' backups go on. A backup that starts or
+finishes while its network is retired, being retired or no longer
+registered touches nothing. A fresh catalog is
 never started over one on disk: a catalog that is not in memory is read
 first, and one that cannot be read refuses the backup. Backup files are
-written as new files (a hard link from the temporary file) and never
-replace one already there. A retired network's catalog is never written
-again.
+written as new files and never replace one already there:
+- First a hard link from the temporary file.
+- Where the filesystem refuses links, `renameat2(RENAME_NOREPLACE)`.
+- Where that flag is unsupported (`EINVAL` on NFS, `ENOSYS`,
+  `EOPNOTSUPP`), a check and then a rename, with an `[alert]` once per
+  filesystem that the guarantee is weakened.
+
+A transfer that fails, times out or is cancelled removes its temporary
+file. A reserved name already on disk is kept, and the next free name is
+reserved. A retired network's catalog is never written again. The rename
+to `catalog.retired.json` is serialised with the store's catalog writes.
+
+The web UI remembers the networks the orchestrator runs, is building or
+retired (`_coordination/cluster-networks.json`). Ids only join that set,
+so an empty, partial or unreachable registry never makes a cluster network
+local. Until the set is known, nothing is stepped or saved. An empty
+answer counts only once it has held for two minutes. Only
+`NM_RUNTIME_LOCAL_NETWORKS` (per id) or `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1`
+(every copy) makes a cluster network local again.
