@@ -1600,6 +1600,16 @@ fn unload_network_command(network_id: &str) -> NetworkCommand {
     }
 }
 
+/// What [`NodeState::forget_network`] removed that may be large (a runner,
+/// a multi-GB held payload, queued loads): dropped off the cluster lock.
+#[derive(Default)]
+pub struct ForgottenNetwork {
+    pub local: Option<Arc<RwLock<ManagedNetwork>>>,
+    pub held: Vec<Arc<HeldNetworkPayload>>,
+    pub status: Option<NetworkStatus>,
+    pub commands: Vec<PendingCommand>,
+}
+
 /// The answer to a retire: which backup confirmed it, the tombstone and the
 /// nodes sent the unload.
 fn retirement_response(
@@ -4026,6 +4036,16 @@ impl NetworkSnapshots {
     pub fn remove(&mut self, network_id: &str) {
         self.entries.remove(network_id);
         self.configs.remove(network_id);
+    }
+
+    /// Remove a network's held payload and prepared configuration, handing
+    /// them back so a large payload is freed off the cluster lock.
+    pub fn take(&mut self, network_id: &str) -> Vec<Arc<HeldNetworkPayload>> {
+        self.entries
+            .remove(network_id)
+            .into_iter()
+            .chain(self.configs.remove(network_id))
+            .collect()
     }
 
     pub fn clear(&mut self) {
@@ -13619,10 +13639,14 @@ impl NodeState {
     /// registry, placement, held payload, runtime metrics, queued commands,
     /// load fingerprints, alerts and verdicts, capacity policy, startup
     /// bookkeeping, stable-shard observations and the owner backups' memory
-    /// (nothing on disk). Returns the node's own copy of it, to be dropped
-    /// off the lock. Brief: nothing is parsed, copied or written.
-    pub fn forget_network(&mut self, network_id: &str) -> Option<Arc<RwLock<ManagedNetwork>>> {
-        let local = self.networks.remove(network_id);
+    /// (nothing on disk). Returns what may be large (the node's own copy,
+    /// the held payload, the registered status, queued commands) to be
+    /// dropped off the lock. Brief: nothing is parsed, copied or written.
+    pub fn forget_network(&mut self, network_id: &str) -> ForgottenNetwork {
+        let mut forgotten = ForgottenNetwork {
+            local: self.networks.remove(network_id),
+            ..ForgottenNetwork::default()
+        };
         self.sensory_ingress_mailboxes.remove(network_id);
         self.partial_shard_runtimes.remove(network_id);
         self.workspace_bindings.remove(network_id);
@@ -13660,17 +13684,21 @@ impl NodeState {
             node.stable_executors
                 .retain(|registration| registration.network_id != network_id);
         }
-        self.network_registry.remove(network_id);
+        forgotten.status = self.network_registry.remove(network_id);
         self.primary_assigned_at.remove(network_id);
         self.primary_restore_since.remove(network_id);
-        self.network_snapshots.remove(network_id);
+        forgotten.held = self.network_snapshots.take(network_id);
         self.consistent_cut_epochs.remove(network_id);
         self.network_runtime_metrics.remove(network_id);
         self.network_expected_load_fingerprints.remove(network_id);
         self.network_load_fingerprints.remove(network_id);
         self.provisional_networks.remove(network_id);
         for queue in self.pending_commands.values_mut() {
-            queue.retain(|pending| pending.network_id != network_id);
+            let (gone, kept) = std::mem::take(queue)
+                .into_iter()
+                .partition::<Vec<_>, _>(|pending| pending.network_id == network_id);
+            *queue = kept;
+            forgotten.commands.extend(gone);
         }
         self.pending_commands.retain(|_, queue| !queue.is_empty());
         self.stable_activation_results
@@ -13688,7 +13716,7 @@ impl NodeState {
         self.startup_pending.remove(network_id);
         self.startup_failures.remove(network_id);
         self.release_identities.remove(network_id);
-        local
+        forgotten
     }
 
     /// Whether the UI's standalone view may register its own network (the
@@ -17092,10 +17120,10 @@ impl DistributedNode {
         };
 
         // Unload it everywhere and forget it (write lock, brief: no I/O).
-        let (local, unloaded) = {
+        let (forgotten, unloaded) = {
             let mut state = self.state.write().await;
             let holders = state.network_holders(network_id);
-            let local = state.forget_network(network_id);
+            let forgotten = state.forget_network(network_id);
             for node_id in &holders {
                 enqueue_pending_command(
                     &mut state.pending_commands,
@@ -17108,13 +17136,12 @@ impl DistributedNode {
                     .retired
                     .insert(network_id.to_owned(), tombstone.clone());
             }
-            (local, holders.into_iter().collect::<Vec<_>>())
+            (forgotten, holders.into_iter().collect::<Vec<_>>())
         };
         self.heartbeat_view.invalidate();
-        if let Some(local) = local {
-            // A large runner is freed off the async workers.
-            let _ = tokio::task::spawn_blocking(move || drop(local)).await;
-        }
+        // A large runner or payload is freed off the lock and the async
+        // workers.
+        let _ = tokio::task::spawn_blocking(move || drop(forgotten)).await;
         nm_err!(
             "[alert] Network {} retired ({} backup {}, SHA-256 {}): unloaded from {:?}; tombstone {}",
             network_id,
