@@ -1248,6 +1248,116 @@ fn sparse_estimate_follows_the_loaded_runner() {
     );
 }
 
+/// Every audit fixture of the estimate: dense, sparse (CSR, stepped),
+/// sparse with and without a stored morphology, multi-layer, and a
+/// connectome-sized CSR payload, each with its payload size.
+fn estimate_fixtures() -> Vec<(&'static str, SnapshotMetadata, u64)> {
+    let meta = |text: &str| decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    let mut out = Vec::new();
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let text = serde_json::to_string(&dense.snapshot()).expect("snapshot json");
+    out.push(("dense", meta(&text), text.len() as u64));
+    let layered = twin(&small_network(3, true, true, false), WeightStorage::Dense);
+    let text = serde_json::to_string(&layered.snapshot()).expect("snapshot json");
+    out.push(("dense, 3 layers", meta(&text), text.len() as u64));
+    let (_, text) = stepped_sparse_snapshot();
+    out.push(("sparse, stepped", meta(&text), text.len() as u64));
+    let sparse = twin(&small_network(2, true, true, false), WeightStorage::Sparse);
+    let mut snap = sparse.snapshot();
+    let text = serde_json::to_string(&snap).expect("snapshot json");
+    out.push((
+        "sparse, 2 layers, stored morphology",
+        meta(&text),
+        text.len() as u64,
+    ));
+    snap.runtime_state = None;
+    let text = serde_json::to_string(&snap).expect("snapshot json");
+    out.push((
+        "sparse, 2 layers, no runtime state",
+        meta(&text),
+        text.len() as u64,
+    ));
+    let (n, synapses) = (160_000u64, 16_000_000u64);
+    let mut net = NetworkConfig::default();
+    net.weight_storage = WeightStorage::Auto;
+    net.num_hidden_per_layer_initial = n as usize;
+    net.num_sensory_neurons = 4_000;
+    net.num_output_neurons = 400;
+    let text = serde_json::json!({
+        "net": net,
+        "w_in": { "rows": n, "cols": 4_000, "csr": { "indptr": [0, 40_000] } },
+        "w_hh_fwd": [],
+        "w_hh_rec": [{ "rows": n, "cols": n, "csr": { "indptr": [0, synapses] } }],
+        "w_out": { "rows": 400, "cols": n, "csr": { "indptr": [0, 4_000] } },
+    })
+    .to_string();
+    out.push(("connectome-sized CSR", meta(&text), 3 << 30));
+    out
+}
+
+/// Exact sum of a breakdown list: no item may saturate.
+fn exact_sum(items: &[(&'static str, u64)]) -> u64 {
+    items
+        .iter()
+        .try_fold(0u64, |sum, &(_, bytes)| sum.checked_add(bytes))
+        .expect("no overflow")
+}
+
+/// `examples/mem_audit.rs --counts-only` prints the estimate item by item:
+/// the items sum exactly to the estimate admission charges, and the
+/// per-matrix charges to their items.
+#[test]
+fn the_memory_breakdown_sums_exactly_to_the_estimate() {
+    for (name, meta, payload) in estimate_fixtures() {
+        let estimate = estimate_runner_memory(&meta, payload);
+        let breakdown = estimate_runner_memory_breakdown(&meta, payload);
+        assert_eq!(breakdown.estimate(), estimate, "{name}");
+        assert_eq!(exact_sum(&breakdown.steady), estimate.steady, "{name}");
+        assert_eq!(
+            exact_sum(&breakdown.import_built).max(exact_sum(&breakdown.import_decoded)),
+            estimate.import_peak,
+            "{name}"
+        );
+        assert_eq!(exact_sum(&breakdown.export), estimate.export_peak, "{name}");
+        let item = |label: &str| {
+            breakdown
+                .steady
+                .iter()
+                .find(|(item, _)| item.starts_with(label))
+                .map(|&(_, bytes)| bytes)
+                .unwrap_or_else(|| panic!("{name}: no steady item {label}"))
+        };
+        let matrices = &breakdown.matrices;
+        assert_eq!(
+            matrices.iter().map(|m| m.weights).sum::<u64>(),
+            item("dense weights") + item("sparse weight rows"),
+            "{name}"
+        );
+        assert_eq!(
+            matrices.iter().map(|m| m.ledger).sum::<u64>(),
+            item("presence ledger"),
+            "{name}"
+        );
+        let morph: u64 = matrices.iter().map(|m| m.morph_synapses).sum();
+        assert_eq!(morph, estimate_morphology_synapses(&meta), "{name}");
+        assert_eq!(
+            morph * ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
+            item("morphology"),
+            "{name}"
+        );
+        let layers = meta.hidden_weight_shapes.len() + 1;
+        assert_eq!(
+            matrices.len(),
+            3 * layers + meta.gap_weight_shapes.len(),
+            "{name}"
+        );
+        let names: std::collections::BTreeSet<_> = matrices.iter().map(|m| &m.name).collect();
+        assert_eq!(names.len(), matrices.len(), "{name}: names are unique");
+        assert_eq!(matrices[0].name, "w_in");
+        assert_eq!(matrices[3 * layers - 1].name, "w_out");
+    }
+}
+
 /// A connectome-sized CSR snapshot (BANC: 160,000 cells, 16 M synapses) is
 /// estimated from its synapses, not from its 205 GB dense form, and its
 /// import from an import shell; the same shape stored dense is not.
