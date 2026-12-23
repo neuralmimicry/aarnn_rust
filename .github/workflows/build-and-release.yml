@@ -535,6 +535,12 @@ jobs:
       # pull request's ARM64 verification behind it and competed with the
       # live brain. Pull requests package X64 only; a push to main, a manual
       # run, or a pull request labelled `package-arm64` packages everything.
+      # The X64 package builds take about 90 minutes on each of the two X64
+      # runners (sm00, sm01). On 22-23 Dec 2026 they held both runners for
+      # pull requests while main's release waited for its X64 manifest and
+      # promote jobs. Pull requests therefore package nothing unless they are
+      # labelled `package` (X64) or `package-arm64` (everything); packaging is
+      # still built and checked on every push to main.
       - name: Select package targets
         id: package-targets
         shell: bash
@@ -561,8 +567,13 @@ jobs:
                       "container_platform": deb,
                   })
           labels = json.loads(os.environ.get("PR_LABELS") or "null") or []
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and "package-arm64" not in labels:
-              targets = [t for t in targets if t["runner_arch"] != "ARM64"]
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              if "package-arm64" in labels:
+                  pass
+              elif "package" in labels:
+                  targets = [t for t in targets if t["runner_arch"] != "ARM64"]
+              else:
+                  targets = []
           print("matrix=" + json.dumps(targets, separators=(",", ":")))
           EOF
 
@@ -571,7 +582,12 @@ jobs:
     needs:
       - verify
       - release-meta
-    if: needs.verify.result == 'success' && needs.release-meta.result == 'success'
+    # An empty matrix (an unlabelled pull request) skips the job instead of
+    # failing it with "Matrix vector does not contain any values".
+    if: >-
+      needs.verify.result == 'success' &&
+      needs.release-meta.result == 'success' &&
+      needs.release-meta.outputs.package_matrix != '[]'
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     # Keep each package job on an ephemeral architecture-matched runner so
     # native builds cannot compete with AARNN workloads on the cluster nodes.
