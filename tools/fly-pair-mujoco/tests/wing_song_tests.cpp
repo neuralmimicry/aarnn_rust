@@ -486,14 +486,15 @@ void test_sine(bool male) {
   bool lone_ok = true;
   for (std::size_t k = lone.size() / 2; k < lone.size(); ++k) {
     const Frame &f = lone[k];
-    lone_ok = lone_ok && !f.flying && !f.wing[1].powered && !f.wing[0].powered &&
+    // both wings on the song envelope (vibration), neither on the flight stroke
+    lone_ok = lone_ok && !f.flying && f.wing[1].vibration && f.wing[0].vibration &&
               f.wing[1].extension > 0.9 && folded_exactly(f.wing[0], false);
   }
   const Summary ls = summarise(lone, t_lone + 2000.0);
   std::printf(
-      "    thorax beat %d, flying %d; right wing powered %d, sine %.2f deg at %.1f Hz; left "
-      "folded %d\n",
-      lone_beat, lone.back().flying, lone.back().wing[1].powered, degrees(ls.sine[1]), ls.f0,
+      "    thorax beat %d, flying %d; right wing on the song envelope %d, sine %.2f deg at "
+      "%.1f Hz; left folded %d\n",
+      lone_beat, lone.back().flying, lone.back().wing[1].vibration, degrees(ls.sine[1]), ls.f0,
       ls.left_folded);
   check(lone_beat && lone_ok,
         "flight-level power, one wing open: no flight stroke (the song envelope; flying(), "
