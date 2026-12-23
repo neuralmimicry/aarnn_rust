@@ -23,9 +23,13 @@
 // because every unit's torque is summed per DOF with the sign of its moment arm. A DOF with
 // no MN gets no torque: it moves only passively. There is no resting tone (decision D15).
 //
-// Legs other than the left front reuse the left-front muscle geometry, with angles taken
-// relative to each leg's neutral pose (the musculoskeletal model has no T2/T3 muscles; an
-// estimate recorded in the ExecPlan).
+// The musculoskeletal model has muscles on the left front leg only. The middle and hind legs
+// use the same muscle-tendon units mounted on their own leg geometry (local change,
+// LOCAL_CHANGES.md "Middle and hind leg muscles on their own leg geometry";
+// fly_leg_muscle_tables.hpp): each site keeps its place relative to its own segment and coxa,
+// the moment arms are taken about the leg's own joints at its own pose. Until 23 Dec 2026 they
+// reused the left-front arm curves moved by each leg's neutral offset, so the hind sternal
+// anterior rotator (a swing muscle) retracted the hind leg.
 //
 // Sex (D58): the male's legs are the female model Froude-scaled (D30): tendon lengths and
 // moment arms x the length ratio r, peak forces x r^3, so the normalised length and
@@ -65,10 +69,14 @@
 // a physiological value, so it is not used.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "fly_body.hpp"
+#include "fly_leg_muscle_tables.hpp"
 
 namespace nm_webots::fly {
 
@@ -207,6 +215,30 @@ inline int leg_segment(Leg leg) {
   return leg == Leg::count ? 0 : static_cast<int>(leg) % 3;  // 0 front, 1 middle, 2 hind
 }
 
+// Unit m on a leg's own geometry: the front legs the musculoskeletal model's (kMuscles), the
+// middle and hind legs the unit mounted on their own chain (fly_leg_muscle_tables.hpp).
+inline const MuscleGeometry &muscle_geometry(int m, int segment) {
+  return segment <= 0 ? kMuscles[m] : kLegMuscles[std::min(segment, 2) - 1][m];
+}
+inline const MuscleGeometry &muscle_geometry(int m, Leg leg) {
+  return muscle_geometry(m, leg_segment(leg));
+}
+
+// Unit g's tendon force at the neutral pose, isometric, full activation, per unit share
+// (female, uN): F0 x FL at the unit's neutral length.
+inline double unit_force_at_neutral(const MuscleGeometry &g) {
+  const double norm = g.range[0] + (g.length_neutral_mm - g.lengthrange_mm[0]) / g.optimal_length_mm;
+  return g.peak_force_uN * force_length(norm, g.lmin, g.lmax);
+}
+
+// The arm of unit g at neutral on the DOF named `joint` (thc_yaw, ctr_roll, ...), mm.
+inline double unit_arm_at_neutral(const MuscleGeometry &g, const char *joint) {
+  for (int d = 0; d < g.dof_count && d < 3; ++d)
+    if (g.dofs[d].dof && std::strcmp(g.dofs[d].dof + 3, joint) == 0)
+      return g.dofs[d].r_neutral_mm;
+  return 0.0;
+}
+
 // The flexor's full torque at the calibration (female, uN mm real): front measured, middle
 // and hind scaled by femur L r^2.
 inline double tibia_flexor_target_uNmm(Leg leg) {
@@ -214,27 +246,36 @@ inline double tibia_flexor_target_uNmm(Leg leg) {
   return kFrontTibiaTipForceUN * kFrontTibiaProbeLeverMm * lr2(leg_segment(leg)) / lr2(0);
 }
 
-// The flexor unit's torque at FTi 90 degrees, isometric, every MN fully active, before any
-// gain (female, uN mm real). Every leg uses the front leg's unit and its left-front angle.
-inline double tibia_flexor_unit_torque_uNmm() {
-  static const double torque = [] {
+// The flexor unit's torque at the calibration angle, isometric, every MN fully active, before
+// any gain (female, uN mm real), on the leg's own geometry. The angle is the left-front FTi at
+// 90 degrees moved to the leg by its neutral offset.
+inline double tibia_flexor_unit_torque_uNmm(Leg leg = Leg::lf) {
+  static const std::array<double, 3> torque = [] {
+    std::array<double, 3> t{0.0, 0.0, 0.0};
     const int m = muscle_index("LFTibia_flex_93434");
-    if (m < 0)
-      return 0.0;
-    const MuscleGeometry &g = kMuscles[m];
-    const MuscleDof &md = g.dofs[0];
-    const double q = kFrontTibiaCalibrationRad;
-    const double arm = sample(md.q_rad, md.r_mm, kMuscleSamples, q);
-    const double length = sample(md.q_rad, md.length_mm, kMuscleSamples, q);
-    const double norm = g.range[0] + (length - g.lengthrange_mm[0]) / g.optimal_length_mm;
-    return g.peak_force_uN * force_length(norm, g.lmin, g.lmax) * arm;
+    const int lf = dof_index("lf_fti");
+    if (m < 0 || lf < 0)
+      return t;
+    for (int s = 0; s < 3; ++s) {
+      const MuscleGeometry &g = muscle_geometry(m, s);
+      const MuscleDof &md = g.dofs[0];
+      const int i = dof_index(md.dof);
+      if (i < 0)
+        continue;
+      const double q = kDofs[i].neutral_rad + (kFrontTibiaCalibrationRad - kDofs[lf].neutral_rad);
+      const double arm = sample(md.q_rad, md.r_mm, kMuscleSamples, q);
+      const double length = sample(md.q_rad, md.length_mm, kMuscleSamples, q);
+      const double norm = g.range[0] + (length - g.lengthrange_mm[0]) / g.optimal_length_mm;
+      t[static_cast<std::size_t>(s)] = g.peak_force_uN * force_length(norm, g.lmin, g.lmax) * arm;
+    }
+    return t;
   }();
-  return torque;
+  return torque[static_cast<std::size_t>(leg_segment(leg))];
 }
 
 // The flexor unit's force gain on a leg (female geometry; the male's ratio follows).
 inline double tibia_flexor_gain(Leg leg) {
-  const double unit = tibia_flexor_unit_torque_uNmm();
+  const double unit = tibia_flexor_unit_torque_uNmm(leg);
   return unit > 0.0 ? tibia_flexor_target_uNmm(leg) / unit : 1.0;
 }
 
@@ -265,7 +306,8 @@ inline constexpr double kJumpCtrPitchRad = 0.177;  // CTr pitch from neutral at 
 inline constexpr double kJumpFtiRad = -0.292;      // FTi from neutral (97.5 degrees)
 
 // The TTM pool's units on the CTr at the take-off posture, every unit at full share and full
-// activation, isometric, before any gain (female, uN mm real): pitch and roll.
+// activation, isometric, before any gain (female, uN mm real): pitch and roll, on the middle
+// leg's own geometry.
 struct CtrTorque {
   double pitch = 0.0;
   double roll = 0.0;
@@ -273,14 +315,14 @@ struct CtrTorque {
 inline CtrTorque jump_unit_torque_uNmm() {
   static const CtrTorque torque = [] {
     CtrTorque t;
-    const int pitch = dof_index("lf_ctr_pitch");
-    const int roll = dof_index("lf_ctr_roll");
+    const int pitch = dof_index("lm_ctr_pitch");
+    const int roll = dof_index("lm_ctr_roll");
     for (const char *name :
          {"LFF_sterno-tergo-trochanter_extensor_a", "LFF_sterno-tergo-trochanter_extensor_b"}) {
       const int m = muscle_index(name);
       if (m < 0 || pitch < 0 || roll < 0)
         continue;
-      const MuscleGeometry &g = kMuscles[m];
+      const MuscleGeometry &g = muscle_geometry(m, 1);
       double length = g.length_neutral_mm;
       double arm[3] = {0, 0, 0};
       for (int d = 0; d < g.dof_count && d < 3; ++d) {
@@ -339,6 +381,159 @@ inline double leg_muscle_torque_limit(int i, const MotorBody &body) {
   return std::max(rating, model);
 }
 
+// female uN mm real -> the body's model N m (male: x r^4, Froude-similar)
+inline double uNmm_to_model(double uNmm, const MotorBody &body) {
+  return uNmm * body.muscle_force_ratio * body.muscle_length_ratio * 1e-9 * torque_scale();
+}
+
+// ThC protraction and retraction scaled from Owaki 2023 (local change, LOCAL_CHANGES.md "ThC
+// protraction and retraction, tarsal depression and levation, CTr roll: capacities"; [M]
+// scaled, so [E]). No ThC torque has been measured in Drosophila. Owaki, Duerr & Schmitz 2023
+// (eLife, PMID 37703327, doi:10.7554/eLife.85275) stimulated the ThC muscles of the
+// stick insect Carausius morosus (middle leg, adult female) with a force probe on the femur:
+// protractor up to about 58 uN m and retractor up to about 117 uN m (Fig. 2A,B, read off the
+// plots, about +-20 %; 2 V, 50 Hz bursts, possibly submaximal) [M]. Dallmann et al. 2017 (Proc R
+// Soc B, PMID 29187626, doi:10.1098/rspb.2017.1755): "an average trochanter-femur
+// length, 11.7 mm". Scaled to each leg of this body by femur length cubed (geometric similarity,
+// force ~ cross-section, torque ~ L^3, the rule of the tibia flexor's T2/T3 scaling): front
+// (0.705 mm) 12.7 / 25.6, middle (0.784) 17.5 / 35.2, hind (0.836) 21.2 / 42.7 uN mm, female.
+// Each leg's ThC units are grouped by Azevedo et al. 2024 (Nature, PMID 38926570,
+// doi:10.1038/s41586-024-07389-x) Fig. 4c: swing (reach) = tergopleural/pleural promotors,
+// sternal anterior rotator, sternal adductor; stance (power) = sternal posterior rotator,
+// pleural remotor/abductor. Each group's units get one force gain so that the group, every MN
+// of it on that leg fully active, at the neutral pose, isometric, gives the target torque
+// about the leg's fore-aft axis (kThcForeAftW). The units' relative strengths (the model's F0)
+// and arm curves are kept.
+inline constexpr double kOwakiProtractionUNm = 58.0;
+inline constexpr double kOwakiRetractionUNm = 117.0;
+inline constexpr double kCarausiusFemurMm = 11.7;
+
+enum class ThcGroup : int { none = 0, swing = 1, stance = 2 };
+
+inline ThcGroup thc_group(const char *muscle) {
+  const std::string n = muscle ? muscle : "";
+  if (n.rfind("LFC_", 0) != 0)
+    return ThcGroup::none;
+  for (const char *s : {"sternal_posterior_rotator", "pleural_remotor_and_abductor"})
+    if (n.find(s) != std::string::npos)
+      return ThcGroup::stance;
+  return ThcGroup::swing;
+}
+
+// Target protraction (swing) or retraction (stance) torque magnitude (female, uN mm real).
+inline double thc_target_uNmm(Leg leg, ThcGroup group) {
+  const double l = kFemurLengthMm[leg_segment(leg)] / kCarausiusFemurMm;
+  const double unm = group == ThcGroup::swing ? kOwakiProtractionUNm : kOwakiRetractionUNm;
+  return group == ThcGroup::none ? 0.0 : unm * 1000.0 * l * l * l;
+}
+
+// Tarsal depression and levation (same section). No TiTa torque has been measured in any
+// insect. Azevedo et al. 2024 Fig. 4a,c (XNH fibre counts, T1): tarsus depressor 14 fibres
+// (5 MNs), tarsus levator 8 fibres (1 MN); tibia flexor 26 + accessory tibia flexor 29 = 55
+// fibres. With the same force per fibre as the front tibia flexor's 41.7 uN mm (Azevedo 2020,
+// above) and a lever in proportion to the segment's radius (this body's front tibia over
+// femur collider radius, 0.0437 / 0.0597 = 0.732): T1 depression 41.7 x 14/55 x 0.732 =
+// 7.77 uN mm, levation 41.7 x 8/55 x 0.732 = 4.44 uN mm [E]. The middle and hind legs scale by
+// their tibia's length x r^2, the rule of the tibia flexor (the tarsal muscles fill the
+// tibia): this body's tibiae, FTi to TiTa and collider radius (NeuroMechFly v2 rig, model /
+// S), front 0.518 x 0.0437, middle 0.667 x 0.0450, hind 0.684 x 0.0516 mm: x1.365 and x1.841,
+// so 10.6 / 6.06 and 14.3 / 8.17 uN mm. Each MN of a pool gives 1/pool of it (as before).
+inline constexpr double kTarsusDepressorFibres = 14.0;
+inline constexpr double kTarsusLevatorFibres = 8.0;
+inline constexpr double kTibiaFlexorFibres = 55.0;
+inline constexpr double kTibiaLengthMm[3] = {0.518, 0.667, 0.684};
+inline constexpr double kTibiaRadiusMm[3] = {0.0437, 0.0450, 0.0516};
+
+inline double tita_target_uNmm(Leg leg, bool depression) {
+  const auto lr2 = [](int k) { return kTibiaLengthMm[k] * kTibiaRadiusMm[k] * kTibiaRadiusMm[k]; };
+  const double lever = kTibiaRadiusMm[0] / kFemurRadiusMm[0];
+  const double fibres = depression ? kTarsusDepressorFibres : kTarsusLevatorFibres;
+  return kFrontTibiaTipForceUN * kFrontTibiaProbeLeverMm * fibres / kTibiaFlexorFibres * lever *
+         lr2(leg_segment(leg)) / lr2(0);
+}
+
+// The tarsal muscle of a direct (no musculoskeletal unit) leg MN: +1 depressor, -1 levator,
+// 0 another (the long tendon muscle keeps the D27 drive).
+inline int tarsal_muscle(const std::string &peripheral_target) {
+  if (peripheral_target == "tarsus_depressor_muscle")
+    return 1;
+  if (peripheral_target == "tarsus_levator_muscle")
+    return -1;
+  return 0;
+}
+
+// CTr roll (same section): the weakest estimate. The femur's roll is driven by the
+// trochanter units in the musculoskeletal model ("coxa-trochanter yaw, pitch, and roll",
+// Ozdil et al. 2026); no roll torque has been measured, and the femur reductor (Azevedo 2024:
+// 29 fibres, 6 MNs, function unknown) has no tabled direction, so its MNs stay inert. Each
+// roll direction's capacity (the trochanter units with that roll arm at neutral, every MN
+// fully active, isometric) is raised to a target by a roll-only gain on those units' roll
+// torque (their pitch torque and tendon length are the model's), never lowered:
+//   low     the inverse-dynamics requirement with a x2 margin: Drosophibot II's to-scale
+//           Drosophila model, quasi-static, no joint stiffness (Goldsmith et al. 2024 Bioinspir
+//           Biomim, PMID 39332442, doi:10.1088/1748-3190/ad80ec, Fig. 5A readout,
+//           trochanter-femur rotation TrF1): front up to about 1.3, middle and hind about 0.06
+//           uN mm [D], so 2.6 / 0.12 / 0.12 uN mm. (NeuroMechFly's front-leg replay, Lobato-Rios
+//           et al. 2022, PMID 35545713, reaches about +-10 uN mm, gain-dependent.)
+//   high    the femur reductor's fibre share of the front tibia flexor's torque, 41.7 x 29/55
+//           = 22.0 uN mm (T1) [E, speculative: its axis is unknown], middle and hind by femur
+//           L r^2 (x1.064, x1.793): 23.4 / 39.4 uN mm.
+//   central the geometric mean (the bounds span two orders of magnitude): 7.56 / 1.68 / 2.17
+//           uN mm.
+//   model   no gain (the musculoskeletal model's own roll arms).
+// NM_FLY_CTR_ROLL=model|low|central|high selects one (default central).
+enum class CtrRollLevel : int { model = 0, low = 1, central = 2, high = 3 };
+inline constexpr double kCtrRollLowUNmm[3] = {2.6, 0.12, 0.12};
+inline constexpr double kFemurReductorFibres = 29.0;
+
+inline CtrRollLevel ctr_roll_level() {
+  const char *v = std::getenv("NM_FLY_CTR_ROLL");
+  const std::string s = v ? v : "central";
+  if (s == "model")
+    return CtrRollLevel::model;
+  if (s == "low")
+    return CtrRollLevel::low;
+  if (s == "high")
+    return CtrRollLevel::high;
+  return CtrRollLevel::central;
+}
+
+inline const char *ctr_roll_level_name(CtrRollLevel level) {
+  switch (level) {
+    case CtrRollLevel::model: return "model";
+    case CtrRollLevel::low: return "low";
+    case CtrRollLevel::high: return "high";
+    case CtrRollLevel::central: break;
+  }
+  return "central";
+}
+
+inline double ctr_roll_target_uNmm(Leg leg, CtrRollLevel level) {
+  const int s = leg_segment(leg);
+  const auto lr2 = [](int k) { return kFemurLengthMm[k] * kFemurRadiusMm[k] * kFemurRadiusMm[k]; };
+  const double high = kFrontTibiaTipForceUN * kFrontTibiaProbeLeverMm * kFemurReductorFibres /
+                      kTibiaFlexorFibres * lr2(s) / lr2(0);
+  const double low = kCtrRollLowUNmm[s];
+  switch (level) {
+    case CtrRollLevel::model: return 0.0;
+    case CtrRollLevel::low: return low;
+    case CtrRollLevel::high: return high;
+    case CtrRollLevel::central: break;
+  }
+  return std::sqrt(low * high);
+}
+
+// One leg's capacity calibration, for logs and tests (female, uN mm real, at neutral).
+struct LegCalibration {
+  double thc_target[3] = {0, 0, 0};    // by ThcGroup (swing: protraction, stance: retraction)
+  double thc_capacity[3] = {0, 0, 0};  // before the gain (signed protraction torque)
+  double thc_gain[3] = {1, 1, 1};
+  double roll_target = 0.0;
+  double roll_capacity[2] = {0, 0};    // + and - roll, before the gain
+  double roll_gain[2] = {1, 1};
+  double tita_target[2] = {0, 0};      // depression, levation
+};
+
 // The state of one muscle unit after a step (real-fly units).
 struct MuscleReading {
   double length_norm = 0.0;
@@ -355,8 +550,9 @@ class FlyLegMuscles {
     double share = 0.0;
     int dof_count = 0;
     int dof[3] = {-1, -1, -1};          // body DOF (kDofs index) on the MN's own leg
-    double mirror[3] = {1.0, 1.0, 1.0};  // leg joint coordinate -> left-front convention
-    double lf_offset[3] = {0, 0, 0};     // lf neutral - leg neutral (rad)
+    double mirror[3] = {1.0, 1.0, 1.0};  // leg joint coordinate -> the left leg's convention
+    double lf_offset[3] = {0, 0, 0};     // geometry DOF neutral - leg neutral (rad; 0: own leg)
+    double dof_gain[3] = {1.0, 1.0, 1.0};  // torque gain per DOF (CTr roll capacity, above)
     MuscleReading reading;
   };
 
@@ -395,7 +591,12 @@ class FlyLegMuscles {
       if (spec.effector != Effector::leg_muscle)
         continue;
       if (spec.direct_dof >= 0) {
-        const double unit = direct_muscle_unit(spec.direct_dof, spec.direct_sign, male);
+        // tarsal depressor and levator: the leg's TiTa target (above); others the D27 drive
+        const int tarsal = tarsal_muscle(spec.peripheral_target);
+        const double unit =
+            tarsal != 0 && spec.leg != Leg::count
+                ? uNmm_to_model(tita_target_uNmm(spec.leg, tarsal > 0), *body_)
+                : direct_muscle_unit(spec.direct_dof, spec.direct_sign, male);
         direct_.push_back({static_cast<int>(o), spec.direct_dof,
                            (spec.direct_sign > 0.0 ? 1.0 : -1.0) * unit /
                                std::max(1, spec.pool)});
@@ -416,7 +617,7 @@ class FlyLegMuscles {
           const double sum = tdt_share_sum(map, spec.leg, m);
           unit.share *= sum > 0.0 ? jump_gain() / sum : 0.0;
         }
-        const auto &geometry = kMuscles[m];
+        const auto &geometry = muscle_geometry(m, spec.leg);
         for (int d = 0; d < geometry.dof_count && d < 3; ++d) {
           const std::string motor = leg_dof(spec.leg, geometry.dofs[d].dof);
           const int body = dof_index(motor);
@@ -431,13 +632,38 @@ class FlyLegMuscles {
         units_.push_back(unit);
       }
     }
+    calibrate_thc();
+    calibrate_ctr_roll(ctr_roll_level());
+    for (int l = 0; l < 6; ++l)
+      for (int dep = 0; dep < 2; ++dep)
+        calibration_[static_cast<std::size_t>(l)].tita_target[dep] =
+            tita_target_uNmm(static_cast<Leg>(l), dep == 0);
     activation_.assign(map.outputs.size(), 0.0);
     falling_.assign(map.outputs.size(), 0.0);
-    limit_.assign(kDofCount, 0.0);
-    for (int i = 0; i < kDofCount; ++i)
-      limit_[static_cast<std::size_t>(i)] = leg_muscle_torque_limit(i, *body_);
+    set_limits();
     clamped_ = 0;
   }
+
+  // The unit's geometry (its leg's own).
+  const MuscleGeometry &geometry(std::size_t u) const {
+    const Unit &unit = units_.at(u);
+    return muscle_geometry(unit.muscle, unit.leg);
+  }
+  // The unit's signed lever on its d-th DOF at the body joint angle q (anatomical, model
+  // rad): mirror x arm (mm) x the DOF's torque gain; torque = force (uN) x lever.
+  double lever_mm(std::size_t u, int d, double q) const {
+    const Unit &unit = units_.at(u);
+    if (d < 0 || d >= unit.dof_count)
+      return 0.0;
+    const MuscleGeometry &g = geometry(u);
+    const int body = unit.dof[d];
+    const double ql = kDofs[body].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (q - kDofs[body].neutral_rad);
+    return unit.mirror[d] * sample(g.dofs[d].q_rad, g.dofs[d].r_mm, kMuscleSamples, ql) * unit.dof_gain[d];
+  }
+  const LegCalibration &calibration(Leg leg) const {
+    return calibration_[static_cast<std::size_t>(std::min(static_cast<int>(leg), 5))];
+  }
+  CtrRollLevel roll_level() const { return roll_level_; }
 
   std::size_t units() const { return units_.size(); }
   const Unit &unit(std::size_t i) const { return units_.at(i); }
@@ -464,7 +690,7 @@ class FlyLegMuscles {
                                        o < excitation.size() ? excitation[o] : 0.0,
                                        dt_model_ms, kinetics_[o], &falling_[o]);
     for (auto &unit : units_) {
-      const auto &g = kMuscles[unit.muscle];
+      const auto &g = muscle_geometry(unit.muscle, unit.leg);
       const double a = activation_[static_cast<std::size_t>(unit.output)];
       double length = g.length_neutral_mm;
       double rate = 0.0;  // tendon lengthening rate, real mm/s
@@ -472,7 +698,7 @@ class FlyLegMuscles {
       for (int d = 0; d < unit.dof_count; ++d) {
         const int body = unit.dof[d];
         const auto &md = g.dofs[d];
-        // the leg's angle in the left-front convention, relative to the neutral pose
+        // the leg's angle in its geometry's (left leg's) convention
         const double ql = kDofs[body].neutral_rad + unit.lf_offset[d] +
                           unit.mirror[d] * (q[body] - kDofs[body].neutral_rad);
         length += sample(md.q_rad, md.length_mm, kMuscleSamples, ql) - g.length_neutral_mm;
@@ -489,7 +715,7 @@ class FlyLegMuscles {
                               force_length(unit.reading.length_norm, g.lmin, g.lmax) *
                               force_velocity(unit.reading.velocity_norm, g.fvmax);
       for (int d = 0; d < unit.dof_count; ++d)
-        torque[unit.dof[d]] += unit.mirror[d] * unit.reading.force_uN * arm[d] *
+        torque[unit.dof[d]] += unit.mirror[d] * unit.reading.force_uN * arm[d] * unit.dof_gain[d] *
                                body_->muscle_length_ratio * 1e-9 * torque_scale();
     }
     for (const auto &d : direct_)
@@ -507,7 +733,110 @@ class FlyLegMuscles {
   }
 
  private:
+  // The unit's torque on its d-th DOF at neutral, isometric, full activation, its share and
+  // gains included (female, uN mm real).
+  double unit_torque_at_neutral(const Unit &unit, int d) const {
+    const MuscleGeometry &g = muscle_geometry(unit.muscle, unit.leg);
+    return unit.share * unit_force_at_neutral(g) * unit.mirror[d] * g.dofs[d].r_neutral_mm * unit.dof_gain[d];
+  }
+
+  // ThC protraction / retraction per leg and group (above): one force gain per group.
+  void calibrate_thc() {
+    for (int l = 0; l < 6; ++l) {
+      const Leg leg = static_cast<Leg>(l);
+      LegCalibration &cal = calibration_[static_cast<std::size_t>(l)];
+      const double *w = kThcForeAftW[leg_segment(leg)];
+      double cap[3] = {0.0, 0.0, 0.0};
+      for (const auto &unit : units_) {
+        if (unit.leg != leg)
+          continue;
+        const MuscleGeometry &g = muscle_geometry(unit.muscle, unit.leg);
+        const ThcGroup grp = thc_group(g.name);
+        if (grp == ThcGroup::none)
+          continue;
+        const double arm = w[0] * unit_arm_at_neutral(g, "thc_yaw") + w[1] * unit_arm_at_neutral(g, "thc_pitch") +
+                           w[2] * unit_arm_at_neutral(g, "thc_roll");
+        cap[static_cast<int>(grp)] += unit.share * unit_force_at_neutral(g) * arm;
+      }
+      for (ThcGroup grp : {ThcGroup::swing, ThcGroup::stance}) {
+        const int k = static_cast<int>(grp);
+        cal.thc_target[k] = thc_target_uNmm(leg, grp);
+        cal.thc_capacity[k] = cap[k];
+        // swing protracts (+), stance retracts (-); a group with no MN, or acting the other
+        // way, keeps its model force (logged by the caller from the calibration)
+        const double signed_cap = grp == ThcGroup::swing ? cap[k] : -cap[k];
+        cal.thc_gain[k] = signed_cap > 0.0 ? cal.thc_target[k] / signed_cap : 1.0;
+      }
+      for (auto &unit : units_) {
+        if (unit.leg != leg)
+          continue;
+        const ThcGroup grp = thc_group(muscle_geometry(unit.muscle, unit.leg).name);
+        if (grp != ThcGroup::none)
+          unit.share *= cal.thc_gain[static_cast<int>(grp)];
+      }
+    }
+  }
+
+  // CTr roll capacity per leg and direction (above): a roll-only gain, never below 1.
+  void calibrate_ctr_roll(CtrRollLevel level) {
+    roll_level_ = level;
+    for (int l = 0; l < 6; ++l) {
+      const Leg leg = static_cast<Leg>(l);
+      LegCalibration &cal = calibration_[static_cast<std::size_t>(l)];
+      const int roll = dof_index(std::string(kLegPrefix[l]) + "_ctr_roll");
+      double cap[2] = {0.0, 0.0};
+      for (const auto &unit : units_)
+        for (int d = 0; d < unit.dof_count; ++d)
+          if (unit.leg == leg && unit.dof[d] == roll) {
+            const double t = unit_torque_at_neutral(unit, d);
+            cap[t >= 0.0 ? 0 : 1] += std::fabs(t);
+          }
+      cal.roll_target = ctr_roll_target_uNmm(leg, level);
+      for (int k = 0; k < 2; ++k) {
+        cal.roll_capacity[k] = cap[k];
+        cal.roll_gain[k] = level != CtrRollLevel::model && cap[k] > 0.0 ? std::max(1.0, cal.roll_target / cap[k]) : 1.0;
+      }
+      for (auto &unit : units_)
+        for (int d = 0; d < unit.dof_count; ++d)
+          if (unit.leg == leg && unit.dof[d] == roll)
+            unit.dof_gain[d] = cal.roll_gain[unit_torque_at_neutral(unit, d) >= 0.0 ? 0 : 1];
+    }
+  }
+
+  // Torque limits: the motor rating and leg_muscle_torque_limit (FTi; the middle legs' CTr),
+  // raised on the ThC DOFs, TiTa and CTr roll to the front FTi's headroom (x1.242) over what
+  // every MN of each direction gives at neutral, isometric, after the calibrations above, so
+  // the calibrated torque is not clipped.
+  void set_limits() {
+    limit_.assign(kDofCount, 0.0);
+    std::vector<double> pos(kDofCount, 0.0), neg(kDofCount, 0.0);
+    for (const auto &unit : units_)
+      for (int d = 0; d < unit.dof_count; ++d) {
+        const double t = unit_torque_at_neutral(unit, d);
+        (t >= 0.0 ? pos : neg)[static_cast<std::size_t>(unit.dof[d])] += std::fabs(t);
+      }
+    for (const auto &dm : direct_) {
+      // direct units are already in model N m: back to female uN mm real
+      const double t = dm.per_unit / std::max(1e-30, uNmm_to_model(1.0, *body_));
+      (t >= 0.0 ? pos : neg)[static_cast<std::size_t>(dm.dof)] += std::fabs(t);
+    }
+    for (int i = 0; i < kDofCount; ++i) {
+      double lim = leg_muscle_torque_limit(i, *body_);
+      const std::string motor = kDofs[i].motor;
+      if (leg_of_motor(motor) != Leg::count) {
+        const std::string joint = motor.substr(3);
+        if (joint.rfind("thc_", 0) == 0 || joint == "tita" || joint == "ctr_roll") {
+          const double full = std::max(pos[static_cast<std::size_t>(i)], neg[static_cast<std::size_t>(i)]);
+          lim = std::max(lim, uNmm_to_model(kTibiaFlexorLimitHeadroom * full, *body_));
+        }
+      }
+      limit_[static_cast<std::size_t>(i)] = lim;
+    }
+  }
+
   const MotorBody *body_ = &kMotorBodies[0];
+  std::array<LegCalibration, 6> calibration_{};
+  CtrRollLevel roll_level_ = CtrRollLevel::central;
   std::vector<Unit> units_;
   std::vector<Direct> direct_;
   std::vector<ActivationKinetics> kinetics_;

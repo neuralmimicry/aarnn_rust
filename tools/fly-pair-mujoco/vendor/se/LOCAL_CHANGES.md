@@ -383,7 +383,9 @@ requires access, and the paper is not in PMC. The sign stays unverified, and the
 
 - (d) Middle and hind promotors: there are no T2/T3 tergopleural promotor MNs, so no puller is
   added without an MN (Cheong et al. 2026, doi:10.7554/eLife.96084).
-- (e) TiTa, (f) the tibia extensor, (g) Wang et al. 2025 passive stiffness: no change.
+- (e) TiTa, (f) the tibia extensor, (g) Wang et al. 2025 passive stiffness: no change. (TiTa
+  was later calibrated: see "ThC protraction and retraction, tarsal depression and levation,
+  CTr roll: capacities" below.)
 
 ## Afferent I/O: one input per afferent, renewal trains, no encoder floor (feat/fly-pair-complete, 23 Dec 2026)
 
@@ -483,3 +485,164 @@ the flight rate.
 
 **Known gaps.** The dead time and the chemosensory spontaneous rates are estimates; no
 per-afferent heterogeneity.
+
+## Middle and hind leg muscles on their own leg geometry (feat/fly-pair-complete, 23 Dec 2026)
+
+Derived [D] from the model's own geometry; no T2/T3 musculoskeletal data exist (D19).
+
+**Why.** The musculoskeletal model (Ozdil et al. 2026) has muscles on the left front leg only.
+Every other leg reused the front leg's moment-arm and tendon-length curves, moved by the leg's
+neutral offset, so a hind-leg muscle acted on the hind DOFs with front-leg arms. That gave the
+wrong muscle function on T2/T3. On the hind leg, the sternal anterior rotator (a swing muscle,
+Azevedo et al. 2024 Fig. 4c) had a fore-aft arm of -0.0106 mm, so it retracted the leg. The
+pleural remotor's arm was -0.0005 mm and the adductor's +0.0012 mm. The hind ThC protraction
+capacity at full drive was 0.01 uN mm. The near-zero capacity was a modelling artefact, so it is
+fixed at the source rather than by overriding numbers (coordinator, 23 Dec).
+
+**What.**
+- `scripts/gen_leg_muscle_tables.py` (new) writes `vendor/se/fly_leg_muscle_tables.hpp` (new,
+  generated): `kLegMuscles[2][kMuscleCount]` (middle, hind; same struct and unit order as
+  `kMuscles`) and `kThcForeAftW` (below). Its inputs, read as data, are the musculoskeletal XML
+  and the female `body_spec.json`. Each front-leg muscle-tendon unit is mounted on the middle
+  and hind legs' own chains, taken from the model file's own LM/LH bodies, with the LF joint
+  convention and body_spec's neutral angles and ranges:
+  - a site on a leg segment keeps its place in that segment's frame: the segment axis (coxa:
+    ThC to CTr; trochanter and femur: CTr to FTi) is turned onto the leg's own and stretched to
+    the leg's own segment length; tibia sites are unchanged;
+  - a site on the thorax (an origin) is carried about the ThC socket by R_leg(neutral)
+    R_lf(neutral)^T and moved to the leg's own socket;
+  - the length range and optimal fibre length scale with the unit's neutral length
+    (L0_leg / L0_lf); peak force, force-length and force-velocity are the unit's.
+- The script recomputes the left front leg first and must reproduce `kMuscles` (worst
+  difference 1.9e-11 mm). It then checks function: on T2/T3 each ThC unit of an Azevedo swing
+  class must protract and each of a stance class must retract (the sign of its fore-aft arm). It
+  exits 1 on a failure.
+- Two other mounting rules were tried. "coxa" (every site in the coxa frame) failed the function
+  check: stance muscles protracted. "rigidrim" (ThC insertions not stretched) passes, with hind
+  protraction 1.44 uN mm instead of 0.81; it is a sensitivity alternative, not used.
+- Result, female, every unit at F0 at neutral, before any gain:
+
+  | Leg | Protraction (uN mm) | Retraction (uN mm) | Main fore-aft arms (mm) |
+  |---|---|---|---|
+  | Middle (lm) | 0.86 | 7.74 | |
+  | Hind (lh) | 0.81 | 6.01 | anterior rotator +0.0247, adductor +0.0422; posterior rotator -0.0324, pleural remotor -0.0314 |
+
+- The fore-aft (protraction) axis of a leg is n = (r x x) / |r x x|, with r the ThC-to-TiTa
+  vector at neutral and x the body's long axis. The protraction torque is w . tau_ThC, where
+  w = A^-1 n and A maps the ThC yaw, pitch and roll joint rates to angular velocity at neutral.
+  w (yaw, pitch, roll): front (0.310, -0.438, -0.951), middle (0.139, -0.129, -1.001), hind
+  (0.411, -0.384, -1.011).
+- `fly_muscles.hpp`: `muscle_geometry(m, leg)` selects the leg's own unit. `FlyLegMuscles`
+  uses it everywhere (`lf_offset` is then 0). The tibia flexor gain (`tibia_flexor_gain`) and the
+  TTM gain (`jump_gain`, the middle leg) are recomputed on their own leg's geometry; their
+  targets are unchanged. `FlyLegMuscles::geometry(u)` and `lever_mm(u, d, q)` give a unit's own
+  arm to the tests.
+- Front leg: the model's own, unchanged. Reported only: its sternal anterior rotator has a
+  fore-aft arm of -0.0031 mm at neutral, against its swing class. The group gain below is taken
+  over the whole group.
+
+**Known gaps.** The per-leg units are derived from front-leg anatomy carried onto the T2/T3
+skeleton; the muscles of T2/T3 differ in the fly (no T2/T3 promotor MNs, item (d) above). The
+Rust body generator (`tools/drosophila-body`, `body_spec.json`) and so the Webots PROTOs do not
+carry the per-leg geometry yet: Webots still reuses the front leg's.
+
+## ThC protraction and retraction, tarsal depression and levation, CTr roll: capacities (feat/fly-pair-complete, 23 Dec 2026)
+
+Approved by the coordinator on 23 Dec (r15 = r14 + these capacities, one change at a time).
+Labels: [M] measured, [E] estimated (scaled or inferred), [D] derived from a model.
+
+**Why.** On the own leg geometry (previous section) the muscles act the right way, but their
+force is the model's uncalibrated F0. Test A (stand_a2: standing height in the clearance pose)
+needed about -1.8 uN mm of hind ThC pitch (capacity -0.3) and +1.6 uN mm of hind TiTa
+(capacity 1.1). No ThC or TiTa torque has been measured in Drosophila, so the capacities are
+scaled from the nearest measurements.
+
+**Values (female, uN mm real, every MN of the group fully active, at neutral, isometric; male
+x r^4).**
+
+| Quantity | Front (T1) | Middle (T2) | Hind (T3) | Label | Source (according to PubMed) | Scaling law |
+|---|---|---|---|---|---|---|
+| ThC protraction (swing group) | 12.7 | 17.5 | 21.2 | [M] scaled, so [E] | Owaki, Duerr & Schmitz 2023, eLife, PMID 37703327, [doi:10.7554/eLife.85275](https://doi.org/10.7554/eLife.85275): stick insect (Carausius morosus) middle-leg protractor coxae up to about 58 uN m (Fig. 2A, read off the plot, about +-20 %; 2 V 50 Hz bursts, possibly submaximal). Femur length 11.7 mm: Dallmann et al. 2017, Proc R Soc B, PMID 29187626, [doi:10.1098/rspb.2017.1755](https://doi.org/10.1098/rspb.2017.1755) | x (femur length / 11.7 mm)^3; this body's femora 0.705 / 0.784 / 0.836 mm (geometric similarity: force ~ cross-section, torque ~ L^3) |
+| ThC retraction (stance group) | 25.6 | 35.2 | 42.7 | [M] scaled, so [E] | Owaki 2023: retractor coxae up to about 117 uN m (Fig. 2B, same caveats) | as above |
+| TiTa depression | 7.77 | 10.6 | 14.3 | [E] | Azevedo et al. 2024, Nature, PMID 38926570, [doi:10.1038/s41586-024-07389-x](https://doi.org/10.1038/s41586-024-07389-x), Fig. 4 (X-ray holographic nanotomography, T1): tarsus depressor 14 fibres (5 MNs); tibia flexor 26 + accessory 29 = 55 fibres. The front tibia flexor's 41.7 uN mm (Azevedo 2020, "Front-leg tibia flexion" above) | 41.7 x fibres / 55 x lever ratio (front tibia over femur collider radius, 0.0437 / 0.0597 = 0.732); T2/T3 x tibia length x r^2 (x1.365, x1.841), the tibia flexor's rule |
+| TiTa levation | 4.44 | 6.06 | 8.17 | [E] | Azevedo 2024 Fig. 4: tarsus levator 8 fibres (1 MN) | as above |
+| CTr roll, low bound | 2.6 | 0.12 | 0.12 | [D] x2 margin | Goldsmith et al. 2024, Bioinspir Biomim, PMID 39332442, [doi:10.1088/1748-3190/ad80ec](https://doi.org/10.1088/1748-3190/ad80ec): inverse dynamics of a to-scale Drosophila model (Drosophibot II), quasi-static, no joint stiffness, Fig. 5A trochanter-femur rotation: front up to about 1.3, middle and hind about 0.06 uN mm | the requirement x2 |
+| CTr roll, high bound | 22.0 | 23.4 | 39.4 | [E], speculative | Azevedo 2024 Fig. 4: femur reductor 29 fibres (6 MNs), function unknown | 41.7 x 29 / 55; T2/T3 x femur length x r^2 (x1.064, x1.793) |
+| CTr roll, central (used) | 7.56 | 1.68 | 2.17 | [E] | the geometric mean of the bounds | sqrt(low x high) |
+
+NeuroMechFly's front-leg replay (Lobato-Rios et al. 2022, Nat Methods, PMID 35545713,
+[doi:10.1038/s41592-022-01466-7](https://doi.org/10.1038/s41592-022-01466-7)) reaches about
++-10 uN mm of CTr roll, depending on its controller gains: inside the bounds, not used.
+
+**Mechanism (`fly_muscles.hpp`).**
+- ThC: each leg's ThC units are grouped by Azevedo 2024 Fig. 4c. Swing (reach): the
+  tergopleural and pleural promotors, the sternal anterior rotator and the sternal adductor.
+  Stance (power): the sternal posterior rotator and the pleural remotor/abductor. One force gain
+  per group and leg (`calibrate_thc`) makes the group, every MN fully active, give the target
+  about the leg's fore-aft axis (`kThcForeAftW`). The units' relative strengths and arm curves
+  are the model's; yaw, pitch and roll follow from them.
+- TiTa: the tarsal depressor and levator MNs drive the TiTa directly (no musculoskeletal unit),
+  each 1/pool of its target (`tita_target_uNmm`, `tarsal_muscle`). The long tendon muscle keeps
+  the D27 drive.
+- CTr roll: a roll-only torque gain per direction on the trochanter units with that roll arm at
+  neutral (`calibrate_ctr_roll`), raising each direction's capacity to the target, never
+  lowering it. Their pitch torque and tendon lengths stay the model's. The femur reductor MNs
+  stay inert (no tabled direction; its "posterior deflection" is not the long-axis roll).
+  `NM_FLY_CTR_ROLL=model|low|central|high` selects the level (default central).
+- Limits (`set_limits`): on the ThC DOFs, TiTa and CTr roll, the torque limit is the larger of
+  the motor rating (and `leg_muscle_torque_limit`) and x1.242 (the front FTi's headroom) over
+  what every MN of the stronger direction gives at neutral, so a calibrated torque is not
+  clipped. The rating still scales the joint campaniform sensilla and the bench's posture drive.
+- `fly_pair_world.cpp` logs each fly's targets and gains at start ("leg capacities").
+
+**Why the central CTr roll value.** CTr roll is the weakest estimate: no roll torque or roll
+muscle is known. The low bound is what the leg needs (inverse dynamics, x2). The high bound
+assumes the femur reductor rolls the femur with the tibia flexor's force per fibre, which is
+speculative. The bounds span two orders of magnitude, so the central value is their geometric
+mean (the middle on a log scale). Tests A and the closed loop are run at all three levels; an
+outcome that only the high level gives is flagged, not adopted.
+
+**Checks (sm01, `target/flyc/scripts/job_r15_build.sh`, 23 Dec).**
+- `gen_leg_muscle_tables.py` regenerates `fly_leg_muscle_tables.hpp` byte for byte.
+- `foot_tests fti_cal` (now also `cap_cal`, `target/flyc/feet/cap_cal_r15/<level>/cap_cal.csv`):
+  0 failed checks at model, low, central and high. Every ThC group gives its fore-aft target
+  within 2 % and is not clipped; every TiTa pool gives its target within 2 % below its limit;
+  every CTr roll direction reaches its target.
+- The FTi totals are unchanged on the own geometry (female 41.69 / 44.37 / 74.74, male 25.00 /
+  26.61 / 44.82 uN mm, front / middle / hind).
+- ThC gains (female; male the same): front protraction x7.76, retraction x2.81; middle
+  protraction x114.28 (lm, 2 MNs) and x23.33 (rm, 3 MNs), retraction x4.95; hind protraction
+  x30.58, retraction x7.68. The implied tendon force per Azevedo 2024 ThC fibre (swing 33,
+  stance 25 fibres) is 9.6 to 53 uN, at or below the tibia flexor's 35 to 97.5 uN per fibre at
+  neutral, so the gains do not ask more of a fibre than the calibrated tibia flexor gives.
+- CTr roll at central: front + x1.54, - x29.41; hind - x4.28. The middle legs' model capacity
+  (18.4 / 11.5 uN mm) is already above the target, so their gain stays x1.
+- The middle CTr roll torque limit is now the 30 uN mm motor rating: on its own geometry the
+  middle trochanter muscle's roll is 7.02 uN mm at neutral (95.4 with the front arms).
+- TTM: 164.43 uN mm about the FTi (101.0 uN at the pad) female, 98.61 male, unchanged.
+
+## TiTa direction check (tarsus_depressor_B): no sign error, table unchanged (23 Dec 2026)
+
+The coordinator asked whether `tarsus_depressor_B` on the front legs had the wrong sign.
+- Kinematics (`target/flyc/scripts/tita_kinematics.py`, both bodies, all 12 legs): +TiTa moves
+  the tarsal tip down towards the substrate and towards the tibia's flexor side on every leg
+  (for +0.05 rad, lf -0.0072 mm and lh -0.0100 mm in z, real). No TiTa axis is mirrored in the
+  MJCF, so + is depression on every leg, as the direction table has it (D56).
+- The MN: `MN:tarsus_depressor_B:L:720575941720492346` has the BANC cell type
+  tarsus_depressor_B but the BANC peripheral target `tarsus_levator_muscle`. The table follows
+  the peripheral target (the consensus rule in "MN muscle targets by bilateral consensus"), so it
+  drives the levator. The same holds on rf for
+  `tarsus_depressor_retro_tarsus_depressor:R:720575941560573608`.
+- This is a conflict between two BANC annotations, not a sign error. Against Azevedo 2024 Fig. 4
+  (one tarsus levator MN per T1 leg), the cell-type naming (one levator per leg) agrees better
+  than the peripheral targets (two levators on lf). The table is not changed: binding follows the
+  data's own rule. It is flagged for the binding review, and the nets are unchanged.
+
+## Abdominal MNs: inert, a documented gap (23 Dec 2026)
+
+The abdomen hinge stays passive with its stiffness unchanged: 29.8 uN mm/rad (2.98e-8 N m/rad,
+female, ESTIMATED; `tools/drosophila-body/src/fly.rs`), inside the literature range of
+1.5-6e-8 N m/rad (coordinator: do not raise it). The abdominal MNs (BANC 168, male CNS 214) stay
+inert (`abdomen_direction_untabled`): no abdominal muscle or direction is known for them (FAbG is
+unpublished). Abdominal posture is therefore
+passive only. Recorded as a gap in the I/O binding report.

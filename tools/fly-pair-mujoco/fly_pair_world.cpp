@@ -229,8 +229,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
@@ -536,6 +538,23 @@ class World {
                 << std::endl;
     }
     f.legs.configure(f.map, male);
+    static bool capacities_logged[2] = {false, false};  // once per sex and process (test benches reset)
+    if (!capacities_logged[male ? 1 : 0]) {
+      capacities_logged[male ? 1 : 0] = true;
+      // leg capacities (fly_muscles.hpp, LOCAL_CHANGES.md "ThC protraction and retraction ..."),
+      // female uN mm at neutral: target and gain per leg
+      std::ostringstream os;
+      os << std::setprecision(3);
+      for (int l = 0; l < 6; ++l) {
+        const auto &c = f.legs.calibration(static_cast<nm_webots::fly::Leg>(l));
+        os << " " << nm_webots::fly::kLegPrefix[l] << " thc +" << c.thc_target[1] << "(x" << c.thc_gain[1] << ")/-"
+           << c.thc_target[2] << "(x" << c.thc_gain[2] << ") tita " << c.tita_target[0] << "/" << c.tita_target[1]
+           << " roll " << c.roll_target << "(x" << c.roll_gain[0] << "/x" << c.roll_gain[1] << ");";
+      }
+      std::cerr << "[world] " << prefix << " leg capacities (own leg geometry; CTr roll "
+                << nm_webots::fly::ctr_roll_level_name(f.legs.roll_level()) << "; estimated [E]):" << os.str()
+                << std::endl;
+    }
     f.proboscis.configure(f.map, male);
     f.wings.set_sex(male);
     f.wings.configure(f.map);

@@ -455,15 +455,14 @@ struct Bench {
       const int c = col[static_cast<std::size_t>(unit.output)];
       if (c < 0)
         continue;
-      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+      const auto &g = f.legs.geometry(u);
       for (int d = 0; d < unit.dof_count; ++d) {
         const int i = unit.dof[d], r = row[static_cast<std::size_t>(i)];
         if (r < 0)
           continue;
         const double qa = w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
-        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
-        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
-        const double gx = cf_gain(i, unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
+        const double lever = f.legs.lever_mm(u, d, qa);
+        const double gx = cf_gain(i, unit.share * g.peak_force_uN * body.muscle_force_ratio * lever *
                                          body.muscle_length_ratio * 1e-9 * nm_webots::fly::torque_scale());
         G[static_cast<std::size_t>(r) * nm + static_cast<std::size_t>(c)] += gx;
         if (want_muscles)
@@ -593,11 +592,10 @@ struct Bench {
       for (int d = 0; d < unit.dof_count; ++d) {
         if (unit.dof[d] != i)
           continue;
-        const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+        const auto &g = f.legs.geometry(u);
         const double qa = w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
-        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
-        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
-        const double tq = unit.mirror[d] * unit.reading.force_uN * arm * body.muscle_length_ratio * 1e-9 *
+        const double arm = f.legs.lever_mm(u, d, qa);
+        const double tq = unit.reading.force_uN * arm * body.muscle_length_ratio * 1e-9 *
                           nm_webots::fly::torque_scale();
         sum += tq;
         const int c = col[static_cast<std::size_t>(unit.output)];
@@ -647,13 +645,12 @@ struct Bench {
       const auto &unit = f.legs.unit(u);
       if (!f.map.outputs[static_cast<std::size_t>(unit.output)].inert.empty())
         continue;
-      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+      const auto &g = f.legs.geometry(u);
       for (int d = 0; d < unit.dof_count; ++d) {
         const int i = unit.dof[d];
         const double qa = w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
-        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
-        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
-        const double tq = unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
+        const double arm = f.legs.lever_mm(u, d, qa);
+        const double tq = unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
                           body.muscle_length_ratio * 1e-9 * nm_webots::fly::torque_scale();
         (tq > 0.0 ? pos : neg)[static_cast<std::size_t>(i)] += std::fabs(tq);
       }
@@ -710,13 +707,10 @@ struct Bench {
     std::vector<char> leg(kDofCount, 0);
     for (std::size_t u = 0; u < f.legs.units(); ++u) {
       const auto &unit = f.legs.unit(u);
-      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
       for (int d = 0; d < unit.dof_count; ++d) {
         const int i = unit.dof[d];
-        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] +
-                          unit.mirror[d] * (f.q[static_cast<std::size_t>(i)] - kDofs[i].neutral_rad);
-        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
-        const double t = unit.mirror[d] * unit.reading.force_uN * arm * body.muscle_length_ratio * 1e-9 *
+        const double arm = f.legs.lever_mm(u, d, f.q[static_cast<std::size_t>(i)]);
+        const double t = unit.reading.force_uN * arm * body.muscle_length_ratio * 1e-9 *
                          nm_webots::fly::torque_scale();
         raw[static_cast<std::size_t>(i)] += t;
         tq[static_cast<std::size_t>(i)] += cf_gain(i, t);
@@ -3183,7 +3177,7 @@ void test_walk(Bench &b, const std::string &out) {
         continue;
       double pro = 0.0, lev = 0.0;
       for (std::size_t k = 0; k < spec.muscles.size(); ++k) {
-        const MuscleGeometry &g = kMuscles[spec.muscles[k]];
+        const MuscleGeometry &g = nm_webots::fly::muscle_geometry(spec.muscles[k], spec.leg);
         const double sh = k < spec.shares.size() ? spec.shares[k] : 1.0;
         const std::string name = g.name;
         if (name.rfind("LFC_", 0) == 0)
@@ -3434,13 +3428,12 @@ void test_capacity(Bench &b, const std::string &out) {
       const auto &unit = f.legs.unit(u);
       if (!f.map.outputs[static_cast<std::size_t>(unit.output)].inert.empty())
         continue;
-      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+      const auto &g = f.legs.geometry(u);
       for (int d = 0; d < unit.dof_count; ++d) {
         const int i = unit.dof[d];
         const double qa = b.w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
-        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
-        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
-        const double tq = unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
+        const double arm = f.legs.lever_mm(u, d, qa);
+        const double tq = unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
                           body.muscle_length_ratio * 1e-9 * scale;
         (tq > 0.0 ? pos : neg)[static_cast<std::size_t>(i)] += tq;
         per_mn[static_cast<std::size_t>(unit.output)][static_cast<std::size_t>(i)] += tq;
@@ -3518,15 +3511,11 @@ void test_fti_cal(Bench &b, const std::string &out) {
           const auto &unit = legs.unit(u);
           if (output >= 0 && unit.output != output)
             continue;
-          const auto &g = nm_webots::fly::kMuscles[unit.muscle];
           for (int d = 0; d < unit.dof_count; ++d) {
             if (unit.dof[d] != dof)
               continue;
-            const double ql = kDofs[dof].neutral_rad + unit.lf_offset[d] +
-                              unit.mirror[d] * (q[static_cast<std::size_t>(dof)] - kDofs[dof].neutral_rad);
-            const double arm =
-                nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
-            t += unit.mirror[d] * unit.reading.force_uN * arm * body.muscle_length_ratio;
+            const double arm = legs.lever_mm(u, d, q[static_cast<std::size_t>(dof)]);
+            t += unit.reading.force_uN * arm * body.muscle_length_ratio;
           }
         }
         return t;
@@ -3669,6 +3658,142 @@ void test_fti_cal(Bench &b, const std::string &out) {
       check(std::fabs(std::fabs(tdt_p) / target - 1.0) < 0.02,
             std::string("jump_cal ") + sex(s) + " " + leg + ": the TTM pool full gives the jump torque (2 %)");
       check(lp >= std::fabs(tdt_p), std::string("jump_cal ") + sex(s) + " " + leg + ": the CTr pitch limit passes it");
+    }
+    // ThC protraction / retraction, TiTa depression / levation, CTr roll (fly_muscles.hpp,
+    // "ThC protraction and retraction ..."): at neutral, isometric, each group's MNs fully
+    // active for 1 s real through the muscles' own step, against the targets (x r^4 male).
+    {
+      static std::ofstream oc;
+      if (s == 0) {
+        oc.open(out + "/cap_cal.csv");
+        oc << "sex,leg,quantity,mns,full_uNmm,target_uNmm,gain,limits_uNmm\n";
+      }
+      const double real = 1e9 / nm_webots::fly::torque_scale();
+      const double dt = b.w.m->opt.timestep * 1e3;
+      std::vector<double> q(kDofCount), qd(kDofCount, 0.0), tq(kDofCount, 0.0);
+      for (int i = 0; i < kDofCount; ++i)
+        q[static_cast<std::size_t>(i)] = kDofs[i].neutral_rad;
+      const int flexor_unit = nm_webots::fly::muscle_index("LFTibia_flex_93434");
+      const auto full = [&](const std::vector<int> &outs) {
+        FlyLegMuscles legs(f.map, f.male);
+        std::vector<double> exc(f.map.outputs.size(), 0.0);
+        for (int o3 : outs)
+          exc[static_cast<std::size_t>(o3)] = 1.0;
+        for (double now = 0.0; now < 1000.0 * time_stretch(); now += dt) {
+          std::fill(tq.begin(), tq.end(), 0.0);
+          legs.step(exc, q.data(), qd.data(), dt, tq.data());
+        }
+        std::vector<double> r(kDofCount + 3, 0.0);
+        for (int i = 0; i < kDofCount; ++i)
+          r[static_cast<std::size_t>(i)] = tq[static_cast<std::size_t>(i)] * real;
+        // after the DOFs: the tendon force (uN) of the active swing, stance and tibia flexor units
+        for (std::size_t u = 0; u < legs.units(); ++u) {
+          const auto &unit = legs.unit(u);
+          if (exc[static_cast<std::size_t>(unit.output)] <= 0.0)
+            continue;
+          const auto grp = static_cast<int>(nm_webots::fly::thc_group(legs.geometry(u).name));
+          if (grp > 0)
+            r[static_cast<std::size_t>(kDofCount + grp - 1)] += unit.reading.force_uN;
+          else if (unit.muscle == flexor_unit)
+            r[static_cast<std::size_t>(kDofCount + 2)] += unit.reading.force_uN;
+        }
+        return r;
+      };
+      // Azevedo 2024 Fig. 4 fibre counts (T1; taken for T2/T3, an assumption): swing 9 + 19 + 5,
+      // stance 7 + 18, tibia flexor 26 + 29. The implied force per fibre of each calibrated group
+      // against the tibia flexor's (Azevedo 2020 calibration) is a plausibility check, not a test.
+      constexpr double kSwingFibres = 33.0, kStanceFibres = 25.0, kFlexorFibres = 55.0;
+      for (const char *leg : {"lf", "rf", "lm", "rm", "lh", "rh"}) {
+        const auto leg_id = nm_webots::fly::leg_of_motor(std::string(leg) + "_fti");
+        const int seg = nm_webots::fly::leg_segment(leg_id);
+        const auto &cal = f.legs.calibration(leg_id);
+        const int yaw = dof_index(std::string(leg) + "_thc_yaw"), pitch = dof_index(std::string(leg) + "_thc_pitch"),
+                  rollc = dof_index(std::string(leg) + "_thc_roll"), tita = dof_index(std::string(leg) + "_tita"),
+                  croll = dof_index(std::string(leg) + "_ctr_roll");
+        std::vector<int> swing, stance, dep, lev;
+        for (std::size_t o2 = 0; o2 < f.map.outputs.size(); ++o2) {
+          const auto &spec = f.map.outputs[o2];
+          if (spec.leg != leg_id || spec.effector != nm_webots::fly::Effector::leg_muscle || !spec.inert.empty())
+            continue;
+          if (spec.direct_dof >= 0) {
+            const int t = nm_webots::fly::tarsal_muscle(spec.peripheral_target);
+            if (t > 0)
+              dep.push_back(static_cast<int>(o2));
+            else if (t < 0)
+              lev.push_back(static_cast<int>(o2));
+            continue;
+          }
+          for (int m : spec.muscles) {
+            const auto grp = nm_webots::fly::thc_group(nm_webots::fly::muscle_geometry(m, leg_id).name);
+            if (grp == nm_webots::fly::ThcGroup::swing)
+              swing.push_back(static_cast<int>(o2));
+            else if (grp == nm_webots::fly::ThcGroup::stance)
+              stance.push_back(static_cast<int>(o2));
+          }
+        }
+        std::vector<int> flexors;
+        for (std::size_t o2 = 0; o2 < f.map.outputs.size(); ++o2)
+          if (f.map.outputs[o2].flexor_class >= 0 && f.map.outputs[o2].leg == leg_id)
+            flexors.push_back(static_cast<int>(o2));
+        const double flexor_fibre = full(flexors)[static_cast<std::size_t>(kDofCount + 2)] / kFlexorFibres;
+        const double *wv = nm_webots::fly::kThcForeAftW[seg];
+        const auto limits = [&](std::initializer_list<int> dofs) {
+          std::string t;
+          for (int i : dofs)
+            t += (t.empty() ? "" : "/") + std::to_string(f.legs.torque_limit(i) * real);
+          return t;
+        };
+        for (auto [name, outs, grp] :
+             {std::tuple<const char *, const std::vector<int> *, int>{"thc_protraction", &swing, 1},
+              {"thc_retraction", &stance, 2}}) {
+          const auto r = full(*outs);
+          const double fa = wv[0] * r[static_cast<std::size_t>(yaw)] + wv[1] * r[static_cast<std::size_t>(pitch)] +
+                            wv[2] * r[static_cast<std::size_t>(rollc)];
+          const double target = (grp == 1 ? 1.0 : -1.0) * cal.thc_target[grp] * r4;
+          bool clipped = false;
+          for (int i : {yaw, pitch, rollc})
+            clipped = clipped || std::fabs(r[static_cast<std::size_t>(i)]) >= f.legs.torque_limit(i) * real * 0.9999;
+          const double fibre = r[static_cast<std::size_t>(kDofCount + grp - 1)] / (grp == 1 ? kSwingFibres : kStanceFibres);
+          std::printf("cap_cal %s %s %-16s %2zu MNs: fore-aft %+.2f uN mm (target %+.2f, gain x%.2f, model %+.2f); "
+                      "yaw %+.2f pitch %+.2f roll %+.2f; limits %s%s; tendon %.0f uN = %.1f uN per Az24 fibre "
+                      "(tibia flexor %.1f)\n",
+                      sex(s), leg, name, outs->size(), fa, target, cal.thc_gain[grp], cal.thc_capacity[grp] * r4,
+                      r[static_cast<std::size_t>(yaw)], r[static_cast<std::size_t>(pitch)],
+                      r[static_cast<std::size_t>(rollc)], limits({yaw, pitch, rollc}).c_str(), clipped ? " CLIPPED" : "",
+                      r[static_cast<std::size_t>(kDofCount + grp - 1)], fibre, flexor_fibre);
+          oc << sex(s) << "," << leg << "," << name << "," << outs->size() << "," << fa << "," << target << ","
+             << cal.thc_gain[grp] << "," << limits({yaw, pitch, rollc}) << "\n";
+          check(!outs->empty() && std::fabs(fa / target - 1.0) < 0.02,
+                std::string("cap_cal ") + sex(s) + " " + leg + ": " + name + " full gives the target (2 %)");
+          check(!clipped, std::string("cap_cal ") + sex(s) + " " + leg + ": " + name + " not clipped by a limit");
+        }
+        for (auto [name, outs, depr] : {std::tuple<const char *, const std::vector<int> *, bool>{"tita_depression", &dep, true},
+                                        {"tita_levation", &lev, false}}) {
+          const auto r = full(*outs);
+          const double t = r[static_cast<std::size_t>(tita)];
+          const double target = (depr ? 1.0 : -1.0) * cal.tita_target[depr ? 0 : 1] * r4;
+          std::printf("cap_cal %s %s %-16s %2zu MNs: TiTa %+.2f uN mm (target %+.2f); limit %s\n", sex(s), leg, name,
+                      outs->size(), t, target, limits({tita}).c_str());
+          oc << sex(s) << "," << leg << "," << name << "," << outs->size() << "," << t << "," << target << ",1,"
+             << limits({tita}) << "\n";
+          check(!outs->empty() && std::fabs(t / target - 1.0) < 0.02,
+                std::string("cap_cal ") + sex(s) + " " + leg + ": " + name + " full gives the target (2 %)");
+          check(std::fabs(t) < f.legs.torque_limit(tita) * real,
+                std::string("cap_cal ") + sex(s) + " " + leg + ": " + name + " below the limit");
+        }
+        for (int k = 0; k < 2; ++k) {
+          const double after = cal.roll_capacity[k] * cal.roll_gain[k] * r4;
+          const double want = cal.roll_target * r4;
+          std::printf("cap_cal %s %s ctr_roll_%s (%s): model %.3f uN mm, gain x%.2f -> %.3f (target %.3f); limit %s\n",
+                      sex(s), leg, k == 0 ? "pos" : "neg", nm_webots::fly::ctr_roll_level_name(f.legs.roll_level()),
+                      cal.roll_capacity[k] * r4, cal.roll_gain[k], after, want, limits({croll}).c_str());
+          oc << sex(s) << "," << leg << ",ctr_roll_" << (k == 0 ? "pos" : "neg") << ",0," << after << "," << want << ","
+             << cal.roll_gain[k] << "," << limits({croll}) << "\n";
+          check(cal.roll_capacity[k] > 0.0 && after >= want * 0.9999,
+                std::string("cap_cal ") + sex(s) + " " + leg + ": CTr roll " + (k == 0 ? "+" : "-") +
+                    " capacity reaches the target");
+        }
+      }
     }
   }
 }
