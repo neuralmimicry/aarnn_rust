@@ -1242,7 +1242,8 @@ class FlySenses {
       if (kind == "claw") {
         ch.organ = Organ::feco_claw;
         ch.sign = t[3] == "flex" ? 1 : -1;
-        // set points tile the joint range (Mamiya et al. 2018 Neuron 100:1)
+        // set points tile the joint range (Mamiya et al. 2018 Neuron 100:636-650,
+        // PMID 30293823, doi:10.1016/j.neuron.2018.09.009)
         const auto &d = kDofs[ch.dof];
         const double span = d.max_rad - d.min_rad;
         const double f = (ch.k + 1.0) / (ch.n + 1.0);

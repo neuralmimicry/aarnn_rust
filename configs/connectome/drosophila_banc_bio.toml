@@ -52,6 +52,16 @@ afferent_inputs = true
 [channels]
 sex = "female"
 exclude_groups = []
+# r18: a leg campaniform pool with fewer afferents than fields (BANC v888 and the male CNS v1.0
+# type 2 SNpp53 per mid/hind leg for 5 fields; the male rf leg has 2) gives each afferent one
+# whole field, trochanteral first: in stick insects, forces on the trochanteral receptors give
+# positive feedback to the depressor in all legs (Zill et al. 2018 J Neurophysiol 120:1807-1823,
+# PMID 30020837, doi:10.1152/jn.00371.2018).
+# Which afferent takes the dorsal field is a documented choice (the lower BANC/body id; the
+# connectomes do not annotate the field). The femoral, tibial and tarsal fields of those legs
+# keep no afferent: a documented data gap (channel_fields_without_an_afferent in the report).
+one_field_pools = ["cs_"]
+field_priority = ["_trd", "_trv"]
 
 # Sign per presynaptic transmitter (verified, else predicted). Aminergic cells
 # also act through the runner's neuromodulation (type Neuromodulatory:<nt>);

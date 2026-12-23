@@ -555,6 +555,19 @@ pub struct BioChannels {
     pub exclude_groups: Vec<String>,
     #[serde(default)]
     pub exclude_reason: String,
+    /// Pools of these channel groups (prefix match on `group`) that have
+    /// fewer afferents than fields (a field is one contract group) give
+    /// each afferent one whole field instead of a share of every field: an
+    /// afferent is one sensillum, and a sensillum sits in one field. Fields
+    /// are taken in `field_priority` order, then in contract order; fields
+    /// past the last afferent keep no afferent and are reported
+    /// (`channel_fields_without_an_afferent`). Empty: the round-robin deal
+    /// for every pool.
+    #[serde(default)]
+    pub one_field_pools: Vec<String>,
+    /// Field order for `one_field_pools` (suffix match on `group`).
+    #[serde(default)]
+    pub field_priority: Vec<String>,
 }
 
 /// Which transmitter a cell takes, decided for the whole dataset before any
@@ -807,6 +820,9 @@ pub struct Layout {
     pub groups: Vec<ChannelGroup>,
     /// Groups left out of this body and why.
     pub groups_skipped: BTreeMap<String, String>,
+    /// `channels.one_field_pools`: fields (groups) of a pool with fewer
+    /// afferents than fields that got no afferent, and why.
+    pub fields_without_afferent: BTreeMap<String, String>,
     /// Transduction entries: (afferent, channel, share of the weight).
     pub feeds: Vec<(u32, u32, f64)>,
     /// Effector units: the MN each one reads, and its mapping.
@@ -926,6 +942,62 @@ fn pool_members(
     let n = extra.len();
     members.extend(extra);
     (members, n)
+}
+
+/// The channels each of a pool's `n` afferents (sorted as `pool_members`
+/// gives them) transduces, each with a 1/len share of the weight, and the
+/// fields (contract groups) left without an afferent.
+///   - `n` >= channels: one channel each, round-robin (afferents beyond the
+///     channels repeat them);
+///   - fewer afferents than channels: round-robin over the channels, so an
+///     afferent shares several channels, possibly of different fields;
+///   - `one_field` (`channels.one_field_pools`) with fewer afferents than
+///     fields: afferent j takes every channel of the j-th field, the fields
+///     ordered by the first `one_field` suffix their group ends with, then in
+///     contract order; the fields past `n` keep no afferent.
+fn deal_pool<'a>(
+    n: usize,
+    chans: &[u32],
+    group_of: impl Fn(u32) -> Option<&'a str>,
+    one_field: Option<&[String]>,
+) -> (Vec<Vec<u32>>, Vec<String>) {
+    let mut feeds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    if n == 0 || chans.is_empty() {
+        return (feeds, Vec::new());
+    }
+    // fields in contract order, each with its channels
+    let mut fields: Vec<(String, Vec<u32>)> = Vec::new();
+    for &c in chans {
+        let g = group_of(c).unwrap_or("").to_string();
+        match fields.iter_mut().find(|(k, _)| *k == g) {
+            Some(f) => f.1.push(c),
+            None => fields.push((g, vec![c])),
+        }
+    }
+    if let Some(priority) = one_field.filter(|_| n < fields.len()) {
+        let rank = |g: &str| {
+            priority
+                .iter()
+                .position(|s| g.ends_with(s.as_str()))
+                .unwrap_or(priority.len())
+        };
+        // stable: equal ranks keep the contract order
+        fields.sort_by_key(|(g, _)| rank(g.as_str()));
+        for (j, f) in feeds.iter_mut().enumerate() {
+            f.extend(fields[j].1.iter().copied());
+        }
+        return (feeds, fields[n..].iter().map(|(g, _)| g.clone()).collect());
+    }
+    if n >= chans.len() {
+        for (j, f) in feeds.iter_mut().enumerate() {
+            f.push(chans[j % chans.len()]);
+        }
+    } else {
+        for (k, &c) in chans.iter().enumerate() {
+            feeds[k % n].push(c);
+        }
+    }
+    (feeds, Vec::new())
 }
 
 /// Cross-references from BANC for the male CNS: male CNS type -> (BANC
@@ -1141,6 +1213,7 @@ fn layout(
         channels: Vec::new(),
         groups,
         groups_skipped: BTreeMap::new(),
+        fields_without_afferent: BTreeMap::new(),
         feeds: Vec::new(),
         outputs: Vec::new(),
         output_map: Vec::new(),
@@ -1258,7 +1331,9 @@ fn layout(
     // 3. Contract channels. Groups with the same selector share one pool of
     //    afferents; a pool's neurons (sorted by id) are dealt round-robin to
     //    its channels, and a pool with fewer neurons than channels lets
-    //    channels share a neuron (each with a share of the weight). With
+    //    channels share a neuron (each with a share of the weight), except
+    //    that a `channels.one_field_pools` pool with fewer neurons than
+    //    fields gives each neuron one whole field (`deal_pool`). With
     //    [vision], the eye groups have a channel per ommatidium and each
     //    R7/R8 drives the channel of its column's ommatidium.
     let sensory: Vec<u32> = (0..ds.neurons.len() as u32)
@@ -1435,15 +1510,32 @@ fn layout(
         if members.is_empty() {
             continue;
         }
-        let mut feeds: Vec<Vec<u32>> = vec![Vec::new(); members.len()];
-        if members.len() >= chans.len() {
-            for (j, f) in feeds.iter_mut().enumerate() {
-                f.push(chans[j % chans.len()]);
-            }
-        } else {
-            for (k, &c) in chans.iter().enumerate() {
-                feeds[k % members.len()].push(c);
-            }
+        let group_of = |c: u32| {
+            lay.channels[c as usize]
+                .group
+                .map(|g| lay.groups[g].group.as_str())
+        };
+        let one_field = pool_groups.iter().any(|g| {
+            cfg.channels
+                .one_field_pools
+                .iter()
+                .any(|p| g.starts_with(p.as_str()))
+        });
+        let (feeds, unfed) = deal_pool(
+            members.len(),
+            chans,
+            group_of,
+            one_field.then_some(cfg.channels.field_priority.as_slice()),
+        );
+        for f in unfed {
+            lay.fields_without_afferent.insert(
+                f,
+                format!(
+                    "{} afferent(s) for {} fields: one field per afferent (channels.one_field_pools)",
+                    members.len(),
+                    pool_groups.len()
+                ),
+            );
         }
         for (j, &i) in members.iter().enumerate() {
             taken.insert(i);
@@ -3335,6 +3427,7 @@ fn reports(
             "effector_units_unresolved": unresolved,
             "motor_neurons_without_an_effector_unit": lay.mn_without_unit,
             "channel_groups_skipped": lay.groups_skipped,
+            "channel_fields_without_an_afferent": lay.fields_without_afferent,
             "max_total_neurons": max_total,
         },
         "edges": {
@@ -3856,6 +3949,7 @@ mod tests {
                 group("brs_lf_ta", &["dros_s_brs_lf_ta_0", "dros_s_brs_lf_ta_1"]),
             ],
             groups_skipped: BTreeMap::new(),
+            fields_without_afferent: BTreeMap::new(),
             // cell 3 is shared by the bristle and the type channel
             feeds: vec![
                 (4, 1, 1.0),
@@ -3906,6 +4000,37 @@ mod tests {
         assert_eq!(lay.r16, vec![(0, 7, 3.0)]);
         assert_eq!(lay.afferent_split, Some([2, 5]));
         assert!(lay.channels[2..5].iter().all(|c| c.group == Some(2)));
+    }
+
+    #[test]
+    fn deal_pool_gives_one_field_per_afferent_when_afferents_are_short() {
+        // a mid-leg campaniform pool: five fields of two threshold channels
+        // (contract order trd, trv, fe, ti, ta), channels 10..19
+        let groups = ["cs_lm_trd", "cs_lm_trv", "cs_lm_fe", "cs_lm_ti", "cs_lm_ta"];
+        let chans: Vec<u32> = (10..20).collect();
+        let group_of = |c: u32| Some(groups[((c - 10) / 2) as usize]);
+        // the round-robin deal: two afferents share all five fields
+        let (rr, unfed) = deal_pool(2, &chans, group_of, None);
+        assert_eq!(rr, vec![vec![10, 12, 14, 16, 18], vec![11, 13, 15, 17, 19]]);
+        assert!(unfed.is_empty());
+        // one field per afferent, trochanteral first
+        let prio = ["_trd".to_string(), "_trv".to_string()];
+        let (one, unfed) = deal_pool(2, &chans, group_of, Some(&prio[..]));
+        assert_eq!(one, vec![vec![10, 11], vec![12, 13]]);
+        assert_eq!(unfed, ["cs_lm_fe", "cs_lm_ti", "cs_lm_ta"]);
+        // the priority decides the order, contract order breaks ties
+        let prio_v = ["_trv".to_string()];
+        let (one, unfed) = deal_pool(3, &chans, group_of, Some(&prio_v[..]));
+        assert_eq!(one, vec![vec![12, 13], vec![10, 11], vec![14, 15]]);
+        assert_eq!(unfed, ["cs_lm_ti", "cs_lm_ta"]);
+        // as many afferents as fields or more: the round-robin deal stands
+        let (rr5, unfed) = deal_pool(5, &chans, group_of, Some(&prio[..]));
+        assert_eq!(rr5, deal_pool(5, &chans, group_of, None).0);
+        assert_eq!(rr5[0], vec![10, 15]);
+        assert!(unfed.is_empty());
+        let (rr12, _) = deal_pool(12, &chans, group_of, Some(&prio[..]));
+        assert_eq!(rr12[10], vec![10]);
+        assert!(rr12.iter().all(|f| f.len() == 1));
     }
 
     #[test]

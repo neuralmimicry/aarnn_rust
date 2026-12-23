@@ -22,8 +22,16 @@
 //   - wing steering and tension muscles: one spike per wingbeat at hover gives their hover
 //     activation (tonic classes 0.5), so full excitation is two spikes per hover wingbeat
 //     (2 x 218 Hz, the male's beat scaled by his length ratio);
-//   - leg, proboscis and other muscles: 100 Hz, the order of a fused tetanus of a fast
-//     insect leg muscle (estimate: no Drosophila force-frequency curve was found).
+//   - leg, proboscis and other muscles: 100 Hz on this decoder's clock, the brain's (model)
+//     time, so the trace's tau is 10 ms model (3.5 ms real). With the muscle's activation
+//     kinetics (fly_muscles.hpp) that reproduces Azevedo et al. 2020's measured tibia-flexor
+//     twitches (eLife 9:e56754, PMID 32490810, doi:10.7554/eLife.56754: about 10 / 1 / <0.1 uN
+//     per spike for fast / intermediate / slow units, two spikes about 1.6x one): the body-model
+//     check fti_cal gives 12.2 / 1.07 / 0.009 uN and 1.65x (r18 audit, LOCAL_CHANGES.md). The
+//     100 Hz is not a real-time fusion rate (no Drosophila force-frequency curve was found): in
+//     real Hz, a regular train gives about 0.56 activation at 100 Hz and 0.98 at 200 Hz, so the
+//     twitches fuse at about 130-200 Hz real (the 7.6 ms real hold before relaxation). A 100 Hz
+//     REAL scale (35.4 Hz here) doubles the single twitch (23.1 uN fast) and was not adopted.
 
 #include <algorithm>
 #include <cmath>

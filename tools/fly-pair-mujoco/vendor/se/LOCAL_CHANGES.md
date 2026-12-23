@@ -760,3 +760,51 @@ RNG and reproducibility (audited 23 Dec):
 - No draw sits inside a rayon parallel block.
 - The import seeds the runner's `rng` from the snapshot's `rng_seed`, or from a fixed constant when the snapshot has none, never from entropy. Both nets_v9_bind snapshots carry `"rng_seed":7`.
 - The brain-pane replays drifted from the closed loop after 4.014 s. The cause was the replay's row time, `4.014 x 1000 = 4014.0000000000005` ms, which skipped that row. It was fixed in `src/ui.rs` `replay_row_ms` (77f700c0) before the r16 UI build.
+
+## r18: one campaniform field per afferent, 26 hair plates, citation fixes, time-base audit (23 Dec 2026)
+
+r18 = r17 + this section. It runs after prod60's UI captures and before the r17 sensitivity
+variants (coordinator, 23 Dec). The world's behaviour is r17's. The changes are in the import
+(`nets_v10_r18`, a new directory) and in comments.
+
+Why: the prod60 roll analysis found the depressor MNs nearly silent while the levators fire
+5-13 Hz real (female hind depressors 0-0.9 Hz). The net CTr muscle torque is about 0.5 % of the
+rating, and the hind legs carry 64 % (female) and 81 % (male) of the load. No sign error was found:
+every CTr pitch unit turns the joint the way its BANC or MANC muscle annotation names, on all 12
+legs (`target/flyc/scripts/ctr_units_summary.py`).
+
+| Item | Change | Label and source |
+|---|---|---|
+| Sparse campaniform pools | A leg CS pool with fewer afferents than fields gives each afferent one whole field (both of its threshold channels at 1/2), trochanteral first: trd, then trv. Before r18, the pool's 2 afferents were dealt round-robin over the 10 channels, so each one carried all five fields at 1/5. This affects the mid and hind legs (2 SNpp53 each in BANC v888 and the male CNS v1.0) and the male rf leg (2). Importer: `channels.one_field_pools = ["cs_"]`, `field_priority = ["_trd", "_trv"]`, `bio.rs deal_pool` | [M] in stick insects, forces on the trochanteral receptors give positive feedback to the depressor in all legs (Zill et al. 2018 J Neurophysiol 120:1807-1823, PMID 30020837, doi:10.1152/jn.00371.2018). DOCUMENTED CHOICE: the lower BANC or body id takes the dorsal field, because the connectomes do not annotate fields. DATA GAP: the femoral, tibial and tarsal fields of these legs keep no afferent (report `channel_fields_without_an_afferent`) |
+| Hair plates | 26 BANC orphan hair plates (annotated `joint_angle`) bound by `binding/afferent_bindings_banc_r18.import.csv` (the 63 r16 bindings + 26). Front legs: all 13 go to the trochanter pool (`hp_*f_tr_flex`). Mid and hind legs: one pool per leg, so 13 go there | Floor: the SNta rule (`roll_bindgap_loo.py`, hair-plate floor 0.25); every one of the 26 is at or above it, and its connectivity pick equals its annotation. Front coxa or trochanter by connectivity: leave-one-out over the 52 bound front hair plates was 100 % right at every margin, and the 13 orphans pick trochanter with margins 0.19-0.55 (`roll_hp_split.py`, `preview/roll_diag/roll_hp_split.json`). No other proprioceptive orphan is bound (coordinator: not on annotation alone) |
+| CS-like orphans | none bound. 39 orphans' outputs best match a CS pool: 32 on the front legs (most are hair-plate-annotated SNpp45/52) and 7 on the mid and hind legs (two rh SNta21 pick the opposite side's pool) | `preview/roll_diag/roll_bindgap_loo.json` candidate_detail. DATA GAP: BANC v888 has almost no mid/hind CS candidates |
+| Citations | Mamiya et al. 2018 Neuron 100:636-650, PMID 30293823, doi:10.1016/j.neuron.2018.09.009 (it was "Neuron 100:1" in `fly_senses.hpp`). The contract's "Mamiya et al. 2018 Nat Neurosci 21:1324" entry, which is not on PubMed, is removed. Dinges et al. 2021 J Comp Neurol 529:905-925, PMID 32678470, doi:10.1002/cne.24987 (it was doi:10.1002/cne.25092). Mamiya et al. 2023 PMID 37562405 | verified on PubMed |
+
+Time-base audit (coordinator: every `*_hz` or tau constant in `fly_mn_rate_drive.hpp`, `fly_senses.hpp` and `fly_wings.hpp` checked for a model-against-real slip):
+
+| Constant | Clock | Intended basis | Finding |
+|---|---|---|---|
+| Leg, proboscis and other MN full rate, 100 Hz (`fly_mn_rate_drive.hpp`) | model (brain) | the comment called it a fused tetanus, an estimate | NOT A SLIP. With the muscle's activation kinetics, the 10 ms model trace reproduces Azevedo et al. 2020's measured tibia-flexor twitches (eLife 9:e56754, PMID 32490810, doi:10.7554/eLife.56754): fti_cal gives 12.2 / 1.07 / 0.009 uN for one spike of a fast / intermediate / slow MN against about 10 / 1 / <0.1 uN, and two spikes give 1.65x one against about 1.6x. A 100 Hz REAL scale (35.4 Hz model) gave 23.1 / 2.02 / 0.023 uN and 1.48x, and was not adopted (`target/flyc/feet/fti_cal_r18` on sm01). Only the comment changes: twitches fuse at about 130-200 Hz real |
+| Wing steering and tension full rate, 2 x the hover beat | model | one spike per wingbeat (real Hz) gives hover activation 0.5 | FOUND, NOT APPLIED. By its label it is in the wrong clock: one spike per model wingbeat gives 0.18. Changing it would also change `kLatchMargin` (0.1, [D]: one isolated twitch, about 0.08, must never switch the latch). With the label's scale, one b2 spike peaks at about 0.15 and two spikes in successive frames at about 0.25-0.28. Before r19 it is tested against measured steering-muscle twitch and summation data, fti_cal-style. It counts as a slip only if the current value misses the measurement. If it changes, the margin is re-derived by its own rule in the same change |
+| Power MN full rate 20 Hz, on/off 2.2 / 1.2 Hz, hover 5 Hz, rate window 200 ms (`fly_wings.hpp`) | model scale, thresholds and hover converted from real (r17) | real (G&D 2006, Iyengar & Wu 2014) | no slip (r17) |
+| Wing open/fold tau 4.8 / 50 ms, twitch rise/decay 1 / 4 ms, song and pulse resonances, thorax phase (`fly_wings.hpp`) | real, converted with `time_stretch()` | real | no slip |
+| Afferent rates (`r_max`, `r_spont`), adaptation taus, onset timers, photoreceptor clock, renewal dead time (`fly_senses.hpp`) | real: integrated over `real_seconds(dt)` | real | no slip. The CS damping term converts the real qdot to model units on purpose |
+
+Also flagged, unchanged: the front and hind CTr depressor capacity is in uncalibrated musculoskeletal
+units (female full isometric 7.6 / 10.5 uN mm, against 152 on the TTM-calibrated middle legs; the
+TTM is the jump muscle). DATA GAP: no T1/T3 trochanter depressor force was found. No standing
+depressor or levator rates were found for Drosophila either. Azevedo 2020 records slow tibia
+flexors at about 30 Hz tonic in a glued fly, with fast and intermediate units silent.
+
+Checks (`target/flyc/scripts/job_r18_*.sh`): the importer's `bio::` unit tests, including
+`deal_pool_gives_one_field_per_afferent_when_afferents_are_short`, and its fixture test; the
+r17 world test set; `cs_feed_check.py` (no sparse-pool afferent carries two fields, and trd and
+trv are fed); then r17's acceptance metrics (`job_metrics.sh`). The coordinator's r18 metrics,
+against r17 central (`r18_summary.py`):
+- depressor and levator MN rates per leg;
+- net CTr torque;
+- load share per leg;
+- each pad's attached fraction and holding force;
+- campaniform afferent rates per field;
+- roll drift rate over 6 s.
+Nothing here forces depressor tone. The question is whether it appears.
