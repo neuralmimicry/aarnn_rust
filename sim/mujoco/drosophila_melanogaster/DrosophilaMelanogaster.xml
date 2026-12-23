@@ -48,7 +48,7 @@
   <default>
     <default class="f_fly">
       <default class="f_visual"><geom type="mesh" contype="0" conaffinity="0" group="1" density="0"/></default>
-      <default class="f_collider"><geom contype="2" conaffinity="5" group="3" condim="3" rgba="0.9 0.2 0.2 0.4"/></default>
+      <default class="f_collider"><geom contype="2" conaffinity="5" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" rgba="0.9 0.2 0.2 0.4"/></default>
       <default class="f_foot"><geom contype="2" conaffinity="5" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" rgba="0.9 0.2 0.2 0.4"/></default>
       <default class="f_pad"><geom contype="2" conaffinity="5" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" mass="0" margin="4.000000e-5" gap="4.000000e-5" rgba="0.95 0.6 0.2 0.5"/></default>
       <default class="f_gust"><site group="5" rgba="0.2 0.6 1 0.6"/></default>
@@ -181,7 +181,7 @@
       <geom name="f_thorax_vis0" class="f_visual" mesh="f_mesh_thorax" material="f_mat_thorax"/>
       <geom name="f_thorax_vis1" class="f_visual" mesh="f_mesh_thorax_bristles" material="f_mat_bristle"/>
       <geom name="f_thorax_vis2" class="f_visual" mesh="f_mesh_halteres" material="f_mat_haltere"/>
-      <geom name="f_thorax_col0" class="f_collider" type="capsule" fromto="-0.004276 4.113682e-21 -0.0011327 -0.0042593 -3.477699e-21 5.027547e-4" size="0.0033655"/>
+      <geom name="f_thorax_col0" class="f_collider" type="mesh" mesh="f_mesh_thorax" density="0"/>
       <body name="f_lw_stroke_link" pos="-0.0053065 0.00316 0.0011554" quat="0.736679 0.0319953 0.0349406 0.674581">
         <joint name="f_lw_stroke" type="hinge" pos="0 0 0" axis="1.734723e-18 0 -1" limited="false" armature="1e-12" range="-0.05 3.0828493"/>
         <inertial pos="0 0 0" mass="1e-09" diaginertia="1e-15 1e-15 1e-15"/>
@@ -224,7 +224,8 @@
           <geom name="f_head_vis4" class="f_visual" mesh="f_mesh_ocellar_triangle" material="f_mat_ocellar_triangle"/>
           <geom name="f_head_vis5" class="f_visual" mesh="f_mesh_ocelli" material="f_mat_ocellus"/>
           <geom name="f_head_vis6" class="f_visual" mesh="f_mesh_head_bristles" material="f_mat_bristle"/>
-          <geom name="f_head_col0" class="f_collider" type="capsule" fromto="0.0018803 -0.0012709 5.310069e-5 0.0018803 0.0012709 5.310069e-5" size="0.0020479"/>
+          <geom name="f_head_col0" class="f_collider" type="mesh" mesh="f_mesh_head" density="0"/>
+          <geom name="f_head_col1" class="f_collider" type="mesh" mesh="f_mesh_eyes" density="0"/>
           <camera name="f_l_eye_cam" pos="0.001608 0.00304 1.360000e-4" xyaxes="0.8915683 -0.4528863 0 3.606454e-4 7.099796e-4 0.9999997" fovy="157" resolution="225 256"/>
           <camera name="f_r_eye_cam" pos="0.001608 -0.00304 1.360000e-4" xyaxes="-0.8915672 -0.4528857 -0.0015927 -0.0017806 -1.131079e-5 0.9999984" fovy="157" resolution="225 256"/>
           <body name="f_rostrum" pos="0.00344 0 -5.920000e-4" quat="0.9971888 0 0.0749297 0">
@@ -280,7 +281,11 @@
         <geom name="f_abdomen_vis2" class="f_visual" mesh="f_mesh_abdomen4" material="f_mat_abdomen"/>
         <geom name="f_abdomen_vis3" class="f_visual" mesh="f_mesh_abdomen5" material="f_mat_abdomen"/>
         <geom name="f_abdomen_vis4" class="f_visual" mesh="f_mesh_abdomen6" material="f_mat_abdomen_tip"/>
-        <geom name="f_abdomen_col0" class="f_collider" type="capsule" fromto="-0.0076974 4.390552e-22 -2.365058e-4 -0.0034416 -2.752239e-22 -2.236019e-4" size="0.0034011"/>
+        <geom name="f_abdomen_col0" class="f_collider" type="mesh" mesh="f_mesh_abdomen12" density="0"/>
+        <geom name="f_abdomen_col1" class="f_collider" type="mesh" mesh="f_mesh_abdomen3" density="0"/>
+        <geom name="f_abdomen_col2" class="f_collider" type="mesh" mesh="f_mesh_abdomen4" density="0"/>
+        <geom name="f_abdomen_col3" class="f_collider" type="mesh" mesh="f_mesh_abdomen5" density="0"/>
+        <geom name="f_abdomen_col4" class="f_collider" type="mesh" mesh="f_mesh_abdomen6" density="0"/>
         <site name="f_GUST_OVIPOSITOR_TASTE" class="f_gust" pos="-0.0099448 0 -5.413683e-4" size="8.000000e-5"/>
       </body>
       <body name="f_lf_thc_link" pos="-0.0014564 0.001376 -0.0017098" quat="0.9666233 -0.1467744 0.209265 -0.0174615">

@@ -50,7 +50,7 @@
   <default>
     <default class="m_fly">
       <default class="m_visual"><geom type="mesh" contype="0" conaffinity="0" group="1" density="0"/></default>
-      <default class="m_collider"><geom contype="4" conaffinity="3" group="3" condim="3" rgba="0.9 0.2 0.2 0.4"/></default>
+      <default class="m_collider"><geom contype="4" conaffinity="3" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" rgba="0.9 0.2 0.2 0.4"/></default>
       <default class="m_foot"><geom contype="4" conaffinity="3" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" rgba="0.9 0.2 0.2 0.4"/></default>
       <default class="m_pad"><geom contype="4" conaffinity="3" group="3" condim="3" priority="1" solref="0.0005 1" solimp="0.95 0.99 0.0001" mass="0" margin="4.000000e-5" gap="4.000000e-5" rgba="0.95 0.6 0.2 0.5"/></default>
       <default class="m_gust"><site group="5" rgba="0.2 0.6 1 0.6"/></default>
@@ -187,7 +187,7 @@
       <geom name="m_thorax_vis0" class="m_visual" mesh="m_mesh_thorax" material="m_mat_thorax"/>
       <geom name="m_thorax_vis1" class="m_visual" mesh="m_mesh_thorax_bristles" material="m_mat_bristle"/>
       <geom name="m_thorax_vis2" class="m_visual" mesh="m_mesh_halteres" material="m_mat_haltere"/>
-      <geom name="m_thorax_col0" class="m_collider" type="capsule" fromto="-0.0037628 3.620040e-21 -9.967622e-4 -0.0037482 -3.060375e-21 4.424242e-4" size="0.0029616"/>
+      <geom name="m_thorax_col0" class="m_collider" type="mesh" mesh="m_mesh_thorax" density="0"/>
       <body name="m_lw_stroke_link" pos="-0.0046697 0.0027808 0.0010168" quat="0.736679 0.0319953 0.0349406 0.674581">
         <joint name="m_lw_stroke" type="hinge" pos="0 0 0" axis="1.734723e-18 0 -1" limited="false" armature="1e-12" range="-0.05 3.0828493"/>
         <inertial pos="0 0 0" mass="1e-09" diaginertia="1e-15 1e-15 1e-15"/>
@@ -230,7 +230,8 @@
           <geom name="m_head_vis4" class="m_visual" mesh="m_mesh_ocellar_triangle" material="m_mat_ocellar_triangle"/>
           <geom name="m_head_vis5" class="m_visual" mesh="m_mesh_ocelli" material="m_mat_ocellus"/>
           <geom name="m_head_vis6" class="m_visual" mesh="m_mesh_head_bristles" material="m_mat_bristle"/>
-          <geom name="m_head_col0" class="m_collider" type="capsule" fromto="0.0016547 -0.0011184 4.672861e-5 0.0016547 0.0011184 4.672861e-5" size="0.0018022"/>
+          <geom name="m_head_col0" class="m_collider" type="mesh" mesh="m_mesh_head" density="0"/>
+          <geom name="m_head_col1" class="m_collider" type="mesh" mesh="m_mesh_eyes" density="0"/>
           <camera name="m_l_eye_cam" pos="0.001415 0.0026752 1.196800e-4" xyaxes="0.8915683 -0.4528863 0 3.606454e-4 7.099796e-4 0.9999997" fovy="157" resolution="225 256"/>
           <camera name="m_r_eye_cam" pos="0.001415 -0.0026752 1.196800e-4" xyaxes="-0.8915672 -0.4528857 -0.0015927 -0.0017806 -1.131079e-5 0.9999984" fovy="157" resolution="225 256"/>
           <body name="m_rostrum" pos="0.0030272 0 -5.209600e-4" quat="0.9971888 0 0.0749297 0">
@@ -287,7 +288,11 @@
         <geom name="m_abdomen_vis3" class="m_visual" mesh="m_mesh_abdomen5" material="m_mat_abdomen_dark"/>
         <geom name="m_abdomen_vis4" class="m_visual" mesh="m_mesh_genitalia_male" material="m_mat_genitalia"/>
         <geom name="m_abdomen_vis5" class="m_visual" mesh="m_mesh_abdomen6_male" material="m_mat_abdomen_dark"/>
-        <geom name="m_abdomen_col0" class="m_collider" type="capsule" fromto="-0.0067737 3.863686e-22 -2.081251e-4 -0.0030286 -2.421971e-22 -1.967697e-4" size="0.002993"/>
+        <geom name="m_abdomen_col0" class="m_collider" type="mesh" mesh="m_mesh_abdomen12" density="0"/>
+        <geom name="m_abdomen_col1" class="m_collider" type="mesh" mesh="m_mesh_abdomen3" density="0"/>
+        <geom name="m_abdomen_col2" class="m_collider" type="mesh" mesh="m_mesh_abdomen4" density="0"/>
+        <geom name="m_abdomen_col3" class="m_collider" type="mesh" mesh="m_mesh_abdomen5" density="0"/>
+        <geom name="m_abdomen_col4" class="m_collider" type="mesh" mesh="m_mesh_abdomen6_male" density="0"/>
       </body>
       <body name="m_lf_thc_link" pos="-0.0012816 0.0012109 -0.0015047" quat="0.9666233 -0.1467744 0.209265 -0.0174615">
         <joint name="m_lf_thc_yaw" type="hinge" pos="0 0 0" axis="0.9455186 3.469447e-18 0.3255682" range="-0.300294 0.571206" stiffness="2.456352e-6" damping="6.517439e-6"/>

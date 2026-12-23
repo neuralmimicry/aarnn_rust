@@ -25,7 +25,11 @@
        for shaking, and of armature for holding a limp fly on a wall) was measured with the
        adhesion band bug (E1, fixed in fly_feet.hpp in round 9) and is superseded.
        Collision filter: world contype 1 / conaffinity 6; female 2 / 5; male 4 / 3, so a fly never
-       touches itself but touches the world and the other fly.
+       touches itself but touches the world and the other fly. Body colliders (23 Dec 2026): the
+       head, thorax and abdomen collide through the convex hulls of their own cuticle meshes, and
+       every body collider has the tarsi's stiff contact (solref 0.5 ms model); with the fitted
+       capsules and MuJoCo's default 20 ms the two flies sat up to 117 um (real) inside each
+       other (tools/fly-pair-mujoco/tests foot_adhesion_tests fly_contact: 0.24 um now).
        Surface chemistry for the flies' taste and smell is in <custom> (nm_substances / nm_odours,
        the same description strings the Webots worlds use). -->
   <compiler angle="radian" autolimits="true"/>

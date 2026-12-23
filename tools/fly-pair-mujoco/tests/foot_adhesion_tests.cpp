@@ -10,7 +10,7 @@
 //   g++ -std=c++20 -O2 -I.. -I../vendor/se -I$MUJOCO/include foot_adhesion_tests.cpp
 //       -L$MUJOCO/lib -lmujoco -Wl,-rpath,$MUJOCO/lib -o foot_adhesion_tests
 //   ./foot_adhesion_tests ARENA.xml FEMALE_LABELS.json MALE_LABELS.json OUT_DIR TEST...
-// TEST: hold | pull | step | floor | senses | walk | tension (each writes OUT_DIR/<test>.jsonl; hold also
+// TEST: hold | pull | step | floor | senses | walk | tension | fly_contact (each writes OUT_DIR/<test>.jsonl; hold also
 // writes one physics_trace.jsonl per case for render_trace.py). Exits non-zero on a failed
 // check.
 //
@@ -1765,12 +1765,18 @@ void test_shear_probe(Bench &b, const std::string &out) {
       const auto clearance = [&](const char *when) {
         std::string line;
         for (const char *part : {"head", "thorax", "abdomen"}) {
-          const std::string gname = std::string(b.fly().prefix) + part + "_col0";
-          const int g = mj_name2id(b.w.m, mjOBJ_GEOM, gname.c_str());
+          // every collider of the part (the trunk collides through its cuticle hulls, one per
+          // mesh: the abdomen has one per segment)
+          const std::string bname = std::string(b.fly().prefix) + part;
+          const int body = mj_name2id(b.w.m, mjOBJ_BODY, bname.c_str());
           double best = 1e9;
-          for (int h = 0; g >= 0 && h < b.w.m->ngeom; ++h)
-            if (on_pose_surface(b.w.m, h, p.name))
-              best = std::min(best, static_cast<double>(mj_geomDistance(b.w.m, b.w.d, g, h, 0.05, nullptr)));
+          for (int g = 0; body >= 0 && g < b.w.m->ngeom; ++g) {
+            if (b.w.m->geom_bodyid[g] != body || (b.w.m->geom_contype[g] == 0 && b.w.m->geom_conaffinity[g] == 0))
+              continue;
+            for (int h = 0; h < b.w.m->ngeom; ++h)
+              if (on_pose_surface(b.w.m, h, p.name))
+                best = std::min(best, static_cast<double>(mj_geomDistance(b.w.m, b.w.d, g, h, 0.05, nullptr)));
+          }
           char one[96];
           std::snprintf(one, sizeof one, " %s %.3f mm", part, best / kBodyScale * 1e3);
           line += one;
@@ -2478,6 +2484,155 @@ void test_fti_cal(Bench &b, const std::string &out) {
   }
 }
 
+// Fly-fly contact (preview issue 4a, 23 Dec 2026): the two bodies must not pass through each
+// other. In the 6 s preview of 22 Dec the female's abdomen capsule and the male's thorax
+// capsule sat 70-84 um (real) inside each other from 1.5 s on (MuJoCo's default 20 ms contact
+// time constant on the body colliders), and the cuticle meshes reach up to 196 um (thorax),
+// 105 um (head) and 81 um (abdomen) beyond those capsules. Physics only, no network:
+//  1. every cuticle visual of the head, thorax and abdomen (materials thorax, head, eye,
+//     abdomen*) has a collider of the same mesh on its body (MuJoCo collides a mesh through
+//     its convex hull, so the cuticle cannot be inside the other fly unseen);
+//  2. the female is set down on the floor, the male is lowered onto her abdomen until the
+//     first fly-fly contact and dropped from 20 um above it; both run limp (no MN drive,
+//     adhesion on) for 400 ms of fly time. The deepest fly-fly contact and the deepest
+//     contact of a body or leg collider (not a tarsus) on the world, over the last 300 ms,
+//     must be within kMaxSinkUm; the deepest overlap of the two flies' cuticle hulls at the
+//     end (mj_geomDistance on the visual meshes) too.
+void test_fly_contact(Bench &b, const std::string &out) {
+  constexpr double kMaxSinkUm = 10.0;
+  std::ofstream o(out + "/fly_contact.jsonl");
+  const mjModel *m = b.w.m;
+  const auto gname = [&](int g) {
+    const char *n = mj_id2name(m, mjOBJ_GEOM, g);
+    return std::string(n ? n : "");
+  };
+  const auto cuticle = [&](int g) {
+    if (m->geom_type[g] != mjGEOM_MESH || m->geom_contype[g] != 0 || m->geom_conaffinity[g] != 0 ||
+        m->geom_matid[g] < 0)
+      return false;
+    const char *mn = mj_id2name(m, mjOBJ_MATERIAL, m->geom_matid[g]);
+    const std::string mat = mn ? mn : "";
+    for (const char *k : {"_mat_thorax", "_mat_head", "_mat_eye", "_mat_abdomen"})
+      if (mat.find(k) != std::string::npos)
+        return true;
+    return false;
+  };
+  std::array<std::vector<int>, 2> vis;
+  for (int s = 0; s < 2; ++s) {
+    const Fly &f = b.w.fly[s];
+    for (int body : {f.root, f.head, f.abdomen}) {
+      for (int g = 0; g < m->ngeom; ++g) {
+        if (m->geom_bodyid[g] != body || !cuticle(g))
+          continue;
+        vis[static_cast<std::size_t>(s)].push_back(g);
+        bool backed = false;
+        for (int h = 0; h < m->ngeom && !backed; ++h)
+          backed = m->geom_bodyid[h] == body && m->geom_type[h] == mjGEOM_MESH && m->geom_contype[h] != 0 &&
+                   m->geom_dataid[h] == m->geom_dataid[g];
+        check(backed, std::string("fly_contact ") + sex(s) + ": cuticle visual " + gname(g) +
+                          " has a collider of its own mesh");
+      }
+    }
+  }
+  const double um = 1e6 / kBodyScale;  // real um per model m
+  b.reset(0, poses()[0], true);
+  b.run(300.0);  // the female settles on the floor (limp)
+  Fly &fe = b.w.fly[0], &ma = b.w.fly[1];
+  const auto root_of = [&](int g) { return m->body_rootid[m->geom_bodyid[g]]; };
+  const int fr = m->body_rootid[fe.root], mr = m->body_rootid[ma.root];
+  // deepest fly-fly contact and deepest non-tarsal fly-world contact (model m; < 0: inside)
+  const auto deepest = [&](double &ff, double &fw) {
+    ff = fw = 0.0;
+    for (int c = 0; c < b.w.d->ncon; ++c) {
+      const mjContact &con = b.w.d->contact[c];
+      const int r1 = root_of(con.geom[0]), r2 = root_of(con.geom[1]);
+      const bool f1 = r1 == fr || r1 == mr, f2 = r2 == fr || r2 == mr;
+      if (f1 && f2 && r1 != r2)
+        ff = std::min(ff, static_cast<double>(con.dist));
+      else if (f1 != f2) {
+        const int g = f1 ? con.geom[0] : con.geom[1];
+        const std::string n = gname(g);
+        if (n.find("tarsus") == std::string::npos && n.find("_pad") == std::string::npos)
+          fw = std::min(fw, static_cast<double>(con.dist));
+      }
+    }
+  };
+  // the male upright above her abdomen, his thorax over it, lowered to the first contact
+  mjtNum *q = b.w.d->qpos + ma.free_qpos;
+  const mjtNum *ab = b.w.d->xpos + 3 * fe.abdomen;
+  const double mstand = b.rest[static_cast<std::size_t>(ma.free_qpos + 2)];
+  const double x0 = ab[0] + 0.004, y0 = ab[1];
+  double hi = ab[2] + 2.0 * mstand, lo = ab[2] - mstand;
+  const auto place = [&](double z) {
+    const double at[7] = {x0, y0, z, 1, 0, 0, 0};
+    std::copy(at, at + 7, q);
+    std::fill(b.w.d->qvel + ma.free_qvel, b.w.d->qvel + ma.free_qvel + 6, 0.0);
+    mj_forward(b.w.m, b.w.d);
+    double ff, fw;
+    deepest(ff, fw);
+    bool touching = false;
+    for (int c = 0; c < b.w.d->ncon && !touching; ++c) {
+      const int r1 = root_of(b.w.d->contact[c].geom[0]), r2 = root_of(b.w.d->contact[c].geom[1]);
+      touching = (r1 == fr && r2 == mr) || (r1 == mr && r2 == fr);
+    }
+    return touching && ff < 0.0;
+  };
+  for (int i = 0; i < 40; ++i) {
+    const double mid = 0.5 * (lo + hi);
+    (place(mid) ? lo : hi) = mid;
+  }
+  const double z_drop = hi + 20.0 / um;
+  place(z_drop);
+  double worst_ff = 0.0, worst_fw = 0.0, worst_ff_all = 0.0;
+  const double dt_ms = b.w.m->opt.timestep * 1e3;
+  const long n = std::lround(400.0 * time_stretch() / dt_ms), settle = std::lround(100.0 * time_stretch() / dt_ms);
+  for (long i = 0; i < n; ++i) {
+    for (Fly &f : b.w.fly)
+      b.w.pre_step(f, dt_ms);
+    mj_step(b.w.m, b.w.d);
+    b.w.now_ms += dt_ms;
+    b.w.gather(fe, ma, dt_ms);
+    b.w.gather(ma, fe, dt_ms);
+    double ff, fw;
+    deepest(ff, fw);
+    worst_ff_all = std::min(worst_ff_all, ff);
+    if (i >= settle) {
+      worst_ff = std::min(worst_ff, ff);
+      worst_fw = std::min(worst_fw, fw);
+    }
+  }
+  // the cuticle hulls of the two flies at the end
+  double hull = 1e9;
+  std::string pair;
+  for (int g1 : vis[0])
+    for (int g2 : vis[1]) {
+      const double dd = mj_geomDistance(b.w.m, b.w.d, g1, g2, 0.002, nullptr);
+      if (dd < hull) {
+        hull = dd;
+        pair = gname(g1) + "/" + gname(g2);
+      }
+    }
+  const double male_up = b.w.d->xmat[9 * ma.root + 8];
+  const double male_z_mm = b.w.d->xpos[3 * ma.root + 2] / kBodyScale * 1e3;
+  std::printf("fly_contact: male dropped from %.1f um above the first contact; deepest fly-fly contact %.2f um "
+              "(%.2f um incl. the first 100 ms), deepest body/leg collider on the world %.2f um, cuticle hulls "
+              "%.2f um (%s); male up_z %.3f, thorax %.3f mm\n",
+              20.0, worst_ff * um, worst_ff_all * um, worst_fw * um, hull * um, pair.c_str(), male_up, male_z_mm);
+  o << "{\"deepest_fly_fly_um\":" << worst_ff * um << ",\"deepest_fly_fly_all_um\":" << worst_ff_all * um
+    << ",\"deepest_collider_world_um\":" << worst_fw * um << ",\"cuticle_hull_um\":" << hull * um
+    << ",\"cuticle_hull_pair\":\"" << pair << "\",\"male_up_z\":" << male_up << ",\"male_thorax_mm\":" << male_z_mm
+    << "}\n";
+  check(b.finite(), "fly_contact: finite");
+  check(worst_ff * um > -kMaxSinkUm, "fly_contact: the flies' colliders stay within " +
+                                         std::to_string(kMaxSinkUm) + " um of each other's surface (" +
+                                         std::to_string(worst_ff * um) + " um)");
+  check(worst_fw * um > -kMaxSinkUm, "fly_contact: no body or leg collider sinks more than " +
+                                         std::to_string(kMaxSinkUm) + " um into the world (" +
+                                         std::to_string(worst_fw * um) + " um)");
+  check(hull * um > -kMaxSinkUm, "fly_contact: the cuticle hulls overlap by less than " + std::to_string(kMaxSinkUm) +
+                                     " um (" + std::to_string(hull * um) + " um, " + pair + ")");
+}
+
 // The pad law under tension (fly_feet.hpp "tension"): a pad pulled off its surface with a
 // share of its own holding force F (so the net normal force is F less the pull) holds the
 // law's shear, 3.36 F, and slides just beyond it. No fly here: single pads (unit_pad_model)
@@ -2780,7 +2935,7 @@ void test_tension(Bench &b, const std::string &out) {
 
 int main(int argc, char **argv) {
   if (argc < 6) {
-    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|rebora|step|floor|senses|walk|tension...\n");
+    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|rebora|step|floor|senses|walk|tension|fly_contact...\n");
     return 2;
   }
   // Wall-clock cost (diagnostic): MuJoCo's control callback runs once per mj_step and mj_forward,
@@ -2817,6 +2972,8 @@ int main(int argc, char **argv) {
       test_capacity(b, out);
     else if (t == "fti_cal")
       test_fti_cal(b, out);
+    else if (t == "fly_contact")
+      test_fly_contact(b, out);
     else if (t.rfind("diag:", 0) == 0)
       test_diag(b, out, t);
     else {

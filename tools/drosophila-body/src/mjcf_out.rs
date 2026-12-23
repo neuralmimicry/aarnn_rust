@@ -146,6 +146,22 @@ fn is_foot(p: &Part) -> bool {
     p.name.ends_with("_tarsus1") || p.name.ends_with("_tarsus_distal")
 }
 
+/// The trunk's cuticle visuals (head capsule, compound eyes, thorax, abdominal segments)
+/// collide through their own meshes, which MuJoCo takes as convex hulls, in place of the
+/// part's fitted capsule (a MuJoCo-only body change, 23 Dec 2026; the Webots PROTO keeps its
+/// capsules). The fitted capsules (radius the 75th-80th percentile of the radial distances)
+/// left up to 196 um (real; thorax), 105 um (head) and 81 um (abdomen) of the cuticle outside
+/// the collider, so another fly could sit inside the visible body. Bristles, halteres,
+/// antennae, aristae, ocelli and genitalia stay visual only (thin or compliant). The masses
+/// and inertias are the parts' own `<inertial>`s and do not change (density 0).
+fn is_hull_cuticle(p: &Part, app: &str) -> bool {
+    matches!(p.name.as_str(), "thorax" | "head" | "abdomen")
+        && matches!(
+            app,
+            "THORAX" | "HEAD" | "EYE" | "ABDOMEN" | "ABDOMEN_DARK" | "ABDOMEN_TIP"
+        )
+}
+
 impl<'a> W<'a> {
     fn ln(&mut self, d: usize, t: &str) {
         for _ in 0..d {
@@ -233,6 +249,26 @@ impl<'a> W<'a> {
             self.t.prefix,
             if is_foot(p) { "foot" } else { "collider" }
         );
+        let hulls: Vec<_> = p
+            .visuals
+            .iter()
+            .filter(|v| is_hull_cuticle(p, &v.app))
+            .collect();
+        if !hulls.is_empty() {
+            // the trunk collides through its own cuticle (see `is_hull_cuticle`)
+            for (k, v) in hulls.iter().enumerate() {
+                let stem = v.file.trim_end_matches(".obj");
+                let asset = self.p(&format!("mesh_{stem}"));
+                let name = self.p(&format!("{}_col{k}", p.name));
+                self.ln(
+                    d,
+                    &format!(
+                        "<geom name=\"{name}\" class=\"{class}\" type=\"mesh\" mesh=\"{asset}\" density=\"0\"/>"
+                    ),
+                );
+            }
+            return;
+        }
         for (k, gm) in p.geoms.iter().enumerate() {
             let name = self.p(&format!("{}_col{k}", p.name));
             match gm {
@@ -562,17 +598,21 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &MjcfText) -> String {
         "      <default class=\"{}visual\"><geom type=\"mesh\" contype=\"0\" conaffinity=\"0\" group=\"1\" density=\"0\"/></default>",
         t.prefix
     );
-    let _ = writeln!(
-        s,
-        "      <default class=\"{}collider\"><geom contype=\"{}\" conaffinity=\"{}\" group=\"3\" condim=\"3\" rgba=\"0.9 0.2 0.2 0.4\"/></default>",
-        t.prefix, t.contype, t.conaffinity
-    );
     // the tarsi and pads meet the substrate through stiff contacts (time constant two steps
     // of 0.25 ms): with MuJoCo's default 20 ms a leg's small mass sinks 2 mm into the table
     // under the stance load, and adhesion would draw the feet in further
     let foot = format!(
         "contype=\"{}\" conaffinity=\"{}\" group=\"3\" condim=\"3\" priority=\"1\" solref=\"0.0005 1\" solimp=\"0.95 0.99 0.0001\"",
         t.contype, t.conaffinity
+    );
+    // the rest of the cuticle meets the world and the other fly through the same stiff
+    // contact (23 Dec 2026): with MuJoCo's default 20 ms the female's abdomen and the male's
+    // thorax sat 70-84 um (real) inside each other in the fly-pair preview, where the male
+    // lay on her (tools/fly-pair-mujoco/tests foot_adhesion_tests fly_contact)
+    let _ = writeln!(
+        s,
+        "      <default class=\"{}collider\"><geom {foot} rgba=\"0.9 0.2 0.2 0.4\"/></default>",
+        t.prefix
     );
     let _ = writeln!(
         s,
