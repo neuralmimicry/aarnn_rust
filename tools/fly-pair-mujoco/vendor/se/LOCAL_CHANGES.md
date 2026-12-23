@@ -384,3 +384,102 @@ requires access, and the paper is not in PMC. The sign stays unverified, and the
 - (d) Middle and hind promotors: there are no T2/T3 tergopleural promotor MNs, so no puller is
   added without an MN (Cheong et al. 2026, doi:10.7554/eLife.96084).
 - (e) TiTa, (f) the tibia extensor, (g) Wang et al. 2025 passive stiffness: no change.
+
+## Afferent I/O: one input per afferent, renewal trains, no encoder floor (feat/fly-pair-complete, 23 Dec 2026)
+
+**Why.** Each sensory channel drove all of its afferents with one spike train (one tarsal
+bristle channel feeds about 98 BANC cells), so a population fired in lockstep. On top of that,
+`examples/fly_pair_brains.rs` added a random spike to every binary input (p 0.01 per frame,
+0.08 when the whole frame was silent): about 14 Hz real of noise on every afferent channel,
+free feet included, more than the RA bristle's 5 Hz tonic rate in stance. Neither is
+biological. Coordinator decisions, 23 Dec: one train per afferent, the floor removed, no
+keep-alive put back in its place.
+
+**What.**
+- Importer (`aarnn-connectome-import`, `[io] afferent_inputs = true` in both fly configs): every
+  spiking channel with afferents gets one input node per afferent, labelled
+  `<channel>@<cell id>`, feeding that cell alone (transduction weight 20 x its share). Eye
+  channels and channels without an afferent stay one node each. BANC: 870 channels split into
+  15,287 per-afferent nodes; male CNS: 849 into 16,364. `spike_io.input_strategy` becomes
+  "threshold" (pass-through).
+- `fly_senses.hpp`: `AfferentTrains { phase, renewal }` (`set_afferent_trains`, before
+  `configure`). The labels of one channel share its transduction (the first leads; the others
+  follow its rate). In renewal mode each afferent has its own train: a Poisson process with a
+  dead time tau, hazard r / (1 - r tau) outside the dead time (so the mean rate is r and the
+  interval CV is 1 - r tau), r tau capped at 0.9, seeded per afferent from its label (64-bit
+  FNV-1a) and the run's seed, so runs stay reproducible. Phase mode keeps the old deterministic
+  phase accumulator.
+- `fly_pair_world.cpp`: `--afferent-trains phase|renewal` and `--afferent-seed N` (each fly's
+  seed is the run's xor its sex); the physics trace header records both.
+- `fly_pair_brains.rs`: the random floor is gone; afferent bits pass through as they come. The
+  sensors trace becomes `fly-pair-sensors-v2` (sparse spike indices and graded levels). A
+  checkpoint written by the floor encoder is refused on resume. Warns when a per-afferent
+  network runs without `--afferent-trains renewal`.
+- Tests (`tests/afferent_trains_tests.cpp`, 23 Dec on sm01: all passed): the train alone at 5,
+  50, 150, 300 and 420 Hz (rate within 3 %, no interval under the dead time, CV within 0.05 of
+  1 - r tau, never two spikes in a frame); 200 per-afferent Or67d labels at rest (all resolve,
+  199 follow the first, mean 8.02 Hz per afferent at the 8 Hz spontaneous rate, pair
+  coincidences 1.02 x chance where one shared train gives 169 x, reproducible with a seed,
+  another seed differs, phase mode keeps the rate). Importer `bio::` tests (8) and the
+  fly_pair_brains tests (no random floor, sparse rows) pass.
+
+**ESTIMATED: the dead time, 1.0 ms real [E].** PubMed searches on 23 Dec 2026 for a measured
+refractory period of an insect mechanoreceptor or chemoreceptor afferent found none. A Poisson
+process with a dead time is the usual form
+(e.g. Clifford & Ibbotson 2000, Vis Neurosci 17:207, doi:10.1017/s0952523800172037, insect
+motion-sensitive neurons): that source is for the form, not the value. 1 ms is longer than a
+brain frame (0.71 real ms), so a frame never stands for two spikes.
+
+**Heterogeneity not modelled.** The afferents of a channel share one rate function (the same
+threshold and gain); only their timing is independent. No distribution of per-afferent
+thresholds or gains was found to draw from.
+
+**Spontaneous rates (the world's, now the only background input).** With the floor gone, an
+afferent at rest fires at its modality's spontaneous rate in `fly_senses.hpp`:
+
+| Modality | Spontaneous rate (real Hz) | Status |
+|---|---|---|
+| Olfactory receptor neurons (Or42b, Or92a, Or59b, Or42a, Or67d, Or65a) | 8 | [E], not verified: the receptor-specific spontaneous rates of Hallem & Carlson 2006 (Cell 125:143, PMID 16615896, doi:10.1016/j.cell.2006.01.050) are not in the abstract, and no full text was reached |
+| CO2 (Gr21a) | 2 | [E], same |
+| Hygroreceptors (Ir68a, Ir40a) | 5 | [E], same |
+| Gustatory receptor neurons | 1 | [E], same |
+| Bristles, campaniform sensilla, chordotonal hook/club | 0 | at rest without stimulus (no spontaneous rate is set) |
+| Tonic proprioceptors (hair plates, chordotonal claw) | their set-point sigmoids | not a spontaneous rate: they report the posture |
+
+**Encoder gains: no change (coordinator, 23 Dec).** The data reached do not support raising
+any gain (real Hz; r10 in-loop rates, tarsus down / up, female (male)):
+
+| Channel | Onset / phasic | Tonic | Adaptation | r10 down / up |
+|---|---|---|---|---|
+| brs_ta_0 tarsal bristle, RA | 305 at contact onset | 5 | tau 20 ms | brs_ta (_0 + _1) 49 / 0.7 (22 / 0.1) |
+| brs_ta_1 tarsal bristle, SA | 60 | 20 | tau 2 s | (in the brs_ta row) |
+| tbt_ta taste-bristle mechano | as RA, distal tarsus | 5 | tau 20 ms | 26 / 0.7 (12 / 0) |
+| cs_ta tarsal CS (TaTa bending) | up to 420 | up to 180 at saturation | tau 100 ms, Hill n 3 | 26 / 0.2 (52 / 0.4) |
+| cs_trd/trv/fe/ti joint CS | same law, threshold 0.005 / 0.03 of max torque | up to 180 | tau 100 ms | ti 77 (119), trd 69 (112), fe 43 (68), trv 15 (14) |
+| hp hair plates | none | 150 sigmoid near the range limit | none | 4 (20) / 0 |
+| feco claw | none | 120 sigmoid, tiled set points | none | 60 / 60 |
+| feco hook | 200 x velocity above 100 / 600 deg/s | none | tau 50 ms | 2.4 (4) |
+| feco club | 200 x high-passed vibration | none | tau 20 ms | 8 (14) |
+
+Verifiable (according to PubMed): large stick-insect tibial CS "adapted completely (or fired
+at a low level, <10 Hz) during the hold phase" (Zill et al. 2024, PMID 38166479,
+doi:10.1152/jn.00414.2023); cockroach tibial CS are phasico-tonic with adaptation and
+hysteresis (Ridgel et al. 2000, PMID 10798724, doi:10.1007/s003590050436); a Drosophila
+thoracic bristle bursts at deflection and then adapts slowly (Corfas & Dudai 1990, PMID
+2154560, doi:10.1523/JNEUROSCI.10-02-00491.1990); locust leg hairs (Newland 1991,
+doi:10.1242/jeb.155.1.487). Not verifiable (values only in figures of paywalled PDFs or not
+reached): the phasic peaks and adaptation time constants of all of the above, Zill et al. 2025
+(PMID 40331748), hair-plate and FeCO spike rates (no Drosophila FeCO spike recordings; Mamiya
+2018 is calcium imaging). The 2 ms brain frames do not cap the encoders: one spike per input
+per frame is 1414 real Hz, the highest encoder rate about 420.
+
+**Flight decoder threshold: no change (kPowerOn 0.05, coordinator 23 Dec).** Support: DLMs
+fire at about 5 Hz in flight (wing beat about 200 Hz) (Iyengar & Wu 2014, J Neurogenet, PMID
+25159538, doi:10.3109/01677063.2014.957827); power output rises with the asynchronous flight
+muscles' firing frequency (Gordon & Dickinson 2006, PNAS, PMID 16537527,
+doi:10.1073/pnas.0510109103; no full text reached); Harcombe & Wyman 1977 (PMID 409808,
+doi:10.1152/jn.1977.40.5.1066; no abstract). The threshold, about 1 Hz real, is a fifth of
+the flight rate.
+
+**Known gaps.** The dead time and the chemosensory spontaneous rates are estimates; no
+per-afferent heterogeneity.

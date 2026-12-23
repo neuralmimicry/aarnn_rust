@@ -18,12 +18,22 @@
 //     -> receptor response (tonic set point, phasic velocity, Hill dose-response with
 //        adaptation, Weber-adapting photoreceptor), as the CSV's response column says
 //     -> firing rate (Hz, real fly time)
-//     -> a deterministic spike train (phase accumulator, phase seeded by the label).
+//     -> a spike train: by default a deterministic phase accumulator (phase seeded by the
+//        label); with set_afferent_trains(AfferentTrains::renewal) (a local change,
+//        LOCAL_CHANGES.md) each afferent's own renewal train: a Poisson process with a dead
+//        time (kAfferentDeadTimeMs, ESTIMATED), seeded per afferent.
 // The AARNN API takes one value per channel per frame and spikes the input when the value is
 // >= input_spike_threshold (0.5), so take() returns 1 for every channel that fired since the
 // previous take and 0 otherwise: at most one spike per channel per frame, however many the
 // afferent fired. Range-fractionated members (_0, _1, ...; 0 = lowest threshold) carry
 // magnitude, as the receptor populations do.
+//
+// One afferent per input: a network imported with afferent_inputs (aarnn-connectome-import
+// [io]) has one sensory node per afferent, labelled <channel>@<cell id>. Those labels share
+// their channel's transduction (the first of them leads, the others follow its rate) and each
+// gets its own independent train, so the afferents of a channel no longer fire in lockstep.
+// Rate functions are identical across a channel's afferents: per-afferent threshold or gain
+// heterogeneity is not modelled (no distribution found to draw it from).
 //
 // Photoreceptors are the exception when set_photoreceptor_io(PhotoreceptorIo::graded) is
 // chosen (a local change, LOCAL_CHANGES.md): R1-R8 do not spike, so each photoreceptor

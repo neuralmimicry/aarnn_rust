@@ -97,7 +97,7 @@ void test_renewal_alone() {
 std::vector<std::string> afferent_labels(int n, int first_id) {
   std::vector<std::string> l;
   for (int i = 0; i < n; ++i)
-    l.push_back("dros_s_orn_l_or67d_0@" + std::to_string(first_id + 7 * i));
+    l.push_back("dros_s_orn_lant_or67d_0@" + std::to_string(first_id + 7 * i));
   return l;
 }
 

@@ -18,7 +18,12 @@
 //   world -> brains: for each fly (female, then male): n_sensory bytes (1 = the afferent
 //                    fired since the previous frame; with --photoreceptor-io graded, each
 //                    photoreceptor channel instead carries its graded depolarisation as a
-//                    level 0..255 = 0..60 mV above dark rest, vendor/se/LOCAL_CHANGES.md)
+//                    level 0..255 = 0..60 mV above dark rest, vendor/se/LOCAL_CHANGES.md).
+//                    A network imported with afferent_inputs has one byte per afferent
+//                    (labels <channel>@<cell id>); --afferent-trains renewal gives each its
+//                    own renewal train (1 ms dead time, ESTIMATED; --afferent-seed N), the
+//                    default "phase" keeps the deterministic phase accumulator. The dead time
+//                    exceeds a frame (0.71 real ms), so a byte never stands for two spikes.
 //   brains -> world: for each fly: n_output bytes (1 = the MN spiked during the frame)
 // The world writes the senses of frame k, reads the spikes of frame k, steps frame_ms, and
 // writes the senses of frame k + 1.
