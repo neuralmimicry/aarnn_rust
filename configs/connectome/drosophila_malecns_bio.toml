@@ -93,6 +93,17 @@ octopamine = 1.0
 tyramine = 1.0
 unknown = 1.0
 
+# A body-level monoamine prediction (predicted_nt, scored by
+# predicted_nt_confidence) is taken only at this score or above. On the BANC
+# cells with a verified transmitter, monoamine predictions are right 16-40 %
+# of the time over all scores and 90-94 % at 0.8 or more. Below it the cell's
+# transmitter is unknown (signs.unknown): it is kept, but it is not
+# Neuromodulatory:<nt> and no volume-transmission source. The ground truth
+# and the cell-type consensus (consensus_nt) are taken as they are, and
+# fast-transmitter predictions are not affected.
+[transmitters]
+monoamine_min_score = 0.8
+
 [dynamics]
 # Explorer calibration of the BANC T1 extract (weight = count x 0.05); the
 # male CNS weights are synapse counts on the same scale.

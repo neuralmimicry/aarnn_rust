@@ -763,3 +763,90 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   excuse, repeated every 10 s while it is kept. A node evicted with a
   discount, or at the cap, is logged as such, and so is one heard again.
   Peer maps and backup freshness keep their 20 s limit, undiscounted.
+
+### 8.11 Retired networks
+
+A network is retired with `--cluster-control-action retire`. The runbook
+is [retire-network.md](../runbooks/retire-network.md). The retire first
+confirms a central backup: a final backup it takes itself, or else the
+newest confirmed one. It then writes `owner-backups/<network>/retired.json`,
+unloads the network from every holder, and the orchestrator forgets it.
+Its catalog is renamed to `catalog.retired.json`.
+The store does not load a tombstoned directory's catalog or restore its
+network. Worker reports do not re-register it. A startup spec for the same
+id is a new release only when its deciding digest differs from the retired
+generation's. The deciding digest is `prepared_sha256` when the spec
+declares one, and `source_sha256` otherwise. In that case the old
+directory is moved to `owner-backups/_retired/<network>-<UTC>/` and the
+new release starts fresh. No file is deleted. A preparation that is not
+deterministic gives a new `prepared_sha256` each time, so it counts as a
+new release.
+
+Once its tombstone is written, the network is in the store's retired set at
+once, so a retire that stops early (a panic) still pins the tombstone's
+restore points against pruning. A drop guard clears the retiring mark in
+that case.
+
+The orchestrator reads the tombstones before it first serves its status,
+so a restarted orchestrator lists its retired networks and refuses worker
+reports of them while the store is still opening. When the store opens it
+also renames the catalog of any tombstoned directory that still has
+`catalog.json`, which happens if the orchestrator stopped between the
+tombstone and the rename.
+
+Owner backups serialise per network, through a gate that each network has
+on its own. Exports also serialise per owner node: a node streams one
+backup at a time, so two export memory peaks never meet on one worker. A
+network's gate is always taken before the owner's export slot. A retire
+marks its network as being retired before it takes the gate. The scheduler
+passes by any network whose gate is held (`try_lock`), so it never waits
+behind a retire and other networks' backups go on. A backup that starts or
+finishes while its network is retired, being retired or no longer
+registered touches nothing. A fresh catalog is
+never started over one on disk: a catalog that is not in memory is read
+first, and one that cannot be read refuses the backup. Backup files are
+written as new files and never replace one already there:
+- First a hard link from the temporary file.
+- Where the filesystem refuses links, `renameat2(RENAME_NOREPLACE)`.
+- Where that flag is unsupported (`EINVAL` on NFS, `ENOSYS`,
+  `EOPNOTSUPP`), a check and then a rename, with an `[alert]` once per
+  filesystem that the guarantee is weakened (it names both errnos). Only
+  `NotFound` from the check means the name is free; any other error
+  (`EIO`, `ESTALE`, `EACCES`) fails the placement.
+
+A transfer that fails, times out or is cancelled removes its temporary
+file. A reserved name already on disk is kept, and the next free name is
+reserved. A retired network's catalog is never written again. The rename
+to `catalog.retired.json` is serialised with that network's catalog
+writes, through a per-network I/O lock. The generations map that the
+cluster lock reads is never held across I/O.
+
+Some backup files end up in no catalog: one placed after its transfer was
+abandoned (a timeout or a cancel), and one a scheduled backup wrote while
+its network was being retired (kept even when the retire is then
+refused). Each is logged at `[warn]` with its path and never removed
+automatically.
+
+The web UI remembers the networks the orchestrator runs, is building or
+retired (`_coordination/cluster-networks.json`, with a `format` marker).
+Ids only join that set, so an empty, partial or unreachable registry never
+makes a cluster network local.
+- A file without the marker comes from an older release, which replaced
+  the ids on every answer. It seeds the ids but decides nothing.
+- The set is decided by an answer whose `startup_networks_known` is true.
+  That answer also names every network with an owner-backup catalog
+  (`backed_up_networks`, retired ones excluded), and those join the set
+  too. Only a network that registers solely from worker reports and has no
+  catalog is missing from it until it registers.
+  From an older orchestrator, which does not send it, the set is decided by
+  an answer that runs a network, or by one running none that has held for
+  two minutes (a failed refresh starts that window again).
+- Until the set is decided, no workspace is stepped or written.
+- Each workspace handle takes its cluster flag from the set when it is
+  built. Every snapshot write checks the set: creation, controls,
+  imports, autosaves and the legacy migration. Deletion checks it too. So
+  no request can write or delete a cluster network's or an undecided
+  copy's `latest.snapshot.json` or baseline.
+- Only `NM_RUNTIME_LOCAL_NETWORKS` (per id) or
+  `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1` (every copy) makes a cluster network
+  local again.

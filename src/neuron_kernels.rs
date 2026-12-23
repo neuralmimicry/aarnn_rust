@@ -10,6 +10,9 @@
 //! same numerical reference.  Device kernels are deliberately not routed
 //! through this module until their equivalence gate is complete.
 
+use crate::aarnn::dynamics::{
+    DEFAULT_EXCITATORY_REVERSAL_MV, DEFAULT_INHIBITORY_REVERSAL_MV, SynapticChannels,
+};
 use crate::config::{AarnnBioParams, IzhikevichParams, LIFParams};
 
 /// Result of one LIF transition.
@@ -118,16 +121,81 @@ pub fn izh_resting_state(params: IzhikevichParams) -> (f64, f64) {
     (v, b * v)
 }
 
+/// One semi-implicit (backward Euler in the conductance term) sub-step of
+/// length `h` of `dv/dt = f + GE - G v`, where `f` is the explicit
+/// (intrinsic plus current-based) part and `(G, GE)` the synaptic
+/// conductance and conductance-weighted reversal (see
+/// [`SynapticChannels::conductance`]). With `f = 0` the result is a convex
+/// combination of `v` and `GE / G`, so no conductance drives the membrane
+/// past the reversal it relaxes towards, whatever its size.
+#[inline]
+pub(crate) fn conductance_substep(v: f64, h: f64, f: f64, g: f64, ge: f64) -> f64 {
+    (v + h * f + h * ge) / (1.0 + h * g)
+}
+
+/// Synaptic reference potential (mV) of an Izhikevich cell type: the
+/// potential at which a synaptic weight is the current its synapse carries,
+/// so the conductance is `g = I / |E - V_ref|` (see [`SynapticChannels`]).
+///
+/// It is the cell type's intrinsic resting potential, the stable root of
+/// `0.04 v^2 + (5 - b) v + 140 = 0` (`u = b v`) with no input: a unitary
+/// EPSP or IPSP is a property of the synapse, its conductance and reversal,
+/// measured from rest, and does not change with the cell's tonic input, so
+/// a cell held hyperpolarised or depolarised by a tonic current keeps each
+/// synapse's conductance (its driving force, `E - V`, changes instead, as
+/// in a neuron). A preset with no resting state (`P`, a pacemaker: the
+/// nullclines do not cross) is referred to the saddle-node potential
+/// `-(5 - b) / 0.08`, the bottleneck near which the trajectory spends most
+/// of each interspike interval (Strogatz 1994; Izhikevich 2007, ch. 3).
+/// That is where the two roots merge at the bifurcation, so the reference
+/// is continuous in the parameters and constant for a preset.
+pub(crate) fn izh_synaptic_reference_mv(params: IzhikevichParams) -> f64 {
+    let k = 5.0 - params.recovery_sensitivity_b;
+    let disc = k * k - 4.0 * 0.04 * 140.0;
+    if !(k.is_finite() && disc.is_finite()) {
+        return izh_resting_state(params).0;
+    }
+    (-k - disc.max(0.0).sqrt()) / (2.0 * 0.04)
+}
+
+/// `(G, GE)` of synaptic channels for an Izhikevich cell with `params`:
+/// referred to the cell type's synaptic reference potential
+/// ([`izh_synaptic_reference_mv`]), with its configured reversals or the
+/// defaults. Non-finite results become no conductance.
+#[inline]
+pub(crate) fn izh_synaptic_conductance(
+    channels: SynapticChannels,
+    params: IzhikevichParams,
+) -> (f64, f64) {
+    let reference = izh_synaptic_reference_mv(params);
+    let finite = |x: Option<f64>, d: f64| x.filter(|v| v.is_finite()).unwrap_or(d);
+    let (g, ge) = channels.conductance(
+        reference,
+        finite(params.exc_reversal_mv, DEFAULT_EXCITATORY_REVERSAL_MV),
+        finite(params.inh_reversal_mv, DEFAULT_INHIBITORY_REVERSAL_MV),
+    );
+    if g.is_finite() && ge.is_finite() && g >= 0.0 {
+        (g, ge)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// Integrate one transition of length `params.dt`.
 ///
 /// Returns `(v, u, unstable, crossed)`: `crossed` is set as soon as a
 /// sub-step reaches `peak`, and integration stops there so the reset is not
-/// applied to an over-integrated state.
+/// applied to an over-integrated state. `syn` is the synaptic conductance
+/// `(G, GE)`: the channels of separate synaptic integration, or the net
+/// integration's inhibitory channel (a cell type's
+/// `inhibitory_reversal_mv`). None: all input is in `current`, the legacy
+/// current-based form, unchanged.
 #[inline]
 fn integrate(
     old_voltage: f64,
     old_recovery: f64,
     current: f64,
+    syn: Option<(f64, f64)>,
     params: IzhikevichParams,
     peak: f64,
 ) -> (f64, f64, bool, bool) {
@@ -137,6 +205,35 @@ fn integrate(
     let h = params.dt / f64::from(n);
     let mut unstable = reset0;
     let mut crossed = false;
+    if let Some((g, ge)) = syn {
+        // The chemical synapses are conductances held over the transition
+        // (the Mg2+ block at the starting potential), integrated
+        // semi-implicitly in every sub-step: forward Euler of a large
+        // inhibitory transient overshoots below the quadratic's lower root,
+        // where the membrane catapults back up into a spike; the implicit
+        // conductance term is unconditionally stable and v relaxes towards
+        // the reversal, never past it. `current` holds only the
+        // current-based input (electrical coupling, tonic, dendritic, the
+        // adaptive-threshold offset), which stays a current.
+        for _ in 0..n {
+            let f = 0.04 * v * v + 5.0 * v + 140.0 - u + current;
+            let next_v = conductance_substep(v, h, f, g, ge);
+            let next_u = u + h
+                * (params.recovery_time_constant_a * (params.recovery_sensitivity_b * next_v - u));
+            let (sv, su, reset) = sanitize_state(next_v, next_u, params);
+            v = sv;
+            u = su;
+            unstable |= reset;
+            if unstable {
+                break;
+            }
+            if v >= peak {
+                crossed = true;
+                break;
+            }
+        }
+        return (v, u, unstable, crossed);
+    }
     for _ in 0..n {
         let next_v = v + h * (0.04 * v * v + 5.0 * v + 140.0 - u + current);
         let next_u = u + h
@@ -182,6 +279,42 @@ pub(crate) fn izh_transition(
     old_refractory: Option<i32>,
     refractory_steps: i32,
 ) -> IzhTransition {
+    izh_transition_syn(
+        old_voltage,
+        old_recovery,
+        current,
+        None,
+        params,
+        threshold_offset,
+        adaptive_threshold,
+        threshold_increment,
+        threshold_min,
+        threshold_max,
+        old_refractory,
+        refractory_steps,
+    )
+}
+
+/// [`izh_transition`] with the chemical synaptic input of separate
+/// synaptic integration as channels (`syn`), integrated as conductances
+/// (see [`izh_synaptic_conductance`]); `current` then holds the rest of the
+/// input. `syn = None` is [`izh_transition`] exactly.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn izh_transition_syn(
+    old_voltage: f64,
+    old_recovery: f64,
+    current: f64,
+    syn: Option<SynapticChannels>,
+    params: IzhikevichParams,
+    threshold_offset: f64,
+    adaptive_threshold: bool,
+    threshold_increment: f64,
+    threshold_min: f64,
+    threshold_max: f64,
+    old_refractory: Option<i32>,
+    refractory_steps: i32,
+) -> IzhTransition {
     let input_threshold_offset = threshold_offset;
     let threshold_offset = if adaptive_threshold {
         input_threshold_offset.clamp(threshold_min, threshold_max)
@@ -192,6 +325,7 @@ pub(crate) fn izh_transition(
         old_voltage,
         old_recovery,
         current - threshold_offset,
+        syn.map(|c| izh_synaptic_conductance(c, params)),
         params,
         params.v_th,
     );
@@ -335,7 +469,25 @@ fn graded_input_conductance(current: f64, p: GradedParams) -> (f64, f64) {
 /// exactly, so with `P = 0` the result equals the analytic step response for
 /// any `dt`.
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn graded_transition(old_voltage: f64, current: f64, dt: f64, p: GradedParams) -> f64 {
+    graded_transition_syn(old_voltage, current, None, dt, p)
+}
+
+/// [`graded_transition`] with the chemical synaptic input of separate
+/// synaptic integration as channels: each channel is its own conductance
+/// with its own reversal (`e_exc`, `e_inh`, the NMDA reversal), normalised
+/// as `g (E - V_rest) = R I_rest` like the net input, so simultaneous
+/// excitation and inhibition both act instead of only their net. `current`
+/// holds the rest of the input. `syn = None` is [`graded_transition`].
+#[inline]
+pub(crate) fn graded_transition_syn(
+    old_voltage: f64,
+    current: f64,
+    syn: Option<SynapticChannels>,
+    dt: f64,
+    p: GradedParams,
+) -> f64 {
     let current = sanitize_current(current);
     let mut v = if old_voltage.is_finite() {
         old_voltage
@@ -348,10 +500,24 @@ pub(crate) fn graded_transition(old_voltage: f64, current: f64, dt: f64, p: Grad
     let n = ((dt / GRADED_MAX_SUBSTEP_MS).ceil() as u32).clamp(1, 4096);
     let h = dt / f64::from(n);
     let (g, e) = graded_input_conductance(current, p);
-    let k = 1.0 + g;
+    let (k, ge) = match syn {
+        None => (1.0 + g, g * e),
+        Some(c) => {
+            // Rest-equivalent channel drive -> conductance relative to the
+            // leak, `g (E - V_rest) = R I`; the NMDA conductance times R.
+            let r = p.input_resistance;
+            let (gs, ges) = c.conductance(p.v_rest, p.e_exc, p.e_inh);
+            let (gs, ges) = if gs.is_finite() && ges.is_finite() && gs >= 0.0 {
+                (r * gs, r * ges)
+            } else {
+                (0.0, 0.0)
+            };
+            (1.0 + g + gs, g * e + ges)
+        }
+    };
     let decay = libm::exp(-h * k / p.tau_ms);
     let half_decay = libm::exp(-0.5 * h * k / p.tau_ms);
-    let target = |v: f64| (p.v_rest + graded_plateau(v, p) + g * e) / k;
+    let target = |v: f64| (p.v_rest + graded_plateau(v, p) + ge) / k;
     for _ in 0..n {
         // Exponential midpoint: the plateau is evaluated at the predicted
         // half-step voltage (second order; exact when the plateau is off).
@@ -365,7 +531,8 @@ pub(crate) fn graded_transition(old_voltage: f64, current: f64, dt: f64, p: Grad
 
 #[cfg(test)]
 mod tests {
-    use super::{izh_transition, lif_transition};
+    use super::{izh_transition, izh_transition_syn, lif_transition};
+    use crate::aarnn::dynamics::SynapticChannels;
     use crate::config::{IzhikevichParams, LIFParams};
 
     #[test]
@@ -381,6 +548,116 @@ mod tests {
         assert_eq!(serial[0], parallel_style[2]);
         assert_eq!(serial[1], parallel_style[1]);
         assert_eq!(serial[2], parallel_style[0]);
+    }
+
+    /// The inhibitory synaptic input of the net integration with a
+    /// reversal: its inhibitory channel (what the runner hands over for a
+    /// cell type with `inhibitory_reversal_mv`, a net inhibitory synaptic
+    /// drive `-i` as `inh = i`).
+    fn net_inhibition(i: f64, rev: Option<f64>) -> (f64, Option<SynapticChannels>) {
+        match rev {
+            Some(_) if i < 0.0 => (
+                0.0,
+                Some(SynapticChannels {
+                    inh: -i,
+                    ..Default::default()
+                }),
+            ),
+            _ => (i, None),
+        }
+    }
+
+    /// Large one-step inhibitory transients: with current-based inhibition
+    /// forward Euler drives the RS cell below the quadratic's lower root and
+    /// it rebounds into spikes; with a -75 mV reversal it is
+    /// shunted towards -75 mV and stays silent. Mild inhibition is the same
+    /// at rest either way (driving-force factor 1).
+    #[test]
+    fn inhibitory_reversal_stops_rebound_spiking() {
+        let run = |rev: Option<f64>| {
+            let mut p = IzhikevichParams::from_preset("RS", 1.0);
+            p.inh_reversal_mv = rev;
+            let (mut v, mut u) = super::izh_resting_state(p);
+            let (mut spikes, mut v_min) = (0, f64::MAX);
+            for step in 0..1000 {
+                // one-step -800 mV/ms transient every 10 ms
+                let i = if step % 10 == 0 { -800.0 } else { 0.0 };
+                let (i, syn) = net_inhibition(i, rev);
+                let t = izh_transition_syn(v, u, i, syn, p, 0.0, false, 0.0, 0.0, 0.0, None, 0);
+                spikes += usize::from(t.fired);
+                v = t.voltage;
+                u = t.recovery;
+                v_min = v_min.min(v);
+            }
+            (spikes, v_min)
+        };
+        let (legacy_spikes, legacy_min) = run(None);
+        let (spikes, v_min) = run(Some(-75.0));
+        assert!(
+            legacy_spikes > 0 && legacy_min < -83.0,
+            "{legacy_spikes} {legacy_min}"
+        );
+        assert_eq!(spikes, 0);
+        assert!(v_min >= -75.0 - 1e-9, "{v_min}");
+        // at rest a small inhibitory step is unchanged
+        let mut p = IzhikevichParams::from_preset("RS", 1.0);
+        let (v0, u0) = super::izh_resting_state(p);
+        let a = izh_transition(v0, u0, -1.0, p, 0.0, false, 0.0, 0.0, 0.0, None, 0).voltage;
+        p.inh_reversal_mv = Some(-75.0);
+        let (i, syn) = net_inhibition(-1.0, p.inh_reversal_mv);
+        let b = izh_transition_syn(v0, u0, i, syn, p, 0.0, false, 0.0, 0.0, 0.0, None, 0).voltage;
+        let (da, db) = (a - v0, b - v0);
+        assert!(
+            da < 0.0 && db < 0.0 && (da - db).abs() < 0.2 * da.abs(),
+            "{da} {db}"
+        );
+    }
+
+    /// The reversal belongs to the synapse: a current that is not synaptic
+    /// (tonic, electrical, dendritic, the adaptive-threshold offset) stays a
+    /// current with the reversal set. Under a tonic -116 mV/ms an RS cell
+    /// runs exactly as without the reversal, far below -75 mV (about -97
+    /// mV: the stiff membrane at -115 mV makes the 0.5 ms Euler sub-step
+    /// oscillate there, as it does without a reversal), not shunted to -75
+    /// mV; an adaptive-threshold offset likewise; synaptic inhibition on
+    /// top of the tonic current relaxes the cell towards -75 mV
+    /// (depolarising it).
+    #[test]
+    fn inhibitory_reversal_leaves_non_synaptic_current_a_current() {
+        let settle = |p: IzhikevichParams, syn: Option<SynapticChannels>, theta: f64| {
+            let (mut v, mut u) = super::izh_resting_state(p);
+            for _ in 0..2000 {
+                let t = izh_transition_syn(
+                    v, u, -116.0, syn, p, theta, true, 0.0, -50.0, 50.0, None, 0,
+                );
+                v = t.voltage;
+                u = t.recovery;
+            }
+            v
+        };
+        let p = IzhikevichParams::from_preset("RS", 1.0);
+        let mut with = p;
+        with.inh_reversal_mv = Some(-75.0);
+        for theta in [0.0, 4.0] {
+            let legacy = settle(p, None, theta);
+            let with_reversal = settle(with, None, theta);
+            assert_eq!(legacy.to_bits(), with_reversal.to_bits(), "offset {theta}");
+            assert!(with_reversal < -90.0, "offset {theta}: {with_reversal}");
+        }
+        let unshunted = settle(with, None, 0.0);
+        // synaptic inhibition still acts through the reversal
+        let shunted = settle(
+            with,
+            Some(SynapticChannels {
+                inh: 50.0,
+                ..Default::default()
+            }),
+            0.0,
+        );
+        assert!(
+            shunted > unshunted + 5.0 && shunted < -75.0,
+            "{shunted} vs {unshunted}"
+        );
     }
 
     #[test]
@@ -693,5 +970,251 @@ mod tests {
         // Held over the step, the upstroke's outward current aborts spikes and
         // carries the membrane far past the reversal potential.
         assert!(aborted > 0 && past_floor > 0, "{aborted} {past_floor}");
+    }
+
+    /// Separate synaptic integration in the Izhikevich kernel.
+    mod separate_channels {
+        use super::super::{
+            GradedParams, conductance_substep, graded_transition, graded_transition_syn,
+            izh_resting_state, izh_synaptic_conductance, izh_synaptic_reference_mv, izh_transition,
+            izh_transition_syn,
+        };
+        use crate::aarnn::dynamics::{DEFAULT_INHIBITORY_REVERSAL_MV, SynapticChannels};
+        use crate::config::{AarnnBioParams, IzhikevichParams};
+
+        fn inh(x: f64) -> Option<SynapticChannels> {
+            Some(SynapticChannels {
+                inh: x,
+                ..Default::default()
+            })
+        }
+
+        /// Conductances are referred to the cell type's intrinsic rest: RS
+        /// -70 mV, LTS and TC about -64.4 mV, RZ -62.5 mV; the pacemaker
+        /// `P` (no resting state) to its saddle-node potential, -50 mV, and
+        /// that reference is continuous across the bifurcation where the
+        /// resting state disappears.
+        #[test]
+        fn conductances_are_referred_to_the_intrinsic_rest() {
+            let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            for name in ["RS", "FS", "IB", "CH", "LTS", "RZ", "TC"] {
+                let p = IzhikevichParams::from_preset(name, 1.0);
+                assert!(close(izh_synaptic_reference_mv(p), izh_resting_state(p).0));
+            }
+            let rs = IzhikevichParams::from_preset("RS", 1.0);
+            assert!(close(izh_synaptic_reference_mv(rs), -70.0));
+            let pacemaker = IzhikevichParams::from_preset("P", 1.0);
+            assert!(close(izh_synaptic_reference_mv(pacemaker), -50.0));
+            // b at the saddle-node bifurcation: 5 - sqrt(4 * 0.04 * 140)
+            let b_crit = 5.0 - (4.0f64 * 0.04 * 140.0).sqrt();
+            let at = |b: f64| {
+                let mut p = rs;
+                p.recovery_sensitivity_b = b;
+                izh_synaptic_reference_mv(p)
+            };
+            assert!((at(b_crit - 1e-9) - at(b_crit + 1e-9)).abs() < 1e-2);
+            assert!((at(b_crit + 1e-3) - (-(5.0 - b_crit - 1e-3) / 0.08)).abs() < 1e-9);
+            for (p, rest) in [(rs, -70.0), (pacemaker, -50.0)] {
+                let c = SynapticChannels {
+                    exc: 5.0,
+                    inh: 2.0,
+                    ..Default::default()
+                };
+                let (g, ge) = izh_synaptic_conductance(c, p);
+                assert!(close(ge - g * rest, 3.0), "{}", ge - g * rest);
+            }
+        }
+
+        /// The inhibitory conductance of a synapse does not depend on the
+        /// cell's tonic current. An RS cell resting under a tonic current
+        /// of 0, -20 or -116 mV/ms (as the shipped Webots configurations
+        /// and the shard fixture's `Inhibited` type set) receives one
+        /// GABA-A drive of 3 mV/ms; the conductance the transition applies,
+        /// measured from one semi-implicit sub-step, is the same 3 / 5 per
+        /// ms in every case (5 mV: E_inh -75 below the -70 mV rest). Referred
+        /// to the rest under the tonic current instead (-84.5 and -114.8 mV,
+        /// below E_inh, so the reversal was moved to 1 mV below it) it was
+        /// 3 / 1: inhibition five times too strong.
+        #[test]
+        fn inhibitory_gain_is_independent_of_tonic_current() {
+            // the default inhibitory reversal, -75 mV
+            let p = IzhikevichParams::from_preset("RS", 0.5);
+            let e_inh = DEFAULT_INHIBITORY_REVERSAL_MV;
+            let drive = 3.0;
+            let h = p.dt;
+            let k = 5.0 - p.recovery_sensitivity_b;
+            for tonic in [0.0, -20.0, -116.0] {
+                // the rest the cell holds under its tonic current
+                let disc = k * k - 4.0 * 0.04 * (140.0 + tonic);
+                let v0 = (-k - disc.sqrt()) / (2.0 * 0.04);
+                let u0 = p.recovery_sensitivity_b * v0;
+                let free = step(v0, u0, tonic, None, p).0;
+                let held = step(v0, u0, tonic, inh(drive), p).0;
+                // held = (free + h g E) / (1 + h g)
+                let g = (free - held) / (h * (held - e_inh));
+                assert!(
+                    (g - drive / 5.0).abs() < 1e-9,
+                    "tonic {tonic} (rest {v0:.1} mV): g {g} != {}",
+                    drive / 5.0
+                );
+            }
+        }
+
+        fn exc(x: f64) -> Option<SynapticChannels> {
+            Some(SynapticChannels {
+                exc: x,
+                ..Default::default()
+            })
+        }
+
+        fn step(
+            v: f64,
+            u: f64,
+            i: f64,
+            syn: Option<SynapticChannels>,
+            p: IzhikevichParams,
+        ) -> (f64, f64, bool) {
+            let t = izh_transition_syn(v, u, i, syn, p, 0.0, false, 0.0, 0.0, 0.0, None, 0);
+            (t.voltage, t.recovery, t.fired)
+        }
+
+        /// No channels is the legacy transition bit for bit.
+        #[test]
+        fn no_channels_is_the_legacy_transition() {
+            let p = IzhikevichParams::from_preset("RS", 1.0);
+            for &(v, u, i) in &[
+                (-70.0, -14.0, 0.0),
+                (-60.0, -12.0, 9.0),
+                (-40.0, -8.0, -30.0),
+                (25.0, 0.0, 200.0),
+            ] {
+                let a = izh_transition(v, u, i, p, 0.0, false, 0.0, 0.0, 0.0, None, 0);
+                let b = izh_transition_syn(v, u, i, None, p, 0.0, false, 0.0, 0.0, 0.0, None, 0);
+                assert_eq!(a, b);
+            }
+        }
+
+        /// With no intrinsic term a sub-step is a convex combination of the
+        /// membrane and the conductance-weighted reversal, whatever the
+        /// conductance: no channel drives the membrane past its reversal.
+        #[test]
+        fn conductance_substep_never_passes_the_reversal() {
+            let mut rng = fastrand::Rng::with_seed(11);
+            for _ in 0..10_000 {
+                let v = rng.f64() * 200.0 - 150.0;
+                let e = rng.f64() * 100.0 - 90.0;
+                let g = 10f64.powf(rng.f64() * 12.0 - 6.0);
+                let h = 0.5;
+                let next = conductance_substep(v, h, 0.0, g, g * e);
+                let (lo, hi) = if v < e { (v, e) } else { (e, v) };
+                assert!(next >= lo - 1e-9 && next <= hi + 1e-9, "{v} {e} {g} {next}");
+            }
+        }
+
+        /// Reversal bounds of a whole cell: under any inhibitory channel the
+        /// RS cell never falls below its inhibitory reversal, and under an
+        /// enormous excitatory channel alone the conductance term clamps it
+        /// at 0 mV, its excitatory reversal.
+        #[test]
+        fn inhibitory_reversal_bounds_hold_for_any_drive() {
+            for e_inh in [-80.0, DEFAULT_INHIBITORY_REVERSAL_MV, -72.0] {
+                let mut p = IzhikevichParams::from_preset("RS", 1.0);
+                p.inh_reversal_mv = Some(e_inh);
+                let (mut v, mut u) = izh_resting_state(p);
+                for k in 0..2000 {
+                    let drive = 10f64.powi((k % 9) as i32 - 2);
+                    let (nv, nu, _) = step(v, u, 0.0, inh(drive), p);
+                    assert!(nv >= e_inh - 1e-9, "{e_inh}: {nv} after {drive}");
+                    v = nv;
+                    u = nu;
+                }
+            }
+            // A conductance cannot overshoot: one huge excitatory step from
+            // rest clamps the membrane at the excitatory reversal (0 mV,
+            // depolarisation block), short of the spike peak, without a NaN
+            // or unstable reset.
+            let p = IzhikevichParams::from_preset("RS", 1.0);
+            let (v, u) = izh_resting_state(p);
+            let t =
+                izh_transition_syn(v, u, 0.0, exc(1.0e6), p, 0.0, false, 0.0, 0.0, 0.0, None, 0);
+            assert!(!t.unstable && t.voltage.is_finite(), "{t:?}");
+            assert!(t.voltage > -1.0 && t.voltage < 1.0, "{}", t.voltage);
+        }
+
+        /// Large inhibitory transients cause no rebound: one-step -800 mV/ms
+        /// GABA drive every 10 ms. Current-based, forward Euler carries the
+        /// membrane below the quadratic's lower root and it rebounds into
+        /// spikes; as a separate inhibitory channel it relaxes towards the
+        /// reversal and stays silent, also while excitation arrives at the
+        /// same time (which, netted, would have been cancelled instead).
+        #[test]
+        fn large_inhibitory_transients_cause_no_rebound() {
+            let p = IzhikevichParams::from_preset("RS", 1.0);
+            let run = |separate: bool, with_exc: f64| {
+                let (mut v, mut u) = izh_resting_state(p);
+                let (mut spikes, mut v_min) = (0, f64::MAX);
+                for k in 0..1000 {
+                    let pulse = k % 10 == 0;
+                    let (i, syn) = match (separate, pulse) {
+                        (false, true) => (-800.0 + with_exc, None),
+                        (false, false) => (0.0, None),
+                        (true, true) => (
+                            0.0,
+                            Some(SynapticChannels {
+                                exc: with_exc,
+                                inh: 800.0,
+                                ..Default::default()
+                            }),
+                        ),
+                        (true, false) => (0.0, None),
+                    };
+                    let (nv, nu, fired) = step(v, u, i, syn, p);
+                    spikes += usize::from(fired);
+                    v_min = v_min.min(nv);
+                    v = nv;
+                    u = nu;
+                }
+                (spikes, v_min)
+            };
+            let (legacy_spikes, legacy_min) = run(false, 0.0);
+            assert!(
+                legacy_spikes > 0 && legacy_min < -83.0,
+                "{legacy_spikes} {legacy_min}"
+            );
+            for with_exc in [0.0, 100.0, 400.0] {
+                let (spikes, v_min) = run(true, with_exc);
+                assert_eq!(spikes, 0, "exc {with_exc}");
+                assert!(v_min >= DEFAULT_INHIBITORY_REVERSAL_MV - 1e-9, "{v_min}");
+            }
+        }
+
+        /// Shunting: inhibition at rest-equivalent drive equal to the
+        /// excitation cancels it at rest in the net form (no input at all);
+        /// as separate channels it still holds a depolarised membrane back,
+        /// faster than the leak alone, while excitation alone drives it up.
+        #[test]
+        fn graded_channels_shunt_and_keep_both_inputs() {
+            let mut bio = AarnnBioParams::default();
+            bio.graded_enabled = true;
+            let p = GradedParams::from_bio(&bio).unwrap();
+            let v0 = p.v_rest + 15.0;
+            let leak_only = graded_transition(v0, 0.0, 1.0, p);
+            let balanced = SynapticChannels {
+                exc: 4.0,
+                inh: 4.0,
+                ..Default::default()
+            };
+            let shunted = graded_transition_syn(v0, 0.0, Some(balanced), 1.0, p);
+            assert!(shunted < leak_only, "{shunted} {leak_only}");
+            assert!(shunted > p.e_inh);
+            // at rest the balanced channels hold the membrane at rest
+            let at_rest = graded_transition_syn(p.v_rest, 0.0, Some(balanced), 5.0, p);
+            assert!((at_rest - p.v_rest).abs() < 1e-9, "{at_rest}");
+            // no channels is the legacy graded transition
+            assert_eq!(
+                graded_transition(v0, 3.0, 1.0, p),
+                graded_transition_syn(v0, 3.0, None, 1.0, p)
+            );
+        }
     }
 }

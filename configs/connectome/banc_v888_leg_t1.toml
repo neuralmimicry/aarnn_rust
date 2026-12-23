@@ -3,12 +3,16 @@
 #
 # Licensed under the MIT License. See LICENSE in the project root.
 #
-# BANC v888 VNC leg-circuit extract, T1 (front legs, both sides), for the
-# connectome explorer (docs/connectome-explorer/banc-leg-extract.md).
+# BANC v888 complete import with a T1 leg-circuit VIEW (front legs, both
+# sides), for the connectome explorer (docs/connectome-explorer/banc-leg-extract.md).
+# Every neuron and every synapse of the release is imported (schema 2; the
+# import fails otherwise). The view only names which cells the leg tasks
+# stimulate (descending and proprioceptive inputs, through electrode nodes),
+# record (front-leg motor neurons, through readouts) and show (premotor).
 # Research use only. Every value here is a declared modelling choice, not a
 # biological constant; the expanded file is copied into the extract report
 # and the parameters that change weights are part of the assumption version.
-schema_version = 1
+schema_version = 2
 name = "banc-v888-leg-t1"
 
 [dataset]
@@ -19,29 +23,29 @@ coverage = "set by the converter"
 licence = "CC BY 4.0 (http://creativecommons.org/licenses/by/4.0), research use. Cite: Bates AS, Phelps JS, Kim M, Yang HH, ... Wilson RI, Lee W-CA (2026) Distributed control circuits across a brain-and-cord connectome. Nature 656:957-970, doi:10.1038/s41586-026-10735-w; and the dataset: Bates, Alexander S.; Phelps, Jasper S.; ...; Lee, Wei-Chung Allen, 2026, Publication version: Distributed control circuits across a brain-and-cord connectome, doi:10.7910/DVN/7WTH1N, Harvard Dataverse, V3"
 source_prefix = "qc01:/home/srv-archive/connectomes/banc_v888/"
 
-[selection]
+[view]
+# Only proofread cells are stimulated, recorded or shown; the others are
+# imported and simulated as context cells.
 proofread_only = true
 legs = ["front_leg"]
 sides = ["left", "right"]
 motor_super_class = "motor"
-# Motor neurons are hidden cells so that direct descending -> motor and
-# sensory -> motor synapses are kept; each drives one output readout.
-motor_mode = "hidden-with-readout"
+# Every motor neuron is a hidden cell with all its synapses; each recorded
+# one drives one output readout (the neuromuscular junction stand-in).
 readout_weight = 20.0
+# Each stimulated cell is driven by one electrode input node.
+electrode_weight = 20.0
 
-[selection.hidden]
+[view.hidden]
 premotor_super_classes = ["ventral_nerve_cord_intrinsic"]
 premotor_min_synapses = 5
 
-[selection.inputs]
+[view.inputs]
 descending_super_class = "descending"
 descending_min_synapses = 5
 sensory_super_classes = ["sensory", "sensory_ascending"]
 sensory_functions = ["proprioception"]
 sensory_min_synapses = 5
-
-[edges]
-min_count = 5
 
 [signs]
 rule_set = "banc-nt-sign-v1"
@@ -49,24 +53,56 @@ nt_source = "verified-then-predicted"
 acetylcholine = "excitatory"
 gaba = "inhibitory"
 # Assumption: glutamate is inhibitory in the fly CNS, mostly through GluCl.
-# Switch with `extract --glutamate excitatory|exclude` for an ensemble.
+# Switch with `extract --glutamate excitatory|inhibitory` for an ensemble.
 glutamate = "inhibitory"
 glycine = "inhibitory"
-# Dopamine, serotonin, octopamine, tyramine, histamine and unknown: excluded.
-other = "exclude"
+# Histamine is inhibitory in the fly: its receptors ort and HisCl1 are
+# chloride channels (R1-6 photoreceptors hyperpolarise the LMCs).
+histamine = "inhibitory"
+# The monoamines are metabotropic, modulatory and partly volume
+# transmission, not fast synapses: their cells carry the transmitter tag
+# and their synapses are written as class = "modulatory" edges without a
+# sign (data-formats.md says what the runtime does with them today).
+modulatory = ["dopamine", "serotonin", "octopamine", "tyramine"]
+# Unknown transmitter (no prediction, a prediction of "unknown", or an
+# unlisted transmitter): imported like every other cell, with this sign,
+# marked PROVISIONAL in the document, the retention ledger and the report.
+other = "excitatory"
 min_nt_score = 0.0
-# Motor-neuron central outputs are not modelled (their transmitter
-# predictions are unreliable; most predict GABA, while the verified
-# transmitter of fly motor neurons is glutamate at the muscle).
-motor_outputs = "exclude"
+# A predicted monoamine (signs.modulatory) is taken, for every cell, only at
+# this neurotransmitter_score or above. On all BANC cells with a verified
+# transmitter, monoamine predictions at score >= 0.8 are right 90-94 % of the
+# time (octopamine 48/51, serotonin 39/42, dopamine 214/239), against 16-40 %
+# over all scores. Below it the cell's transmitter is unknown (signs.other,
+# PROVISIONAL), since the prediction names no fast transmitter; nt_predicted
+# keeps it. A verified transmitter is taken whatever its score, and
+# fast-transmitter predictions are not affected. Every cell is kept.
+modulatory_min_score = 0.8
+
+# Motor neurons. Every motor cell and all its central synapses are kept.
+# Insect skeletal motor neurons are glutamatergic, and their transmitter
+# predictions are unreliable: all 30 BANC motor neurons with a verified
+# transmitter are glutamatergic, and 28 of them are predicted something
+# else (22 GABA, scores up to 0.84). A motor neuron's central synapses
+# therefore take its verified transmitter; else a predicted monoamine at
+# least modulatory_min_score confident (an aminergic efferent, modulatory);
+# else the assumed transmitter's rule (glutamate: inhibitory under GluCl),
+# marked PROVISIONAL.
+[signs.motor]
+assumed_transmitter = "glutamate"
+# The neuromuscular junction (motor neuron -> readout relay), recorded
+# separately from the central sign: insect skeletal NMJs are glutamatergic
+# and excitatory (ionotropic glutamate receptors). An aminergic efferent
+# has no fast junction: its readout relay only records its spikes.
+nmj = "excitatory"
 
 [dynamics]
 assumption_base = "banc888-leg-v1"
-# Calibrated, not measured (banc-leg-extract.md section 5): the largest
-# scale on a 0.01 ladder at which the contract's drives keep task-specific
-# motor patterns. From 0.06 up, every drive ignites the same network-wide
-# mode (mean pairwise cosine of the motor patterns >= 0.96, against 0.46 at
-# 0.05). `extract --scale` makes the ensemble variants.
+# Calibrated, not measured (banc-leg-extract.md section 5), on the old
+# reduced T1 circuit: the largest scale on a 0.01 ladder at which the
+# contract's drives kept task-specific motor patterns. It has NOT been
+# recalibrated on the complete network, which adds every context input.
+# `extract --scale` makes the ensemble variants.
 scale = 0.05
 
 # One generic regular-spiking Izhikevich cell for every class: the
@@ -81,3 +117,34 @@ homeostasis_gain = 0.0
 nmda_ratio = 0.0
 stp_enabled = false
 tonic_current = 0.0
+
+# Non-neurons: every cell of the release is imported with all its synapses,
+# but glia, trachea and not_a_neuron segments are not spiking neurons.
+# AARNN has no glia model (astrocyte Ca2+ dynamics, gliotransmission, K+
+# buffering, ensheathing roles); until it has one they are passive graded
+# cells that integrate their inputs and never fire an action potential (the
+# bio import's Glia:passive). A declared gap, not biology. Cells with no
+# super class stay neurons and are listed in the report.
+[[passive]]
+name = "Glia:passive"
+super_classes = ["glia"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+why = "no glia model in AARNN (astrocyte Ca2+ / gliotransmission / K+ buffering): passive graded placeholder"
+
+[[passive]]
+name = "Trachea:passive"
+super_classes = ["trachea"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+why = "tracheal cells are not neurons: passive graded placeholder so they never spike"
+
+[[passive]]
+name = "NotANeuron:passive"
+super_classes = ["not_a_neuron"]
+tonic_current = 0.0
+tau_ms = 50.0
+release_max_hz = 20.0
+why = "segments the release marks not_a_neuron: passive graded placeholder so they never spike"
