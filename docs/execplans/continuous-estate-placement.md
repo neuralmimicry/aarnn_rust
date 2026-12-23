@@ -1107,6 +1107,148 @@ freeze switch remains.
   - Present-synapse tests: 129 passed. `distributed:: node_preload
     central_backup placement held_network checkpoint`: 410 passed, 0
     failed, 3 ignored.
+- [x] `2026-12-23 00:45Z` Review of the #199-#203 stack (coordinator's
+  independent review). #199 and #203 are to merge. #201 and #202 were not
+  safe to deploy as they stood. Fixes are on the stack, pushed once:
+  #201 `d80183e5`, #202 `b7c34e1a`, #203 `02b7fbb7` (rebased).
+  - **Mixed-version under-charge (blocking):**
+    - Workers now advertise their load path in
+      `HeartbeatRequest.load_memory_model`: bit 1 is the import shell and
+      bit 2 the density rule. Older workers send 0.
+    - At delivery, the orchestrator declares the current estimate only to
+      a worker that has every bit, and the legacy estimate (the costliest
+      path) to the rest.
+    - Every delivery also carries `legacy_load_memory_bytes` and the model
+      it was estimated for. A worker never trusts a peak estimated for a
+      path it lacks: it then takes at least the legacy one.
+    - Backup entries record the legacy peak too.
+    - Test: `an_old_worker_is_declared_the_legacy_load_peak`. Against a
+      delivery that ignores the model, the old worker got 67.5 MB, not
+      579.5 MB.
+  - **Reset and the preload fallback (should-fix):**
+    - A Reset now admits `Runner::new(initial_config)` into the node's load
+      budget before building it, without waiting
+      (`LoadBudget::try_acquire_now`). It is refused, with the sizes, when
+      it does not fit; nothing changes.
+    - The preload's fallback builds (a failed dense import, or a snapshot
+      that does not decode) are admitted the same way, else the node keeps
+      the import shell.
+    - Rebuilding from the initial snapshot was rejected (D18).
+  - **The import shell's sparse branch (nit):** not changed; its doc is
+    corrected instead (D19).
+  - **Metadata decode under the cluster lock (#203 nit):** verified that
+    none decodes a large checkpoint.
+    - Every decode under the lock is capped at `SMALL_HELD_PAYLOAD_BYTES`
+      (1 MiB) or reads `NetworkStatus.config_json`, which every writer keeps
+      to a configuration.
+    - Large payloads are prepared off the lock (`prepare_off_lock`,
+      `spawn_blocking`).
+    - The node preload's metadata decode holds no lock or budget mutex.
+    - No change. A latent risk is recorded under Surprises.
+- [x] `2026-12-23 02:45Z` Second independent review of the stack at
+  `02b7fbb7`. Every finding was checked against the code first, and all
+  were valid. Fixed on #203's branch, local until the release completes:
+  `56e416a6` (fixes), `e398f2b8` (allocation test) and `5cb89a7e` (the
+  text phase).
+  - **Rollback safety (blocking):** a backup entry's `load_memory_bytes`
+    is now the legacy-path peak, forever, because every older reader
+    takes it as safe for any worker.
+    - The current estimate is stored beside it, in
+      `current_load_memory_bytes` and `load_memory_model`.
+    - It is declared only when the entry's model is exactly this build's
+      CURRENT.
+  - **Per-node models in placement:** the heartbeat's load-memory model is
+    stored per node. Room checks, the warm-copy room, the promised-memory
+    ledger and the queued-load ledger now charge each node what it would
+    be declared. A node with no heartbeat yet is charged the legacy peak.
+  - **Reset refusals:** the orchestrator admits its own shard's Reset
+    before it sends any node the command.
+    - A worker that refuses one reports it in its heartbeat
+      (`Resources.control_refusals`).
+    - The orchestrator then stops the network on every node, once per
+      refusal, with an `[alert]`.
+    - `command_results` was not reused: its validation refuses every
+      command type but stable activation.
+  - **Config-only loads:** a `LoadNetwork` of a bare configuration is
+    charged its configured build (`estimate_configured_runner_bytes`), on
+    the worker and in placement.
+    - A reload is not charged it, because it applies the configuration in
+      place.
+    - An older worker still runs such a load unbudgeted (pre-existing).
+  - **The per-path peak:** a worker is charged the largest of its paths'
+    peaks, each on its own path's estimate (`worker_load_peak_for`).
+    - The old `load_peak_with_text` fell as `steady` rose below the
+      payload, so the componentwise largest estimate could fall below a
+      path's peak. Since `5cb89a7e` the peak rises with every figure.
+    - The mixed estimate is now test-only.
+  - **Dense presence:** every presence matrix given as dense `data` is
+    charged decoded dense, also when its weights load sparse by their
+    density.
+  - **Unknown model bits (nit 8):** with no legacy figure, the worker
+    falls back to the payload multiple.
+  - **`try_acquire_now` (nit 9):** it keeps the room of a starved waiting
+    load, and, with nothing running, that of the oldest waiting load.
+  - **Tests (nit 7):**
+    - an older catalog entry is parsed and read as legacy;
+    - the racy assertion on the process-wide budget is removed;
+    - a counting-allocator integration test measures the estimates
+      against the heap really allocated
+      (`tests/load_memory_allocation.rs`).
+  - **Measured** (an AARNN network of 2 layers of 400 cells, growth on, no
+    morphology):
+    - the load peaks at 85.6 MB, while the 53 MB text and its decoded copy
+      are both held;
+    - modelled: 83.3 MB, 2.7 % short, because `load_peak_with_text`
+      counts the text in place of the steady heap. That is within the
+      15 % acceptance band;
+    - declared: 425 MB (the payload floor);
+    - the modelled steady heap, 75.8 MB, is mostly the 64 MiB runner base
+      (27.7 MB measured);
+    - `Runner::new`: 27.5 MB held, against 78.3 MB estimated.
+  - Results: runner suites 228 passed. `distributed:: node_preload
+    central_backup node_loads load_payload placement held_network
+    checkpoint`: 445 passed and 1 failed. The failure was the timing test
+    `a_slow_peer_saturates_only_its_own_queue`, while cool-run was
+    freezing the build at 99-100 °C. It passed alone on the rerun.
+    Allocation test: 1 passed. Integration tests: 6 passed. Checks:
+    all-features and default are clean, with no warning on a changed line.
+  - **The text phase, modelled on its own (`5cb89a7e`, the coordinator's
+    request):** `load_peak_with_text` is now the larger of two moments:
+    the text beside the whole decoded snapshot and the runner the import
+    fills, or the import.
+    - The metadata pass counts what the full decode gives the sections it
+      skips, as it skips them (`DecodedFootprint`), and charges an upper
+      bound of it.
+    - This covers the stored morphology (`decoded_morph_bytes`) and the
+      rest (`decoded_rest_bytes`): runtime state, topology, procedural
+      reconstruction, skull membrane, gap-junction lists and connectome
+      labels.
+    - The allocation test now requires the model alone, without the
+      floor, to cover the measured peak: 85.6 MB measured, 117.3 MB
+      modelled (37 % over; the 15 % band is reported as a soft check).
+    - Still charged only through the per-cell term: what the import builds
+      from a dense load's stored morphology. The floor covers that until
+      the model charges it, and only then can the floor be lowered.
+    - Results: allocation 1 passed, runner suites 230 passed, distributed
+      suites 446 passed, checks clean (all at two test threads).
+- [ ] Follow-ups from the review, in this order, one small PR each,
+  tests first:
+  1. the #199 X64 flake: make the runner-against-runner parity tests
+     synchronous (`set_morpho_async(false)`). The step kernel already
+     draws per runner (see Surprises, corrected 23 Dec), so a per-runner
+     generator is not the fix;
+  2. automatic resolution of a refused split: a forced restore of the
+     receiver from the latest owner backup, or a stop-copy handoff;
+  3. an eligibility pre-check in `migrate_network` before it pauses;
+  4. cached verdicts for refused regroups;
+  5. an owner promotion that also supersedes the fallback warm acquire;
+  6. charge what the import builds from a dense load's stored morphology
+     per synapse (segments, boutons, synaptic gaps, routing caches), as
+     sparse loads already are. This is the step before lowering the 8x
+     payload floor: until then the floor is what covers a dense,
+     morphology-heavy checkpoint such as the shared brain (a 19 GB running
+     copy from a 2.87 GB checkpoint). Then lower the floor, checked by the
+     allocation test and a production `memory.peak` per import.
 - [ ] M1, M2, M3: one small draft PR each.
 - [ ] M1-M11.
 
@@ -1267,12 +1409,48 @@ Rollback:
     M7.2a-M7.2c stack.
     - The assertion after the import passed, so the import itself
       matched. The likely cause (not proven) is the stepping.
-    - Its two runners step in turn on one thread. Several step paths
-      draw from the global thread-local `fastrand`, not from
-      `Runner::rng`. Examples are replay, stochastic gating, ambient
-      kicks and migration.
-    - So a rare draw can differ between the two runners.
+    - Corrected on 23 Dec: global draws are not the cause.
+      - The step kernel seeds the thread's generator from `Runner::rng`
+        when it starts and copies the state back when it ends
+        (`run_legacy_biological_kernel`).
+      - So its global `fastrand` draws are already per runner, even with
+        two runners stepped in turn on one thread.
+    - The likely cause is asynchronous morphology.
+      - It is on by default with the `ui` feature, which an
+        `--all-features` test build enables.
+      - `Morphology::evolve` runs on a thread, and its result is applied
+        whenever it is ready, so two runners can apply it at different
+        steps.
+      - The node_preload parity tests do not call
+        `set_morpho_async(false)`, as the other bit-exact tests do.
   - #197: a web UI `router_access_tests` request timed out.
+- `2026-12-23`, BANC re-measured by the coordinator with the #203 build,
+  on checkpoint b762:
+  - Modelled import peak: 6.17 GiB. Admission charges 15.3 GiB, which is
+    now the 8x payload floor.
+  - The density rule is "not applied: routed morphology (use_morphology)",
+    although the checkpoint holds no morphology synapses.
+    `density_rule_blocker` blocks on the configuration flag, not on
+    morphology that is actually present.
+  - Export peak: 14.4 GiB, of which 8 GiB is the pretty-JSON buffer.
+  - Two candidates for later milestones, not started:
+    - let the density rule apply when the morphology holds no synapses;
+    - stream the export rather than build an 8 GiB pretty-JSON buffer.
+- `2026-12-23`, `device_blocker` refuses the GPU for any network with sparse
+  weights. So a network that loads sparse by its density (M7.2b) moves to
+  the CPU. Production natives run without OpenCL today, so nothing changes
+  now. The GPU-aware work must lift this, or keep density-sparse matrices
+  dense on a GPU node.
+- `2026-12-23`, a latent risk under the cluster lock. These sites decode
+  `NetworkStatus.config_json` under the lock with no size cap:
+  - `build_heartbeat_view` via `resolve_network_sensory_ingress_owner`;
+  - `alert_unmatched_shadow_routes`;
+  - the external sensory ingress helpers;
+  - `collect_autonomous_transition_plans`.
+
+  Every writer stores a configuration there, so this is not a problem
+  today. If a checkpoint ever reached that field, the heartbeat view would
+  decode it on every rebuild.
 - `2026-12-22`, the import-peak model disagrees with itself:
   - the audit model gives about 5-9 GB for BANC v888 counts;
   - #194 modelled 46 GB;
@@ -1405,6 +1583,59 @@ Rollback:
     the load budget and admission (#194).
   - Authority: the coordinator's review brief; the choice is mine, for
     review.
+
+- **D18, 23 Dec: a Reset is admitted, not rebuilt from the snapshot.**
+  - Decision: a Reset still builds `Runner::new(initial_config)`, a fresh
+    network of the initial configuration. It is first admitted into the
+    node's load budget, without waiting, and refused when it does not fit.
+  - Rejected: rebuilding from the initial snapshot through a shell.
+    - That would change what a Reset means: it would restore the learned
+      state the snapshot holds instead of starting fresh.
+    - It would also need the snapshot kept on every node (BANC: 2 GB) or
+      fetched again.
+  - Not waiting: a Reset runs under the network's lock (and, from
+    `apply_network_control`, under the cluster lock), so it must not wait
+    for loads.
+  - Authority: the coordinator's review brief, which allowed either and
+    asked for the reason.
+- **D19, 23 Dec: the import shell's sparse branch is kept; the change
+  would have had no effect.**
+  - Finding: the review asked for `import_shell_for(net)` in both branches
+    of `try_for_snapshot_import`. For a sparse snapshot, that would give the
+    shell the I/O defaults (feedback map, growth I/O targets) of `net`,
+    whose growth `LoadNetwork` forces on.
+  - Checked, correcting an earlier claim that every sparse connectome in
+    production would get new I/O targets:
+    - No production connectome takes the sparse branch. The male CNS and
+      FAFB load dense (their configurations set no `weight_storage`, so
+      dense), and both have growth on in their own configurations.
+    - FAFB and BANC are disabled in the fleet defaults, and the male CNS
+      is not a fleet network.
+    - The import installs the snapshot's own `net` on both branches, so
+      `LoadNetwork`'s forced growth never reaches a snapshot load. For a
+      snapshot saved with growth on, D19 changes nothing.
+    - The newest backups of the four live networks (shared SNN, `nao_0`,
+      `tenant-aarnn`, `drosophila_banc_0`) all have growth and morphology
+      growth on (the coordinator's read-only check).
+  - Decision: closed, no effect. The code is kept, and the doc of
+    `try_for_snapshot_import` no longer claims that the sparse branch
+    matches `Runner::new(net)`.
+- **D20, 23 Dec: every AARNN load forces growth on.**
+  - The real question behind D19: should a saved "growth off" survive a
+    load? The owner's standing directive of 11 Dec answers it: growth is
+    an absolute must on every AARNN network.
+  - Decision: every AARNN-type load forces `growth_enabled` and
+    `morpho_growth_enabled` on. This covers a snapshot on the dense or the
+    sparse branch, a restore, an import and a preload.
+    - Each network's own ceilings are always honoured
+      (`max_total_neurons`, the C. elegans cap of 302).
+    - A load that turns a saved "off" on logs one `[warn]` line naming the
+      network.
+    - Other neuron models are left alone.
+  - The forcing happens before the shell takes its I/O defaults, so the
+    dense and sparse branches get the same I/O targets.
+  - Delivered as its own small PR off `main`, not in the M7.2 stack.
+  - Authority: the owner's directive of 11 Dec; the coordinator, 23 Dec.
 
 ## Outcomes & Retrospective
 
