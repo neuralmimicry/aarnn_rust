@@ -2089,14 +2089,16 @@ pub const ESTIMATE_MORPH_BYTES_PER_SYNAPSE: u64 = 336;
 /// 23 Dec 2026: 337-339 bytes built (presence counters included), and 339
 /// loaded per stored record, neither load routing a point-only
 /// reconstruction (the 212 bytes first measured loaded were depressed by
-/// one the import built at the lower density only); charged about 4 %
-/// above the larger, for the run-to-run spread of the random weights (328
-/// bytes built between 0.02 and 0.1). A morphology the import restores
+/// one the import built at the lower density only). Charged about 13 %
+/// above the larger (384 bytes; 352, 4 % above, until the round-4 review):
+/// for the run-to-run spread of the random weights (328 bytes built
+/// between 0.02 and 0.1), and because an under-charge costs an OOM while an
+/// over-charge costs little. A morphology the import restores
 /// (`runtime_state.morph`) is charged this per synapse record for its
 /// routing caches, whichever way its matrices load (the larger of the two
 /// rates), on top of what its decode gives the morphology itself
 /// (`decoded_morph_bytes`).
-pub const ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE: u64 = 352;
+pub const ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE: u64 = 384;
 /// The morphology format ([`MORPH_SNAPSHOT_FORMAT`], `morph_format`)
 /// [`ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`] was measured at. A build
 /// whose format differs does not compile until the rate is measured again.
