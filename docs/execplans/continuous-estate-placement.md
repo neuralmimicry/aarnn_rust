@@ -1217,8 +1217,8 @@ freeze switch remains.
     the text beside the whole decoded snapshot and the runner the import
     fills, or the import.
     - The metadata pass counts what the full decode gives the sections it
-      skips, as it skips them (`DecodedFootprint`), and charges an upper
-      bound of it.
+      skips, as it skips them (`DecodedFootprint`). This entry called it an
+      upper bound; the third review showed it is not one (below).
     - This covers the stored morphology (`decoded_morph_bytes`) and the
       rest (`decoded_rest_bytes`): runtime state, topology, procedural
       reconstruction, skull membrane, gap-junction lists and connectome
@@ -1231,6 +1231,243 @@ freeze switch remains.
       the model charges it, and only then can the floor be lowered.
     - Results: allocation 1 passed, runner suites 230 passed, distributed
       suites 446 passed, checks clean (all at two test threads).
+- [x] `2026-12-23` Third review of the stack (`02b7fbb7..5cb89a7e`):
+  nothing blocking; findings 1, 2, 3, 5, 6, 8 and 9 fixed, 4 and 7
+  partial. Each item below was checked against the code first, and each
+  was valid. Fixed locally (`S1-S4` and the nits), with SHAs and results
+  under the next entry.
+  - **S1, a replayed refusal could stop a healthy network.** A worker
+    reported a refused Reset for 15 minutes, and nothing cleared it when a
+    later Reset or Start succeeded. The orchestrator kept its record of
+    refusals acted on in memory only. So an orchestrator restart or
+    failover within the window, after the operator had made room, reset
+    and restarted the network, stopped it again. Now:
+    - every control the orchestrator issues to every node of a network
+      (the operator's Start, Stop, Reset or Repeat, and its own Stop for a
+      refusal) carries `NetworkCommand.control_issued_at_ms`, strictly
+      increasing per network. A node-local pause or resume (a migration)
+      carries 0;
+    - a worker echoes the refused command's stamp in
+      `ControlRefusal.command_issued_at_ms`, and stops reporting the
+      refusal once a Start, Reset or Repeat issued after it succeeds there,
+      or the network is unloaded. A Stop leaves it reported: the network is
+      stopped either way;
+    - the orchestrator ignores a refusal of a command issued before its own
+      last control of that network. This covers a refusal still in flight
+      when the operator controls the network again.
+  - **S2, a bare configuration to an older worker.** It was delivered with
+    `load_memory_bytes` 0, so a #194 worker built it unbudgeted (BANC's
+    configuration: 39.4 GiB). The queued load now keeps the configured
+    build (`estimate_configured_runner_bytes`). It is declared, on both the
+    current and the legacy figure, to every worker that does not report
+    running the network. A worker that runs it applies the configuration to
+    its copy, and is not charged the build.
+  - **S3, the allocation test proved little.** The 64 MiB base term alone
+    covered a fixture that allocates tens of MB. Under default features no
+    snapshot carried a morphology. Under `--all-features` the "morphology
+    on" case stored almost none: AARNN zeroes the weights of a network
+    that routes through its morphology, and grows them. The test now:
+    - measures a minimal network (one cell a layer) and requires the model
+      to cover it with the base term;
+    - requires the model without the base term to cover what the network
+      allocates beyond the minimal one;
+    - under `morpho` and `growth3d` (CI's Verify X64 job runs every
+      integration test with `--all-features`), requires the snapshot to
+      store at least 8 MiB of morphology routed on its weights, and loads
+      it also as a network that routes through it (`use_morphology`);
+    - requires the network's load to allocate at least 4 MiB more than the
+      minimal one's.
+  - **S4, the census is not an upper bound.** It sees JSON, not the types
+    it decodes into. Fixed where JSON shows it:
+    - a `null` is charged 24 bytes (an absent `Option` of a vector or a
+      string; it was 8);
+    - elements some of which are `null` are charged a tag each;
+    - an object outside any collection is charged the larger of a struct
+      and a map (a string-keyed map of 64 or fewer entries was charged as
+      a struct, with no table or key bytes).
+
+    The elements of a collection are not taken for maps when their key
+    sets differ. That rule was tried and dropped: the morphology's structs
+    leave out fields that hold their defaults (`skip_serializing_if`, as
+    `Synapse.bent` and `AxonSeg.myelin`), so their keys differ, and the
+    rule made the decoded morphology 2.3 times what the decode holds.
+
+    A margin of 8 bytes an element covers structs in collections. Still
+    not seen, and covered only by the margin and by the many fields that
+    take less than the 8 bytes charged (the `f32`, `u32` and `bool` fields
+    of the morphology's segments):
+    - fields absent from the JSON;
+    - a present `Option<f64>` or `Option<u64>` struct field;
+    - an absent `Option` of a struct larger than 24 bytes;
+    - padding;
+    - a collection of maps with 64 or fewer keys.
+
+    The docs no longer call it an upper bound.
+  - **Nits:** the per-node load models of evicted nodes are pruned. It is
+    documented that `try_acquire_now` keeps the room of a waiting load
+    that will itself be refused, until that load is judged (within 5 s),
+    so a Reset in that window is refused and can be sent again.
+  - **Tool:** `examples/load_peak_report.rs` prints, for each checkpoint,
+    the peak this build declares to a worker of each capability set.
+    `scripts/qa/load_peak_old_vs_new.sh` puts it beside what release #194
+    declared (it builds a five-line example on #194's API in a detached
+    worktree). Both read a checkpoint in one streaming pass.
+- [x] `2026-12-23` Follow-up 6, brought into the stack (the
+  coordinator's decision): a dense load is charged the morphology the
+  import restores or builds on its synapses, as a sparse load already was.
+  The gap was the shared brain's case (24-30 GB peaks against the 8x
+  floor). Local, with SHAs and results below.
+  - **Exact counts at write time.** Every snapshot records the synapses
+    of each weight matrix in an additive field, `present_synapses`
+    (`w_in`, `w_hh_fwd[l]`, `w_hh_bwd[l]`, `w_hh_rec[l]`, `w_out`): a
+    dense matrix's non-zero weights, a sparse one's CSR entries. Both
+    writers fill it (`Runner::snapshot` and the streaming export, which
+    write the same bytes). An older build ignores it, and the snapshot
+    fingerprint leaves it out, so mixed builds fingerprint a checkpoint
+    alike. A merged UI projection recounts it after a merge.
+  - **Older snapshots.** The metadata pass, which already counted the
+    non-zero values of `w_in`, the recurrent matrices, `w_out` and the
+    forward matrices while skipping them, now counts the backward ones
+    too. That is the same streaming pass, off the cluster lock, storing
+    nothing, so no second pass is needed. Its result is kept once per
+    checkpoint already: the orchestrator estimates a backup's peaks when
+    it registers the file, and the catalog entry (with the file's sha256)
+    keeps them. An entry registered before the upgrade keeps its #194
+    figures until the network's next owner backup (every 15 minutes by
+    default). The pass's time on the shared brain's checkpoint: 17.8 s for
+    the 2.57 GiB checkpoint of 11 Dec (13 MB resident, release build on
+    the laptop), 11.3 s for a 1.92 GiB one of the same day.
+  - **Never every cell.** A matrix's count is the larger of the recorded
+    count and the counted one (a skeleton snapshot's shape-only matrices
+    keep the recorded counts of the morphology it stores). A matrix with
+    neither, absent from the file, is charged no morphology, and the
+    metadata pass logs a `[warn]` naming it: the payload floor covers it.
+    The old fallback (every cell of a forward or backward matrix, which
+    for BANC's 18,189-square layers was about 89 GB) is gone.
+  - **A stored morphology is restored, not rebuilt.** The import restores
+    the morphology a snapshot stores (`runtime_state.morph`) as it is, and
+    rebuilds one from the weights only without it. So the synapses a
+    restored network routes are that morphology's records, not its
+    matrices' present synapses. On the shared brain's 11 Dec checkpoint
+    (`use_morphology` off) the two differ by a factor of about 500,000:
+    48 records against 23,490,141 non-zero weights. Charged by its
+    weights, that load was given 7.68 GiB of morphology it never
+    allocates (#194 charged every dense cell, about 14 GB). Now:
+    - The metadata pass counts the records (the length of
+      `runtime_state.morph.synapses`) in the same walk that already
+      censused the stored morphology. The count is exact and costs no
+      extra pass.
+    - A load that stores a morphology is charged the larger of its records
+      at 352 B and its decoded census, steady. Its import transient and
+      its export copy are charged by the records, at least the census.
+    - A load that builds its morphology is charged per matrix by its
+      present synapses, as above.
+    - `morph: null` counts as no stored morphology, as the import reads
+      it. Before, the metadata said it stored one.
+    - A matrix without a count is warned about only when the import builds
+      the morphology on it.
+    - `load_peak_report` prints, for each checkpoint, the present-weight
+      count, the stored records and the path the estimate takes
+      (restored, built or none). `mem_audit --counts-only` checks the
+      metadata's record count against its own census.
+  - **Growth after the load is not admission's.** Admission covers the
+    load's peak. A restored morphology then grows by evolution (with
+    `morpho_growth_enabled`), and a network grows cells. That growth is
+    covered by the node's memory pacer (`monitor::Pacer`, one for each
+    network's step loop on a node; `NM_RESOURCE_PACING`), against the
+    tighter of the cgroup limit and host memory:
+    - **Warn**, when headroom is under the larger of twice
+      `NM_MEM_RESERVE_MB` (1 GiB by default) and a tenth of the limit, or
+      memory PSI avg10 is at least 10 %. It slows steps, and
+      `shed_optional_work` stops cell growth (`growth_allowed` in
+      `Runner::step`) and warm-copy refreshes.
+    - **Critical**, when headroom is under the reserve. It holds steps.
+      After `NM_PRESSURE_CRITICAL_GRACE_S` (30 s) it pauses the network,
+      keeping its state, and resumes it after a settling period that
+      doubles on relapse.
+
+    The cgroup limit (the node's `MemoryMax`) is the last resort. Gap:
+    morphology evolution (new synapses and arbor, `morpho_allowed`) is not
+    shed at Warn. It stops only at Critical, when steps are held, or at
+    the realtime policy's ceiling, which applies only with
+    `NM_REALTIME_IPC` (`NM_REALTIME_MORPHO_MAX_SYNAPSES`, 200,000).
+    Proposed as follow-up 7.
+  - **The rate.** `ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE` = 352 bytes a
+    synapse, at morphology format 1 (`ESTIMATE_DENSE_MORPH_FORMAT`: a
+    build whose format differs does not compile until the rate is
+    measured again). Measured by the allocation test with its counting
+    allocator: two networks of 2 x 400 cells routed on their dense
+    weights, at hidden densities 0.02 and 0.08 (about 14,000 and 52,000
+    synapses, neither near a power of two, where a vector grown by
+    doubling would swing the slope). Built (`Runner::new`): 337 B a
+    synapse added, the presence counters included. Loaded from their
+    snapshots, which store the morphology, less what the rest of the
+    model charges for the growth (the presence counters): 212 B. Between
+    0.02 and 0.1 the build gave 328 B. The constant is about 4 % above
+    the larger, for the spread of the random weights, and the test
+    requires it to cover both. The loaded figure is now taken per stored
+    record. A restored morphology is charged this rate for each record,
+    however its matrices load. (The ~270 B first seen was a rough figure
+    from the gap in the failing test.) Sparse loads keep their own rate
+    (336 B, fitted on BANC and the male CNS).
+  - **Configured builds.** `estimate_configured_runner_bytes` takes the
+    neuron model and charges the morphology `Runner::new` routes on the
+    weights `build_network` draws (each matrix's expected count with four
+    standard deviations more, and the output fan-in the I/O floor may
+    add). An AARNN network that routes through its morphology is charged
+    none: its build zeroes the weights. Every distributed AARNN load runs
+    that way, so the orchestrator charges a bare configuration as the
+    worker builds it. For the same reason, the configured runner of the
+    legacy load path (`Runner::new` before a dense import, on a worker
+    without the import shell) is charged its weights only. An earlier
+    draft charged it morphology routed on those weights, about 559 GB for a
+    BANC-sized configuration. That would have made such networks
+    unplaceable on #194 workers during the rollout. The legacy-path test
+    caught it.
+  - **The decoded configuration.** The census now counts the snapshot's
+    `net` with the rest: the minimal network's decoded snapshot was 12.7
+    KB short of it under default features.
+  - **Results:** local commit 416f3f77 on 5cb89a7e (not pushed). Targeted
+    suites through cool-run, `--test-threads=2`:
+    - check (all features, every target): clean;
+    - allocation test, all features: passed, the strict S3 check
+      included. Dense morphology: 337.9 B per present synapse built
+      (14,080 to 52,322), 210.9 B per stored record loaded (13,369 to
+      51,800), against 352 B charged. Loaded runner (model 3): 27.7 MB
+      measured, 116.2 MB modelled (49.1 MB without the base term). The
+      restored morphology's census sets its charge there: generous, as
+      the census is;
+    - runner, refusal and estimate tests: 291 passed;
+    - distributed, node-load, preload and placement tests: 448 passed;
+    - default features: check clean (the library, binaries, tests and
+      the two tools; `examples/celegans_depth_probe` needs the morphology
+      features and does not build without them, as before the stack),
+      allocation test passed (the decoded configuration closed its
+      12.7 KB gap);
+    - no new warnings on changed lines, under either feature set.
+
+    The release tools at 416f3f77, on the two local 11 Dec shared-brain
+    checkpoints, read-only:
+    - The 2.57 GiB one: pass 18.0 s, 12.8 MB resident; 23,490,141
+      present weights, 48 stored records (5.6 MiB decoded); path
+      `restored`. Steady 0.58 GiB, import peak 4.27 GiB with the text,
+      export 5.08 GiB. Declared 20.56 GiB to every set, which is the
+      floor. `mem_audit` agrees on the 48 records.
+    - The 1.92 GiB one: pass 11.8 s; 16,651,050 present weights, 48
+      records. Peak 2.78 GiB (2.99 GiB on the legacy path). Declared
+      15.38 GiB, the floor.
+
+    So for these checkpoints the model is far below the 24-30 GB that the
+    20 Dec loads reached, and only the floor covers them. Check (a) on the
+    live checkpoint shows whether its stored morphology has grown since:
+    a full AARNN load restores it with `use_morphology` and
+    `morpho_growth_enabled` forced on, routes only through it, and grows
+    it.
+
+    The first run caught two faults from the earlier follow-up 6 draft:
+    the legacy configured runner's morphology (above), and a test that
+    compared two configurations which both route through their
+    morphology.
 - [ ] Follow-ups from the review, in this order, one small PR each,
   tests first:
   1. the #199 X64 flake: make the runner-against-runner parity tests
@@ -1242,13 +1479,17 @@ freeze switch remains.
   3. an eligibility pre-check in `migrate_network` before it pauses;
   4. cached verdicts for refused regroups;
   5. an owner promotion that also supersedes the fallback warm acquire;
-  6. charge what the import builds from a dense load's stored morphology
-     per synapse (segments, boutons, synaptic gaps, routing caches), as
-     sparse loads already are. This is the step before lowering the 8x
-     payload floor: until then the floor is what covers a dense,
-     morphology-heavy checkpoint such as the shared brain (a 19 GB running
-     copy from a 2.87 GB checkpoint). Then lower the floor, checked by the
-     allocation test and a production `memory.peak` per import.
+  6. done in the stack (entry above): a dense load's morphology is charged
+     per synapse (its stored records, or the present synapses its build
+     routes). What remains is lowering the 8x payload floor. It is checked
+     by the allocation test and by a production `memory.peak` for each
+     import, after pre-deploy check (a) has compared the charge with the
+     shared brain's measured 24-30 GB;
+  7. shed morphology evolution at the pacer's Warn band, as cell growth
+     already is (`morpho_allowed` reads `shed_optional_work`). Today a
+     restored morphology can grow until Critical holds its steps. This
+     changes behaviour under pressure, so it needs the coordinator's
+     decision.
 - [ ] M1, M2, M3: one small draft PR each.
 - [ ] M1-M11.
 
@@ -1303,6 +1544,34 @@ Order:
 8. **M8**, the shared brain.
 9. **M9 and M10**.
 10. **M11**.
+
+Before the M7.2 stack (#203's branch) is rolled out, the coordinator runs
+two checks:
+
+- **(a) The shared brain's dense loads.** They peaked at 24-30 GB, 8.4 to
+  10.5 times the payload, against the 8x floor. The stack now charges
+  them per synapse (follow-up 6). Run `examples/load_peak_report` (and
+  `mem_audit --counts-only`) on its latest checkpoint with the final
+  stack. The report prints the stored records beside the present
+  weights, and the path: `restored` means the morphology is charged by
+  its records. If the declared peak is under about 30 GB, the stack is not
+  rolled out as is. First find what the measured 24-30 GB holds and
+  calibrate on it:
+  - the dense rate, if the stored records are many;
+  - the term that misses it, if they are few, for the morphology cannot
+    be the cause then. A higher floor for dense checkpoints that
+  store a morphology is the fallback, only if the counts cannot support
+  the per-synapse charge before the rollout. A floor raised for every
+  dense load would also overcharge nao_0 and tenant networks, which store
+  little morphology.
+- **(b) Nothing running becomes unplaceable.** For every production
+  checkpoint (the shared SNN's layer groups, nao_0, tenant-aarnn), run
+  `scripts/qa/load_peak_old_vs_new.sh` on the latest owner backups. It
+  prints the peak #194 declared, beside the peaks this stack declares to a
+  #194 worker (set 0, during the rollout) and to an upgraded one (set 3).
+  Compare each with the load budgets of the hosts that run or could run
+  it. Any checkpoint that no host fits blocks the rollout until it is
+  resolved.
 
 Compatibility:
 
