@@ -122,9 +122,14 @@ if denoise_device != "auto":
     except (AttributeError, TypeError):
         pass
 sc.render.use_persistent_data = False
+# Blender's own peak render memory (for a GPU render, Cycles' device allocations) goes into each
+# PNG's metadata (the "Memory" text chunk); nothing is drawn on the image (use_stamp off).
+sc.render.use_stamp = False
+sc.render.use_stamp_memory = True
+dn_where = ("GPU (OptiX)" if cy.denoiser == "OPTIX" else
+            "GPU" if getattr(cy, "denoising_use_gpu", False) else "CPU")
 print(f"[cycles] {samples} samples, denoiser {cy.denoiser}, {W}x{H}, tile "
-      f"{cy.tile_size if cy.use_auto_tile else 'off'}, denoise on "
-      f"{'GPU' if getattr(cy, 'denoising_use_gpu', False) else 'CPU'}", flush=True)
+      f"{cy.tile_size if cy.use_auto_tile else 'off'}, denoise on {dn_where}", flush=True)
 cy.max_bounces = 12
 cy.transmission_bounces = 12
 cy.transparent_max_bounces = 16
@@ -627,6 +632,31 @@ def _stats(*args):  # Cycles' render stats: "... Mem:12.3M, Peak:45.6M ..."
 
 bpy.app.handlers.render_stats.append(_stats)
 
+
+def _png_memory(path):  # the "Memory" tEXt chunk Blender writes with use_stamp_memory, or ""
+    import struct
+    import zlib
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return ""
+    i = 8
+    while i + 8 <= len(data):
+        n, kind = struct.unpack(">I4s", data[i:i + 8])
+        body = data[i + 8:i + 8 + n]
+        if kind in (b"tEXt", b"zTXt", b"iTXt") and body.split(b"\0", 1)[0] == b"Memory":
+            rest = body.split(b"\0", 1)[1]
+            if kind == b"zTXt":
+                rest = zlib.decompress(rest[1:])
+            elif kind == b"iTXt":
+                rest = rest[2:].split(b"\0", 2)[-1]
+            return rest.decode("utf-8", "replace")
+        if kind == b"IEND":
+            break
+        i += 12 + n
+    return ""
+
 for f in range(start, end):
     path = os.path.join(out, f"frame_{f:06d}.png")
     if os.path.exists(path) and os.path.getsize(path) > 0:
@@ -638,10 +668,14 @@ for f in range(start, end):
     bpy.ops.render.render(write_still=True)
     with open(tmp, "rb") as fh:
         os.fsync(fh.fileno())
+    mem = _png_memory(tmp)
+    for m in re.finditer(r"([0-9.]+)\s*([MG])", mem.replace(",", "")):
+        v = float(m.group(1)) * (1024.0 if m.group(2) == "G" else 1.0)
+        peak_mib[0] = max(peak_mib[0], v)
     os.replace(tmp, path)
     dfd = os.open(out, os.O_RDONLY)
     os.fsync(dfd)
     os.close(dfd)
-    print(f"[cycles] frame {f} {time.time() - t0:.1f} s, Cycles peak {peak_mib[0]:.0f} MiB",
-          flush=True)
+    print(f"[cycles] frame {f} {time.time() - t0:.1f} s, Cycles peak {peak_mib[0]:.0f} MiB"
+          f" (Blender memory stamp: {mem or 'none'})", flush=True)
 print(f"[cycles] done {start}..{end} -> {out}", flush=True)
