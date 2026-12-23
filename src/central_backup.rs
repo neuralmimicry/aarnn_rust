@@ -617,7 +617,7 @@ impl BackupCatalog {
                 "its Reset marker cannot be read ({error}). It is read again every minute. To release the hold without a restart: repair {RESET_FILE} in its owner-backup directory, or remove it if the network was not Reset since its last replacement. A forced restore of a chosen backup ({FORCE_RESTORE_ENV}) still loads"
             )),
             ResetStatus::Recorded(marker) => Some(format!(
-                "its Reset at {} ms was recorded by an orchestrator that stopped before it said whether it issued it. It is issued once a node or backup shows its state, and withdrawn (nothing rebuilt) once every node running the network shows state from before it, or after {} s with neither. To settle it now without a restart: set \"state\" in {RESET_FILE} to \"issued\" or \"lifted\" (read every minute). A forced restore of a chosen backup ({FORCE_RESTORE_ENV}) still loads",
+                "its Reset at {} ms was recorded by an orchestrator that stopped before it said whether it issued it. It is issued once a node or backup shows its state, and withdrawn (nothing rebuilt) once every node it is placed on has reported since this orchestrator started and either every node running the network shows state from before it or {} s have passed since placement ran with neither. To settle it now without a restart: set \"state\" in {RESET_FILE} to \"issued\" or \"lifted\" (read every minute). A forced restore of a chosen backup ({FORCE_RESTORE_ENV}) still loads",
                 marker.reset_issued_at_ms,
                 reset_settle_grace().as_secs()
             )),
@@ -670,16 +670,20 @@ impl BackupCatalog {
         layers: &[u32],
         target: ResetTarget,
     ) -> ResetLoad {
+        // An operator's forced restore is the state they chose: kept and
+        // taken as the network's line, never rebuilt. With a Reset in force
+        // it is that Reset's state; with none, or while the Reset is not
+        // known (round 2, N1: the way out of a hold), it records no Reset
+        // (zero), and once a Reset issued before it is found in force the
+        // orchestrator stamps it with that one rather than rebuild it
+        // (round 4: `DistributedNode::settle_reset_state`).
+        if reason == LoadReason::ForcedRestore && self.reset_in_force().is_none() {
+            return ResetLoad::Send {
+                reset: 0,
+                mode: ResetHoldMode::Adopt,
+            };
+        }
         if let Some(hold) = self.reset_hold() {
-            // Round 2, N1: an operator's forced restore is the way out of a
-            // hold: the backup they chose is loaded as it is, by its own
-            // lineage, and nothing is rebuilt (no Reset is sent with it).
-            if reason == LoadReason::ForcedRestore {
-                return ResetLoad::Send {
-                    reset: 0,
-                    mode: ResetHoldMode::ByLineage,
-                };
-            }
             return ResetLoad::Hold(hold);
         }
         let Some(reset) = self.reset_in_force() else {
@@ -1326,6 +1330,39 @@ pub fn read_catalog(
     Ok(Some(catalog))
 }
 
+/// Whether a store root entry is a directory: its type from the listing,
+/// a link followed. Gone meanwhile (`NotFound`) is not one; any other error
+/// is returned (the caller holds, round 4).
+fn store_entry_is_dir(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if read_faults::take(&entry.path()) {
+        return Err(std::io::Error::other(format!(
+            "injected EIO reading the type of {}",
+            entry.path().display()
+        )));
+    }
+    let file_type = match entry.file_type() {
+        Ok(file_type) => file_type,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !file_type.is_symlink() {
+        return Ok(file_type.is_dir());
+    }
+    match std::fs::metadata(entry.path()) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// [`read_catalog`] of the network whose directory under `root` is
 /// `directory` (its catalog, or its Reset marker, names it): for a
 /// directory [`load_catalogs_holding`] held. `Ok(None)`: neither is there
@@ -1353,6 +1390,9 @@ pub fn read_catalog_dir(
                 None => return Ok(None),
             }
         }
+        // Round 4: held because its type could not be told, and it turns
+        // out to be no directory: no network's.
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => return Ok(None),
         Err(error) => {
             return Err(CatalogUnavailable::Unreadable(format!(
                 "cannot read {}: {error}",
@@ -1377,8 +1417,10 @@ fn read_store_file(path: &Path) -> std::io::Result<Vec<u8>> {
     loop {
         match read_store_file_once(path) {
             Err(error)
-                if error.kind() != std::io::ErrorKind::NotFound
-                    && attempt < STORE_READ_ATTEMPTS =>
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) && attempt < STORE_READ_ATTEMPTS =>
             {
                 std::thread::sleep(STORE_READ_RETRY * attempt);
                 attempt += 1;
@@ -1553,10 +1595,25 @@ pub fn load_catalogs_holding(root: &Path) -> LoadedCatalogs {
         // Only a network's directory: a stray file or a directory no
         // network id names (`lost+found`) is no catalog, and an error
         // reading inside it holds nothing.
-        if !is_network_dir_name(&name)
-            || !std::fs::metadata(directory.path()).is_ok_and(|metadata| metadata.is_dir())
-        {
+        if !is_network_dir_name(&name) {
             continue;
+        }
+        // Round 4: fail closed. What a network's entry is comes from the
+        // directory listing (a link is followed); when that cannot be told
+        // (EIO), it may be a network's directory: held, never skipped, so
+        // no load of that network goes ahead with no catalog and no Reset.
+        match store_entry_is_dir(&directory) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                let error = format!(
+                    "cannot tell what {} is ({error}); no catalog is registered in its place and the network's loads hold until it is read",
+                    directory.path().display()
+                );
+                loaded.held.insert(name, error.clone());
+                loaded.errors.push(error);
+                continue;
+            }
         }
         let path = directory.path().join(CATALOG_FILE);
         let marker = directory.path().join(RESET_FILE);
@@ -2105,6 +2162,11 @@ pub enum ResetSettlement {
     Issued(ResetMarker),
     /// It was not: the marker it replaced is put back (none: removed).
     Withdrawn,
+    /// A Reset the store did not know, found applied (a node or backup
+    /// runs its state): this marker (state issued) is written over any
+    /// marker of an earlier Reset, never over one of the same or a later
+    /// one (round 4).
+    Adopted(ResetMarker),
 }
 
 /// Settle the Reset recorded with stamp `stamp` (blocking): only while the
@@ -2120,13 +2182,21 @@ pub fn settle_reset_marker(
     let _writes = reset_marker_writes();
     let current = read_reset_marker(&network_dir(root, network_id), Some(network_id))
         .map_err(|error| error.to_string())?;
+    if let ResetSettlement::Adopted(marker) = settlement {
+        if current.is_some_and(|current| current.reset_issued_at_ms >= marker.reset_issued_at_ms) {
+            return Ok(false);
+        }
+        return write_reset_marker_file(root, marker).map(|_| true);
+    }
     let Some(current) = current.filter(|current| {
         current.reset_issued_at_ms == stamp && current.state == ResetMarkerState::Recorded
     }) else {
         return Ok(false);
     };
     match settlement {
-        ResetSettlement::Issued(marker) => write_reset_marker_file(root, marker).map(|_| true),
+        ResetSettlement::Issued(marker) | ResetSettlement::Adopted(marker) => {
+            write_reset_marker_file(root, marker).map(|_| true)
+        }
         ResetSettlement::Withdrawn => match current.previous {
             Some(previous) => write_reset_marker_file(root, &previous).map(|_| true),
             None => {
@@ -2245,6 +2315,14 @@ pub struct LoadSourceRecord {
     /// restarted orchestrator confirms it when the node reports the load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forced_seq: Option<u64>,
+    /// Round 4: an operator's forced restore issued the live state this
+    /// record describes while the network's Reset was not known (a hold):
+    /// the state the operator chose, taken as the state of the Reset the
+    /// hold resolves to and never rebuilt by it
+    /// ([`OwnerBackupStore::adopts_through_hold`]). Kept through
+    /// placement-only changes; cleared when a later Reset is issued.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forced_during_hold: bool,
 }
 
 /// How many earlier fingerprints a placement-only record remembers.
@@ -3389,10 +3467,23 @@ pub struct OwnerBackupStore {
     /// not known (only nodes of an older release are candidates), and when
     /// last alerted.
     pub reset_placement_alerts: HashMap<String, std::time::Instant>,
-    /// When this orchestrator first found each network's Reset recorded
-    /// and not settled ([`ResetStatus::Recorded`]): it is withdrawn after
-    /// [`reset_settle_grace`] when nothing shows its state.
+    /// When the start's placement had run and this orchestrator found each
+    /// network's Reset recorded and not settled ([`ResetStatus::Recorded`]):
+    /// it is withdrawn after [`reset_settle_grace`] when nothing shows its
+    /// state, and no node it is placed on has stayed silent (round 4).
     pub reset_recorded_since: HashMap<String, std::time::Instant>,
+    /// Recorded Resets this orchestrator withdrew, by network: if a node
+    /// or backup later shows the state of one, it is issued again from the
+    /// catalog position it was recorded at (round 4).
+    pub reset_withdrawn: HashMap<String, ResetMarker>,
+    /// Networks whose recorded Reset cannot be withdrawn because a node it
+    /// is placed on has not reported since the start, and when last
+    /// alerted.
+    pub reset_silent_alerts: HashMap<String, std::time::Instant>,
+    /// (node, network) pairs alerted once: a node of this release runs
+    /// state that records no Reset lineage (loaded under an orchestrator
+    /// that predates it; the rollout order is the orchestrator first).
+    pub reset_lineage_unknown_alerts: HashSet<(String, String)>,
     /// Reset markers to settle, retried until written: network -> (the
     /// recorded Reset's stamp, how).
     pub reset_settlements: BTreeMap<String, (u64, ResetSettlement)>,
@@ -3519,6 +3610,9 @@ impl OwnerBackupStore {
                 reset_status_alerts: HashMap::new(),
                 reset_placement_alerts: HashMap::new(),
                 reset_recorded_since: HashMap::new(),
+                reset_withdrawn: HashMap::new(),
+                reset_silent_alerts: HashMap::new(),
+                reset_lineage_unknown_alerts: HashSet::new(),
                 reset_settlements: BTreeMap::new(),
                 lineage_reread: HashSet::new(),
             },
@@ -4201,7 +4295,35 @@ impl OwnerBackupStore {
             stamp: marker.reset_issued_at_ms,
             catalog_seq,
         };
-        marker.issued(catalog_seq, catalog.replaced_at_ms)
+        let issued = marker.issued(catalog_seq, catalog.replaced_at_ms);
+        self.end_holds_of_forced_restores(network_id);
+        self.reset_withdrawn.remove(network_id);
+        issued
+    }
+
+    /// A Reset issued after them: the forced restores applied during a hold
+    /// are rebuilt by it like any other state (round 4).
+    fn end_holds_of_forced_restores(&mut self, network_id: &str) {
+        let Some(records) = self.load_sources.get_mut(network_id) else {
+            return;
+        };
+        let mut changed = false;
+        for record in records.values_mut() {
+            changed |= std::mem::take(&mut record.forced_during_hold);
+        }
+        if changed {
+            self.dirty_load_sources.insert(network_id.to_owned());
+        }
+    }
+
+    /// Whether `node_id`'s live state of `network_id` (it reports
+    /// `reported`) is an operator's forced restore applied while the
+    /// network's Reset was not known: the Reset that hold resolved to is
+    /// delivered to it as [`ResetHoldMode::Adopt`], so the state the
+    /// operator chose is kept and stamped with it, never rebuilt (round 4).
+    pub fn adopts_through_hold(&self, network_id: &str, node_id: &str, reported: u64) -> bool {
+        self.record(network_id, node_id)
+            .is_some_and(|record| record.forced_during_hold && record.runs_live_state(reported))
     }
 
     /// [`BackupCatalog::reset_in_force`] of `network_id`, whether or not
@@ -4606,6 +4728,7 @@ impl LoadPlanInput<'_> {
                 (PlannedSource::Backup(entry), LoadReason::ForcedRestore) => Some(entry.seq),
                 _ => None,
             },
+            forced_during_hold: false,
         };
         let active = record.active();
         let authoritative = match (&source, reason) {
@@ -4712,6 +4835,7 @@ impl LoadPlanInput<'_> {
             placement_chain: Vec::new(),
             promoted_at_ms: BTreeMap::new(),
             forced_seq: None,
+            forced_during_hold: false,
         })
     }
 
@@ -4771,6 +4895,7 @@ impl LoadPlanInput<'_> {
         record.backup_seq = previous.backup_seq;
         record.issued_at_ms = previous.issued_at_ms;
         record.placement_base = Some(base);
+        record.forced_during_hold = previous.forced_during_hold;
         // Every fingerprint of this live state the worker may still report
         // (an earlier change may be in flight): a second change before the
         // first applied is placement-only too, whichever it reports.
@@ -5689,7 +5814,8 @@ mod tests {
             );
         }
         // Round 2: but an operator's forced restore, the way out of the
-        // hold, loads the backup they chose as it is, rebuilding nothing.
+        // hold, loads the backup they chose as it is, rebuilding nothing
+        // (round 4: adopted, recording no Reset).
         assert_eq!(
             store.reset_load(
                 "net",
@@ -5700,7 +5826,7 @@ mod tests {
             ),
             ResetLoad::Send {
                 reset: 0,
-                mode: ResetHoldMode::ByLineage
+                mode: ResetHoldMode::Adopt
             }
         );
         // Nothing from before the hold is pruned meanwhile, and each line
@@ -5817,11 +5943,14 @@ mod tests {
 
     /// Round 2, N1: an operator's forced restore is the way out of a hold:
     /// while the Reset is not known it loads the backup they chose as it
-    /// is, by its own lineage, with no Reset (nothing rebuilt); every other
-    /// load still holds.
+    /// is, with no Reset (nothing rebuilt); every other load still holds.
+    /// Round 4: it is adopted (the node records no Reset, whatever the
+    /// file's lineage, until the orchestrator stamps it with the Reset the
+    /// hold resolves to), and so it is with no Reset in force; with one in
+    /// force it is adopted as that Reset's state.
     #[test]
     fn a_forced_restore_loads_through_a_hold_and_rebuilds_nothing() {
-        let backup = entry_of(1, &[0], "a", Some(0));
+        let backup = entry_of(1, &[0], "a", Some(7_000));
         let target = ResetTarget {
             capable: true,
             lineage: None,
@@ -5829,7 +5958,10 @@ mod tests {
         for reset in [
             ResetStatus::Unknown("injected".to_owned()),
             ResetStatus::Recorded(ResetMarker::recorded("net", 9_000, "old", 1, 0)),
+            ResetStatus::None,
+            ResetStatus::Lifted { stamp: 9_000 },
         ] {
+            let held = matches!(reset, ResetStatus::Unknown(_) | ResetStatus::Recorded(_));
             let mut catalog = BackupCatalog::new("net");
             catalog.record(backup.clone());
             catalog.reset = reset;
@@ -5842,16 +5974,36 @@ mod tests {
                 ),
                 ResetLoad::Send {
                     reset: 0,
-                    mode: ResetHoldMode::ByLineage
+                    mode: ResetHoldMode::Adopt
                 }
             );
             for source in [PlannedSource::Backup(backup.clone()), PlannedSource::Held] {
-                assert!(matches!(
-                    catalog.reset_load(LoadReason::Restore, &source, &[0], target),
-                    ResetLoad::Hold(why) if why.contains("To ")
-                ));
+                let load = catalog.reset_load(LoadReason::Restore, &source, &[0], target);
+                assert_eq!(
+                    matches!(&load, ResetLoad::Hold(why) if why.contains("To ")),
+                    held,
+                    "{load:?}"
+                );
             }
         }
+        let mut catalog = BackupCatalog::new("net");
+        catalog.record(backup.clone());
+        catalog.reset = ResetStatus::Issued {
+            stamp: 9_000,
+            catalog_seq: 1,
+        };
+        assert_eq!(
+            catalog.reset_load(
+                LoadReason::ForcedRestore,
+                &PlannedSource::Backup(backup),
+                &[0],
+                target
+            ),
+            ResetLoad::Send {
+                reset: 9_000,
+                mode: ResetHoldMode::Adopt
+            }
+        );
     }
 
     /// Round 2: a hold that lasts is alerted when it begins and again every
@@ -5897,6 +6049,92 @@ mod tests {
         let loaded = load_catalogs_holding(&root);
         read_faults::inject(&catalog_path(&root, "net"), 0);
         assert!(loaded.held.contains_key("net"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 4: the store root's listing fails closed. A network's entry
+    /// whose type cannot be told (EIO) may be its directory: it is held,
+    /// never skipped, so its network's loads hold rather than go out with
+    /// no catalog and no Reset. Read again, it registers; an entry held so
+    /// that turns out to be no directory holds nothing.
+    #[test]
+    fn a_store_entry_whose_type_cannot_be_told_holds_its_network() {
+        let root = std::env::temp_dir().join(format!("nm-store-eio-{}", fastrand::u64(..)));
+        let mut real = BackupCatalog::new("net");
+        real.record(entry(1, &[0], 1_000));
+        save_catalog(&root, &real).unwrap();
+        let directory = network_dir(&root, "net");
+        read_faults::inject(&directory, 1);
+        let loaded = load_catalogs_holding(&root);
+        read_faults::inject(&directory, 0);
+        assert!(loaded.held.contains_key("net"), "{:?}", loaded.held);
+        assert!(
+            loaded
+                .catalogs
+                .iter()
+                .all(|catalog| catalog.network_id != "net")
+        );
+        assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+        let reread = read_catalog_dir(&root, "net")
+            .unwrap()
+            .expect("its catalog");
+        assert_eq!(reread.entries.len(), 1);
+        std::fs::write(root.join("notes.txt"), "not a network").unwrap();
+        assert!(read_catalog_dir(&root, "notes.txt").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 4: a forced restore sent while the Reset is not known is
+    /// recorded as such ([`LoadSourceRecord::forced_during_hold`]): the
+    /// Reset the hold resolves to adopts it while the node runs it, through
+    /// placement-only changes too. A Reset issued after it ends that: like
+    /// any other state, it is rebuilt by it.
+    #[test]
+    fn a_reset_issued_after_a_forced_restore_during_a_hold_ends_its_adoption() {
+        let root = std::env::temp_dir().join(format!("nm-forced-held-{}", fastrand::u64(..)));
+        let (mut store, errors) =
+            OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert!(errors.is_empty(), "{errors:?}");
+        let record = LoadSourceRecord {
+            hosted: vec![0],
+            redundant: Vec::new(),
+            desired_aarnn_depth: 1,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            seed: 1,
+            fingerprint: 77,
+            backup_seq: Some(3),
+            issued_at_ms: 1,
+            placement_base: None,
+            authoritative: None,
+            placement_chain: Vec::new(),
+            promoted_at_ms: BTreeMap::new(),
+            forced_seq: Some(3),
+            forced_during_hold: true,
+        };
+        store.set_record("net", "a", record.clone());
+        store.set_record(
+            "net",
+            "b",
+            LoadSourceRecord {
+                forced_during_hold: false,
+                ..record
+            },
+        );
+        assert!(store.adopts_through_hold("net", "a", 77));
+        assert!(
+            !store.adopts_through_hold("net", "a", 78),
+            "not what it runs"
+        );
+        assert!(!store.adopts_through_hold("net", "b", 77));
+        assert!(store.referenced_seqs("net").contains(&3));
+        let _ = store.take_dirty_load_sources();
+        store.note_reset(&ResetMarker::recorded("net", 12_000, "orch", 1, 0));
+        assert!(!store.adopts_through_hold("net", "a", 77));
+        assert!(
+            store.take_dirty_load_sources().is_some(),
+            "written, so a restart does not adopt it either"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6370,6 +6608,7 @@ mod tests {
                 placement_chain: vec![4],
                 promoted_at_ms: BTreeMap::from([(1, 5)]),
                 forced_seq: Some(6),
+                forced_during_hold: false,
             },
         );
         save_load_sources(&root, "shared brain/1", &records).unwrap();

@@ -731,7 +731,10 @@ enum ResetHold {
   // rebuilt. The only hold an older orchestrator sends (zero).
   RESET_HOLD_BY_LINEAGE = 0;
   // An operator's forced restore: kept as it is and taken to descend from
-  // the Reset, so its later backups are restore points.
+  // the Reset, so its later backups are restore points. With no Reset known
+  // in force (zero), it records none (lineage 0), whatever its file says;
+  // the orchestrator later delivers the Reset a hold resolved to (a RESET
+  // carrying it) as ADOPT. A load that did not apply is not adopted.
   RESET_HOLD_ADOPT = 1;
   // The payload is known to predate the Reset (the held payload, or a
   // backup registered before it): rebuilt as the Reset did unless it
