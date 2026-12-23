@@ -12744,8 +12744,14 @@ mod replay_probe_name_tests {
 
     #[test]
     fn replay_rows_fall_on_their_frames() {
-        // the closed loop's 2 ms frames over 10 minutes, as fly_pair_brains
-        // writes them ({:.3} s) and as serde writes the exact product
+        // the row the 22 Dec preview's replay skipped: 4.014 s x 1000 is
+        // after the frame's 4014 ms in f64
+        let skipped: f64 = "4.014".parse().unwrap();
+        assert!(skipped * 1000.0 > 4014.0);
+        assert_eq!(replay_row_ms(skipped), 4014.0);
+        // the closed loop's 2 ms frames over 10 minutes (a 60 s run is the
+        // first 30,000), as fly_pair_brains writes them ({:.3} s) and as
+        // serde writes the exact product
         for frame in 0u64..300_000 {
             let t_ms = (frame * 2) as f64;
             for text in [

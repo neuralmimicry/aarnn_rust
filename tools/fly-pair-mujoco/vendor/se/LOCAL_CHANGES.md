@@ -719,3 +719,44 @@ Tests: `tests/jo_tests.cpp` (standalone) covers:
 - A/B onset sensitivity at 0.06, 1 and 3 mm/s;
 - the steady state at half the onset, the 1/e decay at tau, and recovery in silence;
 - no own-beat drive while no wing strokes.
+
+## prod60 start placement (23 Dec 2026)
+
+The 60 s production run (prod60) starts the two flies from a new placement. Everything else is r17 central's.
+The placement is environment: it suggests an encounter and forces nothing. The brains still decide what the flies do.
+
+Old placement (r14-r17, `closed_loop.sh`'s default, kept as the default): `--placement 0 0 0 -0.0215 0.002 0`.
+- The male started 2.70 mm real behind the female, both heading 0 deg.
+- She saw him at +175 deg, inside her rear blind spot of about 30 deg. In r16 her eyes logged 0 frames seeing the other fly. He saw her in every frame.
+- The flies started 0.03 mm apart.
+- Her left fore pad started on the sugar drop.
+
+New placement (`PLACEMENT="-0.015 0.014124 0 -0.001 -0.010124 1.047198"`, model m and rad):
+- The pair is centred on the chamber centre (-0.008, 0.002), at 1.75 mm real either side of it.
+- Female: offset (-0.88, +1.52) mm real, heading 0 deg. Male: offset (+0.88, -1.52) mm real, heading 60 deg.
+- Their paths cross about 3.5 mm ahead of each fly, 1.2 mm from the sugar drop.
+- Measured at the set-down with `target/flyc/scripts/placement_check.py` (MuJoCo `mj_forward`, real mm):
+
+| | female | male |
+|---|---|---|
+| thorax to thorax | 3.50 | 3.50 |
+| the other fly's bearing from the head axis | -60 deg (front-right) | +60 deg (front-left) |
+| nearest chamber wall | 2.04 (hind pad) | 2.31 |
+| under the lid | 2.84 | 3.04 |
+| nearest part of the other fly | 1.04 (fore pads) | 1.04 |
+| sugar drop | 1.40 | 1.29 |
+
+- At the set-down, the only contacts are the 12 tarsal pads on the table.
+
+Why this placement:
+- The owner's spec is a male and a female interacting, and in r16 nothing happened between them.
+- The separation, 3-4 mm, and each fly inside the other's visual field (|bearing| < 165 deg) were the coordinator's brief.
+- Offsetting the flies diagonally, with their headings crossing, keeps each fly out of the other's path at the start.
+- The 5-body-length clearance of the test-B tip-over rig does not apply. The chamber is 12 mm across and 4.5 mm high inside, the standard courtship assay size. Its centre is only 2.4 body lengths from the wall, so the pair is centred instead.
+- A 1 s settle check precedes prod60, with the r17 central settings and this placement (`target/flyc/scripts/job_settle_r17.sh`, `settle_check.py`). It checks for no tip-over, no contact between the flies and both flies' eyes seeing the other.
+
+RNG and reproducibility (audited 23 Dec):
+- Every draw on the closed-loop path comes from fastrand's thread-local generator on the stepping thread. The runner seeds that generator from its own `rng` when each step's kernel starts, and writes it back when the kernel ends, so a per-frame thread takes the runner's stream.
+- No draw sits inside a rayon parallel block.
+- The import seeds the runner's `rng` from the snapshot's `rng_seed`, or from a fixed constant when the snapshot has none, never from entropy. Both nets_v9_bind snapshots carry `"rng_seed":7`.
+- The brain-pane replays drifted from the closed loop after 4.014 s. The cause was the replay's row time, `4.014 x 1000 = 4014.0000000000005` ms, which skipped that row. It was fixed in `src/ui.rs` `replay_row_ms` (77f700c0) before the r16 UI build.

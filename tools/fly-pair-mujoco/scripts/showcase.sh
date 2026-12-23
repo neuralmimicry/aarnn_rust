@@ -16,7 +16,8 @@
 #   CKPT_S      simulated seconds between checkpoints (5)
 #   ROBOT_RENDER cycles (path-traced, the default), raster, or external (path-traced elsewhere
 #               into DIR/robot.mp4, e.g. render_progressive.sh while the loop runs; compose
-#               stops with rc 4 until it is there); CYCLES_GPU, CYCLES_SAMPLES,
+#               stops with rc 4 until it is there); COMPOSE_GATE: a file that must exist
+#               before the compose (rc 4 until then, e.g. a replay check); CYCLES_GPU, CYCLES_SAMPLES,
 #               CYCLES_THREADS: see robot_cycles.sh
 #   MALE_CAM, FEMALE_CAM, STAGE, MALE_LABEL, FEMALE_LABEL   picture settings
 #   PROBE_TYPES oscilloscope cell types, best first; MALE_PROBES/FEMALE_PROBES override the choice
@@ -122,6 +123,9 @@ if [ ! -e "$D/$name.mp4" ]; then
 fi
 if [ ! -e "$D/$name.mp4" ] && [ ! -e "$D/robot.mp4" ]; then
   say "compose: waiting for the robot pane $D/robot.mp4"; exit 4
+fi
+if [ ! -e "$D/$name.mp4" ] && [ -n "${COMPOSE_GATE:-}" ] && [ ! -e "$COMPOSE_GATE" ]; then
+  say "compose: waiting for $COMPOSE_GATE"; exit 4
 fi
 MALE_LABEL=${MALE_LABEL:-male CNS v1.0 connectome, complete - 211,577 neurons, 26.0 M connections} \
 FEMALE_LABEL=${FEMALE_LABEL:-BANC v888 connectome, complete - 188,508 neurons, 13.6 M connections} \

@@ -22,6 +22,9 @@ MALE_LABEL=${MALE_LABEL:-male CNS v1.0 connectome, 12,007 cells}
 FEMALE_LABEL=${FEMALE_LABEL:-BANC v888 connectome, 12,006 cells}
 esc() { local s=${1//\\/\\\\}; s=${s//\'/}; printf '%s' "${s//:/\\:}"; }
 title=$(esc "$title"); MALE_LABEL=$(esc "$MALE_LABEL"); FEMALE_LABEL=$(esc "$FEMALE_LABEL")
+# FOOTNOTE: one small line above the caption (e.g. a known gap of the model), none when empty.
+note=""
+[ -n "${FOOTNOTE:-}" ] && note="drawtext=fontfile=$FONT:text='$(esc "$FOOTNOTE")':x=20:y=h-84:fontsize=17:fontcolor=white:$box,"
 publish() { sync "$1"; mv -f "$1" "$2"; sync "$(dirname "$2")"; }
 parts=$OUT.parts
 mkdir -p "$parts"
@@ -38,7 +41,7 @@ for (( a = 0; a < total; a += per )); do
     -framerate 50 -start_number "$a" -i "$M/frame_%06d.png" \
     -framerate 50 -start_number "$a" -i "$F/frame_%06d.png" \
     -filter_complex "\
-[0:v]trim=start_frame=$(( a + 1 )),setpts=PTS-STARTPTS,fps=50,\
+[0:v]trim=start_frame=$(( a + 1 )),setpts=PTS-STARTPTS,fps=50,$note\
 drawtext=fontfile=$FONT:text='$title':x=20:y=h-46:fontsize=24:fontcolor=white:$box,\
 drawtext=fontfile=$FONT:text='t = %{eif\:t+$t.02\:d}.%{eif\:mod((t+0.02)*100\,100)\:d\:2} s sim time (1\:1)':x=20:y=18:fontsize=26:fontcolor=white:$box[robot];\
 [1:v]crop=1632:540:0:0,\
