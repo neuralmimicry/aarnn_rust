@@ -769,8 +769,21 @@ message ControlUpdate {
     REPEAT = 2;
     RESET = 3;
     NEW = 4;
+    // Retire the network for good (orchestrator only). It needs a confirmed
+    // central owner backup; then every node holding the network is sent
+    // UNLOAD_NETWORK, the orchestrator forgets it and writes the tombstone
+    // owner-backups/<network>/retired.json, so no restart and no worker
+    // report brings it back. Additive: an orchestrator that predates it
+    // refuses it as an invalid control action (prost keeps the unknown
+    // value and `Action::try_from` fails), and no worker is ever sent a
+    // command it does not know (a worker reads an unknown command type as
+    // STOP, never as an unload).
+    RETIRE = 5;
   }
   Action action = 1;
+  // RETIRE: why the network is retired, recorded in its tombstone. Older
+  // orchestrators ignore it.
+  string reason = 2;
 }
 
 message ConfigUpdate {
@@ -792,6 +805,28 @@ message WeightUpdate {
 
 message NetworkUpdateResponse {
   bool success = 1;
+  // What the update did, for the operator (empty from older orchestrators).
+  string detail = 2;
+  // RETIRE only: how the network was retired.
+  NetworkRetirement retirement = 3;
+}
+
+// The outcome of a RETIRE (`ControlUpdate.Action.RETIRE`).
+message NetworkRetirement {
+  // "final": a backup this retire took and confirmed (or the owner was found
+  // still at its last backup's step); "latest": the newest confirmed backups
+  // already in the store, because no final backup covered every layer.
+  string backup_used = 1;
+  // The newest restore point recorded in the tombstone.
+  uint64 last_backup_seq = 2;
+  string last_backup_sha256 = 3;
+  // Nodes sent UNLOAD_NETWORK (owners, warm copies, replicas and any node
+  // that reported the network).
+  repeated string unloaded_nodes = 4;
+  // The tombstone the orchestrator wrote.
+  string tombstone_path = 5;
+  // The network was already retired: nothing changed.
+  bool already_retired = 6;
 }
 
 message StatusRequest {}

@@ -41,6 +41,9 @@ pub enum Capability {
     Export,
     PeripheralInput,
     PeripheralOutput,
+    /// Control level: retire a brain's network for good. Operate does not
+    /// imply it; it is granted on its own.
+    Retire,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +172,19 @@ pub enum OperationKind {
     Stop,
     Reset,
     Export,
+    /// Needs [`Capability::Retire`].
+    Retire,
+}
+
+/// The capability an operation needs: Reset, Export and Retire each their
+/// own; Start and Stop need Operate.
+pub fn operation_capability(kind: &OperationKind) -> Capability {
+    match kind {
+        OperationKind::Start | OperationKind::Stop => Capability::Operate,
+        OperationKind::Reset => Capability::Reset,
+        OperationKind::Export => Capability::Export,
+        OperationKind::Retire => Capability::Retire,
+    }
 }
 
 /// Orchestrator-owned execution hook for the secured generated API. The
@@ -3284,15 +3300,10 @@ impl crate::generated_management::proto::management_server::Management for Manag
             2 => OperationKind::Stop,
             3 => OperationKind::Reset,
             4 => OperationKind::Export,
+            5 => OperationKind::Retire,
             _ => return Err(Status::invalid_argument("operation kind is invalid")),
         };
-        let capability = if kind == OperationKind::Reset {
-            Capability::Reset
-        } else if kind == OperationKind::Export {
-            Capability::Export
-        } else {
-            Capability::Operate
-        };
+        let capability = operation_capability(&kind);
         let mut orchestrator = self
             .orchestrator
             .lock()
@@ -4228,15 +4239,10 @@ impl crate::generated_management::proto::management_server::Management
             2 => OperationKind::Stop,
             3 => OperationKind::Reset,
             4 => OperationKind::Export,
+            5 => OperationKind::Retire,
             _ => return Err(Status::invalid_argument("operation kind is invalid")),
         };
-        let capability = if kind == OperationKind::Reset {
-            Capability::Reset
-        } else if kind == OperationKind::Export {
-            Capability::Export
-        } else {
-            Capability::Operate
-        };
+        let capability = operation_capability(&kind);
         let operation = {
             let mut orchestrator = self
                 .orchestrator
@@ -4891,6 +4897,63 @@ mod tests {
             Some(&OperationState::Pending)
         );
         assert_eq!(manager.audit().len(), 1);
+    }
+
+    #[test]
+    fn retire_needs_its_own_capability_which_operate_does_not_imply() {
+        assert_eq!(
+            operation_capability(&OperationKind::Retire),
+            Capability::Retire
+        );
+        assert_eq!(
+            operation_capability(&OperationKind::Stop),
+            Capability::Operate
+        );
+        let mut policy = Policy::default();
+        for capability in [
+            Capability::Read,
+            Capability::Operate,
+            Capability::Reset,
+            Capability::Export,
+        ] {
+            policy.grant("operator", capability);
+        }
+        policy.grant("controller", Capability::Retire);
+        let mut manager = ManagementOrchestrator::new(LeaseTerm::INITIAL, policy);
+        let refused = manager.submit(
+            Principal {
+                id: "operator".to_owned(),
+            },
+            operation_capability(&OperationKind::Retire),
+            context(LeaseTerm::INITIAL),
+            OperationKind::Retire,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(ManagementError::Forbidden {
+                    capability: Capability::Retire,
+                    ..
+                })
+            ),
+            "every other grant together does not allow a retire: {refused:?}"
+        );
+        let accepted = manager
+            .submit(
+                Principal {
+                    id: "controller".to_owned(),
+                },
+                operation_capability(&OperationKind::Retire),
+                MutationContext {
+                    idempotency_key: "retire-1".to_owned(),
+                    request_id: "retire-request-1".to_owned(),
+                    ..context(LeaseTerm::INITIAL)
+                },
+                OperationKind::Retire,
+            )
+            .expect("a principal granted Retire may retire");
+        assert_eq!(accepted.kind, OperationKind::Retire);
+        assert_eq!(accepted.state, OperationState::Pending);
     }
 
     #[test]

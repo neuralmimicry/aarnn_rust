@@ -8056,6 +8056,11 @@ async fn execute_http_management_operation(
                     .map(|_| ())
                     .ok_or_else(|| anyhow::anyhow!("workspace has no published snapshot"))
             }),
+        // A cluster network is retired through the orchestrator's management
+        // API or its RETIRE control, never through a workspace.
+        OperationKind::Retire => Err(anyhow::anyhow!(
+            "retire is an orchestrator operation (--cluster-control-action retire)"
+        )),
     };
     let final_state = match result {
         Ok(()) => OperationState::Succeeded,
@@ -8138,6 +8143,7 @@ async fn management_http_submit(
         OperationKind::Reset => ManagementCapability::Reset,
         OperationKind::Export => ManagementCapability::Export,
         OperationKind::Start | OperationKind::Stop => ManagementCapability::Operate,
+        OperationKind::Retire => ManagementCapability::Retire,
     };
     let Some(management) = state.management.as_ref().cloned() else {
         return management_http_error(
@@ -8818,6 +8824,7 @@ async fn control_network(
 
     let update = network_update_request::Update::Control(ControlUpdate {
         action: action as i32,
+        reason: String::new(),
     });
 
     let resp = match client

@@ -583,6 +583,9 @@ pub fn save_catalog(root: &Path, catalog: &BackupCatalog) -> Result<(), String> 
 }
 
 /// Every catalog under `root` (unreadable ones are reported, not fatal).
+/// A retired network's directory (it holds [`RETIRED_FILE`]) and the
+/// archive of retired generations ([`RETIRED_ARCHIVE_DIR`]) are skipped: a
+/// retired network is never restored (see [`load_tombstones`]).
 pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
     let mut catalogs = Vec::new();
     let mut errors = Vec::new();
@@ -590,6 +593,11 @@ pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
         return (catalogs, errors);
     };
     for directory in directories.flatten() {
+        if directory.file_name() == RETIRED_ARCHIVE_DIR
+            || directory.path().join(RETIRED_FILE).exists()
+        {
+            continue;
+        }
         let path = directory.path().join(CATALOG_FILE);
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
@@ -601,6 +609,298 @@ pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
     }
     catalogs.sort_by(|a, b| a.network_id.cmp(&b.network_id));
     (catalogs, errors)
+}
+
+/// A retired network's tombstone, inside its backup directory. Its
+/// directory is kept as it was (catalog and backup files included): nothing
+/// is ever deleted, and the network is never restored or registered again
+/// until a new release of the same id moves the directory aside
+/// ([`archive_retired_generation`]).
+pub const RETIRED_FILE: &str = "retired.json";
+/// Directory under the store root that holds retired generations, each
+/// moved aside when a new release of its network id arrived.
+pub const RETIRED_ARCHIVE_DIR: &str = "_retired";
+/// Current tombstone format.
+pub const TOMBSTONE_VERSION: u32 = 1;
+/// [`RetiredNetwork::backup_used`]: a backup the retire took (or confirmed
+/// current) itself.
+pub const RETIRE_BACKUP_FINAL: &str = "final";
+/// [`RetiredNetwork::backup_used`]: the newest confirmed backups already in
+/// the store.
+pub const RETIRE_BACKUP_LATEST: &str = "latest";
+
+/// Which source a network release was built from, as its startup (fleet)
+/// spec declares it: the pinned SHA-256 of the source snapshot and of the
+/// prepared (staged) copy. Lower-case hex.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_sha256: Option<String>,
+}
+
+impl ReleaseIdentity {
+    /// The declared digests, if any.
+    pub fn hashes(&self) -> impl Iterator<Item = &str> {
+        self.source_sha256
+            .iter()
+            .chain(self.prepared_sha256.iter())
+            .map(String::as_str)
+    }
+
+    pub fn is_known(&self) -> bool {
+        self.hashes().next().is_some()
+    }
+}
+
+/// A declared SHA-256: 64 hexadecimal digits, returned in lower case.
+pub fn normalize_sha256(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(format!(
+            "{value:?} is not a SHA-256 (64 hexadecimal digits)"
+        ))
+    }
+}
+
+/// One layer group's restore point when its network was retired.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredRestorePoint {
+    pub seq: u64,
+    pub sha256: String,
+    pub layers: Vec<u32>,
+    pub file: String,
+    pub step: u64,
+    pub source_node: String,
+}
+
+/// A retired network's tombstone ([`RETIRED_FILE`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RetiredNetwork {
+    pub version: u32,
+    pub network_id: String,
+    pub retired_at_ms: u64,
+    pub reason: String,
+    /// [`RETIRE_BACKUP_FINAL`] or [`RETIRE_BACKUP_LATEST`].
+    pub backup_used: String,
+    /// The newest of its restore points.
+    pub last_backup_seq: u64,
+    pub last_backup_sha256: String,
+    /// The restore point of every layer when it was retired.
+    #[serde(default)]
+    pub restore_points: Vec<RetiredRestorePoint>,
+    /// The retired generation's source identity, when the spec it was
+    /// registered from declared one (`null`: unknown, for example a
+    /// network registered from a worker's report).
+    #[serde(default)]
+    pub source_sha256: Option<String>,
+    #[serde(default)]
+    pub prepared_sha256: Option<String>,
+    /// Nodes sent the unload when it was retired.
+    #[serde(default)]
+    pub holders: Vec<String>,
+    /// The tombstone could not be read: the network stays retired, its
+    /// identity unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+    /// The directory (under the store root) the tombstone is in.
+    #[serde(skip)]
+    pub directory: String,
+}
+
+/// Whether a spec for a retired network id is a new release of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseDecision {
+    /// Its declared source differs from the retired generation's: the old
+    /// directory is moved aside and the network starts fresh.
+    NewRelease,
+    /// The same generation, or one that cannot be told from it: it stays
+    /// retired (the reason says which).
+    StaysRetired(String),
+}
+
+impl RetiredNetwork {
+    /// Every digest that identifies the retired generation: its declared
+    /// source and prepared copy, and its backups.
+    fn digests(&self) -> BTreeSet<&str> {
+        self.source_sha256
+            .iter()
+            .chain(self.prepared_sha256.iter())
+            .map(String::as_str)
+            .chain(std::iter::once(self.last_backup_sha256.as_str()))
+            .chain(
+                self.restore_points
+                    .iter()
+                    .map(|point| point.sha256.as_str()),
+            )
+            .filter(|digest| !digest.is_empty())
+            .collect()
+    }
+
+    /// A spec declaring `declared` for this network id: a new release only
+    /// when it declares a source and none of its digests is the retired
+    /// generation's. A spec that declares none cannot be told from the
+    /// retired generation, so it stays retired; so does a network whose
+    /// tombstone is unreadable (its generation is unknown).
+    pub fn release_decision(&self, declared: &ReleaseIdentity) -> ReleaseDecision {
+        if self.unreadable {
+            // Fail closed: its generation cannot be compared with any spec.
+            return ReleaseDecision::StaysRetired(format!(
+                "its tombstone is unreadable ({}); repair it, or move its directory aside by hand, before a new release",
+                self.reason
+            ));
+        }
+        if !declared.is_known() {
+            return ReleaseDecision::StaysRetired(
+                "its spec declares no source_sha256 or prepared_sha256, so it cannot be told from the retired generation".to_owned(),
+            );
+        }
+        let retired = self.digests();
+        if let Some(same) = declared.hashes().find(|digest| retired.contains(digest)) {
+            return ReleaseDecision::StaysRetired(format!(
+                "its spec's SHA-256 {same} is the retired generation's"
+            ));
+        }
+        ReleaseDecision::NewRelease
+    }
+}
+
+/// A network's tombstone file.
+pub fn tombstone_path(root: &Path, network_id: &str) -> PathBuf {
+    network_dir(root, network_id).join(RETIRED_FILE)
+}
+
+/// Write a tombstone into its network's directory (blocking, atomic).
+pub fn write_tombstone(root: &Path, tombstone: &RetiredNetwork) -> Result<PathBuf, String> {
+    let path = tombstone_path(root, &tombstone.network_id);
+    let bytes = serde_json::to_vec_pretty(tombstone).map_err(|error| error.to_string())?;
+    atomic_write(&path, &bytes)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(path)
+}
+
+/// Every tombstone under `root`, by network id (blocking). A tombstone that
+/// cannot be read still retires its directory's network (fail closed): its
+/// id is taken from the directory's catalog, else from the directory name.
+pub fn load_tombstones(root: &Path) -> (BTreeMap<String, RetiredNetwork>, Vec<String>) {
+    let mut retired = BTreeMap::new();
+    let mut errors = Vec::new();
+    let Ok(directories) = std::fs::read_dir(root) else {
+        return (retired, errors);
+    };
+    for directory in directories.flatten() {
+        let name = directory.file_name().to_string_lossy().into_owned();
+        if name == RETIRED_ARCHIVE_DIR {
+            continue;
+        }
+        let path = directory.path().join(RETIRED_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                errors.push(format!("cannot read {}: {error}", path.display()));
+                Vec::new()
+            }
+        };
+        let mut tombstone = match serde_json::from_slice::<RetiredNetwork>(&bytes) {
+            Ok(tombstone) if !tombstone.network_id.is_empty() => tombstone,
+            parsed => {
+                match parsed {
+                    Err(error) if !bytes.is_empty() => {
+                        errors.push(format!("cannot parse {}: {error}", path.display()));
+                    }
+                    Ok(_) => errors.push(format!("{} names no network", path.display())),
+                    Err(_) => {}
+                }
+                let network_id = std::fs::read(directory.path().join(CATALOG_FILE))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<BackupCatalog>(&bytes).ok())
+                    .map_or_else(|| name.clone(), |catalog| catalog.network_id);
+                RetiredNetwork {
+                    version: TOMBSTONE_VERSION,
+                    network_id,
+                    retired_at_ms: 0,
+                    reason: format!("unreadable tombstone {}", path.display()),
+                    backup_used: String::new(),
+                    last_backup_seq: 0,
+                    last_backup_sha256: String::new(),
+                    restore_points: Vec::new(),
+                    source_sha256: None,
+                    prepared_sha256: None,
+                    holders: Vec::new(),
+                    unreadable: true,
+                    directory: String::new(),
+                }
+            }
+        };
+        if safe_name(&tombstone.network_id) != name {
+            errors.push(format!(
+                "{} names network {}, whose directory is {}; it retires that network",
+                path.display(),
+                tombstone.network_id,
+                safe_name(&tombstone.network_id)
+            ));
+        }
+        tombstone.directory = name;
+        retired.insert(tombstone.network_id.clone(), tombstone);
+    }
+    (retired, errors)
+}
+
+/// `20261223T000000Z`: a UTC time as a path component.
+pub fn utc_stamp(now_ms: u64) -> String {
+    let at = i64::try_from(now_ms / 1000)
+        .ok()
+        .and_then(|secs| time::OffsetDateTime::from_unix_timestamp(secs).ok())
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+/// Move a retired generation's directory (`directory`, under `root`) aside
+/// to `<root>/_retired/<directory>-<UTC time>/` with one rename, before a
+/// new release of its network id starts fresh (blocking). Nothing is
+/// deleted, and an existing archive is never replaced.
+pub fn archive_retired_generation(
+    root: &Path,
+    directory: &str,
+    now_ms: u64,
+) -> Result<PathBuf, String> {
+    let from = root.join(directory);
+    let archive = root.join(RETIRED_ARCHIVE_DIR);
+    std::fs::create_dir_all(&archive)
+        .map_err(|error| format!("cannot create {}: {error}", archive.display()))?;
+    let stamp = utc_stamp(now_ms);
+    let mut to = archive.join(format!("{directory}-{stamp}"));
+    let mut attempt = 1;
+    // rename(2) would replace an empty directory: never reuse a name.
+    while std::fs::symlink_metadata(&to).is_ok() {
+        to = archive.join(format!("{directory}-{stamp}-{attempt}"));
+        attempt += 1;
+    }
+    std::fs::rename(&from, &to).map_err(|error| {
+        format!(
+            "cannot move {} to {}: {error}",
+            from.display(),
+            to.display()
+        )
+    })?;
+    for parent in [&archive, &root.to_path_buf()] {
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+    Ok(to)
 }
 
 /// The load the orchestrator issued to one worker: what it carries and how
@@ -1683,6 +1983,10 @@ pub struct OwnerBackupStore {
     /// Newest generation written per network (writes may finish out of
     /// order; an older one never replaces a newer file).
     load_sources_written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Retired networks, by id ([`RETIRED_FILE`]): never restored, never
+    /// registered from a worker's report, and a startup spec registers one
+    /// only as a new release ([`RetiredNetwork::release_decision`]).
+    pub retired: BTreeMap<String, RetiredNetwork>,
 }
 
 /// Load-source files to write, taken from the store under its lock.
@@ -1724,7 +2028,12 @@ impl LoadSourceWrites {
 impl OwnerBackupStore {
     /// Read every catalog and load-source file under the store (blocking).
     pub fn open(config: OwnerBackupConfig) -> (Self, Vec<String>) {
-        let (catalogs, errors) = load_catalogs(&config.root);
+        let (mut catalogs, mut errors) = load_catalogs(&config.root);
+        // Retired networks are never restored: their directories are
+        // skipped above, and so is any other catalog naming them.
+        let (retired, tombstone_errors) = load_tombstones(&config.root);
+        errors.extend(tombstone_errors);
+        catalogs.retain(|catalog| !retired.contains_key(&catalog.network_id));
         let mut load_sources = HashMap::new();
         let mut desired = HashMap::new();
         // No backup file is read here: a runtime depth is looked up only
@@ -1760,6 +2069,7 @@ impl OwnerBackupStore {
                 catalogs_written: Arc::default(),
                 load_source_generation: 0,
                 load_sources_written: Arc::default(),
+                retired,
             },
             errors,
         )
@@ -1768,6 +2078,32 @@ impl OwnerBackupStore {
     /// Whether loads use the backups as their source.
     pub fn restores(&self) -> bool {
         self.config.restore
+    }
+
+    /// Whether `network_id` is retired (it has a tombstone).
+    pub fn is_retired(&self, network_id: &str) -> bool {
+        self.retired.contains_key(network_id)
+    }
+
+    /// Forget everything the store holds in memory for `network_id` (a
+    /// retired network). Nothing on disk is touched: its directory, with its
+    /// catalog, load sources and backup files, stays as it is.
+    pub fn forget_network(&mut self, network_id: &str) {
+        self.catalogs.remove(network_id);
+        self.load_sources.remove(network_id);
+        self.dirty_load_sources.remove(network_id);
+        self.stale_alerts.remove(network_id);
+        self.first_seen.remove(network_id);
+        self.desired.remove(network_id);
+        self.runtime_depths.remove(network_id);
+        self.force_restores.remove(network_id);
+        self.forced_inflight
+            .retain(|(network, _), _| network != network_id);
+        self.confirmations_unwritten.remove(network_id);
+        self.forced_refusals
+            .retain(|(network, _, _)| network != network_id);
+        self.unavailable_alerts
+            .retain(|(network, _)| network != network_id);
     }
 
     /// The AARNN depth the newest intact backup of `network_id` ran at: as
@@ -2365,6 +2701,22 @@ pub fn startup_restore_path(
     config: &OwnerBackupConfig,
     network_id: &str,
 ) -> Result<Option<PathBuf>, CatalogUnavailable> {
+    // A retired network is never restored, nor built from its configured
+    // file in place of its backups: its startup spec is a new release only
+    // once its old directory has been moved aside (it then has no
+    // tombstone here).
+    let tombstone = tombstone_path(&config.root, network_id);
+    if std::fs::symlink_metadata(&tombstone).is_ok() {
+        nm_err!(
+            "[alert] network {}: it is retired ({}); it is neither restored nor built",
+            network_id,
+            tombstone.display()
+        );
+        return Err(CatalogUnavailable::Undecodable(format!(
+            "network {network_id} is retired ({})",
+            tombstone.display()
+        )));
+    }
     if !config.restore {
         nm_err!(
             "[startup] network {}: NM_OWNER_BACKUP_RESTORE=0, not restoring from the owner backups",
@@ -4853,6 +5205,213 @@ mod tests {
         let (store, errors) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
         assert!(errors.is_empty());
         assert_eq!(store.desired.get("shared"), Some(&desired));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    const RETIRED_SOURCE: &str = "770f3b162872295ec2bf92460225bf433ce7b9b7a16f1b9725998ce3b4c3ad3b";
+    const RETIRED_PREPARED: &str =
+        "ff6372e9c1b492b3560250acb75afec7904e242d9b1605cb7f76bc9dc48346a3";
+    const OTHER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const BACKUP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn retired(network_id: &str) -> RetiredNetwork {
+        RetiredNetwork {
+            version: TOMBSTONE_VERSION,
+            network_id: network_id.to_owned(),
+            retired_at_ms: 1_797_984_000_000,
+            reason: "placeholder".to_owned(),
+            backup_used: RETIRE_BACKUP_LATEST.to_owned(),
+            last_backup_seq: 7,
+            last_backup_sha256: BACKUP.to_owned(),
+            restore_points: vec![RetiredRestorePoint {
+                seq: 7,
+                sha256: BACKUP.to_owned(),
+                layers: vec![0],
+                file: backup_file_name(7, &[0]),
+                step: 700,
+                source_node: "qc02".to_owned(),
+            }],
+            source_sha256: Some(RETIRED_SOURCE.to_owned()),
+            prepared_sha256: Some(RETIRED_PREPARED.to_owned()),
+            holders: vec!["qc02".to_owned()],
+            unreadable: false,
+            directory: safe_name(network_id),
+        }
+    }
+
+    fn identity(source: Option<&str>, prepared: Option<&str>) -> ReleaseIdentity {
+        ReleaseIdentity {
+            source_sha256: source.map(str::to_owned),
+            prepared_sha256: prepared.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn only_a_spec_declaring_another_source_is_a_new_release() {
+        let tombstone = retired("drosophila_banc_0");
+        for (declared, new_release) in [
+            (identity(Some(OTHER), None), true),
+            (identity(None, Some(OTHER)), true),
+            (identity(Some(OTHER), Some(OTHER)), true),
+            // The retired generation's own source, prepared copy or backup.
+            (identity(Some(RETIRED_SOURCE), None), false),
+            (identity(None, Some(RETIRED_PREPARED)), false),
+            (identity(Some(OTHER), Some(RETIRED_PREPARED)), false),
+            (identity(Some(BACKUP), None), false),
+            // Nothing declared: it cannot be told from the retired one.
+            (identity(None, None), false),
+        ] {
+            let decision = tombstone.release_decision(&declared);
+            assert_eq!(
+                decision == ReleaseDecision::NewRelease,
+                new_release,
+                "{declared:?}: {decision:?}"
+            );
+        }
+        // A tombstone with no known source: any declared source differing
+        // from its backups is a new release.
+        let unknown = RetiredNetwork {
+            source_sha256: None,
+            prepared_sha256: None,
+            ..retired("net")
+        };
+        assert_eq!(
+            unknown.release_decision(&identity(Some(RETIRED_SOURCE), None)),
+            ReleaseDecision::NewRelease
+        );
+        assert!(matches!(
+            unknown.release_decision(&identity(None, Some(BACKUP))),
+            ReleaseDecision::StaysRetired(_)
+        ));
+    }
+
+    #[test]
+    fn declared_digests_are_64_hex_digits_in_lower_case() {
+        assert_eq!(
+            normalize_sha256(&format!(" {} ", RETIRED_SOURCE.to_ascii_uppercase())),
+            Ok(RETIRED_SOURCE.to_owned())
+        );
+        for bad in [
+            "",
+            "abc",
+            &RETIRED_SOURCE[1..],
+            &format!("{RETIRED_SOURCE}0"),
+        ] {
+            assert!(normalize_sha256(bad).is_err(), "{bad:?}");
+        }
+        assert!(normalize_sha256(&"g".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn utc_stamps_are_path_components() {
+        assert_eq!(utc_stamp(0), "19700101T000000Z");
+        assert_eq!(utc_stamp(1_797_984_000_000), "20261223T000000Z");
+        assert_eq!(utc_stamp(1_797_984_000_000 + 3_723_999), "20261223T010203Z");
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nm-retired-{name}-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A tombstoned directory is never loaded as a network: not its
+    /// catalog, not its load sources; an unreadable tombstone still
+    /// retires its network (fail closed), and the archive of retired
+    /// generations is never read as a network.
+    #[test]
+    fn tombstoned_and_archived_directories_are_never_loaded() {
+        let root = temp_root("load");
+        for network_id in ["live", "gone", "broken"] {
+            let mut catalog = BackupCatalog::new(network_id);
+            catalog.record(entry(1, &[0], 10));
+            save_catalog(&root, &catalog).unwrap();
+        }
+        write_tombstone(&root, &retired("gone")).unwrap();
+        std::fs::write(tombstone_path(&root, "broken"), b"{ not json").unwrap();
+        let archived = root.join(RETIRED_ARCHIVE_DIR).join("old-20261223T000000Z");
+        std::fs::create_dir_all(&archived).unwrap();
+        let mut catalog = BackupCatalog::new("old");
+        catalog.record(entry(1, &[0], 10));
+        std::fs::write(
+            archived.join(CATALOG_FILE),
+            serde_json::to_vec(&catalog).unwrap(),
+        )
+        .unwrap();
+
+        let (catalogs, errors) = load_catalogs(&root);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            catalogs
+                .iter()
+                .map(|catalog| catalog.network_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live"]
+        );
+        let (tombstones, errors) = load_tombstones(&root);
+        assert_eq!(
+            tombstones.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["broken", "gone"]
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(tombstones["broken"].unreadable);
+        assert_eq!(tombstones["broken"].directory, "broken");
+        assert_eq!(
+            tombstones["gone"],
+            RetiredNetwork {
+                directory: "gone".to_owned(),
+                ..retired("gone")
+            }
+        );
+        // An unreadable tombstone stays retired whatever a spec declares.
+        assert!(matches!(
+            tombstones["broken"].release_decision(&identity(Some(OTHER), None)),
+            ReleaseDecision::StaysRetired(_)
+        ));
+
+        let (store, errors) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(store.catalogs.keys().collect::<Vec<_>>(), vec!["live"]);
+        assert!(store.is_retired("gone") && store.is_retired("broken"));
+        assert!(!store.is_retired("live") && !store.is_retired("old"));
+        let config = OwnerBackupConfig::with_root(root.clone());
+        assert!(startup_restore_path(&config, "gone").is_err());
+        assert!(startup_restore_path(&config, "broken").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_retired_generation_is_moved_aside_whole_and_never_replaces_another() {
+        let root = temp_root("archive");
+        let mut catalog = BackupCatalog::new("net");
+        catalog.record(entry(1, &[0], 10));
+        save_catalog(&root, &catalog).unwrap();
+        std::fs::write(network_dir(&root, "net").join("b.json"), b"backup").unwrap();
+        write_tombstone(&root, &retired("net")).unwrap();
+        let at = 1_797_984_000_000;
+        let first = archive_retired_generation(&root, "net", at).unwrap();
+        assert_eq!(
+            first,
+            root.join(RETIRED_ARCHIVE_DIR).join("net-20261223T000000Z")
+        );
+        assert!(!network_dir(&root, "net").exists());
+        assert_eq!(std::fs::read(first.join("b.json")).unwrap(), b"backup");
+        assert!(first.join(RETIRED_FILE).exists() && first.join(CATALOG_FILE).exists());
+
+        // A second generation retired and released within the same second.
+        save_catalog(&root, &catalog).unwrap();
+        write_tombstone(&root, &retired("net")).unwrap();
+        let second = archive_retired_generation(&root, "net", at).unwrap();
+        assert_eq!(
+            second,
+            root.join(RETIRED_ARCHIVE_DIR)
+                .join("net-20261223T000000Z-1")
+        );
+        assert_eq!(std::fs::read(first.join("b.json")).unwrap(), b"backup");
+        assert!(second.join(RETIRED_FILE).exists());
+        // Nothing to move: an error, and nothing changed.
+        assert!(archive_retired_generation(&root, "net", at).is_err());
+        assert!(first.exists() && second.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }
