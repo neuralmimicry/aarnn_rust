@@ -689,6 +689,20 @@ message NetworkCommand {
   // known (an older orchestrator or catalog entry), and the declared peaks
   // stand.
   PointReconstructionDemand point_reconstruction = 15;
+  // A LOAD_NETWORK the orchestrator issues while a RESET of the network is
+  // in force: that Reset's control_issued_at_ms, as its owner backup store
+  // records it (owner-backups/<network>/reset.json). Once the load is
+  // applied, a worker whose shard does not run state that Reset built (its
+  // runner's reset lineage, carried in every snapshot, differs) rebuilds
+  // the shard as the Reset did, keeping whether it plays: no load brings
+  // back state from before a Reset. A rebuild that does not fit the node's
+  // load budget is refused as that Reset (a ControlRefusal) and the shard
+  // is stopped. Zero: no Reset in force, or an older orchestrator.
+  uint64 reset_issued_at_ms = 16;
+  // With reset_issued_at_ms: the load is an operator's forced restore. Its
+  // state is kept as it is and taken to descend from that Reset, so its
+  // later backups are restore points (an operator may undo a Reset so).
+  bool reset_adopted = 17;
 }
 
 // The point-only reconstruction a checkpoint's import routes (derived

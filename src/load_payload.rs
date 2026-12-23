@@ -68,6 +68,9 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
         control_issued_at_ms: command.control_issued_at_ms,
         // The worker charges itself what its own budget routes beyond this.
         point_reconstruction: command.point_reconstruction.clone(),
+        // Whether the worker rebuilds what it loads as the network's Reset.
+        reset_issued_at_ms: command.reset_issued_at_ms,
+        reset_adopted: command.reset_adopted,
     }
 }
 
@@ -310,6 +313,8 @@ mod tests {
             legacy_load_memory_bytes: 0,
             control_issued_at_ms: 0,
             point_reconstruction: None,
+            reset_issued_at_ms: 0,
+            reset_adopted: false,
         }
     }
 

@@ -816,6 +816,10 @@ pub struct Snapshot {
     pub t: usize,
     pub t_ms: f64,
     pub rng_seed: Option<u64>,
+    /// The operator Reset this state descends from ([`Runner::reset_lineage_ms`]);
+    /// 0 (and not written): none, or a snapshot from an older build.
+    #[serde(skip_serializing_if = "is_no_reset_lineage")]
+    pub reset_lineage_ms: u64,
     #[cfg(feature = "growth3d")]
     pub topo: Option<crate::topology::Topology3D>,
     #[cfg(feature = "growth3d")]
@@ -882,6 +886,12 @@ pub struct Snapshot {
 /// then steps with), so every load of it builds the same network.
 const UNSEEDED_SNAPSHOT_RNG_SEED: u64 = 0x5EED_A44A_0000_0001;
 
+/// `skip_serializing_if` of [`Snapshot::reset_lineage_ms`]: a network never
+/// Reset writes what it wrote before the field existed.
+pub(crate) fn is_no_reset_lineage(lineage: &u64) -> bool {
+    *lineage == 0
+}
+
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
@@ -889,6 +899,7 @@ impl Default for Snapshot {
             t: 0,
             t_ms: 0.0,
             rng_seed: None,
+            reset_lineage_ms: 0,
             #[cfg(feature = "growth3d")]
             topo: None,
             #[cfg(feature = "growth3d")]
@@ -1150,6 +1161,8 @@ pub struct SnapshotMetadata {
     pub net: crate::config::NetworkConfig,
     pub t: usize,
     pub t_ms: f64,
+    /// [`Snapshot::reset_lineage_ms`]: the Reset the state descends from.
+    pub reset_lineage_ms: u64,
     pub input_rows: usize,
     pub hidden_weight_shapes: Vec<(usize, usize)>,
     pub output_rows: usize,
@@ -1776,6 +1789,7 @@ struct SnapshotMetadataRaw {
     w_gap_sparse: Option<DecodedFootprint>,
     t: usize,
     t_ms: f64,
+    reset_lineage_ms: u64,
     w_in: SnapshotMatrixMetadata,
     w_hh_fwd: Vec<SnapshotMatrixMetadata>,
     w_hh_bwd: Vec<SnapshotMatrixMetadata>,
@@ -3400,6 +3414,7 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         net,
         t: raw.t,
         t_ms: raw.t_ms,
+        reset_lineage_ms: raw.reset_lineage_ms,
         input_rows: raw.w_in.rows,
         hidden_weight_shapes: raw
             .w_hh_fwd
@@ -5509,6 +5524,14 @@ pub struct Runner {
     pub layer_range: Option<std::ops::Range<usize>>,
     /// The imported network's `connectome_labels` (see [`Snapshot`]).
     pub connectome_labels: Option<serde_json::Value>,
+    /// The operator Reset this state descends from: the
+    /// `NetworkCommand::control_issued_at_ms` of the last Reset that built
+    /// it (set by the node that applies it), carried by every snapshot and
+    /// restored by every import. While a Reset is in force, only owner
+    /// backups of state that Reset built are restore points
+    /// (`crate::central_backup::BackupCatalog::reset_in_force`). 0: none
+    /// recorded (never Reset, or built by an older release).
+    pub reset_lineage_ms: u64,
     /// Cadence and bookkeeping of the amortised slow maintenance passes
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
@@ -12284,6 +12307,7 @@ impl Runner {
             hist_len,
             layer_range: None,
             connectome_labels: None,
+            reset_lineage_ms: 0,
             // The first step ends with a Dale pass over the built weights.
             slow_maintenance: SlowMaintenance {
                 structure_changed: true,
@@ -12871,6 +12895,7 @@ impl Runner {
             t: self.t,
             t_ms: self.t_ms,
             rng_seed: Some(self.rng.get_seed()),
+            reset_lineage_ms: self.reset_lineage_ms,
             #[cfg(feature = "growth3d")]
             topo: Some(self.topo.clone()),
             #[cfg(feature = "growth3d")]
@@ -13740,6 +13765,8 @@ impl Runner {
     ) -> anyhow::Result<()> {
         observe_time!("import/total");
         sparse::check_snapshot_format(snap.format_version)?;
+        // The state comes with the Reset it descends from.
+        self.reset_lineage_ms = snap.reset_lineage_ms;
         control.enter(ImportPhase::Matrices)?;
         let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
         if self.import_shell {

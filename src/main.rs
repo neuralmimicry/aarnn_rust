@@ -8039,6 +8039,8 @@ mod worker_command_queue_tests {
             legacy_load_memory_bytes: 0,
             control_issued_at_ms: 0,
             point_reconstruction: None,
+            reset_issued_at_ms: 0,
+            reset_adopted: false,
         }
     }
 
