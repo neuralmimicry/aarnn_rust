@@ -24,7 +24,7 @@ use aarnn_rust::neuro_explorer::network::{self, NodeTable};
 use aarnn_rust::neuro_explorer::single_neuron::{self as sn, CellSpec, SimResult};
 use aarnn_rust::neuro_explorer::{form, run_isolated};
 use aarnn_rust::runner::Snapshot;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -46,10 +46,16 @@ pub(super) const RENDER_SEGMENTS: usize = 12_000;
 const MAX_UPLOAD_BYTES: usize = 16 << 20;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
+    // Routes that carry a model file's text in their JSON body take the data
+    // body limit: the API default (2 MiB) is below MAX_UPLOAD_BYTES.
+    let file_limit = DefaultBodyLimit::max(super::data_body_limit());
     Router::new()
         .route("/neuro/library", get(library_list))
         .route("/neuro/library/scan", post(library_scan))
-        .route("/neuro/library/upload", post(library_upload))
+        .route(
+            "/neuro/library/upload",
+            post(library_upload).layer(file_limit),
+        )
         .route("/neuro/forms/single-neuron", get(single_neuron_form))
         .route(
             "/neuro/forms/single-neuron/diff",
@@ -57,8 +63,11 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         .route("/neuro/analytics", post(circuit_analytics))
         .route("/neuro/analytics/drill", post(circuit_drill))
-        .route("/neuro/morphology", post(morphology))
-        .route("/neuro/morphology/compare", post(morphology_compare))
+        .route("/neuro/morphology", post(morphology).layer(file_limit))
+        .route(
+            "/neuro/morphology/compare",
+            post(morphology_compare).layer(file_limit),
+        )
         .route("/neuro/simulate", post(simulate))
         .route("/neuro/embodiments", get(embodiments))
         .route("/neuro/embody/check", post(embody_check))
