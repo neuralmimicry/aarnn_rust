@@ -14,7 +14,7 @@ struct LtmSynapses {
   const char *label;
   int input_synapses;  // -1: not in the table
 };
-inline constexpr int kLtmSynapseRows = 92;
+inline constexpr int kLtmSynapseRows = 95;
 inline constexpr LtmSynapses kLtmSynapses[kLtmSynapseRows] = {
     {"banc", "MN:long_tendon_muscle_ltm_B:L:720575941496173947", 5560},
     {"banc", "MN:long_tendon_muscle_B_femur:R:720575941511197516", 1243},
@@ -40,6 +40,8 @@ inline constexpr LtmSynapses kLtmSynapses[kLtmSynapseRows] = {
     {"banc", "MN:long_tendon_muscle_B_femur:R:720575941439667986", 1737},
     {"banc", "MN:long_tendon_muscle_B:R:720575941501926706", 1644},
     {"banc", "MN:long_tendon_muscle_B_femur:R:720575941655736344", 2483},
+    {"banc", "MN:accessory_tibia_flexor_B:R:720575941532464562", 281},
+    {"banc", "MN:accessory_tibia_flexor_B:R:720575941572076445", 163},
     {"banc", "MN:long_tendon_muscle_A:R:720575941592581671", 419},
     {"banc", "MN:long_tendon_muscle_A:R:720575941524966169", 300},
     {"banc", "MN:long_tendon_muscle_B:R:720575941611750419", 556},
@@ -59,6 +61,7 @@ inline constexpr LtmSynapses kLtmSynapses[kLtmSynapseRows] = {
     {"banc", "MN:long_tendon_muscle_ltm_B:L:720575941610567597", 789},
     {"banc", "MN:long_tendon_muscle_B:R:720575941640958053", 553},
     {"banc", "MN:long_tendon_muscle_A:L:720575941524365337", 437},
+    {"banc", "MN:accessory_tibia_flexor_B:L:720575941612158026", 1599},
     {"banc", "MN:long_tendon_muscle_B_femur:L:720575941517661356", 2775},
     {"banc", "MN:long_tendon_muscle_B_femur:R:720575941479987619", 2706},
     {"banc", "MN:long_tendon_muscle_B_femur:L:720575941680979133", 1943},
