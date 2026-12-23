@@ -495,35 +495,190 @@ struct StepWindow {
     elapsed: Duration,
     /// Steps per second of each network.
     rates: Vec<f64>,
-    /// The longest time each network's step count stood still.
+    /// Steps per second of the reference network meanwhile.
+    reference_rate: f64,
+    /// The longest time each network's step count stood still (shown, not
+    /// judged: a loaded machine stalls every thread at times).
     longest_stall: Vec<Duration>,
+    /// The longest each network stood still, in steps the reference took
+    /// meanwhile (judged).
+    stall_steps: Vec<f64>,
 }
 
 impl StepWindow {
+    /// Each network's pace as a share of the reference's.
+    fn relative_rates(&self) -> Vec<f64> {
+        self.rates
+            .iter()
+            .map(|rate| rate / self.reference_rate.max(f64::EPSILON))
+            .collect()
+    }
+
     fn report(&self, label: &str) -> String {
         format!(
-            "{label} ({:.2} s): steps/s {:?}, longest stall (ms) {:?}",
+            "{label} ({:.2} s): steps/s {:?} (reference {:.1}), longest stall (ms) {:?}, in reference steps {:?}",
             self.elapsed.as_secs_f64(),
             self.rates
                 .iter()
                 .map(|rate| (rate * 10.0).round() / 10.0)
                 .collect::<Vec<_>>(),
+            self.reference_rate,
             self.longest_stall
                 .iter()
                 .map(|stall| ms(*stall).round())
+                .collect::<Vec<_>>(),
+            self.stall_steps
+                .iter()
+                .map(|steps| (steps * 10.0).round() / 10.0)
                 .collect::<Vec<_>>()
         )
     }
 }
 
-/// Awaits `work` while sampling the networks' step counts every 5 ms. A
-/// network held up by the work (a lock it holds, a thread it occupies)
-/// stands still for as long as that part of the work lasts; one that only
-/// shares the CPU with it keeps stepping, more slowly. A network whose lock
-/// is taken is skipped for that sample, so the sampler never waits on it.
+/// A network stepping on a node of its own, as the tested networks step,
+/// on a runtime of its own: it shares only the machine (and the process)
+/// with the node under test, so it shows what the machine alone lets a
+/// network do. On the test's runtime it would also stand still when work
+/// on that node blocks the runtime, and so hide that.
+///
+/// A task beside it records when each of its steps completes, so its steps
+/// between any two instants are known without sampling its lock (which
+/// its steps hold most of the time); another runs the heartbeat loop's
+/// timer, to show how late the machine alone makes it.
+struct ReferenceNetwork {
+    id: String,
+    /// `(when seen, steps by then)`, in time order.
+    seen: Arc<std::sync::Mutex<Vec<(Instant, u64)>>>,
+    /// `(when, how late)` of its timer.
+    lateness: Arc<std::sync::Mutex<Vec<(Instant, Duration)>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl ReferenceNetwork {
+    async fn start(attempt: usize, hold: Duration, shutdown: watch::Receiver<bool>) -> Self {
+        let node = DistributedNode::new(format!("nb-import-reference-{attempt}"), false);
+        let id = format!("nb-import-{attempt}-reference");
+        test_hooks::set_step_hold(&id, Some(hold));
+        let network = {
+            let mut state = node.state.write().await;
+            state.insert_managed_network(id.clone(), small_network(&id, true));
+            state.networks.get(&id).cloned().expect("reference hosted")
+        };
+        let seen = Arc::new(std::sync::Mutex::new(vec![(Instant::now(), 0)]));
+        let recorded = Arc::clone(&seen);
+        let lateness = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let timed = Arc::clone(&lateness);
+        let thread = std::thread::Builder::new()
+            .name("nb-reference".to_owned())
+            .spawn(move || {
+                let mut timing = shutdown.clone();
+                let time_heartbeats = async move {
+                    let period = Duration::from_millis(100);
+                    while !*timing.borrow() {
+                        let asked = Instant::now();
+                        tokio::select! {
+                            _ = timing.changed() => break,
+                            _ = tokio::time::sleep(period) => {}
+                        }
+                        let late = asked.elapsed().saturating_sub(period);
+                        timed
+                            .lock()
+                            .expect("reference lateness")
+                            .push((Instant::now(), late));
+                    }
+                };
+                let mut watching = shutdown.clone();
+                let record_steps = async move {
+                    let mut last = 0;
+                    while !*watching.borrow() {
+                        // Waits for a step in progress, then lets the next
+                        // one take the lock.
+                        let steps = network.read().await.runner.t as u64;
+                        if steps != last {
+                            last = steps;
+                            recorded
+                                .lock()
+                                .expect("reference steps")
+                                .push((Instant::now(), steps));
+                        }
+                        tokio::select! {
+                            _ = watching.changed() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                        }
+                    }
+                };
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("reference runtime")
+                    .block_on(async move {
+                        tokio::join!(
+                            node.run_simulation_on(shutdown, SimExecutor::Threads),
+                            record_steps,
+                            time_heartbeats
+                        )
+                    });
+            })
+            .expect("reference thread");
+        Self {
+            id,
+            seen,
+            lateness,
+            thread,
+        }
+    }
+
+    /// Its steps by `at`, as last seen then.
+    fn steps_at(&self, at: Instant) -> u64 {
+        let seen = self.seen.lock().expect("reference steps");
+        let index = seen.partition_point(|(when, _)| *when <= at);
+        index.checked_sub(1).map_or(0, |index| seen[index].1)
+    }
+
+    /// How late its timer fired at most, from `from` on.
+    fn latest_since(&self, from: Instant) -> Duration {
+        self.lateness
+            .lock()
+            .expect("reference lateness")
+            .iter()
+            .filter(|(at, _)| *at >= from)
+            .map(|(_, late)| *late)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Waits for its loop to end (after the shutdown it was started with).
+    async fn stopped(self) {
+        let thread = self.thread;
+        tokio::task::spawn_blocking(move || thread.join())
+            .await
+            .expect("join task")
+            .expect("reference loop");
+        test_hooks::set_step_hold(&self.id, None);
+    }
+}
+
+/// Awaits `work` while sampling the networks' step counts every 5 ms,
+/// beside the steps of the reference network.
+///
+/// A network held up by the work (a lock it holds, a thread it occupies)
+/// stands still while the reference keeps stepping; one that only shares
+/// the CPU with it keeps stepping beside the reference, both more slowly;
+/// and when the machine stalls the whole process (a loaded test runner),
+/// the reference stands still as well. So a stall is counted in reference
+/// steps: for each stretch between two observed steps of a network, the
+/// steps the reference took beyond those the network's own steps in it
+/// took at its pace. About one step's worth for a network stepping freely,
+/// however busy the machine or late the sampler; the reference's steps
+/// while it stood still for one held up.
+///
+/// A network whose lock is taken is skipped for that sample, so the
+/// sampler never waits on it.
 async fn watch_steps<T>(
     worker: &DistributedNode,
     ids: &[String],
+    reference: &ReferenceNetwork,
     work: tokio::task::JoinHandle<T>,
 ) -> (T, StepWindow) {
     let networks = {
@@ -538,6 +693,14 @@ async fn watch_steps<T>(
     let mut last = first.clone();
     let mut changed_at = vec![started; ids.len()];
     let mut longest_stall = vec![Duration::ZERO; ids.len()];
+    // Per network, `(reference steps, own steps)` between two of its
+    // observed steps.
+    let mut stretches = vec![Vec::new(); ids.len()];
+    let reference_steps = |from: Instant, to: Instant| {
+        reference
+            .steps_at(to)
+            .saturating_sub(reference.steps_at(from))
+    };
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     let out = loop {
         tokio::select! {
@@ -551,6 +714,10 @@ async fn watch_steps<T>(
                     let count = network.runner.t as u64;
                     if count != last[index] {
                         longest_stall[index] = longest_stall[index].max(now - changed_at[index]);
+                        stretches[index].push((
+                            reference_steps(changed_at[index], now),
+                            count.saturating_sub(last[index]),
+                        ));
                         changed_at[index] = now;
                         last[index] = count;
                     }
@@ -561,20 +728,40 @@ async fn watch_steps<T>(
     let counts = steps_of(worker, ids).await;
     let now = Instant::now();
     let elapsed = now - started;
-    for (index, at) in changed_at.iter().enumerate() {
-        longest_stall[index] = longest_stall[index].max(now - *at);
+    let reference_total = reference_steps(started, now);
+    let mut stall_steps = Vec::with_capacity(ids.len());
+    for index in 0..ids.len() {
+        longest_stall[index] = longest_stall[index].max(now - changed_at[index]);
+        // A stretch in which a network took k steps (the sampler sees only
+        // some of them: they hold its lock) spent k - 1 of them stepping,
+        // at its pace in the window in reference steps, and stood still
+        // for the rest. Still standing at the end: all of it.
+        let own_total = counts[index].saturating_sub(first[index]).max(1);
+        let pace = reference_total as f64 / own_total as f64;
+        let standing = reference_steps(changed_at[index], now) as f64;
+        stall_steps.push(
+            stretches[index]
+                .iter()
+                .map(|&(theirs, own)| {
+                    (theirs as f64 - own.saturating_sub(1) as f64 * pace).max(0.0)
+                })
+                .fold(standing, f64::max),
+        );
     }
     let rates = counts
         .iter()
         .zip(&first)
         .map(|(after, before)| (after - before) as f64 / elapsed.as_secs_f64())
         .collect();
+    let reference_rate = reference_total as f64 / elapsed.as_secs_f64();
     (
         out,
         StepWindow {
             elapsed,
             rates,
+            reference_rate,
             longest_stall,
+            stall_steps,
         },
     )
 }
@@ -625,12 +812,17 @@ fn import_off_the_node(payload: String) -> tokio::task::JoinHandle<()> {
 /// alone slowed the networks by 10 % at times, so the rates are judged
 /// against that, and each comparison may run three times from scratch.
 ///
-/// Known heat artefact (23 Dec, retire branch): on the thermally limited
-/// laptop, under cool-run (4 niced cores, the slice frozen for seconds at
-/// 99-100 C), every attempt missed: twice "the measurement lost its
-/// sensitivity" (the lock-holding control stalled less than the bound) and
-/// once a 6 s standstill that matches a freeze. The change under test there
-/// did not touch the worker `LoadNetwork` path. Judge this test in CI.
+/// The loaded CI runner also stalled all the networks at once for over a
+/// second at times, in any window, the one without work included (23 Dec),
+/// as cool-run's thermal freezes of the test's slice do on the laptop:
+/// such a stall in a control window raised the bound above the lock the
+/// control holds (the measurement lost its sensitivity), and in the
+/// `LoadNetwork` window it looked like the load holding the networks up.
+/// So every window also watches a reference network stepping on a node and
+/// a runtime of its own ([`ReferenceNetwork`]), which the load cannot hold
+/// up but the machine stalls alike: stalls and paces are judged in its
+/// steps ([`watch_steps`]), and the heartbeat timer's lateness beyond that
+/// of the same timer beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_import_never_slows_the_networks_already_stepping() {
     let payload = large_checkpoint_json();
@@ -657,6 +849,8 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         }
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let reference =
+        ReferenceNetwork::start(attempt, Duration::from_millis(15), shutdown_rx.clone()).await;
     let supervisor = {
         let worker = worker.clone();
         tokio::spawn(async move {
@@ -693,10 +887,17 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
     let ((), baseline) = watch_steps(
         &worker,
         &ids,
+        &reference,
         tokio::spawn(tokio::time::sleep(Duration::from_secs(2))),
     )
     .await;
-    let ((), off_node) = watch_steps(&worker, &ids, import_off_the_node(payload.clone())).await;
+    let ((), off_node) = watch_steps(
+        &worker,
+        &ids,
+        &reference,
+        import_off_the_node(payload.clone()),
+    )
+    .await;
 
     let import_started = Instant::now();
     let ((), load) = {
@@ -706,6 +907,7 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         watch_steps(
             &worker,
             &ids,
+            &reference,
             tokio::spawn(async move {
                 worker_for_load
                     .handle_command(NetworkCommand {
@@ -728,6 +930,7 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         .filter(|(at, _)| *at >= import_started)
         .map(|(_, late)| *late)
         .collect::<Vec<_>>();
+    let machine_late_during_import = reference.latest_since(import_started);
     assert!(
         worker.state.read().await.networks.contains_key(&large_id),
         "the large network was not loaded"
@@ -747,6 +950,7 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         watch_steps(
             &worker,
             &ids,
+            &reference,
             tokio::spawn(async move {
                 let _held = held.write().await;
                 import_off_the_node(payload).await.expect("import");
@@ -772,40 +976,40 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let late_while_large_steps = {
+    let (late_while_large_steps, machine_late_while_large_steps) = {
         let since = Instant::now();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        lateness
-            .lock()
-            .expect("lateness")
-            .iter()
-            .filter(|(at, _)| *at >= since)
-            .map(|(_, late)| *late)
-            .collect::<Vec<_>>()
+        (
+            lateness
+                .lock()
+                .expect("lateness")
+                .iter()
+                .filter(|(at, _)| *at >= since)
+                .map(|(_, late)| *late)
+                .collect::<Vec<_>>(),
+            reference.latest_since(since),
+        )
     };
 
     let _ = shutdown_tx.send(true);
     supervisor.await.expect("supervisor");
+    reference.stopped().await;
     heartbeat.await.expect("heartbeat");
     for id in &ids {
         test_hooks::set_step_hold(id, None);
     }
 
-    // Longer than any step on a loaded machine (the import done outside
-    // the node shows how long those get), far shorter than the import.
-    let stall_bound = Duration::from_millis(250).max(
-        off_node
-            .longest_stall
-            .iter()
-            .max()
-            .copied()
-            .unwrap_or_default()
-            * 4,
-    );
+    // In steps of the reference network: longer than any network falls
+    // behind it while it steps freely (the import done outside the node
+    // shows how far that gets), far shorter than the import. A stall the
+    // machine causes stalls the reference too, so it does not count, and
+    // the bound does not grow with it. The floor, 8 steps, was the former
+    // 250 ms in the tested networks' unloaded steps (about 32/s).
+    let stall_bound = 8.0f64.max(off_node.stall_steps.iter().copied().fold(0.0, f64::max) * 4.0);
     eprintln!(
-        "[nonblocking] {:.1} MB checkpoint; stall bound {:.0} ms\n  {}\n  {}\n  {}\n  {}\n  heartbeat lateness during the load p99 {:.1} ms max {:.1} ms (n={}); beside the large network p99 {:.1} ms",
+        "[nonblocking] {:.1} MB checkpoint; stall bound {:.1} reference steps\n  {}\n  {}\n  {}\n  {}\n  heartbeat lateness during the load p99 {:.1} ms max {:.1} ms (n={}, reference timer max {:.1} ms); beside the large network p99 {:.1} ms (reference timer max {:.1} ms)",
         payload_mb,
-        ms(stall_bound),
+        stall_bound,
         baseline.report("baseline"),
         off_node.report("import outside the node"),
         load.report("LoadNetwork"),
@@ -813,7 +1017,9 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
         ms(percentile(&import_lateness, 0.99)),
         ms(percentile(&import_lateness, 1.0)),
         import_lateness.len(),
+        ms(machine_late_during_import),
         ms(percentile(&late_while_large_steps, 0.99)),
+        ms(machine_late_while_large_steps),
     );
     anyhow::ensure!(
         load.elapsed >= Duration::from_millis(500),
@@ -822,46 +1028,61 @@ async fn long_import_comparison(attempt: usize, payload: String) -> anyhow::Resu
     );
     // The bound would catch an import that holds a network up.
     anyhow::ensure!(
-        in_lock.longest_stall[0] > stall_bound,
-        "an import holding a network's lock stalled it only {:.0} ms (bound {:.0} ms): the measurement lost its sensitivity",
-        ms(in_lock.longest_stall[0]),
-        ms(stall_bound)
+        in_lock.stall_steps[0] > stall_bound,
+        "an import holding a network's lock stalled it only {:.1} reference steps (bound {:.1}): the measurement lost its sensitivity",
+        in_lock.stall_steps[0],
+        stall_bound
     );
-    for (index, stall) in load.longest_stall.iter().enumerate() {
+    for (index, stall) in load.stall_steps.iter().enumerate() {
         anyhow::ensure!(
             *stall <= stall_bound,
-            "network {index} stood still for {:.0} ms during the LoadNetwork (bound {:.0} ms): the load held it up",
-            ms(*stall),
-            ms(stall_bound)
+            "network {index} stood still for {stall:.1} reference steps ({:.0} ms) during the LoadNetwork (bound {stall_bound:.1}): the load held it up",
+            ms(load.longest_stall[index])
         );
     }
-    for (index, (during, beside)) in load.rates.iter().zip(&off_node.rates).enumerate() {
-        // Against the slower of the two windows without the load: the
-        // machine's own load moves both.
-        let reference = beside.min(baseline.rates[index]);
+    // Paces as shares of the reference's in the same window: the machine's
+    // own load, and the import's CPU use, move the reference as well.
+    let (during, beside, before) = (
+        load.relative_rates(),
+        off_node.relative_rates(),
+        baseline.relative_rates(),
+    );
+    for index in 0..ids.len() {
+        // Against the slower of the two windows without the load.
+        let slower = beside[index].min(before[index]);
         anyhow::ensure!(
-            *during >= reference * 0.9,
-            "network {index} stepped {during:.1}/s during the LoadNetwork, {beside:.1}/s beside the same import outside the node, {:.1}/s before",
-            baseline.rates[index]
+            during[index] >= slower * 0.9,
+            "network {index} stepped at {:.2} of the reference's pace during the LoadNetwork ({:.1}/s), {:.2} beside the same import outside the node, {:.2} before",
+            during[index],
+            load.rates[index],
+            beside[index],
+            before[index]
         );
-        // The import pool's share of the CPU (half the threads, niced)
-        // cannot take most of a step's time, which is mostly its hold.
+        // Most of a step's time is its hold, so an import can halve a
+        // network's pace only by holding it up.
         anyhow::ensure!(
-            *during >= baseline.rates[index] * 0.5,
-            "network {index} stepped {during:.1}/s during the LoadNetwork, {:.1}/s before it: the import took the CPU from the steps",
-            baseline.rates[index]
+            during[index] >= before[index] * 0.5,
+            "network {index} stepped at {:.2} of the reference's pace during the LoadNetwork, {:.2} before it: the load held it up",
+            during[index],
+            before[index]
         );
     }
     anyhow::ensure!(!import_lateness.is_empty(), "no heartbeat during the load");
+    // Beyond what the machine alone did to the same timer on the
+    // reference's runtime meanwhile.
     anyhow::ensure!(
-        percentile(&import_lateness, 0.99) < Duration::from_millis(100),
-        "heartbeat timer up to {:.1} ms late during the import",
-        ms(percentile(&import_lateness, 0.99))
+        percentile(&import_lateness, 0.99)
+            < Duration::from_millis(100) + machine_late_during_import,
+        "heartbeat timer up to {:.1} ms late during the import (the reference's {:.1} ms)",
+        ms(percentile(&import_lateness, 0.99)),
+        ms(machine_late_during_import)
     );
     anyhow::ensure!(
-        percentile(&late_while_large_steps, 0.99) < Duration::from_millis(100),
-        "heartbeat timer up to {:.1} ms late beside the large network's steps",
-        ms(percentile(&late_while_large_steps, 0.99))
+        percentile(&late_while_large_steps, 0.99)
+            < Duration::from_millis(100) + machine_late_while_large_steps,
+        "heartbeat timer up to {:.1} ms late beside the large network's steps (the reference's {:.1} ms)",
+        ms(percentile(&late_while_large_steps, 0.99)),
+        ms(machine_late_while_large_steps)
     );
     Ok(())
 }

@@ -372,6 +372,20 @@ mod tests {
         runner
     }
 
+    /// Makes `runner` evolve its morphology on the stepping thread, for a
+    /// runner-against-runner comparison. Asynchronous morphology (the `ui`
+    /// default, so on in an `--all-features` build) applies a result when
+    /// its thread has finished, so two runners stepped on the same input can
+    /// diverge by timing alone: the #199 X64 failure of
+    /// `shell_preload_matches_full_build_preload`. The choice is not in a
+    /// snapshot, so it is set on each runner after its import.
+    fn synchronous(runner: &mut Runner) {
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        runner.set_morpho_async(false);
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let _ = runner;
+    }
+
     fn preload(cfg: &NetworkConfig, json: &str) -> StartupRunner {
         preload_startup_runner(
             &recipe(),
@@ -396,6 +410,8 @@ mod tests {
         assert_eq!(new.base, ImportBase::Shell);
         assert!(new.snapshot_imported);
         let mut new = new.runner;
+        synchronous(&mut old);
+        synchronous(&mut new);
         assert_eq!(
             new.export_network_json().unwrap(),
             old.export_network_json().unwrap()
@@ -434,6 +450,8 @@ mod tests {
         let new = preload(&cfg, &json);
         assert_eq!(new.base, ImportBase::Shell);
         let mut new = new.runner;
+        synchronous(&mut old);
+        synchronous(&mut new);
         assert_eq!(
             new.export_network_json().unwrap(),
             old.export_network_json().unwrap()
@@ -737,6 +755,8 @@ mod tests {
                 new.runner.export_network_json().unwrap(),
                 old.export_network_json().unwrap()
             );
+            synchronous(&mut old);
+            synchronous(&mut new.runner);
             let input: Vec<i8> = (0..cfg.num_sensory_neurons)
                 .map(|i| i8::from(i % 2 == 0))
                 .collect();
