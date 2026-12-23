@@ -9868,7 +9868,8 @@ impl App {
                         }
                         control_update::Action::Stop
                         | control_update::Action::Reset
-                        | control_update::Action::New => {
+                        | control_update::Action::New
+                        | control_update::Action::Retire => {
                             net_status.playing = false;
                         }
                     }

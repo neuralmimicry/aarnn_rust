@@ -54,6 +54,8 @@ pub mod cluster_snapshot;
 pub mod config;
 /// Asynchronous GVT and distributed consistent-cut coordination.
 pub mod consistent_cut;
+/// Bearer credentials of the cluster control plane (`UpdateNetwork`).
+pub mod control_auth;
 /// Reliable bounded causal data-plane reference types.
 pub mod data_plane;
 /// Deployment modes, topology intent, and infrastructure autodetection helpers.

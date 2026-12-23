@@ -624,6 +624,13 @@ fn import_off_the_node(payload: String) -> tokio::task::JoinHandle<()> {
 /// On a shared machine with few cores (the CI runner) the import's CPU use
 /// alone slowed the networks by 10 % at times, so the rates are judged
 /// against that, and each comparison may run three times from scratch.
+///
+/// Known heat artefact (23 Dec, retire branch): on the thermally limited
+/// laptop, under cool-run (4 niced cores, the slice frozen for seconds at
+/// 99-100 C), every attempt missed: twice "the measurement lost its
+/// sensitivity" (the lock-holding control stalled less than the bound) and
+/// once a 6 s standstill that matches a freeze. The change under test there
+/// did not touch the worker `LoadNetwork` path. Judge this test in CI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_import_never_slows_the_networks_already_stepping() {
     let payload = large_checkpoint_json();

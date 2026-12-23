@@ -3,7 +3,7 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 use crate::distributed::proto::{
-    StatusRequest, distributed_neuromorphic_client::DistributedNeuromorphicClient,
+    StatusRequest, StatusResponse, distributed_neuromorphic_client::DistributedNeuromorphicClient,
 };
 use crate::engine::{EnginePayloadKind, EngineSpec, RunnerEngine};
 use crate::morphology_contract::{AxisAlignedBox, DisplayMode, DisplaySnapshot};
@@ -1270,6 +1270,9 @@ struct WorkspaceHandle {
     cluster_run: AtomicBool,
     /// The cluster-run note has been logged since the flag last changed.
     cluster_run_logged: AtomicBool,
+    /// The cluster's networks, checked before every snapshot write (see
+    /// [`WorkspaceHandle::write_refusal`]).
+    cluster: Arc<ClusterGate>,
     /// Imports being prepared for this workspace, oldest first, with what
     /// they are for (see [`ImportRegistration`]).
     imports: Mutex<Vec<(WorkspaceImportKind, crate::runner::ImportControl)>>,
@@ -1384,6 +1387,27 @@ impl WorkspaceHandle {
         self.cluster_run.load(Ordering::SeqCst)
     }
 
+    /// Why this process must not write this workspace's snapshot files, if
+    /// it must not (checked by every write: creation, controls, imports,
+    /// autosaves and migrations).
+    fn write_refusal(&self) -> Option<&'static str> {
+        if self.runs_in_cluster() {
+            return Some("its network runs in the cluster");
+        }
+        self.cluster.write_refusal(&self.key.workspace_id)
+    }
+
+    /// [`Self::write_refusal`] as an error.
+    fn ensure_writable(&self) -> anyhow::Result<()> {
+        match self.write_refusal() {
+            Some(reason) => Err(anyhow!(
+                "workspace '{}' is not written here: {reason}",
+                self.key.workspace_id
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// A workspace that is not stepped here (paused, or run by the cluster)
     /// drops a given-back GPU manager now instead of at its next step, which
     /// may be hours away: the GPU lease is given back only once every
@@ -1391,6 +1415,17 @@ impl WorkspaceHandle {
     fn release_stale_device(&self) {
         if let Ok(mut engine) = self.engine.try_lock() {
             engine.release_stale_device();
+        }
+    }
+
+    /// Log once per change why this copy's snapshot is not written.
+    fn note_not_written(&self, reason: &str) {
+        if !self.cluster_run_logged.swap(true, Ordering::SeqCst) {
+            nm_log!(
+                "[info] runtime workspace '{}' is not written to latest.snapshot.json: {}",
+                self.key.workspace_id,
+                reason
+            );
         }
     }
 
@@ -1496,6 +1531,48 @@ pub struct RuntimeManager {
     /// Networks the orchestrator runs (D7, see
     /// [`Self::refresh_cluster_networks`]).
     cluster_networks: Arc<Mutex<ClusterNetworkSet>>,
+    /// The same set, as every workspace handle checks it before a write.
+    cluster_gate: Arc<ClusterGate>,
+}
+
+/// What a workspace needs of the cluster's networks to know whether this
+/// process may write its snapshot files (shared by every handle).
+#[derive(Debug)]
+struct ClusterGate {
+    /// An orchestrator is configured: its networks are left to it.
+    orchestrator_configured: bool,
+    set: Arc<Mutex<ClusterNetworkSet>>,
+}
+
+impl ClusterGate {
+    /// Whether this runtime leaves the orchestrator's networks to it.
+    fn enabled(&self) -> bool {
+        self.orchestrator_configured && !step_cluster_networks_locally()
+    }
+
+    /// Whether the orchestrator owns `workspace_id`'s network (as far as
+    /// is known yet).
+    fn owns(&self, workspace_id: &str) -> bool {
+        self.enabled()
+            && lock_ignoring_poison(&self.set).owns(workspace_id, &released_local_networks())
+    }
+
+    /// Why this process must not write `workspace_id`'s snapshot files, if
+    /// it must not: the cluster runs its network, or the cluster's networks
+    /// are not known yet (any copy may be one of them).
+    fn write_refusal(&self, workspace_id: &str) -> Option<&'static str> {
+        if !self.enabled() {
+            return None;
+        }
+        let set = lock_ignoring_poison(&self.set);
+        if set.owns(workspace_id, &released_local_networks()) {
+            Some("its network runs in the cluster")
+        } else if !set.decided() {
+            Some("the orchestrator has not said yet which networks it runs")
+        } else {
+            None
+        }
+    }
 }
 
 /// File (under the coordination directory) remembering the networks the
@@ -1505,27 +1582,146 @@ const CLUSTER_NETWORKS_FILE: &str = "cluster-networks.json";
 /// How often the runtime asks the orchestrator which networks it runs.
 const CLUSTER_NETWORKS_REFRESH_MS: u64 = 30_000;
 
-/// The networks the orchestrator runs, as last seen by this runtime.
+/// From an orchestrator that does not say whether its startup networks are
+/// known yet (a release before `startup_networks_known`), an answer that
+/// runs no network decides the set only once it has kept giving it this
+/// long: a restarting orchestrator answers with an empty registry at first.
+const CLUSTER_NETWORKS_EMPTY_CONFIRM_MS: u64 = 120_000;
+/// [`ClusterNetworkSet::format`] this release writes. A file without it
+/// was written by a release that replaced the ids on every answer (an
+/// orchestrator restarting gave it an empty or partial set): its ids are
+/// kept, but it decides nothing.
+const CLUSTER_NETWORKS_FORMAT: u32 = 2;
+/// `NM_RUNTIME_LOCAL_NETWORKS`: comma-separated network ids the operator
+/// releases to local stepping, even though the orchestrator ran (or
+/// retired) them. The only way a cluster network becomes local again.
+const LOCAL_NETWORKS_ENV: &str = "NM_RUNTIME_LOCAL_NETWORKS";
+
+/// What one orchestrator status says about its networks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClusterView {
+    /// Registered, still being built at its start (startup pending), or
+    /// backed up (it registers when a worker reports it).
+    running: std::collections::BTreeSet<String>,
+    retired: std::collections::BTreeSet<String>,
+    /// Whether every startup network is registered or pending, so that
+    /// `running` names them all (`None`: an orchestrator that predates it).
+    startup_networks_known: Option<bool>,
+}
+
+/// The networks the orchestrator owns, as this runtime has learnt them,
+/// remembered on disk ([`CLUSTER_NETWORKS_FILE`]). Ids only ever join: an
+/// orchestrator that restarts reports an empty or partial registry and one
+/// that cannot be reached reports nothing, and neither makes a cluster
+/// network (the shared brain's included) a local one. Only the operator
+/// releases an id ([`LOCAL_NETWORKS_ENV`]).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ClusterNetworkSet {
+    /// [`CLUSTER_NETWORKS_FORMAT`]; absent (0) in an older release's file.
+    #[serde(default)]
+    format: u32,
     ids: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    retired: std::collections::BTreeSet<String>,
+    /// When the set was decided (0: not yet).
     refreshed_at_ms: u64,
     #[serde(skip)]
     refresh_in_flight: bool,
     #[serde(skip)]
     last_attempt_ms: u64,
-    /// The first refresh failed: with no remembered set, run locally.
+    /// A refresh failed while nothing is known: logged once.
     #[serde(skip)]
     failed_once: bool,
+    /// When an older orchestrator first answered running nothing, while
+    /// the set is not decided (see [`CLUSTER_NETWORKS_EMPTY_CONFIRM_MS`]).
+    #[serde(skip)]
+    empty_since_ms: Option<u64>,
 }
 
 impl ClusterNetworkSet {
-    /// Whether this runtime knows which networks the orchestrator runs (or
-    /// has tried and failed to learn it). Until then nothing is stepped, so
-    /// a restarted web UI never writes a cluster network's file first.
-    fn decided(&self) -> bool {
-        self.refreshed_at_ms > 0 || self.failed_once
+    /// The set remembered in `bytes` (the file's contents). An older
+    /// release's file seeds the ids but leaves the set undecided.
+    fn remembered(bytes: &[u8]) -> Self {
+        let Ok(mut set) = serde_json::from_slice::<Self>(bytes) else {
+            return Self::default();
+        };
+        if set.format != CLUSTER_NETWORKS_FORMAT {
+            if set.refreshed_at_ms > 0 {
+                nm_log!(
+                    "[info] runtime: {} is from an older release: its {} networks stay the cluster's, and no workspace is stepped until the orchestrator answers",
+                    CLUSTER_NETWORKS_FILE,
+                    set.ids.len() + set.retired.len()
+                );
+            }
+            set.refreshed_at_ms = 0;
+        }
+        set.format = CLUSTER_NETWORKS_FORMAT;
+        set
     }
+
+    /// Whether this runtime knows which networks the orchestrator owns: it
+    /// has answered (now, or before a restart, remembered on disk). Until
+    /// then nothing is stepped, so a web UI that starts while the
+    /// orchestrator is unreachable or restarting never steps or writes a
+    /// cluster network's copy.
+    fn decided(&self) -> bool {
+        self.refreshed_at_ms > 0
+    }
+
+    /// Whether `network_id` is the orchestrator's (never stepped or saved
+    /// here), unless the operator released it.
+    fn owns(&self, network_id: &str, released: &std::collections::BTreeSet<String>) -> bool {
+        (self.ids.contains(network_id) || self.retired.contains(network_id))
+            && !released.contains(network_id)
+    }
+
+    /// Take in one answer: its ids always join. It decides the set only
+    /// when the orchestrator says its startup networks are known, or, from
+    /// an older orchestrator, when it runs a network or has run none for
+    /// [`CLUSTER_NETWORKS_EMPTY_CONFIRM_MS`]. Returns whether the
+    /// remembered set changed.
+    fn merge(&mut self, view: ClusterView, now_ms: u64) -> bool {
+        // Written from here on in this release's format.
+        self.format = CLUSTER_NETWORKS_FORMAT;
+        let before = (self.ids.len(), self.retired.len(), self.decided());
+        let decides = match view.startup_networks_known {
+            Some(known) => {
+                self.empty_since_ms = None;
+                known
+            }
+            None if view.running.is_empty() => {
+                let since = *self.empty_since_ms.get_or_insert(now_ms);
+                now_ms.saturating_sub(since) >= CLUSTER_NETWORKS_EMPTY_CONFIRM_MS
+            }
+            None => {
+                self.empty_since_ms = None;
+                true
+            }
+        };
+        self.ids.extend(view.running);
+        self.retired.extend(view.retired);
+        if decides || self.decided() {
+            self.refreshed_at_ms = now_ms.max(1);
+        }
+        before != (self.ids.len(), self.retired.len(), self.decided())
+    }
+
+    /// A refresh failed: an empty run of answers starts again.
+    fn refresh_failed(&mut self) {
+        self.empty_since_ms = None;
+        self.failed_once = true;
+    }
+}
+
+/// The ids released by the operator ([`LOCAL_NETWORKS_ENV`]).
+fn released_local_networks() -> std::collections::BTreeSet<String> {
+    std::env::var(LOCAL_NETWORKS_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1`: step and save the local copy of
@@ -1539,10 +1735,8 @@ fn step_cluster_networks_locally() -> bool {
     })
 }
 
-/// Network IDs the orchestrator at `addr` runs.
-async fn orchestrator_network_ids(
-    addr: &str,
-) -> anyhow::Result<std::collections::BTreeSet<String>> {
+/// The networks the orchestrator at `addr` runs, is building and retired.
+async fn orchestrator_network_ids(addr: &str) -> anyhow::Result<ClusterView> {
     let endpoint = crate::management::grpc_client_endpoint(&normalize_grpc_addr(addr))
         .map_err(|error| anyhow!(error))
         .context("invalid orchestrator endpoint")?
@@ -1574,12 +1768,40 @@ async fn orchestrator_network_ids(
         .await
         .context("failed to query orchestrator status")?
         .into_inner();
-    Ok(status
-        .networks
-        .into_iter()
-        .map(|network| network.network_id)
-        .filter(|network_id| !network_id.trim().is_empty())
-        .collect())
+    Ok(cluster_network_ids(status))
+}
+
+/// The networks a web UI leaves to the orchestrator: those it runs, those
+/// it is still building at its start, those it holds owner backups of (a
+/// worker reporting one registers it later), and those it retired. A network
+/// that only ever registers from a worker's report and has no backup yet is
+/// not known until it registers. A retired
+/// network's local copy is never stepped or saved either, so it cannot come
+/// back from the web UI's workspace file.
+fn cluster_network_ids(status: StatusResponse) -> ClusterView {
+    let named = |ids: Vec<String>| {
+        ids.into_iter()
+            .filter(|network_id| !network_id.trim().is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    ClusterView {
+        running: named(
+            status
+                .networks
+                .into_iter()
+                .map(|network| network.network_id)
+                .chain(
+                    status
+                        .startup_pending
+                        .into_iter()
+                        .map(|pending| pending.network_id),
+                )
+                .chain(status.backed_up_networks)
+                .collect(),
+        ),
+        retired: named(status.retired_networks),
+        startup_networks_known: status.startup_networks_known,
+    }
 }
 
 impl RuntimeManager {
@@ -1621,17 +1843,20 @@ impl RuntimeManager {
                 let mut set = lock_ignoring_poison(&shared);
                 set.refresh_in_flight = false;
                 match fetched {
-                    Ok(ids) => {
-                        set.refreshed_at_ms = now_ms();
-                        let changed = set.ids != ids;
-                        set.ids = ids;
-                        changed.then(|| serde_json::to_vec_pretty(&*set))
-                    }
+                    Ok(view) => set
+                        .merge(view, now_ms())
+                        .then(|| serde_json::to_vec_pretty(&*set)),
                     Err(error) => {
-                        set.failed_once = true;
+                        if !set.decided() && !set.failed_once {
+                            nm_err!(
+                                "[warn] runtime: the orchestrator cannot be reached and no cluster networks are remembered: no workspace is stepped until it answers ({}=1 steps every copy locally)",
+                                "NM_RUNTIME_STEP_CLUSTER_NETWORKS"
+                            );
+                        }
+                        set.refresh_failed();
                         nm_err!(
                             "[warn] runtime: orchestrator networks not refreshed (keeping {} known): {:#}",
-                            set.ids.len(),
+                            set.ids.len() + set.retired.len(),
                             error
                         );
                         None
@@ -1647,26 +1872,40 @@ impl RuntimeManager {
     /// Mark the workspaces whose network the orchestrator runs. Returns
     /// whether the set is known (see [`ClusterNetworkSet::decided`]).
     fn apply_cluster_networks(&self, handles: &[Arc<WorkspaceHandle>]) -> bool {
-        let enabled = !step_cluster_networks_locally()
-            && self
-                .config
-                .orchestrator_addr
-                .as_deref()
-                .is_some_and(|addr| !addr.trim().is_empty());
+        let enabled = self.cluster_set_enabled();
+        let released = released_local_networks();
         let set = lock_ignoring_poison(&self.cluster_networks);
         for handle in handles {
-            let cluster_run = enabled && set.ids.contains(&handle.key.workspace_id);
+            let cluster_run = enabled && set.owns(&handle.key.workspace_id, &released);
             if handle.cluster_run.swap(cluster_run, Ordering::SeqCst) != cluster_run {
                 handle.cluster_run_logged.store(false, Ordering::SeqCst);
                 if !cluster_run {
                     nm_log!(
-                        "[info] runtime workspace '{}' no longer runs in the cluster: stepped and saved locally",
-                        handle.key.workspace_id
+                        "[info] runtime workspace '{}' is stepped and saved locally ({} or the cluster's own rollback switch)",
+                        handle.key.workspace_id,
+                        LOCAL_NETWORKS_ENV
                     );
                 }
             }
         }
         !enabled || set.decided()
+    }
+
+    /// Whether this runtime leaves the orchestrator's networks to it.
+    fn cluster_set_enabled(&self) -> bool {
+        self.cluster_gate.enabled()
+    }
+
+    /// Refuse to step or write a copy while the cluster's networks are not
+    /// known yet: any copy may be one of the orchestrator's (the shutdown
+    /// flush included).
+    fn ensure_cluster_networks_known(&self, workspace_id: &str) -> anyhow::Result<()> {
+        if self.cluster_set_enabled() && !lock_ignoring_poison(&self.cluster_networks).decided() {
+            return Err(anyhow!(
+                "workspace '{workspace_id}' is not stepped or written until the orchestrator says which networks it runs"
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1705,6 +1944,16 @@ impl RuntimeManager {
                 })
             };
 
+        let cluster_networks = Arc::new(Mutex::new(
+            std::fs::read(
+                config
+                    .root_dir
+                    .join(COORDINATION_DIR)
+                    .join(CLUSTER_NETWORKS_FILE),
+            )
+            .map(|bytes| ClusterNetworkSet::remembered(&bytes))
+            .unwrap_or_default(),
+        ));
         let (stop_tx, stop_rx) = watch::channel(false);
         let manager = Arc::new(Self {
             autoscaler_report: Arc::new(RwLock::new(AutoscalerReport {
@@ -1741,17 +1990,14 @@ impl RuntimeManager {
             last_autoscaler_ms: AtomicU64::new(0),
             #[cfg(feature = "sysinfo")]
             system: tokio::sync::Mutex::new(sysinfo::System::new()),
-            cluster_networks: Arc::new(Mutex::new(
-                std::fs::read(
-                    config
-                        .root_dir
-                        .join(COORDINATION_DIR)
-                        .join(CLUSTER_NETWORKS_FILE),
-                )
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default(),
-            )),
+            cluster_networks: cluster_networks.clone(),
+            cluster_gate: Arc::new(ClusterGate {
+                orchestrator_configured: config
+                    .orchestrator_addr
+                    .as_deref()
+                    .is_some_and(|addr| !addr.trim().is_empty()),
+                set: cluster_networks,
+            }),
             config,
             stop_tx,
         });
@@ -1989,6 +2235,11 @@ impl RuntimeManager {
                 dir.display()
             ));
         }
+        if let Some(reason) = self.cluster_gate.write_refusal(&requested_id) {
+            return Err(anyhow!(
+                "workspace '{requested_id}' is not created here: {reason}"
+            ));
+        }
 
         // Refuse an oversized hosted brain before allocating it.
         if let Some(config_json) = req.config_json.as_deref() {
@@ -2043,8 +2294,9 @@ impl RuntimeManager {
             status_cache: RwLock::new(status),
             activity_cache: RwLock::new(activity),
             pending_sensory: Mutex::new(VecDeque::new()),
-            cluster_run: AtomicBool::new(false),
+            cluster_run: AtomicBool::new(self.cluster_gate.owns(&key.workspace_id)),
             cluster_run_logged: AtomicBool::new(false),
+            cluster: self.cluster_gate.clone(),
             imports: Mutex::new(Vec::new()),
             last_import: Mutex::new(None),
             engine_generation: AtomicU64::new(0),
@@ -2076,6 +2328,10 @@ impl RuntimeManager {
             .get(&key)
             .cloned()
             .ok_or_else(|| anyhow!("workspace '{}' was not found", workspace_id))?;
+        // A cluster network's workspace (the shared brain's, say), or any
+        // while the cluster's networks are not known yet, is not deleted
+        // here: nothing of it is changed.
+        handle.ensure_writable()?;
         {
             let mut manifest = handle.manifest.write().await;
             manifest.desired_running = false;
@@ -2644,6 +2900,8 @@ impl RuntimeManager {
             crate::engine::check_config_neuron_cap(&req.payload_json, limits.max_total_neurons)?;
         }
         let handle = self.workspace_handle(user_id, workspace_id).await?;
+        // Nothing is built for a copy that would never be written.
+        handle.ensure_writable()?;
         let job_id = new_import_job_id();
         let job = WorkspaceImportJob {
             handle: handle.clone(),
@@ -2808,6 +3066,12 @@ impl RuntimeManager {
                 handle.key.workspace_id,
                 action
             ));
+        }
+        if !matches!(
+            action,
+            WorkspaceControlAction::Start | WorkspaceControlAction::Stop
+        ) {
+            self.ensure_cluster_networks_known(&handle.key.workspace_id)?;
         }
         match action {
             WorkspaceControlAction::Start => {
@@ -3186,6 +3450,7 @@ impl RuntimeManager {
                 handle.key.workspace_id
             ));
         }
+        self.ensure_cluster_networks_known(&handle.key.workspace_id)?;
         let _lease = self
             .acquire_workspace_lease(&handle, Duration::from_secs(2))
             .await?;
@@ -3225,6 +3490,7 @@ impl RuntimeManager {
             handle.note_cluster_run("neither stepped nor written to latest.snapshot.json");
             return Ok(());
         }
+        self.ensure_cluster_networks_known(&handle.key.workspace_id)?;
         let _lease = self
             .acquire_workspace_lease(&handle, Duration::from_secs(2))
             .await?;
@@ -3482,6 +3748,9 @@ impl RuntimeManager {
             let resume_suppressed =
                 !self.config.resume_existing_workspaces && manifest.desired_running;
             let loaded_key = key.clone();
+            // Known from the first request on, not from the next scheduler
+            // tick: a control or import right after a restart is refused.
+            let cluster_run = self.cluster_gate.owns(&key.workspace_id);
             let handle = Arc::new(WorkspaceHandle {
                 key,
                 dir: workspace_dir.clone(),
@@ -3495,8 +3764,9 @@ impl RuntimeManager {
                 status_cache: RwLock::new(status),
                 activity_cache: RwLock::new(activity),
                 pending_sensory: Mutex::new(VecDeque::new()),
-                cluster_run: AtomicBool::new(false),
+                cluster_run: AtomicBool::new(cluster_run),
                 cluster_run_logged: AtomicBool::new(false),
+                cluster: self.cluster_gate.clone(),
                 imports: Mutex::new(Vec::new()),
                 last_import: Mutex::new(None),
                 engine_generation: AtomicU64::new(0),
@@ -3506,6 +3776,14 @@ impl RuntimeManager {
             // The files as loaded are this process's own from now on.
             *lock_ignoring_poison(&handle.persist.own_snapshot) = snapshot_id;
             *lock_ignoring_poison(&handle.persist.own_manifest) = manifest_id;
+            let migrated_snapshot_json = match (migrated_snapshot_json, handle.write_refusal()) {
+                (Some(_), Some(reason)) => {
+                    // Migrated in memory only: the next load repeats it.
+                    handle.note_not_written(reason);
+                    None
+                }
+                (migrated, _) => migrated,
+            };
             if let Some(snapshot_json) = migrated_snapshot_json {
                 let handle_for_persist = handle.clone();
                 let workspace_id = manifest.workspace_id.clone();
@@ -4158,6 +4436,10 @@ fn install_workspace_import(
     if let Err(err) = ensure_engine_generation(handle, generation) {
         return not_installed(err);
     }
+    // The cluster's networks may have changed while it was built.
+    if let Err(err) = handle.ensure_writable() {
+        return not_installed(err);
+    }
     let mut replaced = None;
     if let Some(prepared) = prepared {
         replaced = Some(engine.install(prepared));
@@ -4489,10 +4771,11 @@ fn write_snapshot_locked<'a>(
     {
         return Ok(false);
     }
-    if handle.runs_in_cluster() {
-        // The local copy is not the network's state: never overwrite the
-        // canonical file with it (D7).
-        handle.note_cluster_run("neither stepped nor written to latest.snapshot.json");
+    if let Some(reason) = handle.write_refusal() {
+        // The local copy may not be the network's state: never overwrite
+        // the canonical file (or the baseline) with it (D7). Every write
+        // passes here, so none of them is missed.
+        handle.note_not_written(reason);
         return Ok(false);
     }
     // Only creation makes the directory: a background autosave must never
@@ -4532,6 +4815,9 @@ fn persist_handle_files<'a>(
     snapshot: impl Into<SnapshotSource<'a>>,
     write_baseline: bool,
 ) -> anyhow::Result<()> {
+    // An explicit write that is refused is an error (an autosave is only
+    // skipped, in `write_snapshot_locked`).
+    handle.ensure_writable()?;
     let generation = handle.persist.next_generation();
     lock_ignoring_poison(&handle.persist.pending).take();
     let _writer = lock_ignoring_poison(&handle.persist.writer);
@@ -5345,9 +5631,14 @@ mod persistence_tests {
         })
         .await
         .unwrap();
-        runtime.set_cluster_networks_for_test(&["shared-brain"]);
+        // Created while the orchestrator ran neither; then it runs
+        // "shared-brain" and retired "retired": the retired one is left
+        // alone the same way (see
+        // `a_retired_network_is_left_to_the_orchestrator`).
+        runtime.set_cluster_networks_for_test(&["retired"]);
         let cluster = workspace(&runtime, "shared-brain").await;
         let local = workspace(&runtime, "local").await;
+        runtime.set_cluster_networks_for_test(&["shared-brain", "retired"]);
         wait_for("the cluster flag", || cluster.runs_in_cluster()).await;
         assert!(!local.runs_in_cluster());
         let canonical = std::fs::read(cluster.latest_snapshot_path()).unwrap();
@@ -5405,6 +5696,415 @@ mod persistence_tests {
             "latest.snapshot.json overwritten from the local copy"
         );
         assert_eq!(std::fs::read(cluster.manifest_path()).unwrap(), manifest);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A retired network is no longer in the orchestrator's `networks`: it
+    /// is still left to the orchestrator (never stepped, never saved), so
+    /// the web UI's copy cannot come back as `latest.snapshot.json`; so is
+    /// a network still being built at the orchestrator's start.
+    #[test]
+    fn a_retired_network_is_left_to_the_orchestrator() {
+        use crate::distributed::proto::{NetworkStatus, StartupPendingNetwork};
+        let view = cluster_network_ids(StatusResponse {
+            networks: vec![
+                NetworkStatus {
+                    network_id: "shared-brain".to_owned(),
+                    ..Default::default()
+                },
+                NetworkStatus::default(),
+            ],
+            startup_pending: vec![StartupPendingNetwork {
+                network_id: "fly".to_owned(),
+                ..Default::default()
+            }],
+            retired_networks: vec!["drosophila_banc_0".to_owned(), " ".to_owned()],
+            startup_networks_known: Some(true),
+            backed_up_networks: vec!["backed-up".to_owned()],
+            ..Default::default()
+        });
+        let ids = |list: &[&str]| -> std::collections::BTreeSet<String> {
+            list.iter().map(|id| (*id).to_owned()).collect()
+        };
+        assert_eq!(view.running, ids(&["backed-up", "fly", "shared-brain"]));
+        assert_eq!(view.retired, ids(&["drosophila_banc_0"]));
+        assert_eq!(view.startup_networks_known, Some(true));
+        let mut set = ClusterNetworkSet::default();
+        assert!(set.merge(view, 1_000));
+        let none = std::collections::BTreeSet::new();
+        assert!(set.owns("drosophila_banc_0", &none) && set.owns("fly", &none));
+        assert!(
+            set.owns("backed-up", &none),
+            "a backed-up network registers later"
+        );
+    }
+
+    /// The cluster set only ever grows: an orchestrator that restarts (an
+    /// empty or partial registry) or cannot be reached never turns a
+    /// cluster network, the shared brain's included, into a local one. An
+    /// empty answer decides nothing until it has held for two minutes; only
+    /// the operator releases an id; the set survives a restart on disk.
+    #[test]
+    fn cluster_networks_never_turn_local_by_themselves() {
+        let ids = |list: &[&str]| -> std::collections::BTreeSet<String> {
+            list.iter().map(|id| (*id).to_owned()).collect()
+        };
+        let none = std::collections::BTreeSet::new();
+        let answer = |running: &[&str], retired: &[&str], known: Option<bool>| ClusterView {
+            running: ids(running),
+            retired: ids(retired),
+            startup_networks_known: known,
+        };
+
+        // An orchestrator that says whether its startup networks are known:
+        // while it starts (its tombstones read early, nothing registered),
+        // nothing is decided however long it takes, yet its ids join.
+        let mut starting = ClusterNetworkSet::default();
+        starting.merge(answer(&[], &["drosophila_banc_0"], Some(false)), 1_000);
+        starting.merge(
+            answer(&[], &["drosophila_banc_0"], Some(false)),
+            1_000 + 10 * CLUSTER_NETWORKS_EMPTY_CONFIRM_MS,
+        );
+        assert!(!starting.decided(), "decided before the startup networks");
+        assert!(starting.owns("drosophila_banc_0", &none));
+        assert!(starting.merge(answer(&["shared-brain"], &[], Some(true)), 2_000_000));
+        assert!(starting.decided());
+        // One that truly runs nothing says so at once.
+        let mut idle = ClusterNetworkSet::default();
+        assert!(idle.merge(answer(&[], &[], Some(true)), 1_000));
+        assert!(idle.decided());
+
+        // An older orchestrator: an answer running nothing decides only once
+        // it has held for the confirm window, which a failed refresh starts
+        // again; one running a network decides at once.
+        let mut old = ClusterNetworkSet::default();
+        assert!(!old.merge(answer(&[], &[], None), 10_000));
+        assert!(!old.merge(answer(&[], &[], None), 10_000 + 60_000));
+        old.refresh_failed();
+        assert!(!old.merge(
+            answer(&[], &[], None),
+            10_000 + CLUSTER_NETWORKS_EMPTY_CONFIRM_MS
+        ));
+        assert!(!old.decided(), "the failure started the window again");
+        assert!(old.merge(
+            answer(&[], &[], None),
+            10_000 + 2 * CLUSTER_NETWORKS_EMPTY_CONFIRM_MS
+        ));
+        assert!(old.decided(), "an older orchestrator that runs nothing");
+        let mut old = ClusterNetworkSet::default();
+        assert!(old.merge(answer(&["shared-brain"], &[], None), 1_000));
+        assert!(old.decided());
+
+        // Once decided, ids only join.
+        let mut set = ClusterNetworkSet::default();
+        assert!(set.merge(
+            answer(&["shared-brain"], &["drosophila_banc_0"], Some(true)),
+            1_000
+        ));
+        for restart in [
+            // The orchestrator restarted: nothing registered yet.
+            answer(&[], &[], Some(false)),
+            answer(&[], &[], None),
+            // Part of its registry back.
+            answer(&["fly"], &[], Some(true)),
+        ] {
+            set.merge(restart, 2_000);
+            assert!(set.decided());
+            assert!(set.owns("shared-brain", &none), "never turned local");
+            assert!(set.owns("drosophila_banc_0", &none));
+        }
+        assert!(set.owns("fly", &none));
+        assert!(!set.owns("local", &none));
+        // Only the operator releases one.
+        assert!(!set.owns("shared-brain", &ids(&["shared-brain"])));
+
+        // Remembered across a restart in this release's format.
+        let restored = ClusterNetworkSet::remembered(&serde_json::to_vec(&set).unwrap());
+        assert!(restored.decided());
+        assert_eq!(restored.ids, ids(&["fly", "shared-brain"]));
+        assert_eq!(restored.retired, ids(&["drosophila_banc_0"]));
+        // An older release's file (it replaced the ids on every answer, so
+        // an orchestrator restart left it empty or partial): its ids stay
+        // the cluster's, but it decides nothing.
+        for file in [
+            r#"{"ids":["shared-brain"],"refreshed_at_ms":5}"#,
+            r#"{"ids":[],"refreshed_at_ms":5}"#,
+        ] {
+            let old = ClusterNetworkSet::remembered(file.as_bytes());
+            assert!(!old.decided(), "{file}");
+            assert_eq!(old.format, CLUSTER_NETWORKS_FORMAT);
+        }
+        let old = ClusterNetworkSet::remembered(br#"{"ids":["shared-brain"],"refreshed_at_ms":5}"#);
+        assert!(old.owns("shared-brain", &none));
+        assert!(!ClusterNetworkSet::remembered(b"not json").decided());
+    }
+
+    fn unreachable_orchestrator() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        address
+    }
+
+    /// A runtime with an orchestrator configured. `first_tick_ms`: when the
+    /// scheduler (and the maintenance pass) first runs.
+    async fn runtime_reaching(
+        root: &std::path::Path,
+        orchestrator: String,
+        first_tick_ms: u64,
+    ) -> Arc<RuntimeManager> {
+        RuntimeManager::new(RuntimeConfig {
+            root_dir: root.to_path_buf(),
+            tick_interval_ms: 5,
+            reconcile_interval_ms: 100,
+            initial_reconcile_delay_ms: first_tick_ms,
+            autosave_steps: 5,
+            autosave_min_interval_ms: 0,
+            continuum: None,
+            orchestrator_addr: Some(orchestrator),
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Workspaces `ids` of alice on disk under `root`, written by a runtime
+    /// without an orchestrator (as before a restart). Returns each one's
+    /// `latest.snapshot.json` and baseline.
+    async fn workspaces_on_disk(root: &Path, ids: &[&str]) -> BTreeMap<String, [Vec<u8>; 2]> {
+        let before = runtime(root, 1000, u64::MAX).await;
+        let mut files = BTreeMap::new();
+        for id in ids {
+            let handle = workspace(&before, id).await;
+            files.insert((*id).to_owned(), snapshot_files(&handle));
+        }
+        before.shutdown().await;
+        files
+    }
+
+    fn snapshot_files(handle: &WorkspaceHandle) -> [Vec<u8>; 2] {
+        [
+            std::fs::read(handle.latest_snapshot_path()).unwrap(),
+            std::fs::read(handle.baseline_snapshot_path()).unwrap(),
+        ]
+    }
+
+    fn remember_cluster_networks(root: &Path, file: &str) {
+        std::fs::create_dir_all(root.join(COORDINATION_DIR)).unwrap();
+        std::fs::write(
+            root.join(COORDINATION_DIR).join(CLUSTER_NETWORKS_FILE),
+            file,
+        )
+        .unwrap();
+    }
+
+    /// Every way a request writes a workspace's snapshot files, each refused.
+    async fn every_write_is_refused(runtime: &RuntimeManager, handle: &WorkspaceHandle) {
+        let id = handle.key.workspace_id.clone();
+        for action in [
+            WorkspaceControlAction::Step,
+            WorkspaceControlAction::Save,
+            WorkspaceControlAction::Reset,
+            WorkspaceControlAction::New,
+            WorkspaceControlAction::Repeat,
+        ] {
+            assert!(
+                runtime
+                    .control_workspace("alice", &id, action)
+                    .await
+                    .is_err(),
+                "{action:?} of {id} accepted"
+            );
+        }
+        let payload = handle
+            .engine
+            .lock()
+            .unwrap()
+            .export_snapshot_json()
+            .unwrap();
+        for replace_baseline in [false, true] {
+            let import = WorkspaceImportRequest {
+                payload_json: payload.clone(),
+                kind: Some(EnginePayloadKind::Snapshot),
+                replace_baseline: Some(replace_baseline),
+                auto_start: None,
+                neuron_model: None,
+                learning_rule: None,
+            };
+            assert!(
+                runtime
+                    .import_workspace_json("alice", &id, import)
+                    .await
+                    .is_err(),
+                "an import into {id} accepted (replace_baseline {replace_baseline})"
+            );
+        }
+        assert!(
+            runtime.delete_workspace("alice", &id).await.is_err(),
+            "{id} deleted"
+        );
+        assert!(
+            handle.dir.join(MANIFEST_FILE).exists(),
+            "{id} left in place"
+        );
+    }
+
+    /// A web UI that starts while the orchestrator is unreachable steps and
+    /// writes nothing until it knows the cluster's networks: with nothing
+    /// remembered, or only an older release's file, not even a local
+    /// network; with the set remembered by this release (a restart window),
+    /// the local network steps and the shared brain's copy is never stepped
+    /// or written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_orchestrator_never_makes_the_shared_brain_local() {
+        let orchestrator = unreachable_orchestrator();
+        for remembered in [
+            None,
+            // An older release replaced the ids on every answer: its file
+            // decides nothing.
+            Some(r#"{"ids":["shared-brain"],"refreshed_at_ms":1}"#),
+            Some(r#"{"ids":[],"refreshed_at_ms":1}"#),
+        ] {
+            let root = temp_root("unreachable");
+            let files = workspaces_on_disk(&root, &["shared-brain", "local"]).await;
+            if let Some(file) = remembered {
+                remember_cluster_networks(&root, file);
+            }
+            let runtime = runtime_reaching(&root, orchestrator.clone(), 0).await;
+            let mut handles = Vec::new();
+            for id in ["shared-brain", "local"] {
+                let handle = runtime.workspace_handle("alice", id).await.unwrap();
+                runtime
+                    .control_workspace("alice", id, WorkspaceControlAction::Start)
+                    .await
+                    .unwrap();
+                handles.push((handle.clone(), engine_step(&handle)));
+            }
+            wait_for("a refresh to fail", || {
+                lock_ignoring_poison(&runtime.cluster_networks).failed_once
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for (handle, step) in &handles {
+                assert_eq!(
+                    engine_step(handle),
+                    *step,
+                    "{} stepped before the cluster's networks were known ({remembered:?})",
+                    handle.key.workspace_id
+                );
+                every_write_is_refused(&runtime, handle).await;
+            }
+            assert!(
+                runtime
+                    .create_workspace(
+                        "alice",
+                        WorkspaceCreateRequest {
+                            workspace_id: Some("fresh".to_owned()),
+                            ..WorkspaceCreateRequest::default()
+                        },
+                    )
+                    .await
+                    .is_err(),
+                "a workspace created before the cluster's networks were known"
+            );
+            // The shutdown flush writes nothing either.
+            runtime.shutdown().await;
+            for (handle, step) in &handles {
+                assert_eq!(engine_step(handle), *step);
+                assert_eq!(
+                    snapshot_files(handle),
+                    files[&handle.key.workspace_id],
+                    "{} written before the cluster's networks were known ({remembered:?})",
+                    handle.key.workspace_id
+                );
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        // Remembered by this release: the shared brain stays the cluster's,
+        // the local network steps.
+        let root = temp_root("restart-window");
+        let files = workspaces_on_disk(&root, &["shared-brain", "local"]).await;
+        remember_cluster_networks(
+            &root,
+            r#"{"format":2,"ids":["shared-brain"],"refreshed_at_ms":1}"#,
+        );
+        let runtime = runtime_reaching(&root, orchestrator, 0).await;
+        let shared = runtime
+            .workspace_handle("alice", "shared-brain")
+            .await
+            .unwrap();
+        let local = runtime.workspace_handle("alice", "local").await.unwrap();
+        assert!(shared.runs_in_cluster() && !local.runs_in_cluster());
+        let shared_step = engine_step(&shared);
+        let local_step = engine_step(&local);
+        for id in ["shared-brain", "local"] {
+            runtime
+                .control_workspace("alice", id, WorkspaceControlAction::Start)
+                .await
+                .unwrap();
+        }
+        wait_for("the local network to step", || {
+            engine_step(&local) >= local_step + 20
+        })
+        .await;
+        wait_for("a refresh to fail", || {
+            lock_ignoring_poison(&runtime.cluster_networks).failed_once
+        })
+        .await;
+        assert_eq!(
+            engine_step(&shared),
+            shared_step,
+            "the shared brain stepped"
+        );
+        runtime.shutdown().await;
+        assert_eq!(engine_step(&shared), shared_step);
+        assert_eq!(
+            snapshot_files(&shared),
+            files["shared-brain"],
+            "the shared brain's files written from the local copy"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A request that loads a cluster network's workspace right after a
+    /// restart, before any scheduler tick, finds it the cluster's at once:
+    /// no control or import writes its `latest.snapshot.json` or baseline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_right_after_a_restart_never_writes_a_cluster_network() {
+        let root = temp_root("first-request");
+        let files = workspaces_on_disk(&root, &["shared-brain", "local"]).await;
+        remember_cluster_networks(
+            &root,
+            r#"{"format":2,"ids":["shared-brain"],"refreshed_at_ms":1}"#,
+        );
+        // No scheduler tick (nor maintenance pass) runs during the test.
+        let runtime = runtime_reaching(&root, unreachable_orchestrator(), 3_600_000).await;
+        let shared = runtime
+            .workspace_handle("alice", "shared-brain")
+            .await
+            .unwrap();
+        assert!(shared.runs_in_cluster(), "known when the handle is built");
+        let step = engine_step(&shared);
+        let manifest = std::fs::read(shared.manifest_path()).unwrap();
+        every_write_is_refused(&runtime, &shared).await;
+        assert!(
+            runtime.save_workspace_handle(shared.clone()).await.is_ok(),
+            "a flush of a cluster network saves nothing, without an error"
+        );
+        // The local network is written as before.
+        let local = runtime.workspace_handle("alice", "local").await.unwrap();
+        assert!(!local.runs_in_cluster());
+        runtime
+            .control_workspace("alice", "local", WorkspaceControlAction::Save)
+            .await
+            .unwrap();
+        runtime.delete_workspace("alice", "local").await.unwrap();
+        assert!(!local.dir.exists(), "a local network is deleted as before");
+        runtime.shutdown().await;
+        assert_eq!(snapshot_files(&shared), files["shared-brain"]);
+        assert_eq!(std::fs::read(shared.manifest_path()).unwrap(), manifest);
+        assert_eq!(engine_step(&shared), step);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -759,6 +759,9 @@ fn command_type_from_action(
         Action::Repeat => CommandType::Repeat,
         Action::Reset => CommandType::Reset,
         Action::New => CommandType::LoadNetwork,
+        // A retired network's nodes are sent only an unload, which every
+        // worker release understands (`DistributedNode::retire_network`).
+        Action::Retire => CommandType::UnloadNetwork,
     }
 }
 
@@ -1579,6 +1582,121 @@ impl DistributedNode {
     }
 }
 
+/// An `UnloadNetwork` of `network_id`: the one command a retire sends a
+/// node, which every release understands.
+fn unload_network_command(network_id: &str) -> NetworkCommand {
+    NetworkCommand {
+        r#type: proto::network_command::CommandType::UnloadNetwork as i32,
+        network_id: network_id.to_owned(),
+        config_json: Vec::new(),
+        layers: Vec::new(),
+        redundant_layers: Vec::new(),
+        desired_aarnn_depth: 0,
+        neuron_model: String::new(),
+        learning_rule: String::new(),
+        payload_bytes: 0,
+        load_fingerprint: 0,
+        load_memory_bytes: 0,
+    }
+}
+
+/// Marks an `UpdateNetwork` request made in-process by a caller that has
+/// already authorised it (the management API): it is not audited. A remote
+/// caller cannot set a request extension, and a retire is never exempt.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuthorisedInProcess;
+
+/// The audit label of an `UpdateNetwork` request's update.
+fn control_update_action(request: &NetworkUpdateRequest) -> &'static str {
+    use proto::control_update::Action;
+    use proto::network_update_request::Update;
+    match request.update.as_ref() {
+        Some(Update::Control(control)) => match Action::try_from(control.action) {
+            Ok(Action::Start) => "start",
+            Ok(Action::Stop) => "stop",
+            Ok(Action::Reset) => "reset",
+            Ok(Action::Repeat) => "repeat",
+            Ok(Action::New) => "new",
+            Ok(Action::Retire) => "retire",
+            Err(_) => "unknown_control",
+        },
+        Some(Update::Growth(_)) => "growth",
+        Some(Update::Weights(_)) => "weights",
+        Some(Update::Config(_)) => "config",
+        None => "empty",
+    }
+}
+
+/// Why a retire without a valid control bearer is refused.
+fn retire_refusal(verdict: crate::control_auth::Verdict) -> Status {
+    use crate::control_auth::Verdict;
+    Status::unauthenticated(match verdict {
+        Verdict::Unconfigured => {
+            "retire refused: this orchestrator has no control bearer configured (NM_ORCHESTRATOR_BEARER_TOKEN or NM_MANAGEMENT_BEARER_TOKEN), and a retire always needs one, trusted-network mode included; nothing changed"
+        }
+        Verdict::Missing => {
+            "retire refused: it needs `authorization: Bearer <token>` (the CLI sends NM_ORCHESTRATOR_BEARER_TOKEN); nothing changed"
+        }
+        Verdict::Invalid | Verdict::Valid => {
+            "retire refused: invalid control bearer; nothing changed"
+        }
+    })
+}
+
+/// What [`NodeState::forget_network`] removed that may be large (a runner,
+/// a multi-GB held payload, queued loads): dropped off the cluster lock.
+/// Its fields are held only to be freed there, never read.
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct ForgottenNetwork {
+    pub local: Option<Arc<RwLock<ManagedNetwork>>>,
+    pub held: Vec<Arc<HeldNetworkPayload>>,
+    pub status: Option<NetworkStatus>,
+    pub commands: Vec<PendingCommand>,
+}
+
+/// The answer to a retire: which backup confirmed it, the tombstone and the
+/// nodes sent the unload.
+fn retirement_response(
+    tombstone: &crate::central_backup::RetiredNetwork,
+    tombstone_path: &std::path::Path,
+    unloaded_nodes: Vec<String>,
+    already_retired: bool,
+) -> NetworkUpdateResponse {
+    let detail = if already_retired {
+        format!(
+            "network {} was already retired (at {} ms: {}); nothing changed",
+            tombstone.network_id, tombstone.retired_at_ms, tombstone.reason
+        )
+    } else {
+        format!(
+            "network {} retired: {} owner backup {} (SHA-256 {}) confirmed; UnloadNetwork sent to {}; tombstone {}",
+            tombstone.network_id,
+            tombstone.backup_used,
+            tombstone.last_backup_seq,
+            tombstone.last_backup_sha256,
+            if unloaded_nodes.is_empty() {
+                "no node".to_owned()
+            } else {
+                unloaded_nodes.join(", ")
+            },
+            tombstone_path.display()
+        )
+    };
+    NetworkUpdateResponse {
+        success: true,
+        detail,
+        retirement: Some(NetworkRetirement {
+            backup_used: tombstone.backup_used.clone(),
+            last_backup_seq: tombstone.last_backup_seq,
+            last_backup_sha256: tombstone.last_backup_sha256.clone(),
+            unloaded_nodes,
+            tombstone_path: tombstone_path.display().to_string(),
+            already_retired,
+        }),
+    }
+}
+
 fn enqueue_pending_command(
     pending_commands: &mut HashMap<String, Vec<PendingCommand>>,
     node_id: String,
@@ -2328,7 +2446,9 @@ fn apply_control_to_managed_network(
         proto::control_update::Action::Start => {
             net.playing = true;
         }
-        proto::control_update::Action::Stop => {
+        // A retired network is dropped altogether; until then it is
+        // stopped.
+        proto::control_update::Action::Stop | proto::control_update::Action::Retire => {
             net.playing = false;
             net.remote_spikes_fwd.clear();
             net.remote_spikes_bwd.clear();
@@ -4039,6 +4159,16 @@ impl NetworkSnapshots {
     pub fn remove(&mut self, network_id: &str) {
         self.entries.remove(network_id);
         self.configs.remove(network_id);
+    }
+
+    /// Remove a network's held payload and prepared configuration, handing
+    /// them back so a large payload is freed off the cluster lock.
+    pub fn take(&mut self, network_id: &str) -> Vec<Arc<HeldNetworkPayload>> {
+        self.entries
+            .remove(network_id)
+            .into_iter()
+            .chain(self.configs.remove(network_id))
+            .collect()
     }
 
     pub fn clear(&mut self) {
@@ -11538,6 +11668,83 @@ fn owner_backup_timeout() -> Duration {
     )
 }
 
+/// `NM_RETIRE_BACKUP_TIMEOUT_SECS` (default 120): bound on each owner's
+/// final backup during a retire, after which its newest confirmed backup
+/// is used.
+fn retire_backup_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("NM_RETIRE_BACKUP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(120),
+    )
+}
+
+/// Async mutexes taken by key (a network id, a node id), made on first use.
+/// A retire's mark that its network is being retired
+/// ([`crate::central_backup::OwnerBackupStore::retiring`]), cleared when the
+/// retire is refused, and also when it ends any other way (a panic): a mark
+/// left behind would keep the network's backups skipped for good.
+struct RetiringMark {
+    node: DistributedNode,
+    network_id: String,
+    /// This retire set the mark (or holds the network's gate) and clears it.
+    armed: bool,
+}
+
+impl RetiringMark {
+    /// Clear it now (a refused retire).
+    async fn clear(&mut self) {
+        if std::mem::take(&mut self.armed) {
+            self.node.unmark_retiring(&self.network_id).await;
+        }
+    }
+}
+
+impl Drop for RetiringMark {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        nm_err!(
+            "[alert] The retire of network {} ended without finishing; it is no longer marked as being retired (retired if its tombstone was written, otherwise its backups go on)",
+            self.network_id
+        );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let node = self.node.clone();
+            let network_id = std::mem::take(&mut self.network_id);
+            runtime.spawn(async move { node.unmark_retiring(&network_id).await });
+        }
+    }
+}
+
+type KeyedGates = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// The gate of `key` in `gates`. Gates nobody holds or waits for are
+/// dropped as others are taken.
+fn keyed_gate(gates: &KeyedGates, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut gates = gates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.retain(|id, gate| id == key || Arc::strong_count(gate) > 1);
+    Arc::clone(gates.entry(key.to_owned()).or_default())
+}
+
+/// Names tried in turn when a reserved backup name is already taken on
+/// disk (see `run_owner_backup_with`).
+const OWNER_BACKUP_NAME_ATTEMPTS: usize = 16;
+
+/// What one owner backup achieved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OwnerBackupOutcome {
+    /// Whether the store now holds the owner's current state of its layers.
+    current: bool,
+    /// The layers whose restore point this backup wrote or confirmed (only
+    /// those the owner still held when it finished).
+    layers: Vec<u32>,
+}
+
 /// When each network's owners are next backed up.
 #[derive(Debug, Default)]
 struct OwnerBackupSchedule {
@@ -11558,6 +11765,90 @@ struct OwnerBackupJob {
     layers: Vec<u32>,
     /// Export (true) or only confirm the last backup of a paused network.
     playing: bool,
+    /// Prune the catalog's older generations (and remove their files) once
+    /// it is recorded. A retire's final backup never does: nothing of a
+    /// retired network is deleted.
+    prune: bool,
+    /// A retire's final backup: it runs while its network is marked as
+    /// being retired, which stops every other backup of it.
+    for_retire: bool,
+}
+
+/// The owner backup jobs of one network: every reachable (`fresh`) active
+/// owner that runs the load issued to it, with the layers whose
+/// authoritative line its live state continues. Returned beside them: the
+/// layers each owner runs from a copy (not backed up from it). A node that
+/// is (re)loading or changing placement is skipped until it reports that
+/// load, so a backup never comes from a stale copy and never becomes a
+/// restore point by mistake.
+fn owner_backup_jobs_of(
+    state: &NodeState,
+    store: &crate::central_backup::OwnerBackupStore,
+    network_id: &str,
+    status: &NetworkStatus,
+    fresh: &impl Fn(&str) -> bool,
+) -> (Vec<OwnerBackupJob>, Vec<(String, Vec<u32>)>) {
+    let mut jobs = Vec::new();
+    let mut from_copies = Vec::new();
+    let mut groups = BTreeMap::<String, Vec<u32>>::new();
+    for (layer, owner) in active_layer_owners(&status.distribution, fresh) {
+        groups.entry(owner).or_default().push(layer);
+    }
+    for (owner, mut layers) in groups {
+        layers.sort_unstable();
+        // Only an owner that runs the load issued to it, with these layers
+        // active, holds their live state.
+        let Some(record) = store.record(network_id, &owner) else {
+            continue;
+        };
+        let active = record.active();
+        let runs_issued_load = layers.iter().all(|layer| active.contains(layer))
+            && state
+                .network_runtime_metrics
+                .get(network_id)
+                .and_then(|metrics| metrics.get(&owner))
+                .map(|metrics| metrics.load_fingerprint)
+                == Some(record.fingerprint)
+            && queued_load_fingerprint(&state.pending_commands, &owner, network_id).is_none();
+        if !runs_issued_load {
+            continue;
+        }
+        // Only layers whose live state on the owner continues their
+        // authoritative line (E): a copy promoted by an empty payload, or a
+        // replica, never becomes a restore point.
+        let authoritative = record.authoritative_layers();
+        let (layers, excluded): (Vec<u32>, Vec<u32>) = layers
+            .into_iter()
+            .partition(|layer| authoritative.contains(layer));
+        if !excluded.is_empty() {
+            from_copies.push((owner.clone(), excluded));
+        }
+        if layers.is_empty() {
+            continue;
+        }
+        jobs.push(OwnerBackupJob {
+            network_id: network_id.to_owned(),
+            owner,
+            layers,
+            playing: status.playing,
+            prune: true,
+            for_retire: false,
+        });
+    }
+    (jobs, from_copies)
+}
+
+/// Whether `job`'s network is still backed up: registered here and not
+/// retired, and not being retired unless `job` is that retire's own final
+/// backup.
+fn backs_up(
+    registered: bool,
+    store: &crate::central_backup::OwnerBackupStore,
+    job: &OwnerBackupJob,
+) -> bool {
+    registered
+        && !store.is_retired(&job.network_id)
+        && (job.for_retire || !store.retiring.contains_key(&job.network_id))
 }
 
 /// A reserved owner backup file.
@@ -11593,7 +11884,8 @@ where
     S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
 {
     let previous_step = reservation.previous.map(|(_, step)| step);
-    crate::snapshot_transfer::write_snapshot_stream_to_file_seeded(
+    // Never over an existing file: no backup file is ever replaced.
+    crate::snapshot_transfer::write_snapshot_stream_to_new_file_seeded(
         stream,
         &reservation.path,
         |metadata| previous_step == Some(metadata.step),
@@ -13586,6 +13878,16 @@ pub struct NodeState {
     /// Orchestrator: why each pending startup network could not be built
     /// yet, and when it is tried again (cluster status and metrics).
     pub startup_failures: BTreeMap<String, StartupFailureRecord>,
+    /// Orchestrator: the source each startup (fleet) spec declares for its
+    /// network (`source_sha256`, `prepared_sha256`), recorded in the
+    /// network's tombstone if it is retired, so a later spec can be told
+    /// apart from the retired generation.
+    pub release_identities: HashMap<String, crate::central_backup::ReleaseIdentity>,
+    /// Orchestrator: the tombstones read before anything is served, while
+    /// the owner backups open (see
+    /// [`DistributedNode::read_tombstones_early`]). Merged into the store
+    /// once it is open; kept if it never opens.
+    pub early_tombstones: BTreeMap<String, crate::central_backup::RetiredNetwork>,
 }
 
 /// Orchestrator-side capacity policy state.
@@ -13756,6 +14058,180 @@ impl NodeState {
         !self.placement_hold.startup
             && !self.startup_pending.contains(network_id)
             && !self.network_registry.contains_key(network_id)
+            && !self.network_retired(network_id)
+    }
+
+    /// Whether `network_id` is retired (it has a tombstone in the owner
+    /// backups): never registered again from a report or a restart.
+    pub fn network_retired(&self, network_id: &str) -> bool {
+        self.early_tombstones.contains_key(network_id)
+            || self
+                .owner_backups
+                .as_ref()
+                .is_some_and(|store| store.is_retired(network_id))
+    }
+
+    /// Every retired network id known here (the store's and those read
+    /// before it opened).
+    pub fn retired_network_ids(&self) -> BTreeSet<String> {
+        self.early_tombstones
+            .keys()
+            .cloned()
+            .chain(
+                self.owner_backups
+                    .iter()
+                    .flat_map(|store| store.retired.keys().cloned()),
+            )
+            .collect()
+    }
+
+    /// A worker reported `network_id`: when it is retired, it is not
+    /// registered again (nor its runtime metrics recorded), and that worker
+    /// is told to unload it (once per report while the unload is queued).
+    /// Returns whether it is retired.
+    pub fn refuse_retired_report(&mut self, node_id: &str, network_id: &str) -> bool {
+        if !self.network_retired(network_id) {
+            return false;
+        }
+        if node_id == self.node_id {
+            return true;
+        }
+        let unload = proto::network_command::CommandType::UnloadNetwork as i32;
+        let queued = self
+            .pending_commands
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .any(|pending| pending.network_id == network_id && pending.r#type == unload);
+        if !queued {
+            nm_err!(
+                "[alert] Node {} reports retired network {}: it is not registered again; unloading it there",
+                node_id,
+                network_id
+            );
+            if let Some(queue) = self.pending_commands.get_mut(node_id) {
+                queue.retain(|pending| pending.network_id != network_id);
+            }
+            enqueue_pending_command(
+                &mut self.pending_commands,
+                node_id.to_owned(),
+                unload_network_command(network_id),
+            );
+        }
+        true
+    }
+
+    /// Every node that holds `network_id` or may: its placement (owners,
+    /// warm copies and replicas), the nodes reporting it, and those with a
+    /// load of it queued. The orchestrator itself is left out (its own copy
+    /// is dropped with [`Self::forget_network`]).
+    pub fn network_holders(&self, network_id: &str) -> BTreeSet<String> {
+        let mut holders = BTreeSet::new();
+        if let Some(status) = self.network_registry.get(network_id) {
+            holders.extend(status.distribution.keys().cloned());
+        }
+        if let Some(metrics) = self.network_runtime_metrics.get(network_id) {
+            holders.extend(metrics.keys().cloned());
+        }
+        for (node_id, node) in &self.nodes {
+            if node.active_networks.iter().any(|id| id == network_id)
+                || node.network_resources.contains_key(network_id)
+            {
+                holders.insert(node_id.clone());
+            }
+        }
+        for (node_id, queue) in &self.pending_commands {
+            if queue.iter().any(|pending| pending.network_id == network_id) {
+                holders.insert(node_id.clone());
+            }
+        }
+        holders.remove(&self.node_id);
+        holders.retain(|node_id| !node_id.is_empty());
+        holders
+    }
+
+    /// Forget `network_id` everywhere this node keys state by network id:
+    /// registry, placement, held payload, runtime metrics, queued commands,
+    /// load fingerprints, alerts and verdicts, capacity policy, startup
+    /// bookkeeping, stable-shard observations and the owner backups' memory
+    /// (nothing on disk). Returns what may be large (the node's own copy,
+    /// the held payload, the registered status, queued commands) to be
+    /// dropped off the lock. Brief: nothing is parsed, copied or written.
+    pub fn forget_network(&mut self, network_id: &str) -> ForgottenNetwork {
+        let mut forgotten = ForgottenNetwork {
+            local: self.networks.remove(network_id),
+            ..ForgottenNetwork::default()
+        };
+        self.sensory_ingress_mailboxes.remove(network_id);
+        self.partial_shard_runtimes.remove(network_id);
+        self.workspace_bindings.remove(network_id);
+        self.network_peers.remove(network_id);
+        self.network_peer_layers.remove(network_id);
+        self.network_sensory_ingress_node.remove(network_id);
+        self.network_layer_owners.remove(network_id);
+        self.network_copies_refreshed_from_backups
+            .remove(network_id);
+        if let Some(store) = self.owner_backups.as_mut() {
+            store.forget_network(network_id);
+        }
+        self.layer_pins.networks.remove(network_id);
+        self.layer_pin_alerts
+            .retain(|(network, _, _)| network != network_id);
+        self.layer_pin_refusal_alerts
+            .retain(|(network, _, _)| network != network_id);
+        self.layer_pin_range_alerts
+            .retain(|(network, _, _)| network != network_id);
+        self.unplaceable_alerts.remove(network_id);
+        // Preparations already running check the registry before they
+        // publish anything.
+        self.held_preparations_due
+            .retain(|work| work.network_id() != network_id);
+        self.spread_alerts.remove(network_id);
+        self.node_sharing_verdicts.remove(network_id);
+        self.warm_copy_verdicts.remove(network_id);
+        self.node_sharing_held_imports.remove(network_id);
+        self.load_refusals.remove(network_id);
+        self.load_refusals_seen
+            .retain(|(_, network, _)| network != network_id);
+        for node in self.nodes.values_mut() {
+            node.active_networks.retain(|id| id != network_id);
+            node.network_resources.remove(network_id);
+            node.stable_executors
+                .retain(|registration| registration.network_id != network_id);
+        }
+        forgotten.status = self.network_registry.remove(network_id);
+        self.primary_assigned_at.remove(network_id);
+        self.primary_restore_since.remove(network_id);
+        forgotten.held = self.network_snapshots.take(network_id);
+        self.consistent_cut_epochs.remove(network_id);
+        self.network_runtime_metrics.remove(network_id);
+        self.network_expected_load_fingerprints.remove(network_id);
+        self.network_load_fingerprints.remove(network_id);
+        self.provisional_networks.remove(network_id);
+        for queue in self.pending_commands.values_mut() {
+            let (gone, kept) = std::mem::take(queue)
+                .into_iter()
+                .partition::<Vec<_>, _>(|pending| pending.network_id == network_id);
+            *queue = kept;
+            forgotten.commands.extend(gone);
+        }
+        self.pending_commands.retain(|_, queue| !queue.is_empty());
+        self.stable_activation_results
+            .retain(|_, result| result.network_id != network_id);
+        self.last_deployment_transition.remove(network_id);
+        self.capacity.placement_override.remove(network_id);
+        self.capacity.placed_at.remove(network_id);
+        self.capacity
+            .compute_windows
+            .retain(|(network, _), _| network != network_id);
+        self.capacity.policy.forget_network(network_id);
+        self.preload_only_networks.remove(network_id);
+        // `startup_networks` is never cleared (see its field): it only
+        // keeps the UI from registering a standalone network here.
+        self.startup_pending.remove(network_id);
+        self.startup_failures.remove(network_id);
+        self.release_identities.remove(network_id);
+        forgotten
     }
 
     /// Whether the UI's standalone view may register its own network (the
@@ -13819,6 +14295,18 @@ impl NodeState {
             hold,
         } = prepared;
         let network_id = network.network_id.clone();
+        // A retired network registers only as a new release, once its old
+        // directory has been moved aside (it then has no tombstone): a build
+        // that finishes after it was retired is dropped.
+        if self.network_retired(&network_id) {
+            nm_err!(
+                "[alert] Startup network {} is retired: its build is not registered",
+                network_id
+            );
+            self.startup_pending.remove(&network_id);
+            self.startup_failures.remove(&network_id);
+            return;
+        }
         // Pending until it is in the registry (below): in between, a worker
         // report must not auto-register it with defaults.
         self.preload_only_networks.remove(&network_id);
@@ -14653,6 +15141,26 @@ pub struct DistributedNode {
     /// Serializes placement passes so heartbeats can request work without
     /// stacking redundant rebalances behind a slow planner pass.
     rebalance_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Orchestrator: one gate per network (taken lazily): a network's
+    /// scheduled backups and a retire of it never overlap, so its catalog
+    /// stays consistent. The scheduler itself runs one backup at a time.
+    /// Never held with the cluster state lock.
+    owner_backup_gates: KeyedGates,
+    /// Orchestrator: one export slot per owner node (taken lazily): a node
+    /// streams at most one owner backup at a time, whichever network or
+    /// retire it is for, so two export memory peaks never meet on one
+    /// worker. Exports from different nodes run side by side. Lock order:
+    /// a network's backup gate first, then the owner's slot (never the
+    /// other way round).
+    owner_export_slots: KeyedGates,
+    /// Bound on each owner's final backup during a retire
+    /// (`NM_RETIRE_BACKUP_TIMEOUT_SECS`, default 120 s); past it the
+    /// newest confirmed backup is used.
+    pub(crate) retire_backup_timeout: Duration,
+    /// The control bearer `UpdateNetwork` callers present: required for a
+    /// RETIRE, audited for every other mutating update
+    /// ([`crate::control_auth`]).
+    pub(crate) control_auth: Arc<crate::control_auth::ControlAuth>,
     /// Admits one full network snapshot export at a time per process. An
     /// export holds a complete copy of the network plus its JSON text (GBs
     /// for a connectome-scale network), and the blocking task keeps running
@@ -14907,6 +15415,11 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 #[path = "distributed_nonblocking_tests.rs"]
 mod nonblocking_tests;
+
+/// Retiring a network (`ControlUpdate.Action.RETIRE`).
+#[cfg(test)]
+#[path = "distributed_retire_tests.rs"]
+mod retire_tests;
 
 /// Opt-in fault injection for isolation tests: the named network's worker
 /// panics when it is about to compute a step. `NM_FAULT_PANIC_AT=network:step`
@@ -15242,6 +15755,8 @@ impl DistributedNode {
                 startup_pending: BTreeSet::new(),
                 startup_networks: BTreeSet::new(),
                 startup_failures: BTreeMap::new(),
+                release_identities: HashMap::new(),
+                early_tombstones: BTreeMap::new(),
             })),
             system: Arc::new(RwLock::new(System::new_with_specifics(
                 RefreshKind::nothing()
@@ -15250,6 +15765,10 @@ impl DistributedNode {
             ))),
             network_resource_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rebalance_gate: Arc::new(tokio::sync::Mutex::new(())),
+            owner_backup_gates: Arc::default(),
+            owner_export_slots: Arc::default(),
+            retire_backup_timeout: retire_backup_timeout(),
+            control_auth: Arc::new(crate::control_auth::ControlAuth::from_env()),
             snapshot_export_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -16150,18 +16669,86 @@ impl DistributedNode {
             crate::management::OperationKind::Export => {
                 return Err("export requires an explicit export destination".to_owned());
             }
+            // Authorised by the Retire capability (Operate does not imply
+            // it) before it gets here.
+            crate::management::OperationKind::Retire => {
+                return self
+                    .retire_network(network_id, "retired through the management API")
+                    .await
+                    .map(|_| ())
+                    .map_err(|status| status.to_string());
+            }
         };
-        self.update_network(Request::new(NetworkUpdateRequest {
+        // Authorised by the management API's own credentials and policy:
+        // not audited as a bearer-less control update.
+        let mut request = Request::new(NetworkUpdateRequest {
             network_id: network_id.to_owned(),
             update: Some(proto::network_update_request::Update::Control(
                 proto::ControlUpdate {
                     action: action as i32,
+                    reason: String::new(),
                 },
             )),
-        }))
-        .await
-        .map(|_| ())
-        .map_err(|status| status.to_string())
+        });
+        request.extensions_mut().insert(AuthorisedInProcess);
+        self.update_network(request)
+            .await
+            .map(|_| ())
+            .map_err(|status| status.to_string())
+    }
+
+    /// Count a control update without a valid bearer and log it, at most
+    /// once per peer and action every 10 minutes.
+    fn audit_control_update(
+        &self,
+        request: &Request<NetworkUpdateRequest>,
+        action: &'static str,
+        verdict: crate::control_auth::Verdict,
+    ) {
+        let peer = request.remote_addr();
+        let node_id = crate::node_auth::node_id_hint(request.metadata());
+        match self.control_auth.record(
+            action,
+            verdict,
+            peer,
+            node_id.as_deref(),
+            std::time::Instant::now(),
+            now_ms(),
+        ) {
+            crate::control_auth::AuditLine::Log => {}
+            crate::control_auth::AuditLine::Quiet => return,
+            crate::control_auth::AuditLine::TableFull => {
+                nm_err!(
+                    "[security] UpdateNetwork without a valid control bearer from more than {} hosts in 10 min: the control audit table is full, so per-caller lines are suppressed (every update is still counted in the status and metrics); latest {} of network {:?} from {}",
+                    crate::control_auth::AUDIT_KEYS_MAX,
+                    action,
+                    request.get_ref().network_id,
+                    peer.map_or_else(|| "an unknown peer".to_owned(), |peer| peer.to_string()),
+                );
+                return;
+            }
+        }
+        let outcome = if action == "retire" {
+            "refused".to_owned()
+        } else {
+            format!(
+                "accepted (audit only, not enforced yet{})",
+                if self.control_auth.credentials().trusted_network() {
+                    "; trusted-network mode"
+                } else {
+                    ""
+                }
+            )
+        };
+        nm_err!(
+            "[security] UpdateNetwork {} of network {:?} from {} (node id header {:?}) without a valid control bearer ({}): {}; more lines for this peer and action are suppressed for 10 min",
+            action,
+            request.get_ref().network_id,
+            peer.map_or_else(|| "an unknown peer".to_owned(), |peer| peer.to_string()),
+            node_id.unwrap_or_default(),
+            verdict.label(),
+            outcome
+        );
     }
 
     /// Return whether the selected cluster sensory I/O bridge is ready.
@@ -16865,6 +17452,30 @@ impl DistributedNode {
         Ok((source, response.snapshot_json))
     }
 
+    /// Orchestrator, before anything is served: read the tombstones under
+    /// `root` (one small file per retired network, not the catalogs), so a
+    /// worker reporting a retired network is refused, and the status lists
+    /// it, while the owner backups are still opening.
+    pub async fn read_tombstones_early(&self, root: std::path::PathBuf) {
+        let read =
+            tokio::task::spawn_blocking(move || crate::central_backup::load_tombstones(&root))
+                .await;
+        let (tombstones, errors) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                nm_err!(
+                    "[alert] Tombstones not read before serving ({}): until the owner backups open, a worker reporting a retired network registers it again",
+                    error
+                );
+                return;
+            }
+        };
+        for error in errors {
+            nm_err!("[alert] Owner backups (tombstones, read early): {}", error);
+        }
+        self.state.write().await.early_tombstones = tombstones;
+    }
+
     /// Orchestrator: open the central owner backups (`NM_OWNER_BACKUP_DIR`,
     /// D7) before any network is placed. From then on every running
     /// network's active owners are backed up per layer group, restarted or
@@ -16878,7 +17489,10 @@ impl DistributedNode {
         let (store, errors) = match opened {
             Ok(opened) => opened,
             Err(error) => {
-                nm_err!("[alert] Owner backups not opened: {}", error);
+                nm_err!(
+                    "[alert] Owner backups not opened ({}): retired networks are not enforced, so a worker reporting one registers it again",
+                    error
+                );
                 return;
             }
         };
@@ -16909,7 +17523,561 @@ impl DistributedNode {
                 "off (NM_OWNER_BACKUP_RESTORE=0)"
             }
         );
-        self.state.write().await.owner_backups = Some(store);
+        let mut store = store;
+        let mut state = self.state.write().await;
+        // Tombstones read before serving that the store did not list (its
+        // listing failed): still enforced.
+        for (network_id, tombstone) in std::mem::take(&mut state.early_tombstones) {
+            if !store.retired.contains_key(&network_id) {
+                nm_err!(
+                    "[alert] Owner backups: network {} has a tombstone the store did not list; it stays retired",
+                    network_id
+                );
+                store.catalogs.remove(&network_id);
+                store.retired.insert(network_id, tombstone);
+            }
+        }
+        for (network_id, tombstone) in &store.retired {
+            nm_log!(
+                "[info] Owner backups: network {} is retired (at {} ms: {}); it is never restored or registered again",
+                network_id,
+                tombstone.retired_at_ms,
+                tombstone.reason
+            );
+        }
+        state.owner_backups = Some(store);
+    }
+
+    /// Orchestrator: retire `network_id` for good
+    /// (`ControlUpdate.Action.RETIRE`, `--cluster-control-action retire`).
+    ///
+    /// 1. Refused unless every layer has a confirmed central owner backup.
+    ///    A final backup of each active owner is taken now, bounded by
+    ///    `NM_RETIRE_BACKUP_TIMEOUT_SECS` (default 120 s) per owner. An owner
+    ///    of a paused network still at its last backup's step confirms that
+    ///    backup instead of exporting. The newest confirmed backups already
+    ///    in the store are the fallback, and the response says which was
+    ///    used. Every backup file named is verified (size and SHA-256)
+    ///    before anything changes.
+    /// 2. The tombstone (`owner-backups/<network>/retired.json`) is written
+    ///    before any node is touched: neither a failed write nor a crash can
+    ///    leave the network unloaded but restorable at the next start. From
+    ///    then on the network is never backed up again and the backups the
+    ///    tombstone names are never pruned.
+    /// 3. In one brief critical section, every node holding the network
+    ///    (owners, warm copies, replicas, any node reporting it) is sent
+    ///    `UnloadNetwork`, which every worker release understands, and the
+    ///    network is forgotten everywhere the orchestrator keys state by
+    ///    network id ([`NodeState::forget_network`]).
+    /// 4. Its catalog is renamed to
+    ///    [`crate::central_backup::RETIRED_CATALOG_FILE`], so a release that
+    ///    predates tombstones does not restore it.
+    ///
+    /// The retire runs as its own task: a caller that goes away (a client
+    /// cancel drops the RPC handler) never leaves it half done. Nothing is
+    /// deleted. The cluster state lock is never held across a backup
+    /// transfer, a file read or write, or any other await on I/O; the
+    /// network is marked as being retired first and its backup gate keeps
+    /// its scheduled backups (and another retire of it) out meanwhile: the
+    /// scheduler passes it by without waiting, and other networks' backups
+    /// go on. Each final
+    /// export waits for its owner's export slot (one backup export per node
+    /// at a time), within the same bound. A network already retired is
+    /// answered from its tombstone.
+    pub async fn retire_network(
+        &self,
+        network_id: &str,
+        reason: &str,
+    ) -> Result<NetworkUpdateResponse, Status> {
+        let node = self.clone();
+        let network_id = network_id.to_owned();
+        let reason = reason.to_owned();
+        tokio::spawn(async move {
+            node.retire_network_to_completion(&network_id, &reason)
+                .await
+        })
+        .await
+        .map_err(|error| Status::internal(format!("the retire task failed: {error}")))?
+    }
+
+    async fn retire_network_to_completion(
+        &self,
+        network_id: &str,
+        reason: &str,
+    ) -> Result<NetworkUpdateResponse, Status> {
+        let network_id = network_id.trim();
+        if network_id.is_empty() {
+            return Err(Status::invalid_argument("a network id is required"));
+        }
+        let reason = match reason.trim() {
+            "" => "retired by an operator".to_owned(),
+            reason => reason.to_owned(),
+        };
+        let timeout = self.retire_backup_timeout;
+        // Marked as being retired before anything else: from here no
+        // scheduled backup of it is started or recorded, and the scheduler
+        // passes it by (its gate is held) and goes on with other networks.
+        let marked = {
+            let mut state = self.state.write().await;
+            state.owner_backups.as_mut().is_some_and(|store| {
+                !store.retired.contains_key(network_id)
+                    && store
+                        .retiring
+                        .insert(network_id.to_owned(), BTreeSet::new())
+                        .is_none()
+            })
+        };
+        // This network's backups only; a scheduled backup of it that is
+        // running is waited for, within the same bound.
+        // Cleared whatever happens, a panic included: a mark left behind
+        // would keep the network's backups skipped for good.
+        let mut mark = RetiringMark {
+            node: self.clone(),
+            network_id: network_id.to_owned(),
+            armed: marked,
+        };
+        let gate = self.network_backup_gate(network_id);
+        let Ok(_gate) = tokio::time::timeout(timeout, gate.lock_owned()).await else {
+            mark.clear().await;
+            return Err(Status::unavailable(format!(
+                "network {network_id} is not retired: a backup of it has been running for over {} s; nothing changed, retry later",
+                timeout.as_secs()
+            )));
+        };
+        // This retire holds the gate: the mark is its own now.
+        mark.armed = true;
+        let result = self
+            .retire_network_holding_gate(network_id, reason, timeout)
+            .await;
+        if result.is_err() {
+            // Refused: nothing changed, and its backups go on.
+            mark.clear().await;
+        } else {
+            // Retired: the mark was replaced by the tombstone.
+            mark.armed = false;
+        }
+        result
+    }
+
+    async fn unmark_retiring(&self, network_id: &str) {
+        if let Some(store) = self.state.write().await.owner_backups.as_mut() {
+            store.retiring.remove(network_id);
+        }
+    }
+
+    /// [`Self::retire_network`] with the network's backup gate held.
+    async fn retire_network_holding_gate(
+        &self,
+        network_id: &str,
+        reason: String,
+        timeout: Duration,
+    ) -> Result<NetworkUpdateResponse, Status> {
+        // What to back up (write lock, brief; it stays marked as being
+        // retired, in case a retire that marked it first was refused).
+        let (root, jobs, num_layers, release) = {
+            let mut state = self.state.write().await;
+            if !state.is_orchestrator {
+                return Err(Status::permission_denied(
+                    "management mutations are orchestrator-only",
+                ));
+            }
+            let Some(store) = state.owner_backups.as_ref() else {
+                return Err(Status::failed_precondition(format!(
+                    "network {network_id} is not retired: retiring needs the central owner backups (NM_OWNER_BACKUP_DIR); nothing changed"
+                )));
+            };
+            if let Some(tombstone) = store.retired.get(network_id) {
+                if !state.network_registry.contains_key(network_id) {
+                    return Ok(retirement_response(
+                        tombstone,
+                        &crate::central_backup::tombstone_path(&store.config.root, network_id),
+                        Vec::new(),
+                        true,
+                    ));
+                }
+                // Retired, yet registered again: finish the retire from its
+                // tombstone (no backup is taken, the tombstone stays).
+                let tombstone = tombstone.clone();
+                let root = store.config.root.clone();
+                drop(state);
+                let unloaded = self.unload_and_forget_retired(network_id, &tombstone).await;
+                return Ok(retirement_response(
+                    &tombstone,
+                    &crate::central_backup::tombstone_path(&root, network_id),
+                    unloaded,
+                    true,
+                ));
+            }
+            let Some(status) = state.network_registry.get(network_id) else {
+                return Err(Status::not_found("Network not found"));
+            };
+            if state.stable_network_ids.contains(network_id) {
+                return Err(Status::failed_precondition(format!(
+                    "network {network_id} runs under the stable-worker profile, whose workers ignore a legacy unload: retire it through a stable migration; nothing changed"
+                )));
+            }
+            let now = std::time::Instant::now();
+            let fresh = |node_id: &str| {
+                node_id == state.node_id
+                    || state
+                        .last_heartbeat
+                        .get(node_id)
+                        .is_some_and(|seen| now.duration_since(*seen) <= PEER_STALE_AFTER)
+            };
+            let (mut jobs, _) = owner_backup_jobs_of(&state, store, network_id, status, &fresh);
+            let catalog = store.catalogs.get(network_id);
+            for job in &mut jobs {
+                // A paused owner still at the step of its last backup of
+                // these layers confirms that backup (no export, no memory
+                // peak); any other owner is exported now, paused or not.
+                let reported = state
+                    .network_runtime_metrics
+                    .get(network_id)
+                    .and_then(|metrics| metrics.get(&job.owner));
+                let backed_up_step = catalog
+                    .and_then(|catalog| catalog.restore_point_for(&job.layers))
+                    .filter(|entry| entry.source_node == job.owner)
+                    .map(|entry| entry.step);
+                let confirm_only = !status.playing
+                    && reported.is_some_and(|metrics| {
+                        !metrics.playing && Some(metrics.steps) == backed_up_step
+                    });
+                job.playing = !confirm_only;
+                job.prune = false;
+                job.for_retire = true;
+            }
+            let planned = (
+                store.config.root.clone(),
+                jobs,
+                status.num_layers.max(1),
+                state
+                    .release_identities
+                    .get(network_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            if let Some(store) = state.owner_backups.as_mut() {
+                store.retiring.entry(network_id.to_owned()).or_default();
+            }
+            planned
+        };
+
+        // The final backups (no lock held across a transfer).
+        let mut taken_now = BTreeSet::new();
+        for job in &jobs {
+            let outcome = self.run_owner_backup_with(job, timeout).await;
+            taken_now.extend(outcome.layers.iter().copied());
+            if !outcome.current {
+                nm_err!(
+                    "[warn] Retire of network {}: the final backup of layers {:?} from {} failed; their newest confirmed backup is used",
+                    network_id,
+                    job.layers,
+                    job.owner
+                );
+            }
+        }
+
+        // Every layer's restore point (read lock, brief).
+        let (points, holders) = {
+            let state = self.state.read().await;
+            let catalog = state
+                .owner_backups
+                .as_ref()
+                .and_then(|store| store.catalogs.get(network_id));
+            let mut points = BTreeMap::<u64, crate::central_backup::BackupEntry>::new();
+            let mut missing = Vec::new();
+            for layer in 0..num_layers {
+                match catalog.and_then(|catalog| catalog.latest_for_layer(layer)) {
+                    Some(entry) => {
+                        points.insert(entry.seq, entry.clone());
+                    }
+                    None => missing.push(layer),
+                }
+            }
+            if !missing.is_empty() {
+                return Err(Status::failed_precondition(format!(
+                    "network {network_id} is not retired: layers {missing:?} have no confirmed owner backup (no final backup could be taken of them); nothing changed"
+                )));
+            }
+            (points, state.network_holders(network_id))
+        };
+        // Final only when this retire took (or confirmed current) every
+        // layer's restore point.
+        let backup_used = if (0..num_layers).all(|layer| taken_now.contains(&layer)) {
+            crate::central_backup::RETIRE_BACKUP_FINAL
+        } else {
+            crate::central_backup::RETIRE_BACKUP_LATEST
+        };
+
+        // Check every file named (no lock held).
+        let verified = {
+            let root = root.clone();
+            let network = network_id.to_owned();
+            let entries = points.values().cloned().collect::<Vec<_>>();
+            tokio::task::spawn_blocking(move || {
+                entries.iter().try_for_each(|entry| {
+                    crate::central_backup::verify_entry(&root, &network, entry)
+                        .map_err(|error| format!("owner backup {}: {error}", entry.seq))
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|verified| verified)
+        };
+        if let Err(error) = verified {
+            return Err(Status::failed_precondition(format!(
+                "network {network_id} is not retired: its backup is not confirmed ({error}); nothing changed"
+            )));
+        }
+        let last = points
+            .values()
+            .next_back()
+            .cloned()
+            .expect("at least one layer has a restore point");
+        let tombstone = crate::central_backup::RetiredNetwork {
+            version: crate::central_backup::TOMBSTONE_VERSION,
+            network_id: network_id.to_owned(),
+            retired_at_ms: now_ms(),
+            reason,
+            backup_used: backup_used.to_owned(),
+            last_backup_seq: last.seq,
+            last_backup_sha256: last.sha256.clone(),
+            restore_points: points
+                .values()
+                .map(|entry| crate::central_backup::RetiredRestorePoint {
+                    seq: entry.seq,
+                    sha256: entry.sha256.clone(),
+                    layers: entry.layers.clone(),
+                    file: entry.file.clone(),
+                    step: entry.step,
+                    source_node: entry.source_node.clone(),
+                })
+                .collect(),
+            source_sha256: release.source_sha256,
+            prepared_sha256: release.prepared_sha256,
+            holders: holders.iter().cloned().collect(),
+            unreadable: false,
+            directory: crate::central_backup::safe_name(network_id),
+        };
+
+        // From here the network is never backed up again and the backups
+        // the tombstone names are never pruned (write lock, brief).
+        if let Some(store) = self.state.write().await.owner_backups.as_mut() {
+            store
+                .retiring
+                .insert(network_id.to_owned(), points.keys().copied().collect());
+        }
+        let written = {
+            let root = root.clone();
+            let tombstone = tombstone.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::central_backup::write_tombstone(&root, &tombstone)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|written| written)
+        };
+        let tombstone_path = match written {
+            Ok(path) => path,
+            Err(error) => {
+                return Err(Status::internal(format!(
+                    "network {network_id} is not retired: its tombstone could not be written ({error}); nothing changed"
+                )));
+            }
+        };
+        // Retired from here on, whatever happens next (a panic included):
+        // the retired set pins the tombstone's restore points and keeps the
+        // network from being backed up, so clearing the retiring mark is
+        // always safe.
+        if let Some(store) = self.state.write().await.owner_backups.as_mut() {
+            store
+                .retired
+                .insert(network_id.to_owned(), tombstone.clone());
+        }
+        #[cfg(test)]
+        retire_tests::panic_after_tombstone_if_asked(&root);
+
+        let unloaded = self.unload_and_forget_retired(network_id, &tombstone).await;
+
+        // A release that predates tombstones must not restore it either.
+        // Serialised with the store's catalog writes: one that lands after
+        // the rename finds the tombstone and is skipped.
+        let rename = self
+            .state
+            .read()
+            .await
+            .owner_backups
+            .as_ref()
+            .map(|store| store.catalog_retire(&tombstone.directory));
+        let renamed = match rename {
+            Some(rename) => tokio::task::spawn_blocking(move || rename.rename())
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|renamed| renamed),
+            None => Ok(false),
+        };
+        if let Err(error) = renamed {
+            nm_err!(
+                "[warn] Retired network {}: its catalog was not renamed ({}); an older release would restore it",
+                network_id,
+                error
+            );
+        }
+        nm_err!(
+            "[alert] Network {} retired ({} backup {}, SHA-256 {}): unloaded from {:?}; tombstone {}",
+            network_id,
+            backup_used,
+            last.seq,
+            last.sha256,
+            unloaded,
+            tombstone_path.display()
+        );
+        Ok(retirement_response(
+            &tombstone,
+            &tombstone_path,
+            unloaded,
+            false,
+        ))
+    }
+
+    /// Unload a network whose tombstone is written from every node holding
+    /// it and forget it (write lock, brief: no I/O). Returns the nodes sent
+    /// the unload.
+    async fn unload_and_forget_retired(
+        &self,
+        network_id: &str,
+        tombstone: &crate::central_backup::RetiredNetwork,
+    ) -> Vec<String> {
+        let (forgotten, unloaded) = {
+            let mut state = self.state.write().await;
+            let holders = state.network_holders(network_id);
+            let forgotten = state.forget_network(network_id);
+            for node_id in &holders {
+                enqueue_pending_command(
+                    &mut state.pending_commands,
+                    node_id.clone(),
+                    unload_network_command(network_id),
+                );
+            }
+            if let Some(store) = state.owner_backups.as_mut() {
+                store
+                    .retired
+                    .insert(network_id.to_owned(), tombstone.clone());
+                store.retiring.remove(network_id);
+            }
+            (forgotten, holders.into_iter().collect::<Vec<_>>())
+        };
+        self.heartbeat_view.invalidate();
+        // A large runner or payload is freed off the lock and the async
+        // workers.
+        let _ = tokio::task::spawn_blocking(move || drop(forgotten)).await;
+        unloaded
+    }
+
+    /// Orchestrator, at start, before any startup network registers: each
+    /// startup (fleet) spec names its network with the source it declares.
+    /// A retired one is a new release when its declared source differs from
+    /// the retired generation's
+    /// ([`crate::central_backup::RetiredNetwork::release_decision`]): its old
+    /// directory is moved aside to `_retired/<network>-<UTC time>/` (a
+    /// rename; nothing is deleted) and it starts fresh. One with the same
+    /// source, or none declared, stays retired, loudly. Returns the networks
+    /// that stay retired: their startup jobs are dropped.
+    pub async fn resolve_retired_startup_networks(
+        &self,
+        specs: &BTreeMap<String, crate::central_backup::ReleaseIdentity>,
+    ) -> BTreeSet<String> {
+        let (root, decisions) = {
+            let mut state = self.state.write().await;
+            for (network_id, identity) in specs {
+                if identity.is_known() {
+                    state
+                        .release_identities
+                        .insert(network_id.clone(), identity.clone());
+                }
+            }
+            let Some(store) = state.owner_backups.as_ref() else {
+                // The store did not open: a network with a tombstone read
+                // before serving stays retired (nothing can be archived).
+                let still_retired = specs
+                    .keys()
+                    .filter(|network_id| state.early_tombstones.contains_key(*network_id))
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                for network_id in &still_retired {
+                    nm_err!(
+                        "[alert] Startup network {} is retired and the owner backups are not open: it stays retired, and is not built or registered",
+                        network_id
+                    );
+                }
+                return still_retired;
+            };
+            let decisions = specs
+                .iter()
+                .filter_map(|(network_id, identity)| {
+                    let tombstone = store.retired.get(network_id)?;
+                    Some((
+                        network_id.clone(),
+                        identity.clone(),
+                        tombstone.clone(),
+                        tombstone.release_decision(identity),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            (store.config.root.clone(), decisions)
+        };
+        let mut still_retired = BTreeSet::new();
+        for (network_id, identity, tombstone, decision) in decisions {
+            if let crate::central_backup::ReleaseDecision::StaysRetired(why) = decision {
+                nm_err!(
+                    "[alert] Startup network {} is retired ({}, at {} ms) and stays retired: {}. It is not built or registered; a new release must declare a different source_sha256 or prepared_sha256 in its spec",
+                    network_id,
+                    tombstone.reason,
+                    tombstone.retired_at_ms,
+                    why
+                );
+                still_retired.insert(network_id);
+                continue;
+            }
+            let moved = {
+                let root = root.clone();
+                let directory = tombstone.directory.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::central_backup::archive_retired_generation(&root, &directory, now_ms())
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|moved| moved)
+            };
+            match moved {
+                Ok(archived) => {
+                    nm_err!(
+                        "[alert] Startup network {} is a new release ({:?}); its retired generation ({:?}) was moved to {}; it starts fresh",
+                        network_id,
+                        identity,
+                        crate::central_backup::ReleaseIdentity {
+                            source_sha256: tombstone.source_sha256.clone(),
+                            prepared_sha256: tombstone.prepared_sha256.clone(),
+                        },
+                        archived.display()
+                    );
+                    let mut state = self.state.write().await;
+                    state.early_tombstones.remove(&network_id);
+                    if let Some(store) = state.owner_backups.as_mut() {
+                        store.retired.remove(&network_id);
+                    }
+                }
+                Err(error) => {
+                    nm_err!(
+                        "[alert] Startup network {} is a new release, but its retired generation could not be moved aside ({}); it stays retired",
+                        network_id,
+                        error
+                    );
+                    still_retired.insert(network_id);
+                }
+            }
+        }
+        still_retired
     }
 
     /// Orchestrator: take the owner backups and watch their age (see
@@ -16943,7 +18111,9 @@ impl DistributedNode {
                 let waited = match node.next_owner_backup(&mut schedule).await {
                     Some(job) => {
                         let key = (job.network_id.clone(), job.owner.clone());
-                        let succeeded = node.run_owner_backup(&job).await;
+                        // `None`: a retire took its gate since; retried
+                        // later (by then it is retired and never picked).
+                        let succeeded = node.run_owner_backup(&job).await.unwrap_or(false);
                         let (interval, retry) =
                             node.state.read().await.owner_backups.as_ref().map_or(
                                 (OWNER_BACKUP_RETRY, OWNER_BACKUP_RETRY),
@@ -16972,8 +18142,9 @@ impl DistributedNode {
         });
     }
 
-    /// The most overdue owner backup, if any is due. One runs at a time, so
-    /// no node ever exports two networks at once for the backups.
+    /// The most overdue owner backup, if any is due. One runs at a time; a
+    /// retire's final export beside it waits for the owner's export slot,
+    /// so no node ever exports two networks at once for the backups.
     async fn next_owner_backup(
         &self,
         schedule: &mut OwnerBackupSchedule,
@@ -16994,52 +18165,27 @@ impl DistributedNode {
             if state.stable_network_ids.contains(network_id) {
                 continue;
             }
+            // Being retired (or retired): the retire takes its final
+            // backups itself. Its gate held (a retire): skipped, so the
+            // other networks' backups never wait behind it.
+            if store.is_retired_or_retiring(network_id)
+                || self.network_backup_gate(network_id).try_lock().is_err()
+            {
+                continue;
+            }
             if status.playing {
                 schedule
                     .last_playing_ms
                     .insert(network_id.clone(), now_wall);
             }
-            let mut groups = BTreeMap::<String, Vec<u32>>::new();
-            for (layer, owner) in active_layer_owners(&status.distribution, &fresh) {
-                groups.entry(owner).or_default().push(layer);
-            }
-            for (owner, mut layers) in groups {
-                layers.sort_unstable();
-                // Only an owner that runs the load issued to it, with these
-                // layers active, holds their live state. A node that is
-                // (re)loading or changing placement is skipped until it
-                // reports that load, so a backup never comes from a stale
-                // copy and never becomes a restore point by mistake.
-                let Some(record) = store.record(network_id, &owner) else {
-                    continue;
-                };
-                let active = record.active();
-                let runs_issued_load = layers.iter().all(|layer| active.contains(layer))
-                    && state
-                        .network_runtime_metrics
-                        .get(network_id)
-                        .and_then(|metrics| metrics.get(&owner))
-                        .map(|metrics| metrics.load_fingerprint)
-                        == Some(record.fingerprint)
-                    && queued_load_fingerprint(&state.pending_commands, &owner, network_id)
-                        .is_none();
-                if !runs_issued_load {
-                    continue;
-                }
-                // Only layers whose live state on the owner continues their
-                // authoritative line (E): a copy promoted by an empty
-                // payload, or a replica, never becomes a restore point.
-                let authoritative = record.authoritative_layers();
-                let (layers, excluded): (Vec<u32>, Vec<u32>) = layers
-                    .into_iter()
-                    .partition(|layer| authoritative.contains(layer));
-                if !excluded.is_empty()
-                    && schedule.provenance_logged.insert((
-                        network_id.clone(),
-                        owner.clone(),
-                        excluded.clone(),
-                    ))
-                {
+            let (network_jobs, from_copies) =
+                owner_backup_jobs_of(&state, store, network_id, status, &fresh);
+            for (owner, excluded) in from_copies {
+                if schedule.provenance_logged.insert((
+                    network_id.clone(),
+                    owner.clone(),
+                    excluded.clone(),
+                )) {
                     nm_err!(
                         "[alert] Network {}: {} runs layers {:?} from a copy, not from their restore point: they are not backed up from it",
                         network_id,
@@ -17047,16 +18193,8 @@ impl DistributedNode {
                         excluded
                     );
                 }
-                if layers.is_empty() {
-                    continue;
-                }
-                jobs.push(OwnerBackupJob {
-                    network_id: network_id.clone(),
-                    owner,
-                    layers,
-                    playing: status.playing,
-                });
             }
+            jobs.extend(network_jobs);
         }
         let live = jobs
             .iter()
@@ -17110,16 +18248,120 @@ impl DistributedNode {
         Some(job)
     }
 
-    /// Back up one owner's layers of one network into the store. Returns
-    /// whether the store now holds its current state.
-    async fn run_owner_backup(&self, job: &OwnerBackupJob) -> bool {
+    /// Back up one owner's layers of one network into the store (the
+    /// scheduler). Returns whether the store now holds its current state,
+    /// or `None` at once when the network's gate is held (a retire of it
+    /// runs): the scheduler never waits behind a retire, and the network is
+    /// left to the retire.
+    async fn run_owner_backup(&self, job: &OwnerBackupJob) -> Option<bool> {
+        let _gate = self
+            .network_backup_gate(&job.network_id)
+            .try_lock_owned()
+            .ok()?;
+        Some(
+            self.run_owner_backup_with(job, owner_backup_timeout())
+                .await
+                .current,
+        )
+    }
+
+    /// The backup gate of one network (see `owner_backup_gates`).
+    fn network_backup_gate(&self, network_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        keyed_gate(&self.owner_backup_gates, network_id)
+    }
+
+    /// The export slot of one owner node (see `owner_export_slots`).
+    fn owner_export_slot(&self, node_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        keyed_gate(&self.owner_export_slots, node_id)
+    }
+
+    /// [`Self::run_owner_backup`] for a caller that holds the network's
+    /// backup gate. An export first takes its owner's export slot; the wait
+    /// for it and the export together are bounded by `timeout` (past it the
+    /// backup fails, and nothing was exported).
+    async fn run_owner_backup_with(
+        &self,
+        job: &OwnerBackupJob,
+        timeout: Duration,
+    ) -> OwnerBackupOutcome {
         let started = std::time::Instant::now();
         let reservation = match self.start_owner_backup(job).await {
-            OwnerBackupStart::Done(done) => return done,
+            OwnerBackupStart::Done(current) => {
+                return OwnerBackupOutcome {
+                    current,
+                    layers: if current {
+                        job.layers.clone()
+                    } else {
+                        Vec::new()
+                    },
+                };
+            }
             OwnerBackupStart::Export(reservation) => reservation,
         };
-        let timeout = owner_backup_timeout();
-        let transfer = async {
+        // A file already at the reserved name (left by a rollback or a
+        // half-done undo) is never replaced: take the next free name now
+        // rather than export in vain (no lock held across the check).
+        let mut reservation = reservation;
+        for _ in 0..OWNER_BACKUP_NAME_ATTEMPTS {
+            let path = reservation.path.clone();
+            // Only a name that does not exist is free: a check that fails
+            // any other way (EIO, ESTALE, EACCES) fails the backup.
+            let probed = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(path))
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))
+                .and_then(|probed| probed);
+            match probed {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    let transfer = Err(format!(
+                        "cannot check {}: {error}",
+                        reservation.path.display()
+                    ));
+                    return self
+                        .finish_owner_backup(job, reservation, transfer, started)
+                        .await;
+                }
+            }
+            nm_err!(
+                "[warn] Owner backup {} of network {}: {} already exists and is kept; the next name is taken",
+                reservation.seq,
+                job.network_id,
+                reservation.path.display()
+            );
+            match self.reserve_owner_backup_again(job).await {
+                Some((seq, file, path)) => {
+                    reservation.seq = seq;
+                    reservation.file = file;
+                    reservation.path = path;
+                }
+                None => {
+                    let transfer = Err("the network is no longer backed up".to_owned());
+                    return self
+                        .finish_owner_backup(job, reservation, transfer, started)
+                        .await;
+                }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        // One export per owner node at a time (lock order: the network's
+        // gate, held by the caller, then this slot).
+        let slot =
+            tokio::time::timeout_at(deadline, self.owner_export_slot(&job.owner).lock_owned())
+                .await;
+        let Ok(slot) = slot else {
+            let transfer = Err(format!(
+                "owner {} was streaming another backup for over {:.1} s; no export was started",
+                job.owner,
+                timeout.as_secs_f64()
+            ));
+            return self
+                .finish_owner_backup(job, reservation, transfer, started)
+                .await;
+        };
+        // The connect is inside the bound too: an owner that accepts the
+        // connection and never answers holds the backup for `timeout` only.
+        let transfer = tokio::time::timeout_at(deadline, async {
             let mut client = match reservation.client.clone() {
                 Some(client) => client,
                 None => {
@@ -17139,44 +18381,111 @@ impl DistributedNode {
                 },
                 &reservation.sender,
             )?;
-            request.set_timeout(timeout);
-            tokio::time::timeout(timeout, async {
-                let stream = client
-                    .stream_network_snapshot(request)
-                    .await
-                    .map_err(|status| format!("owner {} refused the export: {status}", job.owner))?
-                    .into_inner();
-                write_owner_backup(&reservation, stream).await
-            })
-            .await
-            .map_err(|_| {
-                format!(
-                    "owner {} export exceeded {} s",
-                    job.owner,
-                    timeout.as_secs()
-                )
-            })?
-        }
-        .await;
+            request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let stream = client
+                .stream_network_snapshot(request)
+                .await
+                .map_err(|status| format!("owner {} refused the export: {status}", job.owner))?
+                .into_inner();
+            write_owner_backup(&reservation, stream).await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "owner {} export exceeded {:.1} s",
+                job.owner,
+                timeout.as_secs_f64()
+            ))
+        });
+        // The owner's export is over (streamed or abandoned): the next one
+        // may start while this one is recorded.
+        drop(slot);
         self.finish_owner_backup(job, reservation, transfer, started)
             .await
     }
 
+    /// The next backup name of `job` after one found taken on disk, while
+    /// its network is still backed up.
+    async fn reserve_owner_backup_again(
+        &self,
+        job: &OwnerBackupJob,
+    ) -> Option<(u64, String, std::path::PathBuf)> {
+        let mut state = self.state.write().await;
+        let registered = state.network_registry.contains_key(&job.network_id);
+        let store = state.owner_backups.as_mut()?;
+        if !backs_up(registered, store, job) {
+            return None;
+        }
+        let root = store.config.root.clone();
+        let (seq, file) = store
+            .catalogs
+            .get_mut(&job.network_id)?
+            .reserve(&job.layers);
+        let path = crate::central_backup::network_dir(&root, &job.network_id).join(&file);
+        Some((seq, file, path))
+    }
+
     /// Reserve the next backup file of `job`, or settle it without an
-    /// export (a paused network whose last backup is current).
+    /// export (a paused network whose last backup is current). A network
+    /// that is retired, being retired or no longer registered is never
+    /// backed up (`Done(false)`, nothing touched). A catalog that is not in
+    /// memory is read from disk first: a fresh one is never started over
+    /// one there (one that cannot be read refuses the backup).
     async fn start_owner_backup(&self, job: &OwnerBackupJob) -> OwnerBackupStart {
+        let unloaded_root = {
+            let state = self.state.read().await;
+            let Some(store) = state.owner_backups.as_ref() else {
+                return OwnerBackupStart::Done(false);
+            };
+            if !backs_up(
+                state.network_registry.contains_key(&job.network_id),
+                store,
+                job,
+            ) {
+                return OwnerBackupStart::Done(false);
+            }
+            (!store.catalogs.contains_key(&job.network_id)).then(|| store.config.root.clone())
+        };
+        let mut on_disk = None;
+        if let Some(root) = unloaded_root {
+            let network_id = job.network_id.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                crate::central_backup::load_catalog(&root, &network_id)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|read| read);
+            match read {
+                Ok(catalog) => on_disk = catalog,
+                Err(error) => {
+                    nm_err!(
+                        "[alert] Owner backup of network {} refused: its catalog on disk cannot be read ({}); a fresh catalog is never written over it",
+                        job.network_id,
+                        error
+                    );
+                    return OwnerBackupStart::Done(false);
+                }
+            }
+        }
         let mut state = self.state.write().await;
         let client = state.clients.get(&job.owner).cloned();
         let addr = connect_addr_for_node(&state, &job.owner);
         let sender = state.node_id.clone();
+        let registered = state.network_registry.contains_key(&job.network_id);
         let Some(store) = state.owner_backups.as_mut() else {
             return OwnerBackupStart::Done(false);
         };
+        if !backs_up(registered, store, job) {
+            return OwnerBackupStart::Done(false);
+        }
         let root = store.config.root.clone();
         let catalog = store
             .catalogs
             .entry(job.network_id.clone())
-            .or_insert_with(|| crate::central_backup::BackupCatalog::new(&job.network_id));
+            .or_insert_with(|| {
+                on_disk
+                    .unwrap_or_else(|| crate::central_backup::BackupCatalog::new(&job.network_id))
+            });
         let previous = catalog
             .restore_point_for(&job.layers)
             .filter(|entry| entry.source_node == job.owner)
@@ -17212,7 +18521,7 @@ impl DistributedNode {
         reservation: OwnerBackupReservation,
         transfer: Result<Option<(proto::NetworkSnapshotTransferMetadata, u64)>, String>,
         started: std::time::Instant,
-    ) -> bool {
+    ) -> OwnerBackupOutcome {
         // The depth the owner ran at, from the start of the file only, and
         // the peak memory of loading the file, from its metadata (streamed,
         // never read whole), for the worker's load budget.
@@ -17237,6 +18546,7 @@ impl DistributedNode {
             }
             _ => (None, None),
         };
+        let written_file = matches!(transfer, Ok(Some(_))).then(|| reservation.path.clone());
         let OwnerBackupReservation {
             root,
             seq,
@@ -17262,16 +18572,36 @@ impl DistributedNode {
             .and_then(|status| status.distribution.get(&job.owner))
             .map(|range| range.layers.clone())
             .unwrap_or_default();
+        let registered = state.network_registry.contains_key(&job.network_id);
         let Some(store) = state.owner_backups.as_mut() else {
-            return false;
+            return OwnerBackupOutcome::default();
         };
         let generations = store.config.generations;
         let mut pinned = store.referenced_seqs(&job.network_id);
         pinned.extend(pinned_by_pending);
-        let catalog = store
-            .catalogs
-            .entry(job.network_id.clone())
-            .or_insert_with(|| crate::central_backup::BackupCatalog::new(&job.network_id));
+        // Retired, being retired or released while the transfer ran: nothing
+        // is recorded, written or removed (its file, if any, is kept).
+        let recorded = backs_up(registered, store, job);
+        let Some(catalog) = store.catalogs.get_mut(&job.network_id).filter(|_| recorded) else {
+            match &written_file {
+                // An orphan: never removed automatically, so an operator
+                // can find it.
+                Some(path) => nm_err!(
+                    "[warn] Owner backup {} of network {} from {} not recorded: the network is retired, being retired or no longer registered; {} is kept and is in no catalog",
+                    seq,
+                    job.network_id,
+                    job.owner,
+                    path.display()
+                ),
+                None => nm_err!(
+                    "[warn] Owner backup {} of network {} from {} not recorded: the network is retired, being retired or no longer registered",
+                    seq,
+                    job.network_id,
+                    job.owner
+                ),
+            }
+            return OwnerBackupOutcome::default();
+        };
         let (dropped, outcome) = match transfer {
             Ok(Some((metadata, load_seed))) => {
                 let layers = job
@@ -17308,7 +18638,9 @@ impl DistributedNode {
                         job.owner,
                         job.layers
                     );
-                    (vec![entry], false)
+                    // Never recorded, and written create-new under this
+                    // reservation: the file is this export's own.
+                    (vec![entry], OwnerBackupOutcome::default())
                 } else {
                     if layers != job.layers {
                         nm_err!(
@@ -17331,14 +18663,28 @@ impl DistributedNode {
                         started.elapsed().as_secs_f64()
                     );
                     catalog.record(entry);
-                    (catalog.prune(generations, &pinned), true)
+                    let outcome = OwnerBackupOutcome {
+                        current: true,
+                        layers,
+                    };
+                    if job.prune {
+                        (catalog.prune(generations, &pinned), outcome)
+                    } else {
+                        (Vec::new(), outcome)
+                    }
                 }
             }
             Ok(None) => {
                 if let Some((previous_seq, _)) = previous {
                     catalog.confirm(previous_seq, now_ms());
                 }
-                (Vec::new(), true)
+                (
+                    Vec::new(),
+                    OwnerBackupOutcome {
+                        current: true,
+                        layers: previous.map_or_else(Vec::new, |_| job.layers.clone()),
+                    },
+                )
             }
             Err(error) => {
                 nm_err!(
@@ -17348,7 +18694,7 @@ impl DistributedNode {
                     job.owner,
                     error
                 );
-                (Vec::new(), false)
+                (Vec::new(), OwnerBackupOutcome::default())
             }
         };
         let write = store.catalog_write(&job.network_id);
@@ -18148,6 +19494,14 @@ impl DistributedNode {
         network_id: &str,
         action: proto::control_update::Action,
     ) -> Result<(), String> {
+        if action == proto::control_update::Action::Retire {
+            // It waits for a final backup and writes a tombstone: never on
+            // this non-blocking path.
+            return Err(
+                "retire runs only through the orchestrator's UpdateNetwork (--cluster-control-action retire)"
+                    .to_string(),
+            );
+        }
         let mut state = self
             .state
             .try_write()
@@ -18199,7 +19553,8 @@ impl DistributedNode {
                 }
                 proto::control_update::Action::Stop
                 | proto::control_update::Action::Reset
-                | proto::control_update::Action::New => {
+                | proto::control_update::Action::New
+                | proto::control_update::Action::Retire => {
                     net_status.playing = false;
                 }
             }
@@ -21161,6 +22516,7 @@ impl DistributedNode {
                     // and sorted after the cluster guard is released.
                     body.push_str(&network_step_watch_prometheus(&runtime_metrics));
                     body.push_str(&startup_pending_prometheus(&startup_pending));
+                    body.push_str(&node.control_auth.prometheus_text());
                     body.push_str(&crate::cluster_lock::prometheus_text());
                     body.push_str(&crate::tokio_watch::prometheus_text());
                     (
@@ -26288,6 +27644,11 @@ impl DistributedNeuromorphic for DistributedNode {
             .last_heartbeat
             .insert(node_id.clone(), std::time::Instant::now());
         for (net_id, net_res) in req.network_resources {
+            // A retired network is never registered again: the worker is
+            // told to unload it instead.
+            if state.refuse_retired_report(&node_id, &net_id) {
+                continue;
+            }
             // Auto-register networks reported by the joining worker that the
             // orchestrator does not already know about (e.g. the worker was
             // configured via NM_BRAINS but the orchestrator was not given a
@@ -26780,6 +28141,11 @@ impl DistributedNeuromorphic for DistributedNode {
             // orchestrator has not seen yet (handles workers that started
             // before NM_ORCHESTRATOR_NETWORK_SPECS was populated).
             for (net_id, net_res) in req.network_resources {
+                // A retired network is not registered again, nor its
+                // metrics kept: the worker is told to unload it.
+                if state.refuse_retired_report(&req.node_id, &net_id) {
+                    continue;
+                }
                 if state.auto_registers(&net_id) {
                     let status = auto_registered_network_status(&mut state, &net_id, &net_res);
                     state.network_registry.insert(net_id.clone(), status);
@@ -27350,8 +28716,34 @@ impl DistributedNeuromorphic for DistributedNode {
         &self,
         request: Request<NetworkUpdateRequest>,
     ) -> Result<Response<NetworkUpdateResponse>, Status> {
+        // The control bearer, before anything else: required for a retire
+        // (also with live mTLS when it is on), audited for every other
+        // update. Only an in-process caller that authorised the update
+        // itself skips the audit, and never for a retire.
+        let action = control_update_action(request.get_ref());
+        let retiring = action == "retire";
+        if retiring && live_causal_transport_enabled() {
+            validate_live_request(&request)?;
+        }
+        if retiring || request.extensions().get::<AuthorisedInProcess>().is_none() {
+            let verdict = self.control_auth.check(request.metadata());
+            if verdict != crate::control_auth::Verdict::Valid {
+                self.audit_control_update(&request, action, verdict);
+                if retiring {
+                    return Err(retire_refusal(verdict));
+                }
+            }
+        }
         let mut req = request.into_inner();
         let network_id = req.network_id.clone();
+        let retire = match req.update.as_ref() {
+            Some(proto::network_update_request::Update::Control(control))
+                if control.action == proto::control_update::Action::Retire as i32 =>
+            {
+                Some(control.reason.clone())
+            }
+            _ => None,
+        };
         // Authority and existence first: nothing is parsed for a request
         // that is refused anyway (both are checked again under the lock).
         {
@@ -27361,9 +28753,17 @@ impl DistributedNeuromorphic for DistributedNode {
                     "management mutations are orchestrator-only",
                 ));
             }
-            if !state.network_registry.contains_key(&network_id) {
+            if retire.is_none() && !state.network_registry.contains_key(&network_id) {
                 return Err(Status::not_found("Network not found"));
             }
+        }
+        // A retire has its own path: a final backup, the tombstone, then
+        // the unloads (it also answers for a network already retired).
+        if let Some(reason) = retire {
+            return self
+                .retire_network(&network_id, &reason)
+                .await
+                .map(Response::new);
         }
         // The payload is taken out of the request and prepared and validated
         // before the cluster lock is taken: under it only cached projections
@@ -27572,6 +28972,11 @@ impl DistributedNeuromorphic for DistributedNode {
                                 | proto::control_update::Action::New => {
                                     net_status.playing = false;
                                 }
+                                proto::control_update::Action::Retire => {
+                                    return Err(Status::internal(
+                                        "a retire is handled before the cluster lock is taken",
+                                    ));
+                                }
                             }
 
                             local_control = Some(action);
@@ -27645,7 +29050,10 @@ impl DistributedNeuromorphic for DistributedNode {
                     enqueue_pending_command(pending_commands, node_id, cmd);
                 }
 
-                Ok(Response::new(NetworkUpdateResponse { success: true }))
+                Ok(Response::new(NetworkUpdateResponse {
+                    success: true,
+                    ..Default::default()
+                }))
             } else {
                 Err(Status::not_found("Network not found"))
             }
@@ -27699,6 +29107,42 @@ impl DistributedNeuromorphic for DistributedNode {
             networks,
             autoscale,
             startup_pending: state.startup_pending_status(),
+            control_auth_audit: self
+                .control_auth
+                .audit_counts()
+                .into_iter()
+                .map(|(action, verdict, count)| proto::ControlAuthAudit {
+                    action: action.to_owned(),
+                    verdict: verdict.label().to_owned(),
+                    count: count.count,
+                    last_peer: count.last_peer,
+                    last_node_id: count.last_node_id,
+                    last_seen_ms: count.last_seen_ms,
+                })
+                .collect(),
+            control_bearer_configured: self.control_auth.credentials().configured(),
+            retired_networks: state.retired_network_ids().into_iter().collect(),
+            // Set once its startup networks are registered or pending (the
+            // start's placement hold is released).
+            startup_networks_known: state
+                .is_orchestrator
+                .then_some(!state.placement_hold.startup),
+            // Networks it holds owner backups of, registered yet or not:
+            // they register when a worker reports them.
+            backed_up_networks: state
+                .owner_backups
+                .as_ref()
+                .map(|store| {
+                    store
+                        .catalogs
+                        .keys()
+                        .filter(|network_id| !state.network_retired(network_id))
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default(),
         }))
     }
 
@@ -43486,13 +44930,13 @@ mod central_backup_tests {
     use crate::central_backup::{BackupCatalog, LoadSourceRecord, OwnerBackupConfig};
     use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
 
-    fn temp_root(name: &str) -> PathBuf {
+    pub(super) fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("nm-d7-{name}-{}", fastrand::u64(..)));
         std::fs::create_dir_all(&root).unwrap();
         root
     }
 
-    async fn orchestrator_with_backups(root: &std::path::Path) -> DistributedNode {
+    pub(super) async fn orchestrator_with_backups(root: &std::path::Path) -> DistributedNode {
         let node = DistributedNode::new("orch".to_owned(), true);
         node.enable_owner_backups(OwnerBackupConfig::with_root(root.to_path_buf()))
             .await;
@@ -43501,7 +44945,7 @@ mod central_backup_tests {
 
     /// Register a network as the orchestrator holds it at start: its
     /// payload, the workers and (optionally) a published placement.
-    async fn register_network(
+    pub(super) async fn register_network(
         orchestrator: &DistributedNode,
         network_id: &str,
         payload: &str,
@@ -43555,7 +44999,11 @@ mod central_backup_tests {
             .insert(network_id.to_owned(), payload.to_owned());
     }
 
-    fn queued_load(state: &NodeState, node_id: &str, network_id: &str) -> Option<PendingCommand> {
+    pub(super) fn queued_load(
+        state: &NodeState,
+        node_id: &str,
+        network_id: &str,
+    ) -> Option<PendingCommand> {
         state
             .pending_commands
             .get(node_id)
@@ -43571,7 +45019,7 @@ mod central_backup_tests {
     /// Deliver the queued load to `worker` exactly as a heartbeat and a
     /// `FetchLoadPayload` do, apply it, and report the worker's fingerprint
     /// back as its next heartbeat would. Returns the payload's backup.
-    async fn deliver_load(
+    pub(super) async fn deliver_load(
         orchestrator: &DistributedNode,
         worker: &DistributedNode,
         node_id: &str,
@@ -43634,7 +45082,7 @@ mod central_backup_tests {
 
     /// Take one owner backup through the orchestrator's path, the owner's
     /// export coming from its real `StreamNetworkSnapshot` handler.
-    async fn backup_owner(
+    pub(super) async fn backup_owner(
         orchestrator: &DistributedNode,
         owner: &DistributedNode,
         network_id: &str,
@@ -43646,6 +45094,8 @@ mod central_backup_tests {
             owner: owner_id.to_owned(),
             layers: layers.to_vec(),
             playing: true,
+            prune: true,
+            for_retire: false,
         };
         let OwnerBackupStart::Export(reservation) = orchestrator.start_owner_backup(&job).await
         else {
@@ -43666,6 +45116,7 @@ mod central_backup_tests {
             orchestrator
                 .finish_owner_backup(&job, reservation, transfer, std::time::Instant::now())
                 .await
+                .current
         );
         let state = orchestrator.state.read().await;
         state
@@ -44299,7 +45750,7 @@ mod central_backup_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn worker_join(node_id: &str, network_id: &str) -> JoinRequest {
+    pub(super) fn worker_join(node_id: &str, network_id: &str) -> JoinRequest {
         JoinRequest {
             node_id: node_id.to_owned(),
             address: "127.0.0.1:65534".to_owned(),
