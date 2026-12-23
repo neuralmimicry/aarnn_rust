@@ -781,7 +781,9 @@ directory is moved to `owner-backups/_retired/<network>-<UTC>/` and the
 new release starts fresh. No file is deleted.
 
 Owner backups serialise per network, through a gate that each network has
-on its own. A backup that starts or finishes while its network is retired,
+on its own. Exports also serialise per owner node: a node streams one
+backup at a time, so two export memory peaks never meet on one worker. A
+network's gate is always taken before the owner's export slot. A backup that starts or finishes while its network is retired,
 being retired or no longer registered touches nothing. A fresh catalog is
 never started over one on disk: a catalog that is not in memory is read
 first, and one that cannot be read refuses the backup. Backup files are

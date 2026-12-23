@@ -84,6 +84,10 @@ command again to see the result. The reply then comes from the tombstone.
    final backup of every layer from that layer's owner:
    - It holds this network's backup gate, so its scheduled backups wait.
      Other networks' backups go on, and no cluster lock is held.
+   - A node streams one backup at a time. An owner that is already
+     exporting a backup of another network finishes that first, and the
+     wait counts against the bound below. Two export memory peaks never
+     meet on one worker. Owners on different nodes export side by side.
    - Each owner gets `NM_RETIRE_BACKUP_TIMEOUT_SECS` (default 120 s), from
      connecting to the end of the export, not the scheduled backups' 30
      minutes. A scheduled backup of this network that is already running

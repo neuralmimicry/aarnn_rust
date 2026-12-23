@@ -799,6 +799,108 @@ async fn a_hung_owner_holds_only_its_networks_gate_for_the_retire_bound() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// An owner that accepts every connection and never answers, counting them:
+/// each export the orchestrator starts from it is one connection.
+async fn counting_owner(
+    orchestrator: &DistributedNode,
+    node_id: &str,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = format!("http://{}", listener.local_addr().expect("address"));
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+    orchestrator
+        .state
+        .write()
+        .await
+        .peers
+        .insert(node_id.to_owned(), address);
+    accepted
+}
+
+/// Review S2: a node streams one owner backup at a time, whichever network
+/// (or retire) it is for, so two export memory peaks never meet on one
+/// worker; exports from different nodes run side by side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exports_are_serialised_per_owner_node_and_parallel_across_nodes() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let root = temp_root("export-slots");
+    let orchestrator = orchestrator_with_backups(&root).await;
+    {
+        let mut state = orchestrator.state.write().await;
+        for network_id in ["a", "b", "c"] {
+            state.network_registry.insert(
+                network_id.to_owned(),
+                NetworkStatus {
+                    network_id: network_id.to_owned(),
+                    playing: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let qc02 = counting_owner(&orchestrator, "qc02").await;
+    let qc05 = counting_owner(&orchestrator, "qc05").await;
+    let job = |network_id: &str, owner: &str| OwnerBackupJob {
+        network_id: network_id.to_owned(),
+        owner: owner.to_owned(),
+        layers: vec![0],
+        playing: true,
+        prune: false,
+    };
+    // Each network's own gate is free: only the owner's slot can serialise.
+    let export = |job: OwnerBackupJob, timeout: Duration| {
+        let node = orchestrator.clone();
+        tokio::spawn(async move { node.run_owner_backup_with(&job, timeout).await })
+    };
+
+    // One owner: b's export waits while a's streams from qc02.
+    let a = export(job("a", "qc02"), Duration::from_secs(3));
+    eventually("a's export to start", async || qc02.load(SeqCst) == 1).await;
+    let gave_up = export(job("b", "qc02"), Duration::from_millis(300))
+        .await
+        .expect("task");
+    assert_eq!(
+        gave_up,
+        OwnerBackupOutcome::default(),
+        "past its bound b gave up without exporting"
+    );
+    assert_eq!(qc02.load(SeqCst), 1, "b never streamed beside a");
+    let b = export(job("b", "qc02"), Duration::from_secs(6));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(qc02.load(SeqCst), 1, "b waits for qc02's export slot");
+    assert!(!a.await.expect("task").current, "qc02 never answered a");
+    eventually("b's export to start once a's ended", async || {
+        qc02.load(SeqCst) == 2
+    })
+    .await;
+    assert!(!b.await.expect("task").current);
+
+    // Two owners: a (qc02) and c (qc05) stream side by side.
+    let a = export(job("a", "qc02"), Duration::from_secs(3));
+    let c = export(job("c", "qc05"), Duration::from_secs(3));
+    eventually("both exports to start", async || {
+        qc02.load(SeqCst) == 3 && qc05.load(SeqCst) == 1
+    })
+    .await;
+    assert!(
+        !a.is_finished() && !c.is_finished(),
+        "both owners stream at once"
+    );
+    assert!(!a.await.expect("task").current);
+    assert!(!c.await.expect("task").current);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A client that gives up (a cancelled RPC drops its handler) never leaves
 /// a retire half done: it runs to completion as its own task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -11333,6 +11333,19 @@ fn retire_backup_timeout() -> Duration {
     )
 }
 
+/// Async mutexes taken by key (a network id, a node id), made on first use.
+type KeyedGates = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// The gate of `key` in `gates`. Gates nobody holds or waits for are
+/// dropped as others are taken.
+fn keyed_gate(gates: &KeyedGates, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut gates = gates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.retain(|id, gate| id == key || Arc::strong_count(gate) > 1);
+    Arc::clone(gates.entry(key.to_owned()).or_default())
+}
+
 /// What one owner backup achieved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OwnerBackupOutcome {
@@ -14706,10 +14719,17 @@ pub struct DistributedNode {
     /// stacking redundant rebalances behind a slow planner pass.
     rebalance_gate: Arc<tokio::sync::Mutex<()>>,
     /// Orchestrator: one gate per network (taken lazily): a network's
-    /// scheduled backups and a retire of it never overlap, while other
-    /// networks' backups go on. The scheduler itself runs one backup at a
-    /// time. Never held with the cluster state lock.
-    owner_backup_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// scheduled backups and a retire of it never overlap, so its catalog
+    /// stays consistent. The scheduler itself runs one backup at a time.
+    /// Never held with the cluster state lock.
+    owner_backup_gates: KeyedGates,
+    /// Orchestrator: one export slot per owner node (taken lazily): a node
+    /// streams at most one owner backup at a time, whichever network or
+    /// retire it is for, so two export memory peaks never meet on one
+    /// worker. Exports from different nodes run side by side. Lock order:
+    /// a network's backup gate first, then the owner's slot (never the
+    /// other way round).
+    owner_export_slots: KeyedGates,
     /// Bound on each owner's final backup during a retire
     /// (`NM_RETIRE_BACKUP_TIMEOUT_SECS`, default 120 s); past it the
     /// newest confirmed backup is used.
@@ -15317,6 +15337,7 @@ impl DistributedNode {
             network_resource_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rebalance_gate: Arc::new(tokio::sync::Mutex::new(())),
             owner_backup_gates: Arc::default(),
+            owner_export_slots: Arc::default(),
             retire_backup_timeout: retire_backup_timeout(),
             control_auth: Arc::new(crate::control_auth::ControlAuth::from_env()),
             snapshot_export_gate: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -17089,8 +17110,10 @@ impl DistributedNode {
     /// deleted. The cluster state lock is never held across a backup
     /// transfer, a file read or write, or any other await on I/O; the
     /// network's backup gate keeps its scheduled backups (and another retire
-    /// of it) out meanwhile, and other networks' backups go on. A network
-    /// already retired is answered from its tombstone.
+    /// of it) out meanwhile, and other networks' backups go on. Each final
+    /// export waits for its owner's export slot (one backup export per node
+    /// at a time), within the same bound. A network already retired is
+    /// answered from its tombstone.
     pub async fn retire_network(
         &self,
         network_id: &str,
@@ -17564,8 +17587,9 @@ impl DistributedNode {
         });
     }
 
-    /// The most overdue owner backup, if any is due. One runs at a time, so
-    /// no node ever exports two networks at once for the backups.
+    /// The most overdue owner backup, if any is due. One runs at a time; a
+    /// retire's final export beside it waits for the owner's export slot,
+    /// so no node ever exports two networks at once for the backups.
     async fn next_owner_backup(
         &self,
         schedule: &mut OwnerBackupSchedule,
@@ -17675,17 +17699,18 @@ impl DistributedNode {
 
     /// The backup gate of one network (see `owner_backup_gates`).
     fn network_backup_gate(&self, network_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut gates = self
-            .owner_backup_gates
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Gates nobody holds or waits for are dropped as others are taken.
-        gates.retain(|id, gate| id == network_id || Arc::strong_count(gate) > 1);
-        Arc::clone(gates.entry(network_id.to_owned()).or_default())
+        keyed_gate(&self.owner_backup_gates, network_id)
+    }
+
+    /// The export slot of one owner node (see `owner_export_slots`).
+    fn owner_export_slot(&self, node_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        keyed_gate(&self.owner_export_slots, node_id)
     }
 
     /// [`Self::run_owner_backup`] for a caller that holds the network's
-    /// backup gate, each export bounded by `timeout`.
+    /// backup gate. An export first takes its owner's export slot; the wait
+    /// for it and the export together are bounded by `timeout` (past it the
+    /// backup fails, and nothing was exported).
     async fn run_owner_backup_with(
         &self,
         job: &OwnerBackupJob,
@@ -17705,9 +17730,25 @@ impl DistributedNode {
             }
             OwnerBackupStart::Export(reservation) => reservation,
         };
+        let deadline = tokio::time::Instant::now() + timeout;
+        // One export per owner node at a time (lock order: the network's
+        // gate, held by the caller, then this slot).
+        let slot =
+            tokio::time::timeout_at(deadline, self.owner_export_slot(&job.owner).lock_owned())
+                .await;
+        let Ok(slot) = slot else {
+            let transfer = Err(format!(
+                "owner {} was streaming another backup for over {:.1} s; no export was started",
+                job.owner,
+                timeout.as_secs_f64()
+            ));
+            return self
+                .finish_owner_backup(job, reservation, transfer, started)
+                .await;
+        };
         // The connect is inside the bound too: an owner that accepts the
         // connection and never answers holds the backup for `timeout` only.
-        let transfer = tokio::time::timeout(timeout, async {
+        let transfer = tokio::time::timeout_at(deadline, async {
             let mut client = match reservation.client.clone() {
                 Some(client) => client,
                 None => {
@@ -17727,7 +17768,7 @@ impl DistributedNode {
                 },
                 &reservation.sender,
             )?;
-            request.set_timeout(timeout);
+            request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
             let stream = client
                 .stream_network_snapshot(request)
                 .await
@@ -17743,6 +17784,9 @@ impl DistributedNode {
                 timeout.as_secs_f64()
             ))
         });
+        // The owner's export is over (streamed or abandoned): the next one
+        // may start while this one is recorded.
+        drop(slot);
         self.finish_owner_backup(job, reservation, transfer, started)
             .await
     }
