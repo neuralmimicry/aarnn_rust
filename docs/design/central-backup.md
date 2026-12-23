@@ -782,6 +782,11 @@ new release starts fresh. No file is deleted. A preparation that is not
 deterministic gives a new `prepared_sha256` each time, so it counts as a
 new release.
 
+Once its tombstone is written, the network is in the store's retired set at
+once, so a retire that stops early (a panic) still pins the tombstone's
+restore points against pruning. A drop guard clears the retiring mark in
+that case.
+
 The orchestrator reads the tombstones before it first serves its status,
 so a restarted orchestrator lists its retired networks and refuses worker
 reports of them while the store is still opening. When the store opens it
@@ -829,15 +834,19 @@ makes a cluster network local.
 - A file without the marker comes from an older release, which replaced
   the ids on every answer. It seeds the ids but decides nothing.
 - The set is decided by an answer whose `startup_networks_known` is true.
+  That answer also names every network with an owner-backup catalog
+  (`backed_up_networks`, retired ones excluded), and those join the set
+  too. Only a network that registers solely from worker reports and has no
+  catalog is missing from it until it registers.
   From an older orchestrator, which does not send it, the set is decided by
   an answer that runs a network, or by one running none that has held for
   two minutes (a failed refresh starts that window again).
 - Until the set is decided, no workspace is stepped or written.
 - Each workspace handle takes its cluster flag from the set when it is
   built. Every snapshot write checks the set: creation, controls,
-  imports, autosaves and the legacy migration. So no request can write a
-  cluster network's or an undecided copy's `latest.snapshot.json` or
-  baseline.
+  imports, autosaves and the legacy migration. Deletion checks it too. So
+  no request can write or delete a cluster network's or an undecided
+  copy's `latest.snapshot.json` or baseline.
 - Only `NM_RUNTIME_LOCAL_NETWORKS` (per id) or
   `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1` (every copy) makes a cluster network
   local again.

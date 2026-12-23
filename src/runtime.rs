@@ -1600,7 +1600,8 @@ const LOCAL_NETWORKS_ENV: &str = "NM_RUNTIME_LOCAL_NETWORKS";
 /// What one orchestrator status says about its networks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ClusterView {
-    /// Registered, or still being built at its start (startup pending).
+    /// Registered, still being built at its start (startup pending), or
+    /// backed up (it registers when a worker reports it).
     running: std::collections::BTreeSet<String>,
     retired: std::collections::BTreeSet<String>,
     /// Whether every startup network is registered or pending, so that
@@ -1771,7 +1772,10 @@ async fn orchestrator_network_ids(addr: &str) -> anyhow::Result<ClusterView> {
 }
 
 /// The networks a web UI leaves to the orchestrator: those it runs, those
-/// it is still building at its start, and those it retired. A retired
+/// it is still building at its start, those it holds owner backups of (a
+/// worker reporting one registers it later), and those it retired. A network
+/// that only ever registers from a worker's report and has no backup yet is
+/// not known until it registers. A retired
 /// network's local copy is never stepped or saved either, so it cannot come
 /// back from the web UI's workspace file.
 fn cluster_network_ids(status: StatusResponse) -> ClusterView {
@@ -1792,6 +1796,7 @@ fn cluster_network_ids(status: StatusResponse) -> ClusterView {
                         .into_iter()
                         .map(|pending| pending.network_id),
                 )
+                .chain(status.backed_up_networks)
                 .collect(),
         ),
         retired: named(status.retired_networks),
@@ -2323,6 +2328,10 @@ impl RuntimeManager {
             .get(&key)
             .cloned()
             .ok_or_else(|| anyhow!("workspace '{}' was not found", workspace_id))?;
+        // A cluster network's workspace (the shared brain's, say), or any
+        // while the cluster's networks are not known yet, is not deleted
+        // here: nothing of it is changed.
+        handle.ensure_writable()?;
         {
             let mut manifest = handle.manifest.write().await;
             manifest.desired_running = false;
@@ -5711,18 +5720,23 @@ mod persistence_tests {
             }],
             retired_networks: vec!["drosophila_banc_0".to_owned(), " ".to_owned()],
             startup_networks_known: Some(true),
+            backed_up_networks: vec!["backed-up".to_owned()],
             ..Default::default()
         });
         let ids = |list: &[&str]| -> std::collections::BTreeSet<String> {
             list.iter().map(|id| (*id).to_owned()).collect()
         };
-        assert_eq!(view.running, ids(&["fly", "shared-brain"]));
+        assert_eq!(view.running, ids(&["backed-up", "fly", "shared-brain"]));
         assert_eq!(view.retired, ids(&["drosophila_banc_0"]));
         assert_eq!(view.startup_networks_known, Some(true));
         let mut set = ClusterNetworkSet::default();
         assert!(set.merge(view, 1_000));
         let none = std::collections::BTreeSet::new();
         assert!(set.owns("drosophila_banc_0", &none) && set.owns("fly", &none));
+        assert!(
+            set.owns("backed-up", &none),
+            "a backed-up network registers later"
+        );
     }
 
     /// The cluster set only ever grows: an orchestrator that restarts (an
@@ -5925,6 +5939,14 @@ mod persistence_tests {
                 "an import into {id} accepted (replace_baseline {replace_baseline})"
             );
         }
+        assert!(
+            runtime.delete_workspace("alice", &id).await.is_err(),
+            "{id} deleted"
+        );
+        assert!(
+            handle.dir.join(MANIFEST_FILE).exists(),
+            "{id} left in place"
+        );
     }
 
     /// A web UI that starts while the orchestrator is unreachable steps and
@@ -6064,6 +6086,7 @@ mod persistence_tests {
             .unwrap();
         assert!(shared.runs_in_cluster(), "known when the handle is built");
         let step = engine_step(&shared);
+        let manifest = std::fs::read(shared.manifest_path()).unwrap();
         every_write_is_refused(&runtime, &shared).await;
         assert!(
             runtime.save_workspace_handle(shared.clone()).await.is_ok(),
@@ -6076,8 +6099,11 @@ mod persistence_tests {
             .control_workspace("alice", "local", WorkspaceControlAction::Save)
             .await
             .unwrap();
+        runtime.delete_workspace("alice", "local").await.unwrap();
+        assert!(!local.dir.exists(), "a local network is deleted as before");
         runtime.shutdown().await;
         assert_eq!(snapshot_files(&shared), files["shared-brain"]);
+        assert_eq!(std::fs::read(shared.manifest_path()).unwrap(), manifest);
         assert_eq!(engine_step(&shared), step);
         let _ = std::fs::remove_dir_all(root);
     }

@@ -11360,7 +11360,7 @@ impl Drop for RetiringMark {
             return;
         }
         nm_err!(
-            "[alert] The retire of network {} ended without finishing; it is no longer marked as being retired, so its backups go on",
+            "[alert] The retire of network {} ended without finishing; it is no longer marked as being retired (retired if its tombstone was written, otherwise its backups go on)",
             self.network_id
         );
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -17525,6 +17525,17 @@ impl DistributedNode {
                 )));
             }
         };
+        // Retired from here on, whatever happens next (a panic included):
+        // the retired set pins the tombstone's restore points and keeps the
+        // network from being backed up, so clearing the retiring mark is
+        // always safe.
+        if let Some(store) = self.state.write().await.owner_backups.as_mut() {
+            store
+                .retired
+                .insert(network_id.to_owned(), tombstone.clone());
+        }
+        #[cfg(test)]
+        retire_tests::panic_after_tombstone_if_asked(&root);
 
         let unloaded = self.unload_and_forget_retired(network_id, &tombstone).await;
 
@@ -28560,6 +28571,22 @@ impl DistributedNeuromorphic for DistributedNode {
             startup_networks_known: state
                 .is_orchestrator
                 .then_some(!state.placement_hold.startup),
+            // Networks it holds owner backups of, registered yet or not:
+            // they register when a worker reports them.
+            backed_up_networks: state
+                .owner_backups
+                .as_ref()
+                .map(|store| {
+                    store
+                        .catalogs
+                        .keys()
+                        .filter(|network_id| !state.network_retired(network_id))
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default(),
         }))
     }
 

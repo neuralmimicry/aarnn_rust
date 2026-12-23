@@ -2168,18 +2168,19 @@ pub enum ForcedStep {
     Load,
 }
 
-/// One lock per network directory, held across that network's catalog
-/// I/O (writes and the retire's rename). The cluster state lock never
-/// waits on one: what it reads ([`OwnerBackupStore::unwritten_confirmations`])
-/// is the generations map, whose mutex is never held across I/O.
-type CatalogIoLocks = std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>;
+/// One lock per network directory (keyed by its path, so a write and a
+/// rename of the same directory always meet), held across its catalog I/O
+/// (writes and the retire's rename). The cluster state lock never waits on
+/// one: what it reads ([`OwnerBackupStore::unwritten_confirmations`]) is
+/// the generations map, whose mutex is never held across I/O.
+type CatalogIoLocks = std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>;
 
-/// The I/O lock of the network directory `directory`.
-fn catalog_io_lock(locks: &CatalogIoLocks, directory: &str) -> Arc<std::sync::Mutex<()>> {
+/// The I/O lock of the network directory at `directory`.
+fn catalog_io_lock(locks: &CatalogIoLocks, directory: PathBuf) -> Arc<std::sync::Mutex<()>> {
     locks
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(directory.to_owned())
+        .entry(directory)
         .or_default()
         .clone()
 }
@@ -2201,7 +2202,8 @@ impl CatalogWrite {
     /// written again (its tombstone, even unreadable, says so).
     pub fn write(self) -> Result<(), String> {
         let network_id = &self.catalog.network_id;
-        let io = catalog_io_lock(&self.io, &safe_name(network_id));
+        // The directory `save_catalog` writes into.
+        let io = catalog_io_lock(&self.io, network_dir(&self.root, network_id));
         let _io = io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let newer_written = self
             .written
@@ -2238,7 +2240,8 @@ pub struct CatalogRetire {
 impl CatalogRetire {
     /// Rename it (blocking); returns whether a catalog was renamed.
     pub fn rename(self) -> Result<bool, String> {
-        let io = catalog_io_lock(&self.io, &self.directory);
+        // The directory `retire_catalog` renames in.
+        let io = catalog_io_lock(&self.io, self.root.join(&self.directory));
         let _io = io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         retire_catalog(&self.root, &self.directory)
     }

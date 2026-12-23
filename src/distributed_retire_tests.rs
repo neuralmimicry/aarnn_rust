@@ -1192,6 +1192,117 @@ async fn the_scheduler_passes_a_network_being_retired_by() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The status names every network the orchestrator holds owner backups of
+/// (a web UI leaves them to the cluster before they register), never a
+/// retired one, and says its startup networks are known.
+#[tokio::test]
+async fn the_status_names_backed_up_networks_but_not_retired_ones() {
+    let root = temp_root("retire-status");
+    let (orchestrator, _owner, _) = running_network(&root).await;
+    let status = || async {
+        orchestrator
+            .get_system_status(Request::new(StatusRequest {}))
+            .await
+            .expect("status")
+            .into_inner()
+    };
+    let before = status().await;
+    assert_eq!(before.backed_up_networks, vec!["net".to_owned()]);
+    assert_eq!(before.startup_networks_known, Some(true));
+    unreachable(&orchestrator, "qc02").await;
+    orchestrator
+        .retire_network("net", "status")
+        .await
+        .expect("retired");
+    let after = status().await;
+    assert!(after.backed_up_networks.is_empty(), "{after:?}");
+    assert_eq!(after.retired_networks, vec!["net".to_owned()]);
+    // While it starts, it says its startup networks are not known yet.
+    orchestrator.hold_placement_for_startup().await;
+    assert_eq!(status().await.startup_networks_known, Some(false));
+    let worker = DistributedNode::new("qc02".to_owned(), false);
+    assert_eq!(
+        worker
+            .get_system_status(Request::new(StatusRequest {}))
+            .await
+            .expect("status")
+            .into_inner()
+            .startup_networks_known,
+        None,
+        "only an orchestrator says"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Backup roots whose retire panics right after its tombstone is written.
+static PANIC_AFTER_TOMBSTONE: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The retire's test hook: panic here when the test asked for it.
+pub(super) fn panic_after_tombstone_if_asked(root: &Path) {
+    let asked = PANIC_AFTER_TOMBSTONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|asked| asked == root);
+    if asked {
+        panic!("test: the retire panicked after its tombstone");
+    }
+}
+
+/// A retire that panics after its tombstone is written leaves the network
+/// retired: the tombstone's restore points stay pinned, so no backup prunes
+/// them, and the network is never backed up again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_panics_after_its_tombstone_keeps_its_backups() {
+    let root = temp_root("retire-panic-tombstone");
+    let (orchestrator, owner, entry) = running_network(&root).await;
+    let _serving = serve(&orchestrator, &owner, "qc02").await;
+    let job = scheduled_job(&orchestrator).await;
+    PANIC_AFTER_TOMBSTONE
+        .lock()
+        .expect("hooks")
+        .push(root.clone());
+    let failed = orchestrator
+        .retire_network("net", "panics")
+        .await
+        .expect_err("the retire task panicked");
+    assert_eq!(failed.code(), tonic::Code::Internal);
+    let written = tombstone(&root, "net");
+    eventually("the retiring mark to be cleared", async || {
+        !marked_retiring(&orchestrator).await
+    })
+    .await;
+    {
+        let state = orchestrator.state.read().await;
+        let store = state.owner_backups.as_ref().expect("store");
+        assert!(store.is_retired("net"), "retired from its tombstone on");
+        let pinned = store.referenced_seqs("net");
+        for point in &written.restore_points {
+            assert!(pinned.contains(&point.seq), "restore point {}", point.seq);
+        }
+    }
+    // A scheduled backup with pruning: refused, nothing is pruned.
+    let directory = crate::central_backup::network_dir(&root, "net");
+    let before = contents(&directory);
+    {
+        let state = owner.state.read().await;
+        let _ = state.networks["net"].write().await.runner.step(None);
+    }
+    assert!(job.prune);
+    assert_eq!(orchestrator.run_owner_backup(&job).await, Some(false));
+    for point in &written.restore_points {
+        assert!(
+            directory.join(&point.file).exists(),
+            "{} pruned",
+            point.file
+        );
+    }
+    assert!(directory.join(&entry.file).exists());
+    assert_eq!(contents(&directory), before, "nothing written or removed");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A retire that ends without finishing (its task panics) never leaves its
 /// network marked as being retired: the scheduler would skip it for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

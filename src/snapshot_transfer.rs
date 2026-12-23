@@ -633,6 +633,9 @@ where
             .await
             .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
         drop(file);
+        // A new file placed under its name: a write dropped from then until
+        // it returns leaves an orphan, logged (see `Placing`).
+        let mut placed = None;
         if replace {
             tokio::fs::rename(&temp, path)
                 .await
@@ -665,10 +668,14 @@ where
                         format!("cannot place {}: {error}", path.display())
                     }
                 })?;
+            placed = Some(Placed(Some(path.to_path_buf())));
         }
         // Make the rename itself durable.
         if let Ok(directory) = tokio::fs::File::open(parent).await {
             let _ = directory.sync_all().await;
+        }
+        if let Some(mut placed) = placed {
+            placed.0 = None;
         }
         Ok(seed.finish())
     }
@@ -711,6 +718,18 @@ impl Drop for Placing {
         if let Some(path) = self.path.take()
             && let Ok(Ok(_)) = self.placed.try_recv()
         {
+            log_orphan(&path);
+        }
+    }
+}
+
+/// A new file in place whose write has not returned yet: dropping the write
+/// now leaves an orphan, logged with its path.
+struct Placed(Option<std::path::PathBuf>);
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
             log_orphan(&path);
         }
     }

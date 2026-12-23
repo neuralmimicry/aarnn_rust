@@ -129,6 +129,9 @@ command again to see the result. The reply then comes from the tombstone.
    - A reserved name that is already on disk, for example a file left by
      an undo, is kept, and the backup takes the next free name.
 2. **It writes the tombstone** to `owner-backups/<network>/retired.json`.
+   From then on the network counts as retired, even if the retire stops
+   before its end: the tombstone's backups are never pruned, and the
+   network is never backed up again.
    The tombstone records `retired_at_ms`, `reason`, `backup_used`,
    `last_backup_seq`, `last_backup_sha256`, every layer's restore point,
    the generation's `source_sha256` and `prepared_sha256` when its startup
@@ -190,18 +193,26 @@ ignore a legacy unload. Retire them through a stable migration.
     shared brain's included, into a local one.
   - A web UI with nothing remembered that cannot reach the orchestrator
     steps and writes no workspace until the orchestrator answers. Until
-    then it refuses every step, save, reset, new, repeat, import and
-    workspace creation. A `cluster-networks.json` written by an older
-    release (one without a `format`) only adds its ids: the older release
-    replaced the ids on every answer, so its file may be empty or partial.
+    then it refuses every step, save, reset, new, repeat and import, and
+    every workspace creation and deletion. A `cluster-networks.json`
+    written by an older release (one without a `format`) only adds its
+    ids: the older release replaced the ids on every answer, so its file
+    may be empty or partial.
   - The orchestrator's status says when its startup networks are known
     (`startup_networks_known`). An answer from an orchestrator that is
     still starting decides nothing, however long its start takes. An
     older orchestrator does not say so; an answer from one that runs no
     network is believed only once it has held for two minutes.
+  - The status also names every network the orchestrator holds owner
+    backups of (`backed_up_networks`), registered yet or not, since one
+    that is not yet registers when a worker reports it. The web UI leaves
+    those to the cluster too. One case is left open: a network that only
+    ever registers from a worker's report and has no owner backup yet is
+    unknown until it registers. A web UI with nothing remembered may step
+    its own copy of such a network until then.
   - A workspace whose network the cluster runs is known as such from the
     first request after a restart, not from the web UI's next scheduler
-    tick.
+    tick. Its workspace cannot be deleted from the web UI.
   - Only the operator turns a cluster network back into a local one:
     `NM_RUNTIME_LOCAL_NETWORKS=<id>,<id>` for those ids, or
     `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1` for every copy (the rollback to

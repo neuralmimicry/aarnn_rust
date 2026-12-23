@@ -854,6 +854,10 @@ message StatusResponse {
   // starts, before it has read them (a web UI decides nothing from such an
   // answer). Absent from other nodes and from releases before it.
   optional bool startup_networks_known = 8;
+  // Orchestrator: networks it holds owner-backup catalogs of (retired ones
+  // excluded), registered yet or not: one that is not registers when a
+  // worker reports it. A web UI leaves them to the cluster too.
+  repeated string backed_up_networks = 9;
 }
 
 // Control updates of one action that lacked a valid bearer.
