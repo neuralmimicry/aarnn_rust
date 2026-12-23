@@ -3882,8 +3882,13 @@ pub struct NetworkConfig {
     ///   light (Sugie et al. 2015, Neuron 86:711,
     ///   doi:10.1016/j.neuron.2015.03.046).
     ///
-    /// The old fixed rule (`0.99^dt` per evolve call) eliminated every contact
-    /// that released less than about 40 Hz within about 0.5 s.
+    /// The old fixed rule (`0.99^dt` per evolve call) eliminated a contact
+    /// whose presynaptic cell fired below about 10 Hz within about 0.5 s at
+    /// depth 1 (only about 40 Hz kept it reliably).
+    ///
+    /// A non-positive or non-finite value stops the decay altogether (no
+    /// contact is ever eliminated); the first evolve call with one logs a
+    /// warning.
     pub synapse_stimuli_tau_ms: f32,
     /// Growth rate of the main dendritic trunk.
     pub trunk_growth_rate: f32,

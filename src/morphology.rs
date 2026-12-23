@@ -2507,11 +2507,16 @@ impl MorphoEnergyTuning {
 /// as it would have (a durable worker re-imports its network before every
 /// step); a network without one (a config, an older snapshot) starts from
 /// the initial state.
+///
+/// It also holds the time since the contacts' maintenance traces last
+/// decayed ([`Self::synapse_decay_due`]).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct EvolveState {
     calls: u64,
     tuning: MorphoEnergyTuning,
+    /// Evolve time (ms) not yet applied to the contacts' maintenance traces.
+    stimuli_elapsed_ms: f64,
 }
 
 impl Default for EvolveState {
@@ -2519,9 +2524,18 @@ impl Default for EvolveState {
         Self {
             calls: 0,
             tuning: MorphoEnergyTuning::INITIAL,
+            stimuli_elapsed_ms: 0.0,
         }
     }
 }
+
+/// Smallest fraction of `synapse_stimuli_tau_ms` the contact traces decay
+/// by at once. A trace is an f32: a decrement below about 6e-8 of its value
+/// rounds away, so at a 1 ms evolve interval and tau 6 h (dt/tau 4.6e-8),
+/// or at 7.5 ms and tau 2 days, a per-call decay left every trace where it
+/// was and no contact was ever eliminated. At 1e-5 the decrement is at
+/// least about 80 units in the last place.
+pub(crate) const SYNAPSE_DECAY_MIN_TAU_FRACTION: f64 = 1.0e-5;
 
 impl EvolveState {
     /// `Morphology::evolve` calls so far.
@@ -2539,16 +2553,47 @@ impl EvolveState {
     /// back to the initial one.
     pub fn for_snapshot(self) -> Self {
         let t = self.tuning;
+        let elapsed = if self.stimuli_elapsed_ms.is_finite() && self.stimuli_elapsed_ms >= 0.0 {
+            self.stimuli_elapsed_ms
+        } else {
+            0.0
+        };
         if [t.ema, t.dev, t.cap_scale, t.skip_bias]
             .iter()
             .all(|v| v.is_finite())
         {
-            self
+            Self {
+                stimuli_elapsed_ms: elapsed,
+                ..self
+            }
         } else {
             Self {
                 calls: self.calls,
                 tuning: MorphoEnergyTuning::INITIAL,
+                stimuli_elapsed_ms: elapsed,
             }
+        }
+    }
+
+    /// Adds an evolve call's `dt_ms` to the time since the contact traces
+    /// last decayed, and returns that time (resetting it) once it reaches
+    /// [`SYNAPSE_DECAY_MIN_TAU_FRACTION`] of `tau_ms`; `None` until then,
+    /// and always for a non-positive or non-finite `tau_ms` (no decay).
+    pub(crate) fn synapse_decay_due(&mut self, dt_ms: f32, tau_ms: f32) -> Option<f64> {
+        if !(tau_ms.is_finite() && tau_ms > 0.0) {
+            return None;
+        }
+        if dt_ms.is_finite() && dt_ms > 0.0 {
+            self.stimuli_elapsed_ms += f64::from(dt_ms);
+        }
+        if !(self.stimuli_elapsed_ms.is_finite() && self.stimuli_elapsed_ms >= 0.0) {
+            self.stimuli_elapsed_ms = 0.0;
+            return None;
+        }
+        if self.stimuli_elapsed_ms >= SYNAPSE_DECAY_MIN_TAU_FRACTION * f64::from(tau_ms) {
+            Some(std::mem::take(&mut self.stimuli_elapsed_ms))
+        } else {
+            None
         }
     }
 
@@ -2572,6 +2617,7 @@ impl EvolveState {
                 cap_scale,
                 skip_bias,
             },
+            stimuli_elapsed_ms: 0.0,
         }
     }
 
@@ -6039,6 +6085,19 @@ impl Morphology {
         let break_threshold = config.component_pruning_threshold;
         let consolidation = config.synaptic_consolidation_factor;
         let syn_tau_ms = config.synapse_stimuli_tau_ms;
+        if !(syn_tau_ms.is_finite() && syn_tau_ms > 0.0) {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                nm_err!(
+                    "[warn] synapse_stimuli_tau_ms = {syn_tau_ms}: contact maintenance traces do not \
+                     decay, so no synapse is ever eliminated"
+                );
+            }
+        }
+        // Elapsed time the contact traces decay over on this call: none until
+        // enough has gathered for f32 to represent the decrement.
+        let syn_decay_ms = state.synapse_decay_due(dt, syn_tau_ms);
 
         // Attempt batched energy evaluation on GPU for stimuli updates
         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
@@ -6140,11 +6199,11 @@ impl Morphology {
             let energies = self.energies_at_gpu(&pts, src_slice, attraction_r, kernel_k, cl);
 
             // Apply updates using energies
-            let mut idx = off_syn;
-            for syn in &mut self.synapses {
-                let e = energies[idx];
-                idx += 1;
-                syn.stimuli = synapse_stimuli_after(syn.stimuli, e, dt, syn_tau_ms, consolidation);
+            if let Some(syn_dt) = syn_decay_ms {
+                for (syn, &e) in self.synapses.iter_mut().zip(&energies[off_syn..]) {
+                    syn.stimuli =
+                        synapse_stimuli_after(syn.stimuli, e, syn_dt, syn_tau_ms, consolidation);
+                }
             }
             let mut i = off_ax_s;
             for ax in &mut self.sensory_axons {
@@ -6216,18 +6275,6 @@ impl Morphology {
 
         if !stimuli_updated_via_gpu {
             // A. Synapses
-            #[cfg(feature = "parallel")]
-            let syn_energies: Vec<f32> = self
-                .synapses
-                .par_iter()
-                .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
-                .collect();
-            #[cfg(not(feature = "parallel"))]
-            let syn_energies: Vec<f32> = self
-                .synapses
-                .iter()
-                .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
-                .collect();
             // Synaptic contacts decay with their own time constant (hours,
             // `synapse_stimuli_tau_ms`). Arbor segments and somas keep the
             // per-ms `component_decay_rate` below: a segment that carries a
@@ -6235,8 +6282,23 @@ impl Morphology {
             // stabilise the branches they sit on; Niell, Meyer & Smith 2004,
             // Nat Neurosci 7:254, doi:10.1038/nn1191), so their decay does
             // not remove synapses.
-            for (syn, e) in self.synapses.iter_mut().zip(syn_energies) {
-                syn.stimuli = synapse_stimuli_after(syn.stimuli, e, dt, syn_tau_ms, consolidation);
+            if let Some(syn_dt) = syn_decay_ms {
+                #[cfg(feature = "parallel")]
+                let syn_energies: Vec<f32> = self
+                    .synapses
+                    .par_iter()
+                    .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
+                    .collect();
+                #[cfg(not(feature = "parallel"))]
+                let syn_energies: Vec<f32> = self
+                    .synapses
+                    .iter()
+                    .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
+                    .collect();
+                for (syn, e) in self.synapses.iter_mut().zip(syn_energies) {
+                    syn.stimuli =
+                        synapse_stimuli_after(syn.stimuli, e, syn_dt, syn_tau_ms, consolidation);
+                }
             }
 
             // B. Axons (sensory, output, hidden)
@@ -6496,6 +6558,7 @@ impl Morphology {
                     syn.post_layer(),
                     syn.post_id(),
                 ));
+                res.eliminated.push(old_idx);
                 observe_hit!("morphology/synapse_pruned");
             }
             old_idx += 1;
@@ -9649,6 +9712,14 @@ impl Morphology {
         if !config.morpho_synapse_migration_enabled {
             res.migrations.clear();
         }
+        // A migration withdraws a contact from its origin, so it follows the
+        // elimination rules (F2, F3).
+        retain_admissible_migrations(
+            &self.synapses,
+            &synapse_effective,
+            &mut res.migrations,
+            ctx.synapse_elimination_allowed,
+        );
         for mig in &res.migrations {
             let si = mig.syn_idx;
             let old_pre_l = self.synapses[si].pre_layer();
@@ -10110,20 +10181,22 @@ impl Default for EvolveContext {
 /// local growth-energy factor `min(0.9 + 0.2 e, 1.05)` per `tau`. Every term
 /// is raised to the elapsed time, so one call over 200 ms and twenty calls
 /// over 10 ms agree to first order in `dt/tau` (the old rule applied the
-/// energy factor once per call, whatever the interval). Computed in f64; the
-/// trace is stored as f32, whose rounding of each call's decrement averages
-/// out across calls.
+/// energy factor once per call, whatever the interval). Computed in f64 and
+/// stored as f32: the evolve call applies it only once the elapsed time is
+/// at least [`SYNAPSE_DECAY_MIN_TAU_FRACTION`] of tau
+/// ([`EvolveState::synapse_decay_due`]), so the decrement is never lost to
+/// rounding.
 pub(crate) fn synapse_stimuli_after(
     stimuli: f32,
     energy: f32,
-    dt_ms: f32,
+    dt_ms: f64,
     tau_ms: f32,
     consolidation: f32,
 ) -> f32 {
-    if !(tau_ms.is_finite() && tau_ms > 0.0) || !(dt_ms.is_finite() && dt_ms > 0.0) {
+    if !(tau_ms.is_finite() && tau_ms > 0.0 && dt_ms.is_finite() && dt_ms > 0.0) {
         return stimuli.min(1.0);
     }
-    let x = f64::from(dt_ms) / f64::from(tau_ms);
+    let x = dt_ms / f64::from(tau_ms);
     let s = f64::from(stimuli);
     let decay = libm::exp(-x);
     let eff_decay = decay + (1.0 - decay) * s * f64::from(consolidation);
@@ -10180,12 +10253,13 @@ pub(crate) fn synapse_elimination_mask(
         }
     }
     for (i, s) in synapses.iter().enumerate() {
-        if breaking[i] && is_effective(i) {
-            if let Some(best) = at_risk.get_mut(&(s.post_layer(), s.post_id())) {
-                match best {
-                    Some(b) if synapses[*b].stimuli >= s.stimuli => {}
-                    _ => *best = Some(i),
-                }
+        if breaking[i]
+            && is_effective(i)
+            && let Some(best) = at_risk.get_mut(&(s.post_layer(), s.post_id()))
+        {
+            match best {
+                Some(b) if synapses[*b].stimuli >= s.stimuli => {}
+                _ => *best = Some(i),
             }
         }
     }
@@ -10193,6 +10267,64 @@ pub(crate) fn synapse_elimination_mask(
         breaking[*keep] = false;
     }
     breaking
+}
+
+/// Drops the planned migrations that the elimination rules forbid. Moving a
+/// contact withdraws it from its origin pair, whose weight then goes with it
+/// (or, at a sensory or output migration, from its postsynaptic cell), so:
+/// - no contact moves while the development stage does not allow
+///   elimination: contacts formed during pathfinding, arborisation and
+///   synaptogenesis stay where they formed until refinement;
+/// - no migration takes a cell's last effective afferent contact to another
+///   cell, the rule [`synapse_elimination_mask`] applies to breaking
+///   contacts (trophic support). A contact without efficacy (`effective`
+///   false) is not input and may move.
+///
+/// Migrations are checked in order, so of a cell's contacts all planned to
+/// move away the last one stays. A contact planned to move twice on one call
+/// (two passes chose a target for it) moves once, to the first target: the
+/// second plan was made from where the contact was before the first.
+pub(crate) fn retain_admissible_migrations(
+    synapses: &[Synapse],
+    effective: &[bool],
+    migrations: &mut Vec<MigrationInfo>,
+    allowed: bool,
+) {
+    if !allowed {
+        migrations.clear();
+        return;
+    }
+    if migrations.is_empty() {
+        return;
+    }
+    let is_effective = |i: usize| effective.get(i).copied().unwrap_or(true);
+    let mut afferents: HashMap<(isize, usize), usize> = HashMap::new();
+    for (i, s) in synapses.iter().enumerate() {
+        if is_effective(i) {
+            *afferents.entry((s.post_layer(), s.post_id())).or_default() += 1;
+        }
+    }
+    let mut planned: HashSet<usize> = HashSet::new();
+    migrations.retain(|m| {
+        let Some(s) = synapses.get(m.syn_idx) else {
+            return false;
+        };
+        if !planned.insert(m.syn_idx) {
+            return false;
+        }
+        let from = (s.post_layer(), s.post_id());
+        let to = (m.new_post_l, m.new_post_id);
+        if from == to || !is_effective(m.syn_idx) {
+            return true;
+        }
+        let left = afferents.get(&from).copied().unwrap_or(0);
+        if left <= 1 {
+            return false;
+        }
+        afferents.insert(from, left - 1);
+        *afferents.entry(to).or_default() += 1;
+        true
+    });
 }
 
 /// Keeps in `broken` only the pairs that no longer have any contact: a pair
@@ -10223,6 +10355,22 @@ pub struct EvolutionResult {
     /// contact (the destination takes the origin's weight when it has none).
     /// The origin is in `broken_connections` when no contact is left on it.
     pub moved_connections: Vec<(ContactPair, ContactPair)>,
+    /// Indices, in the morphology the call started from, of the contacts it
+    /// eliminated, ascending. Every other contact keeps its order (it may
+    /// migrate in place), and new contacts follow them
+    /// ([`Self::contact_index_after`]).
+    pub eliminated: Vec<usize>,
+}
+
+impl EvolutionResult {
+    /// Where the contact at index `before` in the morphology the call
+    /// started from is after it; `None` if the call eliminated it.
+    pub fn contact_index_after(&self, before: usize) -> Option<usize> {
+        match self.eliminated.binary_search(&before) {
+            Ok(_) => None,
+            Err(removed_below) => Some(before - removed_below),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -10296,7 +10444,8 @@ mod tests {
     }
 
     /// The old rule (`0.99^dt` with the energy factor once per call) broke a
-    /// contact that released below about 40 Hz within about 0.5 s at depth 1.
+    /// contact whose presynaptic cell fired below about 10 Hz within about
+    /// 0.5 s at depth 1 (only about 40 Hz kept it reliably).
     /// An unused contact now lasts about a day, and one that releases at
     /// 1 Hz, or once a minute, is kept.
     #[test]
@@ -10306,13 +10455,13 @@ mod tests {
         let thr = cfg.component_pruning_threshold;
         let c = cfg.synaptic_consolidation_factor;
         // Depth-1 evolve interval in the Human axon-pathfinding stage.
-        let dt = 170.0f32;
+        let dt = 170.0f64;
         // Lowest growth energy: the energy factor is at its 0.9 minimum.
         let mut s = 1.0f32;
         let mut t_ms = 0.0f64;
         while s >= thr {
             s = synapse_stimuli_after(s, 0.0, dt, tau, c);
-            t_ms += f64::from(dt);
+            t_ms += dt;
             assert!(t_ms < 7.0 * 86_400_000.0, "an unused contact never broke");
         }
         let hours = t_ms / 3_600_000.0;
@@ -10329,7 +10478,7 @@ mod tests {
             let mut min_s = 1.0f32;
             for _ in 0..(6 * 3_600_000 / dt as usize) {
                 s = synapse_stimuli_after(s, 0.0, dt, tau, c);
-                since_release += f64::from(dt);
+                since_release += dt;
                 if since_release >= period_ms {
                     since_release -= period_ms;
                     s = (s + boost).min(1.0);
@@ -10343,11 +10492,140 @@ mod tests {
         }
     }
 
+    /// At short evolve intervals one call's decay is near or below f32
+    /// resolution (dt/tau 4.6e-8 at 1 ms and tau 6 h; 2.5e-8 at 7.5 ms and
+    /// 3.5 days): applied per call it left the trace stuck. The evolve state
+    /// gathers the time until the decrement is representable; the trace then
+    /// follows an f64 reference that decays on every call.
+    #[test]
+    fn short_evolve_intervals_decay_like_an_f64_reference() {
+        let c = crate::config::NetworkConfig::default().synaptic_consolidation_factor;
+        let e = 0.2f32;
+        for &(dt, tau, per_call_fails) in &[
+            (1.0f32, 21_600_000.0f32, true),
+            (1.0, 302_400_000.0, true),
+            (7.5, 21_600_000.0, false),
+            (7.5, 302_400_000.0, true),
+        ] {
+            let x = f64::from(dt) / f64::from(tau);
+            let decay = libm::exp(-x);
+            let energy = libm::pow((0.9 + f64::from(e) * 0.2).clamp(0.0, 1.05), x);
+            let calls = (3_600_000.0 / f64::from(dt)) as usize;
+            let mut state = EvolveState::default();
+            let (mut s, mut per_call, mut r) = (0.6f32, 0.6f32, 0.6f64);
+            for _ in 0..calls {
+                if let Some(elapsed) = state.synapse_decay_due(dt, tau) {
+                    s = synapse_stimuli_after(s, e, elapsed, tau, c);
+                }
+                per_call = synapse_stimuli_after(per_call, e, f64::from(dt), tau, c);
+                r *= (decay + (1.0 - decay) * r * f64::from(c)) * energy;
+            }
+            // Bring the gathered trace to the same time.
+            s = synapse_stimuli_after(s, e, state.stimuli_elapsed_ms, tau, c);
+            let loss = 0.6 - r;
+            assert!(loss > 1.0e-3, "dt {dt} tau {tau}: reference loss {loss}");
+            assert!(
+                (f64::from(s) - r).abs() < 0.01 * loss,
+                "dt {dt} tau {tau}: {s} vs reference {r} (loss {loss})"
+            );
+            if per_call_fails {
+                assert!(
+                    (f64::from(per_call) - r).abs() > 0.1 * loss,
+                    "dt {dt} tau {tau}: per call {per_call} was close to {r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evolve_state_gathers_the_decay_time_and_rejects_no_tau() {
+        let mut state = EvolveState::default();
+        let tau = 1.0e6f32;
+        // 1e-5 of tau is 10 ms.
+        assert_eq!(state.synapse_decay_due(4.0, tau), None);
+        assert_eq!(state.synapse_decay_due(4.0, tau), None);
+        assert_eq!(state.synapse_decay_due(4.0, tau), Some(12.0));
+        assert_eq!(state.synapse_decay_due(4.0, tau), None);
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(state.synapse_decay_due(1.0e9, bad), None, "tau {bad}");
+        }
+        // The pending time survives a snapshot.
+        let json = serde_json::to_string(&state.for_snapshot()).unwrap();
+        let back: EvolveState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state);
+        // An older snapshot without the field starts with none pending.
+        let old: EvolveState = serde_json::from_str(r#"{"calls":3}"#).unwrap();
+        assert_eq!(old.stimuli_elapsed_ms, 0.0);
+    }
+
     #[test]
     fn no_contact_breaks_while_the_stage_does_not_allow_elimination() {
         let syns = vec![contact(0, 0, 1, 0, 0.0), contact(0, 1, 1, 0, 0.001)];
         let mask = synapse_elimination_mask(&syns, &[true, true], 0.01, false);
         assert_eq!(mask, vec![false, false]);
+    }
+
+    fn moving(syn_idx: usize, new_post_l: isize, new_post_id: usize) -> MigrationInfo {
+        MigrationInfo {
+            syn_idx,
+            new_pre_l: 0,
+            new_pre_id: 0,
+            new_post_l,
+            new_post_id,
+            new_dsi: 0,
+            new_asi: 0,
+            new_pre_site: Point3::default(),
+            new_post_site: Point3::default(),
+        }
+    }
+
+    #[test]
+    fn contact_indices_follow_the_eliminated_contacts() {
+        let res = EvolutionResult {
+            eliminated: vec![1, 4],
+            ..Default::default()
+        };
+        let after: Vec<Option<usize>> = (0..6).map(|i| res.contact_index_after(i)).collect();
+        assert_eq!(after, vec![Some(0), None, Some(1), Some(2), None, Some(3)]);
+    }
+
+    #[test]
+    fn no_contact_migrates_while_the_stage_does_not_allow_elimination() {
+        let syns = vec![contact(0, 0, 1, 0, 1.0), contact(0, 1, 1, 0, 1.0)];
+        let mut migrations = vec![moving(0, 1, 1)];
+        retain_admissible_migrations(&syns, &[true, true], &mut migrations, false);
+        assert!(migrations.is_empty());
+    }
+
+    #[test]
+    fn a_migration_never_takes_a_cells_last_effective_input() {
+        let syns = vec![
+            // Cell (1, 0): one input, planned to move away.
+            contact(0, 0, 1, 0, 1.0),
+            // Cell (1, 2): two inputs, both planned to move away.
+            contact(0, 1, 1, 2, 1.0),
+            contact(0, 2, 1, 2, 1.0),
+            // Cell (1, 3): its only contact is silent (no weight).
+            contact(0, 3, 1, 3, 1.0),
+            // Cell (1, 4): one input that changes presynaptic cell only.
+            contact(0, 4, 1, 4, 1.0),
+        ];
+        let effective = [true, true, true, false, true];
+        let mut migrations = vec![
+            moving(0, 1, 1),
+            moving(1, 1, 1),
+            moving(2, 1, 1),
+            moving(3, 1, 1),
+            moving(4, 1, 4),
+            // A second plan for a contact that already moves.
+            moving(4, 1, 5),
+        ];
+        retain_admissible_migrations(&syns, &effective, &mut migrations, true);
+        let kept: Vec<(usize, usize)> = migrations
+            .iter()
+            .map(|m| (m.syn_idx, m.new_post_id))
+            .collect();
+        assert_eq!(kept, vec![(1, 1), (3, 1), (4, 4)]);
     }
 
     #[test]
