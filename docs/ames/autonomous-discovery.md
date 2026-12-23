@@ -366,7 +366,7 @@ Hence the default of 3 members.
 - **Room.**
   - `squeue -h --partition=P -t PENDING -o %i|%j`: pending jobs not named `ames-disc-*`. If any are pending, AMES does not submit. If they wait longer than the yield time, AMES cancels its own jobs.
   - `sinfo -h -N --partition=P -o %N|%T|%m`: only IDLE nodes on the owner's allow-list (`AMES_DISCOVERY_SLURM_NODES`) with enough memory, and not under memory pressure. **An empty allow-list refuses every submission.** At least `AMES_DISCOVERY_SLURM_MIN_IDLE` (1) allowed nodes must be idle. Gail's dispatcher also takes only IDLE nodes, so the owner reserves capacity for it by leaving nodes off the allow-list.
-- **Submit.** `sbatch --parsable --partition=P --job-name=ames-disc-<task> --nice=5000 --nodelist=<node> --cpus-per-task=C --mem=<M>M --time=<T> --chdir=<dir> --output=<dir>/job.log --export=NONE --wrap "exec nice -n 10 'ames' …"`.
+- **Submit.** `sbatch --parsable --partition=P --job-name=ames-disc-<task> --nice=5000 --nodelist=<node> --cpus-per-task=C --mem=<M>M --time=<T> --chdir=<dir> --output=<dir>/job.log --export=NONE --wrap "exec nice -n 19 'ames' …"`. Nice only orders processes inside one cgroup: the node gives Slurm's job step scope a CPU weight of 1 as well (swarmhpc `ames_web` `discovery_node.yml`), so jobs yield to the model servers beside them.
 - **Poll.** `squeue -h -j ID -o %T`, then `scontrol show job ID` (there is no accounting database). Cancel with `scancel ID`.
 - **Requirements (owner).**
   - The hub's service user must exist with the same UID on the submit host and the compute nodes, and needs munge.
