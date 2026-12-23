@@ -204,6 +204,153 @@ struct Bench {
     posture_last_ms.assign(posture_mns.size(), -1e9);
     posture_next_update_ms = 0.0;
   }
+  // TEST-ONLY capability rig (test "capability"; never in the closed loop, a model, a shipped
+  // value or a video): with cap_pose set, the posture drive's fit asks every leg whose pad is on
+  // the pose's surface for the joint torques that make that pad's net surface force (contact
+  // plus attachment) a target ground reaction force, tau = bias - passive - J^T F (J the pad's
+  // translational Jacobian on the leg's own DOFs) less the drive's damping; the other legs keep
+  // the standing posture. It still acts only through MN spike rates (the same NNLS fit, the
+  // same MnRateDrive trains). Targets (cap_targets), weight W, up u (against gravity), n the
+  // surface normal towards the fly, s along the surface (u's part in it):
+  //   wall (|u in the surface| > 0.5): the legs above the centre of mass pull and those below
+  //     push, as in Weaver ants climbing a vertical glass plate (Endlein and Federle 2015, PLoS
+  //     One 10:e0141269, PMID 26559941, doi:10.1371/journal.pone.0141269: vertical force
+  //     medians 0.67 bw above the CoM, 0.12 bw below; normal force -0.29 bw (adhesive) above,
+  //     +0.12 bw (compressive) below). The weight along the surface is shared in the ratio
+  //     0.67 : 0.12; the normal forces keep those signs and are scaled (alpha above, beta
+  //     below) so that the fly is in static equilibrium: the normal forces sum to W (u.n) and
+  //     balance the pitching moment of the weight at the CoM's height over the surface.
+  //   lid (u.n < -0.866): every pad on the lid pulls W |u.n| / n_pads off it, with a shear
+  //     away from its coxa (the leg pulling the pad inwards) of cap_shear_margin x the least
+  //     the pad law needs to hold that pull, (pull - c x shear_free_bw W) / shear_slope.
+  //   floor (u.n > 0.866): every pad presses W (u.n) / n_pads, no shear.
+  std::string cap_pose;  // empty: off
+  V cap_at{}, cap_normal{0, 0, 1};
+  double cap_shear_margin = 1.5;  // test setting
+  std::array<V, 6> cap_grf{};
+  std::array<char, 6> cap_stance{};
+  std::array<char, 6> cap_above{};
+  std::vector<double> posture_tau, posture_res;
+  std::string cap_mode;
+  int dof_leg(int i) const {
+    const std::string n = kDofs[i].motor;
+    for (int l = 0; l < 6; ++l)
+      if (n.rfind(std::string(nm_webots::fly::kLegPrefix[l]) + "_", 0) == 0)
+        return l;
+    return -1;
+  }
+  void cap_targets() {
+    Fly &f = fly();
+    const V g{w.m->opt.gravity[0], w.m->opt.gravity[1], w.m->opt.gravity[2]};
+    const V up = g * (-1.0 / std::max(1e-12, norm(g)));
+    const V &n = cap_normal;
+    const auto on = pads_on_surface(cap_pose);
+    const int rootb = w.m->body_rootid[f.root];
+    const V com = point(w.d->subtree_com + 3 * rootb);
+    const double un = dot(up, n);
+    V ut = up + n * -un;
+    const double utn = norm(ut);
+    int np = 0;
+    for (int l = 0; l < 6; ++l) {
+      cap_stance[static_cast<std::size_t>(l)] = on[static_cast<std::size_t>(l)];
+      cap_above[static_cast<std::size_t>(l)] = 0;
+      cap_grf[static_cast<std::size_t>(l)] = {0, 0, 0};
+      np += on[static_cast<std::size_t>(l)];
+    }
+    if (np == 0)
+      return;
+    const double W = weight;
+    if (utn > 0.5) {
+      cap_mode = "wall";
+      ut = ut * (1.0 / utn);
+      const double h = dot(com + cap_at * -1.0, n);
+      std::array<double, 6> d{}, s{};
+      double ssum = 0.0;
+      for (int l = 0; l < 6; ++l) {
+        const auto k = static_cast<std::size_t>(l);
+        if (!on[k])
+          continue;
+        d[k] = dot(pad_at(l) + com * -1.0, ut);
+        cap_above[k] = d[k] > 0.0;
+        s[k] = cap_above[k] ? 0.67 : 0.12;
+        ssum += s[k];
+      }
+      double Sa = 0.0, Sb = 0.0, A = 0.0, B = 0.0;
+      for (int l = 0; l < 6; ++l) {
+        const auto k = static_cast<std::size_t>(l);
+        if (!on[k])
+          continue;
+        s[k] *= W * utn / ssum;
+        (cap_above[k] ? Sa : Sb) += s[k];
+        (cap_above[k] ? A : B) += std::fabs(d[k]) * s[k];
+      }
+      // -alpha Sa + beta Sb = W (u.n);  alpha A + beta B = h W |u_s|
+      double alpha = 0.0, beta = 0.0;
+      const double fn = W * un, mo = h * W * utn, det = -Sa * B - Sb * A;
+      if (Sa > 0.0 && Sb > 0.0 && std::fabs(det) > 1e-30) {
+        alpha = (fn * B - Sb * mo) / det;
+        beta = (-Sa * mo - A * fn) / det;
+      }
+      if (!(alpha >= 0.0 && beta >= 0.0)) {  // one side only: the moment decides
+        alpha = Sa > 0.0 && A > 0.0 ? std::max(0.0, mo / A) : 0.0;
+        beta = alpha == 0.0 && B > 0.0 ? std::max(0.0, mo / B) : 0.0;
+      }
+      for (int l = 0; l < 6; ++l) {
+        const auto k = static_cast<std::size_t>(l);
+        if (on[k])
+          cap_grf[k] = ut * s[k] + n * (cap_above[k] ? -alpha * s[k] : beta * s[k]);
+      }
+      return;
+    }
+    const auto &fc = f.feet.config();
+    if (un < -0.866) {
+      cap_mode = "lid";
+      const double pull = W * -un / np;
+      for (int l = 0; l < 6; ++l) {
+        const auto k = static_cast<std::size_t>(l);
+        if (!on[k])
+          continue;
+        cap_above[k] = 1;
+        const auto &ft = f.feet.feet()[k];
+        const double smin = std::max(0.0, (pull - ft.contact * fc.shear_free_bw * W) / fc.shear_slope);
+        V out = pad_at(l) + point(w.d->xpos + 3 * ft.coxa) * -1.0;
+        out = out + n * -dot(out, n);
+        const double on_ = norm(out);
+        cap_grf[k] = n * -pull + (on_ > 1e-12 ? out * (cap_shear_margin * smin / on_) : V{0, 0, 0});
+      }
+      return;
+    }
+    cap_mode = "floor";
+    for (int l = 0; l < 6; ++l)
+      if (on[static_cast<std::size_t>(l)])
+        cap_grf[static_cast<std::size_t>(l)] = n * (W * un / np);
+  }
+  void cap_torques(std::vector<double> &tau) {
+    cap_targets();
+    Fly &f = fly();
+    const auto &body = nm_webots::fly::motor_body(f.male);
+    const int nv = w.m->nv;
+    std::vector<mjtNum> jac(3 * static_cast<std::size_t>(nv));
+    for (int l = 0; l < 6; ++l) {
+      const auto k = static_cast<std::size_t>(l);
+      if (!cap_stance[k])
+        continue;
+      const auto &ft = f.feet.feet()[k];
+      const V pad = pad_at(l);
+      mj_jac(w.m, w.d, jac.data(), nullptr, pad.data(), ft.body);
+      for (std::size_t r = 0; r < posture_dofs.size(); ++r) {
+        const int i = posture_dofs[r];
+        if (dof_leg(i) != l)
+          continue;
+        const int da = f.dadr[static_cast<std::size_t>(i)];
+        double jf = 0.0;
+        for (int a = 0; a < 3; ++a)
+          jf += jac[static_cast<std::size_t>(a * nv + da)] * cap_grf[k][static_cast<std::size_t>(a)];
+        const double kp = body.dofs[i].max_torque_model / kPostureSatRad;
+        tau[r] = w.d->qfrc_bias[da] - w.d->qfrc_passive[da] - jf - kp * kPostureDampMs * 1e-3 * w.d->qvel[da];
+      }
+    }
+  }
   void posture_fit() {
     Fly &f = fly();
     const std::size_t nd = posture_dofs.size(), nm = posture_mns.size();
@@ -220,6 +367,8 @@ struct Bench {
       const double q = w.d->qpos[f.qadr[i]], qd = w.d->qvel[f.dadr[i]];
       tau[r] = kp * (posture_target[static_cast<std::size_t>(i)] - q) - kp * kPostureDampMs * 1e-3 * qd;
     }
+    if (!cap_pose.empty())
+      cap_torques(tau);
     for (std::size_t u = 0; u < f.legs.units(); ++u) {
       const auto &unit = f.legs.unit(u);
       const int c = col[static_cast<std::size_t>(unit.output)];
@@ -263,6 +412,16 @@ struct Bench {
         for (std::size_t r = 0; r < nd; ++r)
           a += G[r * nm + c] * res[r];
         posture_e[c] = std::clamp(posture_e[c] - a / L, 0.0, 1.0);
+      }
+    }
+    if (!cap_pose.empty()) {  // the capability rig's record: the torque asked and what the fit missed
+      posture_tau = tau;
+      posture_res.assign(nd, 0.0);
+      for (std::size_t r = 0; r < nd; ++r) {
+        double a = -tau[r];
+        for (std::size_t c = 0; c < nm; ++c)
+          a += G[r * nm + c] * posture_e[c];
+        posture_res[r] = a;
       }
     }
   }
@@ -1312,6 +1471,223 @@ void test_hold(Bench &b, const std::string &out) {
           check(rms < 1.0, std::string(sex(s)) + " " + p.name + " " + c.name + ": still at the end (rms " +
                                std::to_string(rms) + " mm/s)");
       }
+}
+
+// CAPABILITY TEST, TEST-ONLY (never in the closed loop, a video, a model or a shipped value):
+// can these feet and leg muscles hold the fly on the walls and under the lid at all, when its
+// leg MNs are driven towards measured ground reaction forces (Bench::cap_targets: Endlein and
+// Federle 2015 on walls, the pad law's least inward pull x cap_shear_margin under the lid)? The
+// drive acts only through MN spike rates (the posture drive's NNLS fit), the claw flexor MNs at
+// ltm_hz (10 Hz, the hold tests' rate, and 100 Hz, full excitation). The fly is driven so from
+// the set-down on, through the tilt (FOOT_TEST_TILT_MS) and the 1 s hold. "Held" is the hold
+// test's: three or more pads on the surface, none slid 0.1 mm, nothing else touched and the
+// body bearing on nothing. Reported per leg over the last 300 ms of the hold (or the 300 ms
+// before the fly first touched another surface): the target and the achieved net surface
+// force (normal, + pressing; along the surface), the pad's holding force against its pull, the
+// fit's missing torque and how many of the leg's MNs were at full excitation, and the torque
+// clamp. A failure names its limit: the pad law (a pad pulled off beyond its holding force),
+// the muscles (the fit short with the MNs saturated) or the torque clamp. Findings, not passes.
+void test_capability(Bench &b, const std::string &out) {
+  std::ofstream o(out + "/capability.jsonl");
+  const std::string saved = b.posture;
+  b.posture = "standing";
+  const double ltms[] = {10.0, 100.0};
+  for (int s = 0; s < 2; ++s)
+    for (const Pose &p : poses()) {
+      if (p.name == "floor")
+        continue;
+      for (const double ltm : ltms) {
+        const std::string name = std::string(sex(s)) + "_" + p.name + "_ltm" + std::to_string(static_cast<int>(ltm));
+        if (!diag_only(name))
+          continue;
+        b.reset(s, p, true);
+        b.ltm_hz = ltm;
+        b.cap_pose = p.name;
+        b.cap_at = p.at;
+        b.cap_normal = p.normal;
+        b.posture_setup();
+        const std::string dir = out + "/cap_" + name;
+        mkdir(dir.c_str(), 0755);
+        Trace trace(b, dir + "/physics_trace.jsonl", "capability " + name, 16);
+        const double tilt_end_ms = (140.0 + Bench::tilt_real_ms()) * time_stretch();
+        bool other = false;
+        double other_ms = 0.0;
+        std::string other_geom;
+        // per leg, a rolling 300 ms window of the hold (real ms), frozen when another surface is touched
+        struct Acc {
+          double tn = 0, tt = 0, an = 0, at = 0, force = 0, pull = 0, res = 0, ask = 0, full = 0;
+          long n = 0;
+        };
+        std::vector<std::array<Acc, 6>> ring;
+        const auto sample = [&] {
+          std::array<Acc, 6> a{};
+          Fly &f = b.fly();
+          const auto &body = nm_webots::fly::motor_body(f.male);
+          const auto &ft = f.feet.feet();
+          for (int l = 0; l < 6; ++l) {
+            const auto k = static_cast<std::size_t>(l);
+            Acc &x = a[k];
+            const V n = b.cap_normal;
+            const V tg = b.cap_grf[k];
+            x.tn = dot(tg, n) / b.weight;
+            x.tt = norm(tg + n * -dot(tg, n)) / b.weight;
+            // achieved: the contact's tangential force on the pad, the load along the normal
+            V tan{0, 0, 0};
+            for (int c = 0; c < b.w.d->ncon; ++c) {
+              const mjContact &con = b.w.d->contact[c];
+              if (con.efc_address < 0 || (con.geom[0] != ft[k].geom && con.geom[1] != ft[k].geom))
+                continue;
+              mjtNum cf6[6];
+              mj_contactForce(b.w.m, b.w.d, c, cf6);
+              const double sgn = con.geom[0] == ft[k].geom ? -1.0 : 1.0;
+              for (int j = 0; j < 3; ++j)
+                tan[static_cast<std::size_t>(j)] += sgn * (cf6[1] * con.frame[3 + j] + cf6[2] * con.frame[6 + j]);
+            }
+            x.an = ft[k].load / b.weight;
+            x.at = norm(tan) / b.weight;
+            x.force = ft[k].force / b.weight;
+            x.pull = -ft[k].load / b.weight;
+            double r2 = 0.0, t2 = 0.0;
+            int full = 0, mns = 0;
+            for (std::size_t r = 0; r < b.posture_dofs.size() && r < b.posture_res.size(); ++r) {
+              const int i = b.posture_dofs[r];
+              if (b.dof_leg(i) != l)
+                continue;
+              const double mx = body.dofs[i].max_torque_model;
+              r2 += (b.posture_res[r] / mx) * (b.posture_res[r] / mx);
+              t2 += (b.posture_tau[r] / mx) * (b.posture_tau[r] / mx);
+            }
+            const std::size_t nm = b.posture_mns.size();
+            if (b.posture_G.size() == b.posture_dofs.size() * nm)
+              for (std::size_t c = 0; c < nm; ++c) {
+                bool mine = false;
+                for (std::size_t r = 0; r < b.posture_dofs.size() && !mine; ++r)
+                  mine = b.dof_leg(b.posture_dofs[r]) == l && b.posture_G[r * nm + c] != 0.0;
+                if (!mine)
+                  continue;
+                ++mns;
+                full += b.posture_e[c] > 0.99;
+              }
+            x.res = std::sqrt(r2);
+            x.ask = std::sqrt(t2);
+            x.full = mns ? static_cast<double>(full) / mns : 0.0;
+            x.n = 1;
+          }
+          ring.push_back(a);
+          const std::size_t keep = static_cast<std::size_t>(300.0 / 1.0);
+          if (ring.size() > keep)
+            ring.erase(ring.begin());
+        };
+        double next_sample = 0.0;
+        const auto each = [&] {
+          trace(b);
+          if (!other) {
+            const int g = b.off_surface_geom(p.name);
+            if (g >= 0) {
+              other = true;
+              other_ms = (b.w.now_ms - tilt_end_ms) / time_stretch();
+              const char *gn = mj_id2name(b.w.m, mjOBJ_GEOM, g);
+              other_geom = gn ? gn : std::to_string(g);
+            }
+          }
+          if (!other && b.w.now_ms / time_stretch() >= next_sample) {
+            next_sample += 1.0;
+            sample();
+          }
+        };
+        const long clamp0 = static_cast<long>(b.fly().legs.clamped_steps());
+        b.tilt(p, each);
+        const auto on0 = b.pads_on_surface(p.name);
+        std::array<V, 6> at0{};
+        for (int l = 0; l < 6; ++l)
+          at0[static_cast<std::size_t>(l)] = b.pad_at(l);
+        double body_max = 0.0;
+        std::string body_geom;
+        b.run(1000.0, [&] {
+          each();
+          std::string top;
+          const double bb = b.body_bearing_bw(nullptr, &top);
+          if (bb > body_max) {
+            body_max = bb;
+            body_geom = top;
+          }
+        });
+        const auto on1 = b.pads_on_surface(p.name);
+        int pads0 = 0, pads1 = 0;
+        double slip = 0.0;
+        for (int l = 0; l < 6; ++l) {
+          const auto k = static_cast<std::size_t>(l);
+          pads0 += on0[k];
+          pads1 += on1[k];
+          if (on0[k] && on1[k])
+            slip = std::max(slip, norm(b.pad_at(l) + at0[k] * -1.0) / kBodyScale * 1e3);
+        }
+        const bool held = b.finite() && pads1 >= 3 && slip < 0.1 && !other && body_max <= kBodyBearingBw;
+        std::array<Acc, 6> m{};
+        for (const auto &a : ring)
+          for (std::size_t k = 0; k < 6; ++k) {
+            m[k].tn += a[k].tn, m[k].tt += a[k].tt, m[k].an += a[k].an, m[k].at += a[k].at;
+            m[k].force += a[k].force, m[k].pull += a[k].pull, m[k].res += a[k].res, m[k].ask += a[k].ask;
+            m[k].full += a[k].full;
+            ++m[k].n;
+          }
+        const long clamps = static_cast<long>(b.fly().legs.clamped_steps()) - clamp0;
+        // the limit: the worst pad margin (holding force less pull, bw) and the worst fit
+        double worst_margin = 1e9, worst_res = 0.0, worst_full = 0.0;
+        int wm = -1, wr = -1;
+        o << "{\"fly\":\"" << sex(s) << "\",\"pose\":\"" << p.name << "\",\"ltm_hz\":" << ltm << ",\"mode\":\""
+          << b.cap_mode << "\",\"held\":" << (held ? "true" : "false") << ",\"pads_at_tilt\":" << pads0
+          << ",\"pads_end\":" << pads1 << ",\"foot_slip_mm\":" << slip
+          << ",\"other_surface_ms\":" << (other ? std::to_string(other_ms) : "null") << ",\"other_geom\":\""
+          << other_geom << "\",\"body_bearing_max_bw\":" << body_max << ",\"body_bearing_geom\":\"" << body_geom
+          << "\",\"clamped_steps\":" << clamps << ",\"tilt_ms\":" << Bench::tilt_real_ms()
+          << ",\"window\":\"last 300 ms before the end or the first other-surface touch\",\"legs\":[";
+        for (int l = 0; l < 6; ++l) {
+          const auto k = static_cast<std::size_t>(l);
+          const double nn = std::max(1L, m[k].n);
+          const double margin = (m[k].force - m[k].pull) / nn;
+          if (m[k].n && b.cap_stance[k] && margin < worst_margin) {
+            worst_margin = margin;
+            wm = l;
+          }
+          if (m[k].res / nn > worst_res) {
+            worst_res = m[k].res / nn;
+            worst_full = m[k].full / nn;
+            wr = l;
+          }
+          o << (l ? "," : "") << "{\"leg\":\"" << nm_webots::fly::kLegPrefix[l] << "\",\"stance_end\":"
+            << static_cast<int>(on1[k]) << ",\"above_com\":" << static_cast<int>(b.cap_above[k])
+            << ",\"target_normal_bw\":" << m[k].tn / nn << ",\"target_shear_bw\":" << m[k].tt / nn
+            << ",\"achieved_normal_bw\":" << m[k].an / nn << ",\"achieved_shear_bw\":" << m[k].at / nn
+            << ",\"pad_force_bw\":" << m[k].force / nn << ",\"pad_pull_bw\":" << m[k].pull / nn
+            << ",\"fit_missing\":" << m[k].res / nn << ",\"fit_asked\":" << m[k].ask / nn
+            << ",\"mns_full\":" << m[k].full / nn << "}";
+        }
+        o << "]}\n";
+        o.flush();
+        std::string limit = "none";
+        if (!held) {
+          if (wm >= 0 && worst_margin < 0.0)
+            limit = std::string("pad law: ") + nm_webots::fly::kLegPrefix[wm] + " pulled beyond its holding force";
+          else if (wr >= 0 && worst_full > 0.5)
+            limit = std::string("muscles: ") + nm_webots::fly::kLegPrefix[wr] + " fit short with its MNs saturated";
+          else if (clamps > 0)
+            limit = "torque clamp";
+          else
+            limit = "not attributed (see capability.jsonl)";
+        }
+        std::printf("     capability %s (%s): %s, pads %d -> %d, slip %.3f mm%s%s, body bearing %.4f bw, worst pad "
+                    "margin %.3f bw (%s), worst fit missing %.3f of max (%s, MNs full %.2f), clamps %ld; limit: %s\n",
+                    name.c_str(), b.cap_mode.c_str(), held ? "HOLDS" : "falls", pads0, pads1, slip,
+                    other ? ", touched " : "", other ? (other_geom + " at " + std::to_string(std::lround(other_ms)) + " ms").c_str() : "",
+                    body_max, wm >= 0 ? worst_margin : 0.0, wm >= 0 ? nm_webots::fly::kLegPrefix[wm] : "-", worst_res,
+                    wr >= 0 ? nm_webots::fly::kLegPrefix[wr] : "-", worst_full, clamps, limit.c_str());
+        check(b.finite(), "capability " + name + ": finite");
+        b.cap_pose.clear();
+      }
+    }
+  b.posture = saved;
+  b.cap_pose.clear();
 }
 
 // Pull-off forces on the acrylic lid without gravity: one foot along the normal and along
@@ -3011,7 +3387,7 @@ void test_tension(Bench &b, const std::string &out) {
 
 int main(int argc, char **argv) {
   if (argc < 6) {
-    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|rebora|step|floor|senses|walk|tension|fly_contact...\n");
+    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|rebora|step|floor|senses|walk|tension|fly_contact|capability...\n");
     return 2;
   }
   // Wall-clock cost (diagnostic): MuJoCo's control callback runs once per mj_step and mj_forward,
@@ -3050,6 +3426,8 @@ int main(int argc, char **argv) {
       test_fti_cal(b, out);
     else if (t == "fly_contact")
       test_fly_contact(b, out);
+    else if (t == "capability")
+      test_capability(b, out);
     else if (t.rfind("diag:", 0) == 0)
       test_diag(b, out, t);
     else {
