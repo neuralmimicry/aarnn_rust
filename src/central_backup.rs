@@ -68,6 +68,114 @@ pub struct BackupEntry {
     /// Set when the file was found missing or corrupt; never selected again.
     #[serde(default)]
     pub invalid: bool,
+    /// AARNN depth the snapshot's depth controller ran at, recorded when the
+    /// backup was written or registered (absent in older entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aarnn_depth: Option<u32>,
+    /// Estimated peak memory of a worker loading this file on the legacy
+    /// load path ([`crate::runner::LOAD_MEMORY_MODEL_LEGACY`], the costliest,
+    /// from the file's metadata), sent with the load so the worker's load
+    /// budget admits it by that rather than by a multiple of its size
+    /// (absent in older entries). It always means the legacy path: every
+    /// release reads this field, and one that predates a cheaper load path
+    /// declares it to any worker (a rolled-back orchestrator to rolled-back
+    /// workers, which build the configured network before the import).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_memory_bytes: Option<u64>,
+    /// The peak on the load path [`Self::load_memory_model`] names, cheaper
+    /// than [`Self::load_memory_bytes`] (absent in entries written before
+    /// it). Declared only by a build whose own model is that one
+    /// ([`Self::load_memory_bytes_for_this_build`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_load_memory_bytes: Option<u64>,
+    /// The `LOAD_MEMORY_MODEL_*` bits [`Self::current_load_memory_bytes`]
+    /// was estimated for: [`crate::runner::LOAD_MEMORY_MODEL_CURRENT`] of
+    /// the build that wrote the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_memory_model: Option<u32>,
+    /// The point-only reconstruction the file's import routes, and what
+    /// its load peaks charge for it
+    /// ([`crate::runner::PointReconstructionCharge`]): sent with its load,
+    /// so that a worker whose own budget routes more charges itself the
+    /// difference. Absent when it routes none, and in older entries (the
+    /// peaks' own charge then stands).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_reconstruction: Option<crate::runner::PointReconstructionCharge>,
+}
+
+impl BackupEntry {
+    /// The entry's load peak on this build's load path
+    /// ([`crate::runner::LOAD_MEMORY_MODEL_CURRENT`]): the current figure
+    /// when the entry's was estimated for exactly this model, else the
+    /// legacy one. A figure for another model is not this build's: one
+    /// with fewer bits is costlier, but one with more (a newer build's) may
+    /// be cheaper than this build's path.
+    pub fn load_memory_bytes_for_this_build(&self) -> Option<u64> {
+        match (self.load_memory_model, self.current_load_memory_bytes) {
+            (Some(model), Some(bytes)) if model == crate::runner::LOAD_MEMORY_MODEL_CURRENT => {
+                Some(bytes)
+            }
+            _ => self.load_memory_bytes,
+        }
+    }
+
+    /// Records `peaks` as the entry's load peaks.
+    pub fn set_load_memory(&mut self, peaks: Option<SnapshotLoadPeaks>) {
+        self.load_memory_bytes = peaks.map(|peaks| peaks.legacy);
+        self.current_load_memory_bytes = peaks.map(|peaks| peaks.current);
+        self.load_memory_model = peaks.map(|_| crate::runner::LOAD_MEMORY_MODEL_CURRENT);
+        self.point_reconstruction = peaks
+            .map(|peaks| peaks.reconstruction)
+            .filter(|reconstruction| reconstruction.connections > 0);
+    }
+}
+
+/// A snapshot file's estimated load peaks: on the legacy load path and on
+/// this build's ([`snapshot_load_memory_bytes_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotLoadPeaks {
+    pub legacy: u64,
+    pub current: u64,
+    /// The point-only reconstruction both peaks charge.
+    pub reconstruction: crate::runner::PointReconstructionCharge,
+}
+
+impl SnapshotLoadPeaks {
+    /// The peaks of loading the file as a load whose legacy path builds
+    /// `build` before a dense import (its network's model,
+    /// [`crate::runner::LegacyBuild`]).
+    pub fn of(
+        metadata: &crate::runner::SnapshotMetadata,
+        bytes: u64,
+        build: crate::runner::LegacyBuild,
+    ) -> Self {
+        Self {
+            legacy: crate::runner::worker_load_peak_for_build(
+                metadata,
+                bytes,
+                crate::runner::LOAD_MEMORY_MODEL_LEGACY,
+                build,
+            ),
+            current: snapshot_load_memory_bytes(metadata, bytes),
+            reconstruction: crate::runner::PointReconstructionCharge::of_snapshot(metadata),
+        }
+    }
+}
+
+/// Peak memory of a worker loading a snapshot file of `bytes` with
+/// `metadata` ([`crate::runner::RunnerMemoryEstimate::worker_load_peak`]).
+pub fn snapshot_load_memory_bytes(metadata: &crate::runner::SnapshotMetadata, bytes: u64) -> u64 {
+    snapshot_load_memory_bytes_for(metadata, bytes, crate::runner::LOAD_MEMORY_MODEL_CURRENT)
+}
+
+/// [`snapshot_load_memory_bytes`] on a worker whose load path has the bits
+/// `model` ([`crate::runner::worker_load_peak_for`]).
+pub fn snapshot_load_memory_bytes_for(
+    metadata: &crate::runner::SnapshotMetadata,
+    bytes: u64,
+    model: u32,
+) -> u64 {
+    crate::runner::worker_load_peak_for(metadata, bytes, model)
 }
 
 /// All backups of one network.
@@ -82,6 +190,75 @@ pub struct BackupCatalog {
     /// are no restore points, and loads issued before it are reissued.
     #[serde(default)]
     pub replaced_at_ms: u64,
+    /// Operator forced restores already applied (`NM_OWNER_BACKUP_FORCE_RESTORE`):
+    /// each (node, seq), or (node, SHA-256) for an import, is applied once,
+    /// never again on a later start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_restores: Vec<AppliedForcedRestore>,
+    /// Files registered from `NM_OWNER_BACKUP_FORCE_RESTORE` imports, so a
+    /// later start recognises an import without reading it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<ImportedFile>,
+}
+
+/// An import file as the operator placed it: its path under the store,
+/// size and modification time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSource {
+    pub path: String,
+    pub bytes: u64,
+    pub modified_ms: u64,
+}
+
+impl ImportSource {
+    /// The file at `path` under `root` as it is now (`None` if absent).
+    pub fn stat(root: &Path, path: &str) -> Option<Self> {
+        let metadata = std::fs::metadata(root.join(path)).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let modified_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_millis() as u64);
+        Some(Self {
+            path: path.to_owned(),
+            bytes: metadata.len(),
+            modified_ms,
+        })
+    }
+
+    /// Whether this records the file `now` describes at `path`: the same
+    /// size and time, or the file is gone (it was moved into the store).
+    fn matches(&self, path: &str, now: Option<&ImportSource>) -> bool {
+        self.path == path
+            && now.is_none_or(|now| self.bytes == now.bytes && self.modified_ms == now.modified_ms)
+    }
+}
+
+/// A registered import: the file it came from and the entry it became.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportedFile {
+    pub source: ImportSource,
+    pub seq: u64,
+    pub sha256: String,
+}
+
+/// A forced restore the node applied (it reported the forced load).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppliedForcedRestore {
+    pub node: String,
+    pub seq: u64,
+    pub applied_at_ms: u64,
+    /// An import's SHA-256: the directive's key, so a re-deploy with the
+    /// variable still set neither imports nor applies it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// The import file it came from (an import given without a SHA-256 is
+    /// recognised by it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<ImportSource>,
 }
 
 impl BackupCatalog {
@@ -92,7 +269,73 @@ impl BackupCatalog {
             next_seq: 1,
             entries: Vec::new(),
             replaced_at_ms: 0,
+            forced_restores: Vec::new(),
+            imports: Vec::new(),
         }
+    }
+
+    /// The SHA-256 the import at `path` was registered with, if this file
+    /// (`now`, `None` when it is gone) was registered before and its entry
+    /// is intact.
+    pub fn imported_sha256(&self, path: &str, now: Option<&ImportSource>) -> Option<&str> {
+        self.imports
+            .iter()
+            .filter(|imported| imported.source.matches(path, now))
+            .filter(|imported| {
+                self.entry(imported.seq)
+                    .is_some_and(|entry| !entry.invalid && entry.sha256 == imported.sha256)
+            })
+            .max_by_key(|imported| imported.seq)
+            .map(|imported| imported.sha256.as_str())
+    }
+
+    /// Whether the forced restore of `node` from this import file (`path`
+    /// as it is `now`) was already applied, when no SHA-256 identifies it.
+    pub fn forced_import_file_applied(
+        &self,
+        node: &str,
+        path: &str,
+        now: Option<&ImportSource>,
+    ) -> Option<&AppliedForcedRestore> {
+        self.forced_restores.iter().find(|applied| {
+            applied.node == node
+                && applied
+                    .import
+                    .as_ref()
+                    .is_some_and(|source| source.matches(path, now))
+        })
+    }
+
+    /// Whether the forced restore of `node` from `seq` was already applied.
+    pub fn forced_restore_applied(&self, node: &str, seq: u64) -> Option<&AppliedForcedRestore> {
+        self.forced_restores
+            .iter()
+            .find(|applied| applied.node == node && applied.seq == seq)
+    }
+
+    /// Whether the forced restore of `node` from the import with this
+    /// SHA-256 was already applied.
+    pub fn forced_import_applied(&self, node: &str, sha256: &str) -> Option<&AppliedForcedRestore> {
+        self.forced_restores
+            .iter()
+            .find(|applied| applied.node == node && applied.sha256.as_deref() == Some(sha256))
+    }
+
+    /// The newest intact entry with this SHA-256.
+    pub fn newest_with_sha256(&self, sha256: &str) -> Option<&BackupEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.invalid && entry.sha256 == sha256)
+            .max_by_key(|entry| entry.seq)
+    }
+
+    /// Execution layers the catalog's entries name (at least one).
+    pub fn layer_count(&self) -> u32 {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.layers.iter().copied())
+            .max()
+            .map_or(1, |layer| layer + 1)
     }
 
     /// Entries that can be restored: intact, and newer than the last
@@ -163,6 +406,37 @@ impl BackupCatalog {
             .filter(|layer| !self.is_restore_point(entry, *layer))
             .collect();
         Some((entry, replicas))
+    }
+
+    /// Active layers per node for a network without issued loads: each layer
+    /// on its restore point's source node (an entry's layers stay
+    /// together); layers without a restore point go to the node holding most
+    /// layers (ties: smallest id). Empty when no layer has a restore point.
+    pub fn seed_placement(&self, num_layers: u32) -> BTreeMap<String, Vec<u32>> {
+        let mut placement = BTreeMap::<String, Vec<u32>>::new();
+        let mut orphans = Vec::new();
+        for layer in 0..num_layers.max(1) {
+            match self
+                .latest_for_layer(layer)
+                .filter(|entry| !entry.source_node.is_empty())
+            {
+                Some(entry) => placement
+                    .entry(entry.source_node.clone())
+                    .or_default()
+                    .push(layer),
+                None => orphans.push(layer),
+            }
+        }
+        if let Some(home) = placement
+            .iter()
+            .max_by(|left, right| left.1.len().cmp(&right.1.len()).then(right.0.cmp(left.0)))
+            .map(|(node_id, _)| node_id.clone())
+            && let Some(layers) = placement.get_mut(&home)
+        {
+            layers.extend(orphans);
+            layers.sort_unstable();
+        }
+        placement
     }
 
     /// The entry to hold as a network's whole-network payload after an
@@ -273,9 +547,13 @@ pub fn backup_file_name(seq: u64, layers: &[u32]) -> String {
     format!("b{seq:08}-l{layers}.snapshot.json")
 }
 
-/// A network id as a directory name.
+/// A network id as a directory name: one path component directly under
+/// the store root. Characters other than ASCII letters, digits, `-`, `_` and
+/// `.` become `_`; an id that would then name the root itself or its parent
+/// (empty, `.` or `..`), or the archive of retired generations
+/// ([`RETIRED_ARCHIVE_DIR`], for example `#retired`), is prefixed with `_`.
 pub fn safe_name(network_id: &str) -> String {
-    network_id
+    let name: String = network_id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -284,7 +562,214 @@ pub fn safe_name(network_id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    match name.as_str() {
+        "" | "." | ".." | RETIRED_ARCHIVE_DIR => format!("_{name}"),
+        _ => name,
+    }
+}
+
+/// How [`link_new`] gave a file its new name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewName {
+    /// A hard link, then the old name unlinked: never replaces a file.
+    Linked,
+    /// `renameat2(RENAME_NOREPLACE)`, where the filesystem has no hard
+    /// links: never replaces a file.
+    RenamedNoReplace,
+    /// Neither is supported: a check that `to` is free, then a rename. A
+    /// file created between the two would be replaced (logged once per
+    /// filesystem as an `[alert]`).
+    CheckedRename,
+}
+
+/// Give the file `from` the new name `to` without replacing a file already
+/// there (`AlreadyExists` when `to` exists). Blocking. Both names must be on
+/// one filesystem. Backups never stop for want of a filesystem feature:
+///
+/// 1. a hard link, then `from` is unlinked;
+/// 2. where hard links are refused (`EPERM`, `EXDEV`, `ENOTSUP`),
+///    `renameat2(RENAME_NOREPLACE)`;
+/// 3. where that flag is unsupported (`EINVAL`, as the NFS client answers,
+///    `ENOSYS`, `ENOTSUP`), a check that `to` is free and a rename, with an
+///    `[alert]` once per filesystem that the guarantee is weakened. Only
+///    `NotFound` means free: any other error of the check (`EIO`,
+///    `ESTALE`, `EACCES`) is returned and nothing is renamed.
+pub fn link_new(from: &Path, to: &Path) -> std::io::Result<NewName> {
+    static WEAKENED: std::sync::OnceLock<std::sync::Mutex<HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    link_new_with(
+        from,
+        to,
+        NewNamePrimitives {
+            link: |from: &Path, to: &Path| std::fs::hard_link(from, to),
+            rename_noreplace,
+            probe: |to: &Path| std::fs::symlink_metadata(to).map(|_| ()),
+            weakened: WEAKENED.get_or_init(Default::default),
+        },
+    )
+}
+
+/// What [`link_new`] does to the filesystem (tests force each fallback).
+struct NewNamePrimitives<'a, L, R, P> {
+    link: L,
+    rename_noreplace: R,
+    /// `Ok` when `to` exists.
+    probe: P,
+    /// The filesystems (devices) already alerted as weakened.
+    weakened: &'a std::sync::Mutex<HashSet<u64>>,
+}
+
+/// [`link_new`] with its primitives given.
+fn link_new_with<L, R, P>(
+    from: &Path,
+    to: &Path,
+    primitives: NewNamePrimitives<'_, L, R, P>,
+) -> std::io::Result<NewName>
+where
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    R: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    P: FnOnce(&Path) -> std::io::Result<()>,
+{
+    let NewNamePrimitives {
+        link,
+        rename_noreplace,
+        probe,
+        weakened,
+    } = primitives;
+    let how = match link(from, to) {
+        Ok(()) => {
+            if let Err(error) = std::fs::remove_file(from) {
+                // The file is in place under `to`; `from` is only a second
+                // name.
+                nm_err!(
+                    "[warn] cannot unlink {} after linking it to {}: {}",
+                    from.display(),
+                    to.display(),
+                    error
+                );
+            }
+            NewName::Linked
+        }
+        Err(link_error) if hard_links_refused(&link_error) => match rename_noreplace(from, to) {
+            Ok(()) => NewName::RenamedNoReplace,
+            Err(rename_error) if no_replace_unsupported(&rename_error) => {
+                if weakened_on(weakened, to) {
+                    nm_err!(
+                        "[alert] Owner backups: in {} neither a hard link ({}) nor RENAME_NOREPLACE ({}) places a new file; new files there are placed with a check, then a rename, so the guarantee that no file is ever replaced is weakened (a file created between the two would be replaced)",
+                        to.parent().unwrap_or(to).display(),
+                        link_error,
+                        rename_error
+                    );
+                }
+                // Only a name that does not exist is free: a check that
+                // fails any other way (EIO, ESTALE, EACCES) says nothing,
+                // and a rename then could replace a file.
+                match probe(to) {
+                    Ok(()) => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                std::fs::rename(from, to)?;
+                NewName::CheckedRename
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
+    if let Some(parent) = to.parent()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(how)
+}
+
+/// The filesystem refuses hard links (as opposed to `to` existing or
+/// `from` missing). `EPERM` is also what `fs.protected_hardlinks` gives
+/// for a file this user does not own, and what an immutable or append-only
+/// file gives: not a filesystem without links, but falling through is
+/// still safe, since neither later step ever replaces a file (the logged
+/// errno tells them apart).
+fn hard_links_refused(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EPERM | libc::EXDEV | libc::EOPNOTSUPP)
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::CrossesDevices
+        )
+    }
+}
+
+/// `RENAME_NOREPLACE` is not supported here (the NFS client answers
+/// `EINVAL`): never a hard failure, the next step is taken.
+fn no_replace_unsupported(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+        ) || error.kind() == std::io::ErrorKind::Unsupported
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        error.kind() == std::io::ErrorKind::Unsupported
+    }
+}
+
+/// Rename `from` to `to` unless `to` exists (`renameat2`, Linux 3.15+).
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Whether the weakened guarantee is news for the filesystem of `to` (its
+/// first check-then-rename there), as recorded in `seen`.
+fn weakened_on(seen: &std::sync::Mutex<HashSet<u64>>, to: &Path) -> bool {
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(to.parent().unwrap_or(to)).map_or(0, |metadata| metadata.dev())
+    };
+    #[cfg(not(unix))]
+    let device = 0;
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(device)
 }
 
 pub fn network_dir(root: &Path, network_id: &str) -> PathBuf {
@@ -329,22 +814,60 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// A network's catalog file.
+pub fn catalog_path(root: &Path, network_id: &str) -> PathBuf {
+    network_dir(root, network_id).join(CATALOG_FILE)
+}
+
+/// Why a network's catalog, which exists, could not be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogUnavailable {
+    /// It could not be read: an I/O error, the backup root on an
+    /// unavailable or hung mount. Reading it again may work.
+    Unreadable(String),
+    /// It was read but does not decode, or belongs to another network: it
+    /// is used once it changes.
+    Undecodable(String),
+}
+
+impl std::fmt::Display for CatalogUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(reason) | Self::Undecodable(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Read a network's catalog (`Ok(None)` when it has none yet).
 pub fn load_catalog(root: &Path, network_id: &str) -> Result<Option<BackupCatalog>, String> {
-    let path = network_dir(root, network_id).join(CATALOG_FILE);
+    read_catalog(root, network_id).map_err(|error| error.to_string())
+}
+
+/// [`load_catalog`], saying whether a failure was a read or a decode.
+pub fn read_catalog(
+    root: &Path,
+    network_id: &str,
+) -> Result<Option<BackupCatalog>, CatalogUnavailable> {
+    let path = catalog_path(root, network_id);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        Err(error) => {
+            return Err(CatalogUnavailable::Unreadable(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
     };
-    let catalog: BackupCatalog = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    let catalog: BackupCatalog = serde_json::from_slice(&bytes).map_err(|error| {
+        CatalogUnavailable::Undecodable(format!("cannot parse {}: {error}", path.display()))
+    })?;
     if catalog.network_id != network_id {
-        return Err(format!(
+        return Err(CatalogUnavailable::Undecodable(format!(
             "{} belongs to network {}, not {network_id}",
             path.display(),
             catalog.network_id
-        ));
+        )));
     }
     Ok(Some(catalog))
 }
@@ -356,6 +879,9 @@ pub fn save_catalog(root: &Path, catalog: &BackupCatalog) -> Result<(), String> 
 }
 
 /// Every catalog under `root` (unreadable ones are reported, not fatal).
+/// A retired network's directory (it holds [`RETIRED_FILE`]) and the
+/// archive of retired generations ([`RETIRED_ARCHIVE_DIR`]) are skipped: a
+/// retired network is never restored (see [`load_tombstones`]).
 pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
     let mut catalogs = Vec::new();
     let mut errors = Vec::new();
@@ -363,6 +889,13 @@ pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
         return (catalogs, errors);
     };
     for directory in directories.flatten() {
+        // `symlink_metadata`: a dangling or unreadable tombstone still
+        // retires its directory (fail closed).
+        if directory.file_name() == RETIRED_ARCHIVE_DIR
+            || std::fs::symlink_metadata(directory.path().join(RETIRED_FILE)).is_ok()
+        {
+            continue;
+        }
         let path = directory.path().join(CATALOG_FILE);
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
@@ -374,6 +907,344 @@ pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
     }
     catalogs.sort_by(|a, b| a.network_id.cmp(&b.network_id));
     (catalogs, errors)
+}
+
+/// A retired network's tombstone, inside its backup directory. Its
+/// directory is kept as it was (catalog and backup files included): nothing
+/// is ever deleted, and the network is never restored or registered again
+/// until a new release of the same id moves the directory aside
+/// ([`archive_retired_generation`]).
+pub const RETIRED_FILE: &str = "retired.json";
+/// A retired network's catalog, renamed from [`CATALOG_FILE`] once it is
+/// retired so that a release that predates tombstones (a rollback) does not
+/// restore it. Renamed back by hand to undo a retire.
+pub const RETIRED_CATALOG_FILE: &str = "catalog.retired.json";
+/// Directory under the store root that holds retired generations, each
+/// moved aside when a new release of its network id arrived.
+pub const RETIRED_ARCHIVE_DIR: &str = "_retired";
+/// Current tombstone format.
+pub const TOMBSTONE_VERSION: u32 = 1;
+/// [`RetiredNetwork::backup_used`]: a backup the retire took (or confirmed
+/// current) itself.
+pub const RETIRE_BACKUP_FINAL: &str = "final";
+/// [`RetiredNetwork::backup_used`]: the newest confirmed backups already in
+/// the store.
+pub const RETIRE_BACKUP_LATEST: &str = "latest";
+
+/// Which source a network release was built from, as its startup (fleet)
+/// spec declares it: the pinned SHA-256 of the source snapshot and of the
+/// prepared (staged) copy. Lower-case hex.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_sha256: Option<String>,
+}
+
+impl ReleaseIdentity {
+    /// The declared digests, if any.
+    pub fn hashes(&self) -> impl Iterator<Item = &str> {
+        self.source_sha256
+            .iter()
+            .chain(self.prepared_sha256.iter())
+            .map(String::as_str)
+    }
+
+    pub fn is_known(&self) -> bool {
+        self.hashes().next().is_some()
+    }
+}
+
+/// A declared SHA-256: 64 hexadecimal digits, returned in lower case.
+pub fn normalize_sha256(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(format!(
+            "{value:?} is not a SHA-256 (64 hexadecimal digits)"
+        ))
+    }
+}
+
+/// One layer group's restore point when its network was retired.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredRestorePoint {
+    pub seq: u64,
+    pub sha256: String,
+    pub layers: Vec<u32>,
+    pub file: String,
+    pub step: u64,
+    pub source_node: String,
+}
+
+/// A retired network's tombstone ([`RETIRED_FILE`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RetiredNetwork {
+    pub version: u32,
+    pub network_id: String,
+    pub retired_at_ms: u64,
+    pub reason: String,
+    /// [`RETIRE_BACKUP_FINAL`] or [`RETIRE_BACKUP_LATEST`].
+    pub backup_used: String,
+    /// The newest of its restore points.
+    pub last_backup_seq: u64,
+    pub last_backup_sha256: String,
+    /// The restore point of every layer when it was retired.
+    #[serde(default)]
+    pub restore_points: Vec<RetiredRestorePoint>,
+    /// The retired generation's source identity, when the spec it was
+    /// registered from declared one (`null`: unknown, for example a
+    /// network registered from a worker's report).
+    #[serde(default)]
+    pub source_sha256: Option<String>,
+    #[serde(default)]
+    pub prepared_sha256: Option<String>,
+    /// Nodes sent the unload when it was retired.
+    #[serde(default)]
+    pub holders: Vec<String>,
+    /// The tombstone could not be read: the network stays retired, its
+    /// identity unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+    /// The directory (under the store root) the tombstone is in.
+    #[serde(skip)]
+    pub directory: String,
+}
+
+/// Whether a spec for a retired network id is a new release of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseDecision {
+    /// Its declared source differs from the retired generation's: the old
+    /// directory is moved aside and the network starts fresh.
+    NewRelease,
+    /// The same generation, or one that cannot be told from it: it stays
+    /// retired (the reason says which).
+    StaysRetired(String),
+}
+
+impl RetiredNetwork {
+    /// Every digest that identifies the retired generation: its declared
+    /// source and prepared copy, and its backups.
+    fn digests(&self) -> BTreeSet<&str> {
+        self.source_sha256
+            .iter()
+            .chain(self.prepared_sha256.iter())
+            .map(String::as_str)
+            .chain(std::iter::once(self.last_backup_sha256.as_str()))
+            .chain(
+                self.restore_points
+                    .iter()
+                    .map(|point| point.sha256.as_str()),
+            )
+            .filter(|digest| !digest.is_empty())
+            .collect()
+    }
+
+    /// A spec declaring `declared` for this network id: a new release only
+    /// when its deciding digest is none of the retired generation's
+    /// ([`Self::digests`]). The prepared (staged) copy is what is loaded, so
+    /// when the spec declares `prepared_sha256` that alone decides: the same
+    /// source prepared anew (a fixed import) is a new release. Otherwise its
+    /// `source_sha256` decides. A spec that declares neither cannot be told
+    /// from the retired generation, so it stays retired; so does a network
+    /// whose tombstone is unreadable (its generation is unknown).
+    pub fn release_decision(&self, declared: &ReleaseIdentity) -> ReleaseDecision {
+        if self.unreadable {
+            // Fail closed: its generation cannot be compared with any spec.
+            return ReleaseDecision::StaysRetired(format!(
+                "its tombstone is unreadable ({}); repair it, or move its directory aside by hand, before a new release",
+                self.reason
+            ));
+        }
+        if !declared.is_known() {
+            return ReleaseDecision::StaysRetired(
+                "its spec declares no source_sha256 or prepared_sha256, so it cannot be told from the retired generation".to_owned(),
+            );
+        }
+        let (kind, digest) = match (&declared.prepared_sha256, &declared.source_sha256) {
+            (Some(prepared), _) => ("prepared_sha256", prepared.as_str()),
+            (None, Some(source)) => ("source_sha256", source.as_str()),
+            (None, None) => unreachable!("a known identity declares a digest"),
+        };
+        if self.digests().contains(digest) {
+            return ReleaseDecision::StaysRetired(format!(
+                "its spec's {kind} {digest} is the retired generation's"
+            ));
+        }
+        ReleaseDecision::NewRelease
+    }
+}
+
+/// A network's tombstone file.
+pub fn tombstone_path(root: &Path, network_id: &str) -> PathBuf {
+    network_dir(root, network_id).join(RETIRED_FILE)
+}
+
+/// Write a tombstone into its network's directory (blocking, atomic).
+pub fn write_tombstone(root: &Path, tombstone: &RetiredNetwork) -> Result<PathBuf, String> {
+    let path = tombstone_path(root, &tombstone.network_id);
+    let bytes = serde_json::to_vec_pretty(tombstone).map_err(|error| error.to_string())?;
+    atomic_write(&path, &bytes)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(path)
+}
+
+/// Rename a retired network's catalog to [`RETIRED_CATALOG_FILE`]
+/// (blocking), so a release that predates tombstones does not restore it.
+/// A rename that never replaces a file; nothing is deleted. Returns whether
+/// a catalog was renamed.
+pub fn retire_catalog(root: &Path, directory: &str) -> Result<bool, String> {
+    let from = root.join(directory).join(CATALOG_FILE);
+    let to = root.join(directory).join(RETIRED_CATALOG_FILE);
+    match link_new(&from, &to) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot rename {} to {}: {error}",
+            from.display(),
+            to.display()
+        )),
+    }
+}
+
+/// Every tombstone under `root`, by network id (blocking). A tombstone that
+/// cannot be read still retires its directory's network (fail closed): its
+/// id is taken from the directory's catalog, else from the directory name.
+pub fn load_tombstones(root: &Path) -> (BTreeMap<String, RetiredNetwork>, Vec<String>) {
+    let mut retired = BTreeMap::new();
+    let mut errors = Vec::new();
+    let directories = match std::fs::read_dir(root) {
+        Ok(directories) => directories,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (retired, errors);
+        }
+        Err(error) => {
+            errors.push(format!(
+                "cannot list {}: {error}; its retired networks are not known, so a worker reporting one would register it again",
+                root.display()
+            ));
+            return (retired, errors);
+        }
+    };
+    for directory in directories.flatten() {
+        let name = directory.file_name().to_string_lossy().into_owned();
+        if name == RETIRED_ARCHIVE_DIR {
+            continue;
+        }
+        let path = directory.path().join(RETIRED_FILE);
+        // Present at all (even a dangling link): the directory is retired.
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                errors.push(format!("cannot read {}: {error}", path.display()));
+                Vec::new()
+            }
+        };
+        let mut tombstone = match serde_json::from_slice::<RetiredNetwork>(&bytes) {
+            Ok(tombstone) if !tombstone.network_id.is_empty() => tombstone,
+            parsed => {
+                match parsed {
+                    Err(error) if !bytes.is_empty() => {
+                        errors.push(format!("cannot parse {}: {error}", path.display()));
+                    }
+                    Ok(_) => errors.push(format!("{} names no network", path.display())),
+                    Err(_) => {}
+                }
+                let network_id = [CATALOG_FILE, RETIRED_CATALOG_FILE]
+                    .into_iter()
+                    .find_map(|file| {
+                        std::fs::read(directory.path().join(file))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<BackupCatalog>(&bytes).ok())
+                    })
+                    .map_or_else(|| name.clone(), |catalog| catalog.network_id);
+                RetiredNetwork {
+                    version: TOMBSTONE_VERSION,
+                    network_id,
+                    retired_at_ms: 0,
+                    reason: format!("unreadable tombstone {}", path.display()),
+                    backup_used: String::new(),
+                    last_backup_seq: 0,
+                    last_backup_sha256: String::new(),
+                    restore_points: Vec::new(),
+                    source_sha256: None,
+                    prepared_sha256: None,
+                    holders: Vec::new(),
+                    unreadable: true,
+                    directory: String::new(),
+                }
+            }
+        };
+        if safe_name(&tombstone.network_id) != name {
+            errors.push(format!(
+                "{} names network {}, whose directory is {}; it retires that network",
+                path.display(),
+                tombstone.network_id,
+                safe_name(&tombstone.network_id)
+            ));
+        }
+        tombstone.directory = name;
+        retired.insert(tombstone.network_id.clone(), tombstone);
+    }
+    (retired, errors)
+}
+
+/// `20261223T000000Z`: a UTC time as a path component.
+pub fn utc_stamp(now_ms: u64) -> String {
+    let at = i64::try_from(now_ms / 1000)
+        .ok()
+        .and_then(|secs| time::OffsetDateTime::from_unix_timestamp(secs).ok())
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+/// Move a retired generation's directory (`directory`, under `root`) aside
+/// to `<root>/_retired/<directory>-<UTC time>/` with one rename, before a
+/// new release of its network id starts fresh (blocking). Nothing is
+/// deleted, and an existing archive is never replaced.
+pub fn archive_retired_generation(
+    root: &Path,
+    directory: &str,
+    now_ms: u64,
+) -> Result<PathBuf, String> {
+    let from = root.join(directory);
+    let archive = root.join(RETIRED_ARCHIVE_DIR);
+    std::fs::create_dir_all(&archive)
+        .map_err(|error| format!("cannot create {}: {error}", archive.display()))?;
+    let stamp = utc_stamp(now_ms);
+    let mut to = archive.join(format!("{directory}-{stamp}"));
+    let mut attempt = 1;
+    // rename(2) would replace an empty directory: never reuse a name.
+    while std::fs::symlink_metadata(&to).is_ok() {
+        to = archive.join(format!("{directory}-{stamp}-{attempt}"));
+        attempt += 1;
+    }
+    std::fs::rename(&from, &to).map_err(|error| {
+        format!(
+            "cannot move {} to {}: {error}",
+            from.display(),
+            to.display()
+        )
+    })?;
+    for parent in [&archive, &root.to_path_buf()] {
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+    Ok(to)
 }
 
 /// The load the orchestrator issued to one worker: what it carries and how
@@ -390,12 +1261,52 @@ pub struct LoadSourceRecord {
     pub seed: u64,
     /// Fingerprint of the complete load command.
     pub fingerprint: u64,
-    /// Backup entry the payload came from; `None` for the held payload.
+    /// Backup entry the payload came from; `None` for the held payload. For
+    /// a placement-only load, the entry the live state it keeps came from.
     pub backup_seq: Option<u64>,
     pub issued_at_ms: u64,
+    /// A placement-only load (empty payload): the load fingerprint of the
+    /// live state it changes, which the node reports until it applies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_base: Option<u64>,
+    /// Active layers whose live state on the node continues their
+    /// authoritative line: restored from their restore point (or from the
+    /// held payload when they had none), forced by an operator, adopted from
+    /// the node the restore point came from, or kept through placement-only
+    /// changes. Only these are backed up from the node. `None` for records
+    /// written before 12 Dec 2026 (see [`LoadSourceRecord::authoritative_layers`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authoritative: Option<Vec<u32>>,
+    /// A placement-only load: earlier fingerprints of the same live state
+    /// (earlier bases, and placement-only loads the worker may have applied
+    /// meanwhile), newest last. A node reporting one still runs that state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_chain: Vec<u64>,
+    /// Layers the node gained from a warm copy it held, and when that line
+    /// started (the change was issued): another node's backup of such a
+    /// layer written before then does not overtake the record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub promoted_at_ms: BTreeMap<u32, u64>,
+    /// The operator's forced restore from this backup issued this load: a
+    /// restarted orchestrator confirms it when the node reports the load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_seq: Option<u64>,
 }
 
+/// How many earlier fingerprints a placement-only record remembers.
+pub const PLACEMENT_CHAIN_MAX: usize = 8;
+
 impl LoadSourceRecord {
+    /// Whether a node reporting `reported` runs the live state this record
+    /// describes: its load, or (for a placement-only load) the state that
+    /// load changes, before or after an earlier change was applied.
+    pub fn runs_live_state(&self, reported: u64) -> bool {
+        reported != 0
+            && (reported == self.fingerprint
+                || self.placement_base == Some(reported)
+                || self.placement_chain.contains(&reported))
+    }
+
     pub fn describes(
         &self,
         hosted: &[u32],
@@ -428,6 +1339,222 @@ pub fn save_load_sources(
     let path = network_dir(root, network_id).join(LOAD_SOURCES_FILE);
     let bytes = serde_json::to_vec_pretty(records).map_err(|error| error.to_string())?;
     atomic_write(&path, &bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// The operator-configured settings of a network, recorded beside its
+/// backups (`desired.json`) when the orchestrator registers it.
+///
+/// A restarted orchestrator holds an owner backup instead of the configured
+/// file, and a backup's `aarnn_layer_depth` is the depth the worker's
+/// automatic depth controller was running at (1, or even 0, while it lags),
+/// not the configured one. Taking the desired depth from it ratcheted the
+/// configured depth down on every restart; this record keeps the configured
+/// value instead (see [`resolve_desired_aarnn_depth`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkDesired {
+    pub desired_aarnn_depth: u32,
+    #[serde(default)]
+    pub neuron_model: String,
+    #[serde(default)]
+    pub learning_rule: String,
+    /// Where the depth came from (for the operator).
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub recorded_at_ms: u64,
+}
+
+/// Desired settings file inside a network's backup directory.
+pub const DESIRED_FILE: &str = "desired.json";
+
+pub fn load_desired(root: &Path, network_id: &str) -> Option<NetworkDesired> {
+    let path = network_dir(root, network_id).join(DESIRED_FILE);
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub fn save_desired(root: &Path, network_id: &str, desired: &NetworkDesired) -> Result<(), String> {
+    let path = network_dir(root, network_id).join(DESIRED_FILE);
+    let bytes = serde_json::to_vec_pretty(desired).map_err(|error| error.to_string())?;
+    atomic_write(&path, &bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Operator pin of every network's desired AARNN depth.
+pub const DESIRED_DEPTH_ENV: &str = "NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH";
+
+/// A plan warning starting with this is logged as an `[alert]`.
+pub const ALERT_PREFIX: &str = "[alert] ";
+
+/// `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH`: `Ok(None)` when unset or empty,
+/// an error for anything but a whole number.
+pub fn desired_depth_env_pin() -> Result<Option<u32>, String> {
+    match std::env::var(DESIRED_DEPTH_ENV) {
+        Ok(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("{DESIRED_DEPTH_ENV}={value:?} is not a whole number")),
+        _ => Ok(None),
+    }
+}
+
+/// The depth a startup network's configured file (`network_path`, else
+/// `config_path`) names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfiguredDepth {
+    /// A network configuration: the operator's depth.
+    Config(u32),
+    /// A snapshot (a backup's or an autosave's runtime state): the depth
+    /// its depth controller was running at, not the operator's.
+    RuntimeState(u32),
+}
+
+/// The desired AARNN depth of a startup network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesiredDepth {
+    pub depth: u32,
+    pub source: &'static str,
+    /// Record it in `desired.json` (only a spec's or a configuration's).
+    pub record: bool,
+    /// No operator depth is known: a runtime depth is used.
+    pub alert: bool,
+}
+
+/// Bytes of a snapshot's leading `net` object read at most to find its
+/// AARNN depth.
+const NET_PREFIX_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The AARNN depth a snapshot ran at, read from its leading `net` object
+/// only (a snapshot writes `net` first): the weights after it are never
+/// read. `None` when the file does not start with `net` or its `net` names
+/// no depth (a full decode backfills one from its profile).
+pub fn snapshot_aarnn_depth(path: &Path) -> Option<u32> {
+    use serde::de::{Deserializer as _, MapAccess, Visitor};
+    use std::io::Read as _;
+    #[derive(Deserialize)]
+    struct Net {
+        aarnn_layer_depth: Option<u64>,
+    }
+    struct LeadingNet<'a>(&'a mut Option<u32>);
+    impl<'de> Visitor<'de> for LeadingNet<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a snapshot object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            if map.next_key::<String>()?.as_deref() == Some("net") {
+                let net = map.next_value::<Net>()?;
+                *self.0 = net
+                    .aarnn_layer_depth
+                    .and_then(|depth| u32::try_from(depth).ok());
+            }
+            // Stop: the rest of the file is never read.
+            Err(serde::de::Error::custom("stop after net"))
+        }
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file).take(NET_PREFIX_MAX_BYTES);
+    let mut depth = None;
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let _ = (&mut deserializer).deserialize_map(LeadingNet(&mut depth));
+    depth
+}
+
+/// `NM_AARNN_MIN_DEPTH` as the floor of a fallback desired depth (default
+/// 1, never below 1).
+pub fn minimum_fallback_depth() -> u32 {
+    std::env::var("NM_AARNN_MIN_DEPTH")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// The configured depth of a startup network (step 3 below): the first of
+/// its configured files (`network_path`, then `config_path`) that is a
+/// network configuration, else the first snapshot's runtime depth (`None`
+/// when none is readable). A spec naming no file has the orchestrator's own
+/// configuration (`fallback`: a runtime depth when it came from a snapshot).
+pub fn configured_startup_depth(
+    paths: &[String],
+    depth_of: impl Fn(&str) -> Option<ConfiguredDepth>,
+    fallback: ConfiguredDepth,
+) -> Option<ConfiguredDepth> {
+    if paths.is_empty() {
+        return Some(fallback);
+    }
+    let mut runtime = None;
+    for path in paths {
+        match depth_of(path) {
+            Some(ConfiguredDepth::Config(depth)) => return Some(ConfiguredDepth::Config(depth)),
+            Some(state) => {
+                runtime.get_or_insert(state);
+            }
+            None => {}
+        }
+    }
+    runtime
+}
+
+/// The desired AARNN depth of a startup network, and where it came from.
+///
+/// Precedence, first match wins:
+/// 1. the network spec's `desired_aarnn_depth` (recorded);
+/// 2. `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH` (every network; never recorded);
+/// 3. the configured file, when it is readable and a network configuration
+///    (recorded);
+/// 4. the depth recorded at an earlier start (`desired.json`), used when the
+///    configured file is gone, unreadable or a snapshot;
+/// 5. a configured snapshot's runtime depth (`[alert]`, not recorded);
+/// 6. the loaded payload's runtime depth (`[alert]`, not recorded).
+///
+/// `configured` is read only when neither pin is set.
+pub fn resolve_desired_aarnn_depth(
+    spec: Option<u32>,
+    env: Option<u32>,
+    configured: impl FnOnce() -> Option<ConfiguredDepth>,
+    recorded: Option<u32>,
+    loaded: u32,
+) -> DesiredDepth {
+    let pick = |depth, source, record, alert| DesiredDepth {
+        depth,
+        source,
+        record,
+        alert,
+    };
+    if let Some(depth) = spec {
+        return pick(depth, "network spec desired_aarnn_depth", true, false);
+    }
+    if let Some(depth) = env {
+        return pick(depth, DESIRED_DEPTH_ENV, false, false);
+    }
+    let configured = configured();
+    if let Some(ConfiguredDepth::Config(depth)) = configured {
+        return pick(depth, "configured file", true, false);
+    }
+    if let Some(depth) = recorded {
+        return pick(
+            depth,
+            "recorded configured depth (desired.json)",
+            false,
+            false,
+        );
+    }
+    if let Some(ConfiguredDepth::RuntimeState(depth)) = configured {
+        return pick(
+            depth,
+            "configured snapshot's runtime depth (configured depth unknown)",
+            false,
+            true,
+        );
+    }
+    pick(
+        loaded,
+        "loaded payload's runtime depth (configured depth unknown)",
+        false,
+        true,
+    )
 }
 
 /// Streaming form of the payload part of the load-command fingerprint
@@ -525,61 +1652,191 @@ pub fn register_file(
     if layers.is_empty() {
         return Err("a backup must be authoritative for at least one layer".to_owned());
     }
-    let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
-        .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
     let mut catalog =
         load_catalog(root, network_id)?.unwrap_or_else(|| BackupCatalog::new(network_id));
-    let (seq, file) = catalog.reserve(layers);
-    let target = network_dir(root, network_id).join(&file);
-    std::fs::create_dir_all(network_dir(root, network_id))
-        .map_err(|error| format!("cannot create the backup directory: {error}"))?;
-    let temp = target.with_extension(format!("partial-{}", std::process::id()));
-    let copy = (|| -> Result<(), String> {
-        let mut input = std::fs::File::open(source)
-            .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
-        let mut output = std::fs::File::create(&temp)
-            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
-        std::io::copy(&mut input, &mut output)
-            .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
-        output
-            .sync_all()
-            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = copy {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    let digest = digest_file(&temp);
-    let (bytes, sha256, load_seed) = match digest {
-        Ok(digest) => digest,
-        Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-    };
-    std::fs::rename(&temp, &target)
-        .map_err(|error| format!("cannot rename to {}: {error}", target.display()))?;
-    let mut sorted = layers.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let entry = BackupEntry {
-        seq,
-        file,
-        layers: sorted,
-        step: metadata.t as u64,
-        sim_time_ms: metadata.t_ms,
-        written_at_ms: now_ms,
-        confirmed_at_ms: 0,
-        bytes,
-        sha256,
-        load_seed,
-        source_node: source_node.to_owned(),
-        invalid: false,
-    };
-    catalog.record(entry.clone());
+    let copy = CopiedSnapshot::copy(root, network_id, source)?;
+    let entry = copy.register(root, &mut catalog, layers, source_node, now_ms)?;
     save_catalog(root, &catalog)?;
     Ok(entry)
+}
+
+/// Whether two paths are on one filesystem (a rename between them is
+/// quick and atomic).
+#[cfg(unix)]
+fn same_filesystem(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_left: &Path, _right: &Path) -> bool {
+    false
+}
+
+/// A snapshot digested and ready to be renamed into a network's backup
+/// directory, not yet in the catalog: a copy under a temporary name, or the
+/// operator's file itself when it is on the store's filesystem (moved only
+/// when it is registered, so a failure or a crash leaves it in place).
+#[derive(Debug)]
+pub struct CopiedSnapshot {
+    temp: PathBuf,
+    /// `temp` is the operator's file, not a copy.
+    in_place: bool,
+    step: u64,
+    sim_time_ms: f64,
+    bytes: u64,
+    sha256: String,
+    load_seed: u64,
+    aarnn_depth: u32,
+    load_peaks: SnapshotLoadPeaks,
+}
+
+impl CopiedSnapshot {
+    fn copy(root: &Path, network_id: &str, source: &Path) -> Result<Self, String> {
+        let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
+            .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
+        let dir = network_dir(root, network_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("cannot create the backup directory: {error}"))?;
+        let temp = dir.join(format!(
+            "copy-{}-{}.partial",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let copy = (|| -> Result<(), String> {
+            let mut input = std::fs::File::open(source)
+                .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
+            let mut output = std::fs::File::create(&temp)
+                .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+            std::io::copy(&mut input, &mut output)
+                .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
+            output
+                .sync_all()
+                .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+            Ok(())
+        })();
+        let digest = copy.and_then(|()| digest_file(&temp));
+        let (bytes, sha256, load_seed) = match digest {
+            Ok(digest) => digest,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            temp,
+            in_place: false,
+            step: metadata.t as u64,
+            sim_time_ms: metadata.t_ms,
+            bytes,
+            sha256,
+            load_seed,
+            aarnn_depth: metadata.net.aarnn_layer_depth as u32,
+            // An operator's file: its network's model is not known here,
+            // so a full AARNN load (the default) is charged.
+            load_peaks: SnapshotLoadPeaks::of(
+                &metadata,
+                bytes,
+                crate::runner::LegacyBuild::FullAarnn,
+            ),
+        })
+    }
+
+    /// Digest `source` where it is when it is on the network directory's
+    /// filesystem (the store's `imports/` is): registering renames it into
+    /// place. Otherwise, or when another directive claims the same file
+    /// (`shared`), copy it into the directory first. A symbolic link is
+    /// refused: it is never renamed or followed.
+    fn take(root: &Path, network_id: &str, source: &Path, shared: bool) -> Result<Self, String> {
+        let link = std::fs::symlink_metadata(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+        if link.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symbolic link; an import must be a regular file",
+                source.display()
+            ));
+        }
+        let dir = network_dir(root, network_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("cannot create the backup directory: {error}"))?;
+        if shared || !same_filesystem(source, &dir) {
+            return Self::copy(root, network_id, source);
+        }
+        let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
+            .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
+        let (bytes, sha256, load_seed) = digest_file(source)?;
+        Ok(Self {
+            temp: source.to_path_buf(),
+            in_place: true,
+            step: metadata.t as u64,
+            sim_time_ms: metadata.t_ms,
+            bytes,
+            sha256,
+            load_seed,
+            aarnn_depth: metadata.net.aarnn_layer_depth as u32,
+            // An operator's file: its network's model is not known here,
+            // so a full AARNN load (the default) is charged.
+            load_peaks: SnapshotLoadPeaks::of(
+                &metadata,
+                bytes,
+                crate::runner::LegacyBuild::FullAarnn,
+            ),
+        })
+    }
+
+    /// Not registered: a copy is removed, the operator's file stays.
+    fn discard(self) {
+        if !self.in_place {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+
+    /// Move the copy to its sequence name and record it in `catalog` as
+    /// the backup of `layers` (the caller writes the catalog).
+    fn register(
+        self,
+        root: &Path,
+        catalog: &mut BackupCatalog,
+        layers: &[u32],
+        source_node: &str,
+        now_ms: u64,
+    ) -> Result<BackupEntry, String> {
+        let (seq, file) = catalog.reserve(layers);
+        let target = network_dir(root, &catalog.network_id).join(&file);
+        // Never over a file already there (a backup file is never replaced).
+        if let Err(error) = link_new(&self.temp, &target).map(|_| ()) {
+            self.discard();
+            return Err(format!("cannot move to {}: {error}", target.display()));
+        }
+        let mut sorted = layers.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut entry = BackupEntry {
+            seq,
+            file,
+            layers: sorted,
+            step: self.step,
+            sim_time_ms: self.sim_time_ms,
+            written_at_ms: now_ms,
+            confirmed_at_ms: 0,
+            bytes: self.bytes,
+            sha256: self.sha256,
+            load_seed: self.load_seed,
+            source_node: source_node.to_owned(),
+            invalid: false,
+            aarnn_depth: Some(self.aarnn_depth),
+            load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
+            point_reconstruction: None,
+        };
+        entry.set_load_memory(Some(self.load_peaks));
+        catalog.record(entry.clone());
+        Ok(entry)
+    }
 }
 
 /// Settings of the central owner backups, from the environment.
@@ -666,6 +1923,438 @@ impl OwnerBackupConfig {
     }
 }
 
+/// One-shot operator restores (`NM_OWNER_BACKUP_FORCE_RESTORE`, JSON
+/// `{"network": {"node": <seq> | <import>}}`): at the node's placement it
+/// loads exactly that backup with its planned layers, overriding its live
+/// state. The directive stays pending until the node reports that load;
+/// then the catalog records it and a later start skips it even if the
+/// variable is still set. An import (`{"import": "<path under
+/// NM_OWNER_BACKUP_DIR>", "layers": [..], "source_node": "..", "sha256":
+/// ".."}`) is registered as a backup at startup first.
+pub const FORCE_RESTORE_ENV: &str = "NM_OWNER_BACKUP_FORCE_RESTORE";
+
+/// A preserved snapshot the orchestrator registers at startup.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceRestoreImport {
+    /// Path relative to `NM_OWNER_BACKUP_DIR`.
+    pub import: String,
+    /// The layers it is the restore point of (the worker runs the
+    /// command's layers, whatever the file's own layer range).
+    pub layers: Vec<u32>,
+    pub source_node: String,
+    /// Checked when given; lower-case hex.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForceRestoreTarget {
+    Seq(u64),
+    Import(ForceRestoreImport),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForceRestores {
+    pub networks: BTreeMap<String, BTreeMap<String, ForceRestoreTarget>>,
+    /// Entries that were not understood (logged as `[alert]`s, ignored).
+    pub rejected: Vec<String>,
+}
+
+impl ForceRestores {
+    /// Malformed JSON is an error; a bad entry is rejected and ignored.
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let raw: BTreeMap<String, BTreeMap<String, serde_json::Value>> = serde_json::from_str(json)
+            .map_err(|error| {
+                format!(
+                    "{FORCE_RESTORE_ENV} is not {{\"network\": {{\"node\": seq or import}}}}: {error}"
+                )
+            })?;
+        let mut parsed = Self::default();
+        for (network_id, nodes) in raw {
+            let network_id = network_id.trim().to_owned();
+            for (node, value) in nodes {
+                let node = node.trim().to_owned();
+                if network_id.is_empty() || node.is_empty() {
+                    parsed.rejected.push(format!(
+                        "{FORCE_RESTORE_ENV}: empty network or node id ({network_id:?}, {node:?})"
+                    ));
+                    continue;
+                }
+                let target = if let Some(seq) = value.as_u64() {
+                    Ok(ForceRestoreTarget::Seq(seq))
+                } else {
+                    serde_json::from_value::<ForceRestoreImport>(value.clone())
+                        .map_err(|error| error.to_string())
+                        .and_then(|import| {
+                            if import.layers.is_empty() || import.source_node.trim().is_empty() {
+                                return Err("an import needs layers and a source_node".to_owned());
+                            }
+                            let path = Path::new(import.import.trim());
+                            if import.import.trim().is_empty()
+                                || path.is_absolute()
+                                || path
+                                    .components()
+                                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                            {
+                                return Err(format!(
+                                    "import {:?} is not a path inside NM_OWNER_BACKUP_DIR",
+                                    import.import
+                                ));
+                            }
+                            Ok(ForceRestoreTarget::Import(ForceRestoreImport {
+                                import: import.import.trim().to_owned(),
+                                source_node: import.source_node.trim().to_owned(),
+                                sha256: import
+                                    .sha256
+                                    .map(|sha256| sha256.trim().to_ascii_lowercase())
+                                    .filter(|sha256| !sha256.is_empty()),
+                                layers: import.layers,
+                            }))
+                        })
+                };
+                match target {
+                    Ok(target) => {
+                        parsed
+                            .networks
+                            .entry(network_id.clone())
+                            .or_default()
+                            .insert(node, target);
+                    }
+                    Err(error) => parsed.rejected.push(format!(
+                        "{FORCE_RESTORE_ENV}: network {network_id}, node {node}: {value} is neither a backup seq nor an import ({error})"
+                    )),
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// `NM_OWNER_BACKUP_FORCE_RESTORE` (empty when unset); rejected entries
+    /// are logged.
+    pub fn from_env() -> Result<Self, String> {
+        let parsed = match std::env::var(FORCE_RESTORE_ENV) {
+            Ok(json) if !json.trim().is_empty() => Self::parse(&json)?,
+            _ => Self::default(),
+        };
+        for rejected in &parsed.rejected {
+            nm_err!("[alert] {}; ignored", rejected);
+        }
+        Ok(parsed)
+    }
+}
+
+/// A forced restore waiting to be applied: the backup, and an import's
+/// SHA-256 (its key in `forced_restores`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingForcedRestore {
+    pub seq: u64,
+    pub sha256: Option<String>,
+    /// The import file, recorded when the restore is applied.
+    pub import: Option<ImportSource>,
+}
+
+/// One forced-restore target resolved off the cluster lock
+/// ([`prepare_force_restores`]).
+#[derive(Debug)]
+pub enum PreparedTarget {
+    Seq(u64),
+    /// An import the catalog holds already (by its SHA-256 or its file), or
+    /// one an earlier directive of the same start registers.
+    Registered {
+        import: ForceRestoreImport,
+        sha256: String,
+        source: Option<ImportSource>,
+    },
+    /// A new import, moved or copied into the network's directory.
+    New {
+        import: ForceRestoreImport,
+        copy: CopiedSnapshot,
+        source: ImportSource,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct PreparedForceRestores {
+    pub networks: BTreeMap<String, BTreeMap<String, PreparedTarget>>,
+}
+
+/// Resolve this start's forced restores without the cluster lock (blocking:
+/// a new import is moved into the store, or copied when it is on another
+/// filesystem, and digested). A directive for a network the orchestrator
+/// neither runs nor holds backups of, an import that is missing or does not
+/// match its SHA-256, and one already applied are logged and left out.
+/// An import is recognised without being read again by its SHA-256, or by
+/// its path, size and modification time (or its path, once moved).
+pub fn prepare_force_restores(
+    root: &Path,
+    catalogs: &HashMap<String, BackupCatalog>,
+    known: &BTreeSet<String>,
+    directives: ForceRestores,
+) -> PreparedForceRestores {
+    let mut prepared = PreparedForceRestores::default();
+    // A file more than one network names is copied for each: a rename
+    // could serve only one of them.
+    let mut claims = HashMap::<String, BTreeSet<String>>::new();
+    for (network_id, nodes) in &directives.networks {
+        for target in nodes.values() {
+            if let ForceRestoreTarget::Import(import) = target {
+                claims
+                    .entry(import.import.clone())
+                    .or_default()
+                    .insert(network_id.clone());
+            }
+        }
+    }
+    for (network_id, nodes) in directives.networks {
+        let catalog = catalogs.get(&network_id);
+        if !known.contains(&network_id) && catalog.is_none() {
+            nm_err!(
+                "[alert] {}: network {} is neither configured nor in the owner backups; its directives are ignored",
+                FORCE_RESTORE_ENV,
+                network_id
+            );
+            continue;
+        }
+        // Imports this start registers: file -> SHA-256, and the digests.
+        let mut batch = HashMap::<String, String>::new();
+        for (node, target) in nodes {
+            let target = match target {
+                ForceRestoreTarget::Seq(seq) => Some(PreparedTarget::Seq(seq)),
+                ForceRestoreTarget::Import(import) => {
+                    let file = import.import.clone();
+                    let shared = claims.get(&file).is_some_and(|networks| networks.len() > 1);
+                    match prepare_import(
+                        root,
+                        &network_id,
+                        &node,
+                        catalog,
+                        import,
+                        shared,
+                        &mut batch,
+                    ) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            nm_err!(
+                                "[alert] {}: network {}, node {}: import {} not registered ({}); the directive is ignored",
+                                FORCE_RESTORE_ENV,
+                                network_id,
+                                node,
+                                file,
+                                error
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(target) = target {
+                prepared
+                    .networks
+                    .entry(network_id.clone())
+                    .or_default()
+                    .insert(node, target);
+            }
+        }
+    }
+    prepared
+}
+
+fn prepare_import(
+    root: &Path,
+    network_id: &str,
+    node: &str,
+    catalog: Option<&BackupCatalog>,
+    import: ForceRestoreImport,
+    shared: bool,
+    batch: &mut HashMap<String, String>,
+) -> Result<Option<PreparedTarget>, String> {
+    let now = ImportSource::stat(root, &import.import);
+    let skipped = |applied: &AppliedForcedRestore| {
+        nm_err!(
+            "[startup] network {}: forced restore of {} from import {} (backup {}) was applied at {} ms; skipped",
+            network_id,
+            node,
+            import.import,
+            applied.seq,
+            applied.applied_at_ms
+        );
+    };
+    let known_sha256 = import
+        .sha256
+        .clone()
+        .or_else(|| batch.get(&import.import).cloned())
+        .or_else(|| {
+            catalog
+                .and_then(|catalog| catalog.imported_sha256(&import.import, now.as_ref()))
+                .map(str::to_owned)
+        });
+    if let Some(catalog) = catalog {
+        // Known content is matched by its digest (every applied import
+        // records one); the file only identifies it when its digest is not
+        // known (its entry is gone).
+        let applied = match &known_sha256 {
+            Some(sha256) => catalog.forced_import_applied(node, sha256),
+            None => catalog.forced_import_file_applied(node, &import.import, now.as_ref()),
+        };
+        if let Some(applied) = applied {
+            skipped(applied);
+            return Ok(None);
+        }
+    }
+    let registered = |sha256: &str, batch: &HashMap<String, String>| {
+        catalog.is_some_and(|catalog| catalog.newest_with_sha256(sha256).is_some())
+            || batch.values().any(|known| known == sha256)
+    };
+    if let Some(sha256) = known_sha256
+        && registered(&sha256, batch)
+    {
+        return Ok(Some(PreparedTarget::Registered {
+            import,
+            sha256,
+            source: now,
+        }));
+    }
+    let Some(source) = now else {
+        return Err(format!(
+            "{} is missing",
+            root.join(&import.import).display()
+        ));
+    };
+    let copy = CopiedSnapshot::take(root, network_id, &root.join(&import.import), shared)?;
+    if let Some(expected) = import.sha256.as_deref()
+        && copy.sha256 != expected
+    {
+        let actual = copy.sha256.clone();
+        copy.discard();
+        return Err(format!(
+            "{} has SHA-256 {actual}, not {expected}; it is left where it is",
+            root.join(&import.import).display()
+        ));
+    }
+    let sha256 = copy.sha256.clone();
+    if let Some(applied) = catalog.and_then(|catalog| catalog.forced_import_applied(node, &sha256))
+    {
+        copy.discard();
+        skipped(applied);
+        return Ok(None);
+    }
+    if registered(&sha256, batch) {
+        copy.discard();
+        return Ok(Some(PreparedTarget::Registered {
+            import,
+            sha256,
+            source: Some(source),
+        }));
+    }
+    batch.insert(import.import.clone(), sha256);
+    Ok(Some(PreparedTarget::New {
+        import,
+        copy,
+        source,
+    }))
+}
+
+/// A forced load in progress for one node.
+#[derive(Clone, Copy, Debug)]
+struct ForcedInflight {
+    seq: u64,
+    fingerprint: u64,
+    /// The node unloads the network first (it may run the forced bytes).
+    unloading: bool,
+    /// The node was seen not running the forced load since it was issued:
+    /// only a report after that confirms the restore.
+    cleared: bool,
+}
+
+/// What a pending forced restore needs from the placement pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForcedStep {
+    /// Unload the network from the node first.
+    Unload,
+    /// Send, or keep queued, the forced load.
+    Load,
+}
+
+/// One lock per network directory (keyed by its path, so a write and a
+/// rename of the same directory always meet), held across its catalog I/O
+/// (writes and the retire's rename). The cluster state lock never waits on
+/// one: what it reads ([`OwnerBackupStore::unwritten_confirmations`]) is
+/// the generations map, whose mutex is never held across I/O.
+type CatalogIoLocks = std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>;
+
+/// The I/O lock of the network directory at `directory`.
+fn catalog_io_lock(locks: &CatalogIoLocks, directory: PathBuf) -> Arc<std::sync::Mutex<()>> {
+    locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(directory)
+        .or_default()
+        .clone()
+}
+
+/// A catalog to write, taken from the store under its lock. Writes of one
+/// network are serialised and an older catalog never replaces a newer one.
+#[derive(Debug)]
+pub struct CatalogWrite {
+    root: PathBuf,
+    generation: u64,
+    catalog: BackupCatalog,
+    written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    io: Arc<CatalogIoLocks>,
+}
+
+impl CatalogWrite {
+    /// Write it (blocking), unless a newer one was already written or the
+    /// network was retired meanwhile: a retired network's catalog is never
+    /// written again (its tombstone, even unreadable, says so).
+    pub fn write(self) -> Result<(), String> {
+        let network_id = &self.catalog.network_id;
+        // The directory `save_catalog` writes into.
+        let io = catalog_io_lock(&self.io, network_dir(&self.root, network_id));
+        let _io = io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newer_written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(network_id)
+            .is_some_and(|generation| *generation >= self.generation);
+        if newer_written {
+            return Ok(());
+        }
+        if std::fs::symlink_metadata(tombstone_path(&self.root, network_id)).is_ok() {
+            return Ok(());
+        }
+        save_catalog(&self.root, &self.catalog)?;
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newest = written.entry(network_id.clone()).or_default();
+        *newest = (*newest).max(self.generation);
+        Ok(())
+    }
+}
+
+/// A retired network's catalog rename, taken from the store (see
+/// [`OwnerBackupStore::catalog_retire`]).
+#[derive(Debug)]
+pub struct CatalogRetire {
+    root: PathBuf,
+    directory: String,
+    io: Arc<CatalogIoLocks>,
+}
+
+impl CatalogRetire {
+    /// Rename it (blocking); returns whether a catalog was renamed.
+    pub fn rename(self) -> Result<bool, String> {
+        // The directory `retire_catalog` renames in.
+        let io = catalog_io_lock(&self.io, self.root.join(&self.directory));
+        let _io = io.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        retire_catalog(&self.root, &self.directory)
+    }
+}
+
 /// The orchestrator's view of the store: every network's catalog and the
 /// loads it issued, kept in memory and written back when they change.
 #[derive(Debug)]
@@ -680,10 +2369,41 @@ pub struct OwnerBackupStore {
     /// When the orchestrator first saw each network (grace before a network
     /// without any backup counts as stale).
     pub first_seen: HashMap<String, std::time::Instant>,
+    /// Recorded operator settings per network (`desired.json`), so a network
+    /// a worker reports before it is registered never gets depth 0.
+    pub desired: HashMap<String, NetworkDesired>,
+    /// Runtime AARNN depths read from older backups that do not record
+    /// theirs (`None`: unknown), looked up only when needed.
+    pub runtime_depths: HashMap<String, Option<u32>>,
+    /// Forced restores not yet applied ([`ForceRestores`]): network ->
+    /// node -> backup.
+    pub force_restores: BTreeMap<String, BTreeMap<String, PendingForcedRestore>>,
+    /// Forced loads in progress, not yet confirmed: (network, node).
+    forced_inflight: HashMap<(String, String), ForcedInflight>,
+    /// Catalogs holding an applied forced restore not known to be written
+    /// yet: network -> (the write generation holding it, last attempt).
+    confirmations_unwritten: HashMap<String, (u64, std::time::Instant)>,
+    /// Forced restores refused for a placement, already alerted.
+    forced_refusals: HashSet<(String, String, Vec<u32>)>,
+    /// Nodes whose load is unavailable, already alerted.
+    pub unavailable_alerts: HashSet<(String, String)>,
+    catalog_generation: u64,
+    /// Newest catalog generation written per network.
+    catalogs_written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Serialises each network's catalog I/O ([`CatalogIoLocks`]).
+    catalog_io: Arc<CatalogIoLocks>,
     load_source_generation: u64,
     /// Newest generation written per network (writes may finish out of
     /// order; an older one never replaces a newer file).
     load_sources_written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Retired networks, by id ([`RETIRED_FILE`]): never restored, never
+    /// registered from a worker's report, and a startup spec registers one
+    /// only as a new release ([`RetiredNetwork::release_decision`]).
+    pub retired: BTreeMap<String, RetiredNetwork>,
+    /// Networks being retired (their tombstone is being written), with the
+    /// backup sequences it names: never backed up again, those never
+    /// pruned.
+    pub retiring: BTreeMap<String, BTreeSet<u64>>,
 }
 
 /// Load-source files to write, taken from the store under its lock.
@@ -725,12 +2445,48 @@ impl LoadSourceWrites {
 impl OwnerBackupStore {
     /// Read every catalog and load-source file under the store (blocking).
     pub fn open(config: OwnerBackupConfig) -> (Self, Vec<String>) {
-        let (catalogs, errors) = load_catalogs(&config.root);
+        let (mut catalogs, mut errors) = load_catalogs(&config.root);
+        // Retired networks are never restored: their directories are
+        // skipped above, and so is any other catalog naming them.
+        let (retired, tombstone_errors) = load_tombstones(&config.root);
+        errors.extend(tombstone_errors);
+        // A retire that stopped before its catalog rename (or a catalog a
+        // rolled-back release wrote beside the tombstone): finish it, so a
+        // release that predates tombstones does not restore the network.
+        for tombstone in retired.values() {
+            if tombstone.directory.is_empty()
+                || std::fs::symlink_metadata(
+                    config.root.join(&tombstone.directory).join(CATALOG_FILE),
+                )
+                .is_err()
+            {
+                continue;
+            }
+            match retire_catalog(&config.root, &tombstone.directory) {
+                Ok(true) => nm_err!(
+                    "[startup] Owner backups: retired network {}: its catalog is renamed to {} now",
+                    tombstone.network_id,
+                    RETIRED_CATALOG_FILE
+                ),
+                Ok(false) => {}
+                Err(error) => errors.push(format!(
+                    "retired network {}: {error}; both catalogs are kept",
+                    tombstone.network_id
+                )),
+            }
+        }
+        catalogs.retain(|catalog| !retired.contains_key(&catalog.network_id));
         let mut load_sources = HashMap::new();
+        let mut desired = HashMap::new();
+        // No backup file is read here: a runtime depth is looked up only
+        // when a network a worker reports needs it.
         for catalog in &catalogs {
             let records = load_load_sources(&config.root, &catalog.network_id);
             if !records.is_empty() {
                 load_sources.insert(catalog.network_id.clone(), records);
+            }
+            if let Some(recorded) = load_desired(&config.root, &catalog.network_id) {
+                desired.insert(catalog.network_id.clone(), recorded);
             }
         }
         (
@@ -744,8 +2500,20 @@ impl OwnerBackupStore {
                 dirty_load_sources: BTreeSet::new(),
                 stale_alerts: HashMap::new(),
                 first_seen: HashMap::new(),
+                desired,
+                runtime_depths: HashMap::new(),
+                force_restores: BTreeMap::new(),
+                forced_inflight: HashMap::new(),
+                confirmations_unwritten: HashMap::new(),
+                forced_refusals: HashSet::new(),
+                unavailable_alerts: HashSet::new(),
+                catalog_generation: 0,
+                catalogs_written: Arc::default(),
+                catalog_io: Arc::default(),
                 load_source_generation: 0,
                 load_sources_written: Arc::default(),
+                retired,
+                retiring: BTreeMap::new(),
             },
             errors,
         )
@@ -754,6 +2522,109 @@ impl OwnerBackupStore {
     /// Whether loads use the backups as their source.
     pub fn restores(&self) -> bool {
         self.config.restore
+    }
+
+    /// Whether `network_id` is retired (it has a tombstone).
+    pub fn is_retired(&self, network_id: &str) -> bool {
+        self.retired.contains_key(network_id)
+    }
+
+    /// Whether `network_id` is retired or being retired: it is never
+    /// backed up again, and nothing of it is pruned.
+    pub fn is_retired_or_retiring(&self, network_id: &str) -> bool {
+        self.retired.contains_key(network_id) || self.retiring.contains_key(network_id)
+    }
+
+    /// Forget everything the store holds in memory for `network_id` (a
+    /// retired network). Nothing on disk is touched: its directory, with its
+    /// catalog, load sources and backup files, stays as it is.
+    pub fn forget_network(&mut self, network_id: &str) {
+        self.catalogs.remove(network_id);
+        self.load_sources.remove(network_id);
+        self.dirty_load_sources.remove(network_id);
+        self.stale_alerts.remove(network_id);
+        self.first_seen.remove(network_id);
+        self.desired.remove(network_id);
+        self.runtime_depths.remove(network_id);
+        self.force_restores.remove(network_id);
+        self.forced_inflight
+            .retain(|(network, _), _| network != network_id);
+        self.confirmations_unwritten.remove(network_id);
+        self.forced_refusals
+            .retain(|(network, _, _)| network != network_id);
+        self.unavailable_alerts
+            .retain(|(network, _)| network != network_id);
+    }
+
+    /// The AARNN depth the newest intact backup of `network_id` ran at: as
+    /// its entry records it, else read once from the leading `net` object
+    /// of an older entry's file (bounded, no weights). The last resort for
+    /// a network a worker reports without a configured depth.
+    pub fn fallback_runtime_depth(&mut self, network_id: &str) -> Option<u32> {
+        let entry = self
+            .catalogs
+            .get(network_id)?
+            .entries
+            .iter()
+            .filter(|entry| !entry.invalid)
+            .max_by_key(|entry| entry.seq)?;
+        if let Some(depth) = entry.aarnn_depth {
+            return Some(depth);
+        }
+        let path = entry_path(&self.config.root, network_id, entry);
+        *self
+            .runtime_depths
+            .entry(network_id.to_owned())
+            .or_insert_with(|| snapshot_aarnn_depth(&path))
+    }
+
+    /// Catalog writes to try again: an applied forced restore whose catalog
+    /// was not written within `retry_after` of its last attempt (a write
+    /// failed). Ones written since are forgotten.
+    pub fn unwritten_confirmations(
+        &mut self,
+        retry_after: std::time::Duration,
+    ) -> Vec<CatalogWrite> {
+        if self.confirmations_unwritten.is_empty() {
+            return Vec::new();
+        }
+        let written = self
+            .catalogs_written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.confirmations_unwritten
+            .retain(|network_id, (generation, _)| {
+                written
+                    .get(network_id)
+                    .is_none_or(|written| written < generation)
+            });
+        let now = std::time::Instant::now();
+        let due = self
+            .confirmations_unwritten
+            .iter()
+            .filter(|(_, (_, tried))| now.duration_since(*tried) >= retry_after)
+            .map(|(network_id, _)| network_id.clone())
+            .collect::<Vec<_>>();
+        due.into_iter()
+            .filter_map(|network_id| {
+                nm_err!(
+                    "[alert] network {}: the catalog recording its applied forced restore is not written yet; writing it again",
+                    network_id
+                );
+                let write = self.catalog_write(&network_id)?;
+                self.confirmations_unwritten
+                    .insert(network_id, (write.generation, now));
+                Some(write)
+            })
+            .collect()
+    }
+
+    /// Whether an applied forced restore of `network_id` is not yet known
+    /// to be written to its catalog.
+    #[cfg(test)]
+    pub fn confirmation_unwritten(&self, network_id: &str) -> bool {
+        self.confirmations_unwritten.contains_key(network_id)
     }
 
     /// Catalog of `network_id` used for loads (`None` when restore is off).
@@ -796,14 +2667,441 @@ impl OwnerBackupStore {
         }
     }
 
-    /// Backup sequences that loads still reference: never pruned.
+    /// Backup sequences that loads still reference, or a forced restore
+    /// still has to load: never pruned.
     pub fn referenced_seqs(&self, network_id: &str) -> HashSet<u64> {
         self.load_sources
             .get(network_id)
             .into_iter()
             .flat_map(|records| records.values())
             .filter_map(|record| record.backup_seq)
+            .chain(
+                self.force_restores
+                    .get(network_id)
+                    .into_iter()
+                    .flat_map(|nodes| nodes.values().map(|pending| pending.seq)),
+            )
+            // A tombstone's restore points, from the moment it is written.
+            .chain(self.retiring.get(network_id).into_iter().flatten().copied())
+            .chain(
+                self.retired
+                    .get(network_id)
+                    .into_iter()
+                    .flat_map(|tombstone| tombstone.restore_points.iter().map(|point| point.seq)),
+            )
             .collect()
+    }
+
+    /// The rename of a retired network's catalog in `directory` (see
+    /// [`retire_catalog`]), serialised with every [`CatalogWrite`] of that
+    /// network: a write either lands before it (and is renamed with it) or
+    /// after it, when it finds the tombstone and is skipped.
+    pub fn catalog_retire(&self, directory: &str) -> CatalogRetire {
+        CatalogRetire {
+            root: self.config.root.clone(),
+            directory: directory.to_owned(),
+            io: Arc::clone(&self.catalog_io),
+        }
+    }
+
+    /// The catalog of `network_id` to write (see [`CatalogWrite`]).
+    pub fn catalog_write(&mut self, network_id: &str) -> Option<CatalogWrite> {
+        let catalog = self.catalogs.get(network_id)?.clone();
+        self.catalog_generation += 1;
+        Some(CatalogWrite {
+            root: self.config.root.clone(),
+            generation: self.catalog_generation,
+            catalog,
+            written: Arc::clone(&self.catalogs_written),
+            io: Arc::clone(&self.catalog_io),
+        })
+    }
+
+    /// Accept the forced restores of this start in one step (blocking: the
+    /// imports are moved or copied and digested). Tests only: the
+    /// orchestrator uses [`prepare_force_restores`] off the cluster lock and
+    /// [`Self::install_force_restores`] under it.
+    #[cfg(test)]
+    pub fn set_force_restores(
+        &mut self,
+        directives: ForceRestores,
+        known: &BTreeSet<String>,
+        now_ms: u64,
+    ) {
+        let prepared = prepare_force_restores(&self.config.root, &self.catalogs, known, directives);
+        for write in self.install_force_restores(prepared, now_ms) {
+            if let Err(error) = write.write() {
+                nm_err!("[alert] Owner backups: {}", error);
+            }
+        }
+    }
+
+    /// Install prepared forced restores (quick: an import is renamed to its
+    /// sequence name within its directory). A seq the catalog does not hold
+    /// is logged as an `[alert]` and ignored; one already applied is
+    /// skipped. Returns the catalogs to write.
+    pub fn install_force_restores(
+        &mut self,
+        prepared: PreparedForceRestores,
+        now_ms: u64,
+    ) -> Vec<CatalogWrite> {
+        let mut pending = BTreeMap::new();
+        let mut changed = BTreeSet::new();
+        for (network_id, nodes) in prepared.networks {
+            for (node, target) in nodes {
+                let resolved = match target {
+                    PreparedTarget::Seq(seq) => {
+                        let catalog = self.catalogs.get(&network_id);
+                        if let Some(applied) =
+                            catalog.and_then(|catalog| catalog.forced_restore_applied(&node, seq))
+                        {
+                            nm_err!(
+                                "[startup] network {}: forced restore of {} from backup {} was applied at {} ms; skipped",
+                                network_id,
+                                node,
+                                seq,
+                                applied.applied_at_ms
+                            );
+                            continue;
+                        }
+                        if catalog
+                            .and_then(|catalog| catalog.entry(seq))
+                            .is_none_or(|entry| entry.invalid)
+                        {
+                            nm_err!(
+                                "[alert] {}: network {} has no valid backup {}; the directive for {} is ignored",
+                                FORCE_RESTORE_ENV,
+                                network_id,
+                                seq,
+                                node
+                            );
+                            continue;
+                        }
+                        PendingForcedRestore {
+                            seq,
+                            sha256: None,
+                            import: None,
+                        }
+                    }
+                    PreparedTarget::Registered {
+                        import,
+                        sha256,
+                        source,
+                    } => {
+                        let Some(catalog) = self.catalogs.get_mut(&network_id) else {
+                            continue;
+                        };
+                        let Some(seq) = catalog.newest_with_sha256(&sha256).map(|entry| entry.seq)
+                        else {
+                            nm_err!(
+                                "[alert] {}: network {}, node {}: import {} (SHA-256 {}) is no longer in the catalog; the directive is ignored",
+                                FORCE_RESTORE_ENV,
+                                network_id,
+                                node,
+                                import.import,
+                                sha256
+                            );
+                            continue;
+                        };
+                        // A file moved into the store keeps the identity
+                        // it was registered with.
+                        let source = source.or_else(|| {
+                            catalog
+                                .imports
+                                .iter()
+                                .filter(|imported| {
+                                    imported.sha256 == sha256
+                                        && imported.source.path == import.import
+                                })
+                                .max_by_key(|imported| imported.seq)
+                                .map(|imported| imported.source.clone())
+                        });
+                        if let Some(source) = &source
+                            && !catalog.imports.iter().any(|imported| {
+                                imported.source == *source && imported.sha256 == sha256
+                            })
+                        {
+                            catalog.imports.push(ImportedFile {
+                                source: source.clone(),
+                                seq,
+                                sha256: sha256.clone(),
+                            });
+                            changed.insert(network_id.clone());
+                        }
+                        nm_err!(
+                            "[startup] network {}: import {} is already backup {} (SHA-256 {}); not registered again",
+                            network_id,
+                            import.import,
+                            seq,
+                            sha256
+                        );
+                        PendingForcedRestore {
+                            seq,
+                            sha256: Some(sha256),
+                            import: source,
+                        }
+                    }
+                    PreparedTarget::New {
+                        import,
+                        copy,
+                        source,
+                    } => {
+                        let root = self.config.root.clone();
+                        let moved = copy.in_place;
+                        let catalog = self
+                            .catalogs
+                            .entry(network_id.clone())
+                            .or_insert_with(|| BackupCatalog::new(&network_id));
+                        let entry = match copy.register(
+                            &root,
+                            catalog,
+                            &import.layers,
+                            &import.source_node,
+                            now_ms,
+                        ) {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                nm_err!(
+                                    "[alert] {}: network {}, node {}: import {} not registered ({}); the directive is ignored",
+                                    FORCE_RESTORE_ENV,
+                                    network_id,
+                                    node,
+                                    import.import,
+                                    error
+                                );
+                                continue;
+                            }
+                        };
+                        catalog.imports.push(ImportedFile {
+                            source: source.clone(),
+                            seq: entry.seq,
+                            sha256: entry.sha256.clone(),
+                        });
+                        changed.insert(network_id.clone());
+                        nm_err!(
+                            "[startup] network {}: imported {} as backup {} (layers {:?} from {}, step {}, SHA-256 {}); {}",
+                            network_id,
+                            import.import,
+                            entry.seq,
+                            entry.layers,
+                            entry.source_node,
+                            entry.step,
+                            entry.sha256,
+                            if moved {
+                                "the file was moved into the store"
+                            } else {
+                                "the file was copied and can be removed"
+                            }
+                        );
+                        PendingForcedRestore {
+                            seq: entry.seq,
+                            sha256: Some(entry.sha256),
+                            import: Some(source),
+                        }
+                    }
+                };
+                nm_err!(
+                    "[startup] network {}: {} will be restored from backup {} at its placement (pending until it reports that load)",
+                    network_id,
+                    node,
+                    resolved.seq
+                );
+                pending
+                    .entry(network_id.clone())
+                    .or_insert_with(BTreeMap::new)
+                    .insert(node, resolved);
+            }
+        }
+        self.force_restores = pending;
+        changed
+            .into_iter()
+            .filter_map(|network_id| self.catalog_write(&network_id))
+            .collect()
+    }
+
+    /// The backup `node_id` must load now under a pending forced restore,
+    /// or `None`: no directive, or (alerted once per placement) the backup
+    /// does not hold every planned active layer, in which case the node is
+    /// handled normally and the directive stays pending.
+    pub fn forced_restore_for(
+        &mut self,
+        network_id: &str,
+        node_id: &str,
+        active: &[u32],
+    ) -> Option<BackupEntry> {
+        let pending = self.force_restores.get(network_id)?.get(node_id)?.clone();
+        let entry = self
+            .catalogs
+            .get(network_id)
+            .and_then(|catalog| catalog.entry(pending.seq))
+            .filter(|entry| !entry.invalid)
+            .cloned();
+        let Some(entry) = entry else {
+            nm_err!(
+                "[alert] network {}: forced restore of {} dropped: backup {} is gone or invalid",
+                network_id,
+                node_id,
+                pending.seq
+            );
+            if let Some(nodes) = self.force_restores.get_mut(network_id) {
+                nodes.remove(node_id);
+            }
+            return None;
+        };
+        if active.is_empty() || !active.iter().all(|layer| entry.layers.contains(layer)) {
+            if self.forced_refusals.insert((
+                network_id.to_owned(),
+                node_id.to_owned(),
+                active.to_vec(),
+            )) {
+                nm_err!(
+                    "[alert] network {}: forced restore of {} not applied: backup {} holds layers {:?}, its planned active layers are {:?}; handled normally, the directive stays pending",
+                    network_id,
+                    node_id,
+                    pending.seq,
+                    entry.layers,
+                    active
+                );
+            }
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// The next step of a forced restore of `node_id` from backup `seq`,
+    /// whose load has `fingerprint`. A worker never re-applies the bytes it
+    /// last loaded (any release: identical bytes only change placement), so
+    /// when the node may run these bytes already (`same_bytes`, or it
+    /// reports the forced load) it unloads the network first and is sent
+    /// the forced load once it no longer reports one.
+    pub fn forced_step(
+        &mut self,
+        network_id: &str,
+        node_id: &str,
+        seq: u64,
+        fingerprint: u64,
+        reported: Option<u64>,
+        same_bytes: bool,
+    ) -> ForcedStep {
+        let running = reported.filter(|reported| *reported != 0);
+        let key = (network_id.to_owned(), node_id.to_owned());
+        if let Some(inflight) = self.forced_inflight.get_mut(&key)
+            && inflight.seq == seq
+        {
+            if inflight.unloading {
+                if running.is_some() {
+                    return ForcedStep::Unload;
+                }
+                nm_err!(
+                    "[info] network {}: {} unloaded it; its forced restore from backup {} is sent",
+                    network_id,
+                    node_id,
+                    seq
+                );
+                inflight.unloading = false;
+                inflight.cleared = true;
+                inflight.fingerprint = fingerprint;
+                return ForcedStep::Load;
+            }
+            if inflight.fingerprint != fingerprint {
+                inflight.fingerprint = fingerprint;
+            }
+            if running != Some(fingerprint) {
+                inflight.cleared = true;
+            }
+            return ForcedStep::Load;
+        }
+        // The node applied this forced load before the orchestrator
+        // restarted (its persisted record is that load and it reports it):
+        // confirmed, never unloaded and applied again.
+        if running == Some(fingerprint)
+            && self.record(network_id, node_id).is_some_and(|record| {
+                record.forced_seq == Some(seq) && record.fingerprint == fingerprint
+            })
+        {
+            nm_err!(
+                "[info] network {}: {} reports the forced load of backup {} its record holds; confirmed without loading again",
+                network_id,
+                node_id,
+                seq
+            );
+            self.forced_inflight.insert(
+                key,
+                ForcedInflight {
+                    seq,
+                    fingerprint,
+                    unloading: false,
+                    cleared: true,
+                },
+            );
+            return ForcedStep::Load;
+        }
+        let unload = running.is_some() && (same_bytes || running == Some(fingerprint));
+        if unload {
+            nm_err!(
+                "[info] network {}: {} may run the bytes of backup {} already, which a worker never re-applies: it unloads the network first",
+                network_id,
+                node_id,
+                seq
+            );
+        }
+        self.forced_inflight.insert(
+            key,
+            ForcedInflight {
+                seq,
+                fingerprint,
+                unloading: unload,
+                cleared: !unload && running != Some(fingerprint),
+            },
+        );
+        if unload {
+            ForcedStep::Unload
+        } else {
+            ForcedStep::Load
+        }
+    }
+
+    /// `node_id` reports `reported` for `network_id`: if that is its forced
+    /// load, sent after the node was seen not running it, the directive is
+    /// applied: recorded in the catalog (returned to write) and never
+    /// applied again.
+    pub fn confirm_forced_restore(
+        &mut self,
+        network_id: &str,
+        node_id: &str,
+        reported: u64,
+        now_ms: u64,
+    ) -> Option<CatalogWrite> {
+        let key = (network_id.to_owned(), node_id.to_owned());
+        let inflight = *self.forced_inflight.get(&key)?;
+        if inflight.unloading || !inflight.cleared || inflight.fingerprint != reported {
+            return None;
+        }
+        self.forced_inflight.remove(&key);
+        let pending = self
+            .force_restores
+            .get_mut(network_id)
+            .and_then(|nodes| nodes.remove(node_id))?;
+        let catalog = self.catalogs.get_mut(network_id)?;
+        catalog.forced_restores.push(AppliedForcedRestore {
+            node: node_id.to_owned(),
+            seq: inflight.seq,
+            applied_at_ms: now_ms,
+            sha256: pending.sha256,
+            import: pending.import,
+        });
+        nm_err!(
+            "[info] network {}: forced restore of {} from backup {} applied (it reports the load); recorded, never applied again",
+            network_id,
+            node_id,
+            inflight.seq
+        );
+        let write = self.catalog_write(network_id)?;
+        self.confirmations_unwritten.insert(
+            network_id.to_owned(),
+            (write.generation, std::time::Instant::now()),
+        );
+        Some(write)
     }
 
     /// The load-source files to write, cleared from the dirty set. Write
@@ -847,7 +3145,7 @@ impl OwnerBackupStore {
     /// An operator replaced the network's payload: earlier backups are no
     /// restore points and every node is sent the new payload, as before D7.
     /// Returns the catalog to write.
-    pub fn mark_replaced(&mut self, network_id: &str, now_ms: u64) -> BackupCatalog {
+    pub fn mark_replaced(&mut self, network_id: &str, now_ms: u64) -> Option<CatalogWrite> {
         if self.load_sources.remove(network_id).is_some() {
             self.dirty_load_sources.insert(network_id.to_owned());
         }
@@ -856,24 +3154,48 @@ impl OwnerBackupStore {
             .entry(network_id.to_owned())
             .or_insert_with(|| BackupCatalog::new(network_id));
         catalog.replaced_at_ms = catalog.replaced_at_ms.max(now_ms);
-        catalog.clone()
+        self.catalog_write(network_id)
     }
 }
 
 /// The backup a restarted orchestrator holds as `network_id`'s payload: the
 /// restore point of most execution layers, checked against its size and
 /// SHA-256 (a damaged file is marked invalid and the next is tried). Each
-/// layer's own restore point is logged. `None` (logged loudly) means no
-/// valid backup: the caller keeps the pre-D7 restore file.
-pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Option<PathBuf> {
+/// layer's own restore point is logged. `Ok(None)` (logged loudly) means no
+/// catalog, or no valid backup in it: the caller keeps the pre-D7 restore
+/// file. A catalog that exists but cannot be read or decoded is an error:
+/// falling back would register an older checkpoint in place of the latest
+/// backup, so the caller waits for it instead. (A backup root on a mount
+/// that is not mounted, seen as an empty directory, has no catalog: that
+/// cannot be told from a network with no backups yet.)
+pub fn startup_restore_path(
+    config: &OwnerBackupConfig,
+    network_id: &str,
+) -> Result<Option<PathBuf>, CatalogUnavailable> {
+    // A retired network is never restored, nor built from its configured
+    // file in place of its backups: its startup spec is a new release only
+    // once its old directory has been moved aside (it then has no
+    // tombstone here).
+    let tombstone = tombstone_path(&config.root, network_id);
+    if std::fs::symlink_metadata(&tombstone).is_ok() {
+        nm_err!(
+            "[alert] network {}: it is retired ({}); it is neither restored nor built",
+            network_id,
+            tombstone.display()
+        );
+        return Err(CatalogUnavailable::Undecodable(format!(
+            "network {network_id} is retired ({})",
+            tombstone.display()
+        )));
+    }
     if !config.restore {
         nm_err!(
             "[startup] network {}: NM_OWNER_BACKUP_RESTORE=0, not restoring from the owner backups",
             network_id
         );
-        return None;
+        return Ok(None);
     }
-    let mut catalog = match load_catalog(&config.root, network_id) {
+    let mut catalog = match read_catalog(&config.root, network_id) {
         Ok(Some(catalog)) => catalog,
         Ok(None) => {
             nm_err!(
@@ -881,15 +3203,15 @@ pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Opt
                 network_id,
                 config.root.display()
             );
-            return None;
+            return Ok(None);
         }
         Err(error) => {
             nm_err!(
-                "[alert] network {}: owner backups unreadable ({}); restoring from the configured file (pre-D7 path)",
+                "[alert] network {}: its owner backup catalog is not usable ({}); it is not restored from the configured file in its place, and waits",
                 network_id,
                 error
             );
-            return None;
+            return Err(error);
         }
     };
     let layers = catalog
@@ -925,7 +3247,7 @@ pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Opt
             "[alert] network {}: no valid owner backup; restoring from the configured file (pre-D7 path)",
             network_id
         );
-        return None;
+        return Ok(None);
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -955,7 +3277,7 @@ pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Opt
         entry.seq,
         path.display()
     );
-    Some(path)
+    Ok(Some(path))
 }
 
 /// Where a load's payload comes from.
@@ -965,6 +3287,16 @@ pub enum PlannedSource {
     Held,
     /// A central owner backup.
     Backup(BackupEntry),
+    /// No payload: a placement-only change the worker applies to the
+    /// network it runs, keeping its live state (supported by every release
+    /// that fetches payloads by reference: an empty payload is never decoded).
+    PlacementOnly,
+}
+
+/// Load seed of an empty payload: the fingerprint seed of a placement-only
+/// load, as a worker computes it over the empty bytes it receives.
+pub fn empty_payload_seed() -> u64 {
+    LoadSeed::new(0).finish()
 }
 
 /// Why a load is sent.
@@ -973,11 +3305,18 @@ pub enum LoadReason {
     /// The node has no live state of these layers (new placement, restarted
     /// node or orchestrator, promoted warm copy): restore from backups.
     Restore,
-    /// A running owner's placement changed: resend the bytes it runs, so
-    /// the worker changes placement only and keeps its live state.
+    /// A running node's placement changed: an empty payload, so the worker
+    /// changes placement only and keeps its live state (owner, or a warm
+    /// copy that stays warm).
     KeepLiveState,
     /// A held warm copy is reloaded from a newer owner backup.
     CopyRefresh,
+    /// An operator forced this backup onto the node
+    /// (`NM_OWNER_BACKUP_FORCE_RESTORE`), whatever it runs.
+    ForcedRestore,
+    /// A node without a record that the catalog names as the source of its
+    /// layers' restore points keeps what it runs (placement-only).
+    AdoptLiveState,
 }
 
 /// What the scheduler does for one node's assignment of a network.
@@ -987,6 +3326,11 @@ pub enum LoadPlan {
     Ready { fingerprint: u64 },
     /// The load issued for this assignment is still queued.
     Queued { fingerprint: u64 },
+    /// Nothing can be sent: the layers have no owner backup and the
+    /// orchestrator holds no payload. An empty "held payload" is never sent
+    /// as a restore: a worker applies an empty payload as a placement-only
+    /// change, so whatever copy it holds would become the owner.
+    Unavailable { warning: String },
     /// Send a load from `source` and record it.
     Issue {
         source: PlannedSource,
@@ -1001,6 +3345,7 @@ impl LoadPlan {
     pub fn fingerprint(&self) -> u64 {
         match self {
             Self::Ready { fingerprint } | Self::Queued { fingerprint } => *fingerprint,
+            Self::Unavailable { .. } => 0,
             Self::Issue { record, .. } => record.fingerprint,
         }
     }
@@ -1022,11 +3367,31 @@ pub struct LoadPlanInput<'a> {
     /// Load seed of the orchestrator's held payload (computed on demand:
     /// one pass over the payload, cached by the payload).
     pub held_seed: &'a dyn Fn() -> u64,
+    /// The orchestrator holds no payload for the network.
+    pub held_empty: bool,
+    /// An operator's forced restore of this node, already checked to hold
+    /// every planned active layer: loaded whatever the node runs.
+    pub forced: Option<&'a BackupEntry>,
+    /// The node, and the layers it reports hosting (empty: unknown).
+    pub node_id: &'a str,
+    pub reported_layers: &'a [u32],
+    /// Every layer the node reports but is not planned to own is reported by
+    /// its planned owner on another node (worked out by the caller across
+    /// the network's nodes). A node of a network only workers run is adopted
+    /// only then: its placement-only change stops it running those layers
+    /// live, and without a payload or a backup the owner's copy is the only
+    /// other one.
+    pub reported_layers_owned: bool,
     pub catalog: Option<&'a BackupCatalog>,
     /// A warm copy may be refreshed now (interval and per-network slot
     /// checked by the caller).
     pub copy_refresh_after: Option<std::time::Duration>,
     pub copy_refresh_slot_free: bool,
+    /// The worker fetches payloads by reference (0.1.40 and later) and so
+    /// applies an empty payload as a placement-only change. Otherwise a
+    /// placement change resends the bytes its live state came from, as
+    /// before (identical bytes: the worker changes placement only).
+    pub allow_placement_only: bool,
     pub now_ms: u64,
 }
 
@@ -1048,6 +3413,7 @@ impl LoadPlanInput<'_> {
         let (seed, backup_seq) = match &source {
             PlannedSource::Held => ((self.held_seed)(), None),
             PlannedSource::Backup(entry) => (entry.load_seed, Some(entry.seq)),
+            PlannedSource::PlacementOnly => (empty_payload_seed(), None),
         };
         let record = LoadSourceRecord {
             hosted: self.hosted.to_vec(),
@@ -1066,7 +3432,333 @@ impl LoadPlanInput<'_> {
             ),
             backup_seq,
             issued_at_ms: self.now_ms,
+            placement_base: None,
+            authoritative: None,
+            placement_chain: Vec::new(),
+            promoted_at_ms: BTreeMap::new(),
+            forced_seq: match (&source, reason) {
+                (PlannedSource::Backup(entry), LoadReason::ForcedRestore) => Some(entry.seq),
+                _ => None,
+            },
         };
+        let active = record.active();
+        let authoritative = match (&source, reason) {
+            (_, LoadReason::CopyRefresh) | (PlannedSource::PlacementOnly, _) => Vec::new(),
+            (PlannedSource::Backup(_), LoadReason::ForcedRestore) => active,
+            (PlannedSource::Backup(entry), _) => active
+                .into_iter()
+                .filter(|layer| {
+                    self.catalog
+                        .is_none_or(|catalog| catalog.is_restore_point(entry, *layer))
+                })
+                .collect(),
+            // The held payload is the source of layers without a backup.
+            (PlannedSource::Held, _) => active
+                .into_iter()
+                .filter(|layer| {
+                    self.catalog
+                        .is_none_or(|catalog| catalog.latest_for_layer(*layer).is_none())
+                })
+                .collect(),
+        };
+        let record = LoadSourceRecord {
+            authoritative: Some(authoritative),
+            ..record
+        };
+        LoadPlan::Issue {
+            source,
+            record,
+            reason,
+            warning,
+        }
+    }
+
+    /// The record of a node without one that runs the restore points of its
+    /// planned active layers: the catalog names it as their source, it
+    /// reports a load, and hosts them. Its placement is not known (it is
+    /// corrected by a placement-only load); its state is the restore point's
+    /// age or newer. For a network only workers run, every node that reports
+    /// running it and hosts its planned layers is adopted, warm copies too.
+    fn adopted(&self) -> Option<LoadSourceRecord> {
+        let reported = self.reported.filter(|fingerprint| *fingerprint != 0)?;
+        let active = self.active();
+        // A network only workers hold (no payload, no backup of any planned
+        // layer: NM_BRAINS without a spec): the running node's live state is
+        // the only one there is.
+        let worker_only = self.held_empty
+            && self.catalog.is_none_or(|catalog| {
+                self.hosted
+                    .iter()
+                    .all(|layer| catalog.latest_for_layer(*layer).is_none())
+            });
+        // A node planned as a warm copy of such a network is adopted too:
+        // nothing could load it, and left alone it would keep running the
+        // layers it owned before beside their new owner. Anything else
+        // planned as a warm copy is loaded from its backups.
+        let adoptable = if active.is_empty() {
+            worker_only
+                && !self.hosted.is_empty()
+                && self
+                    .hosted
+                    .iter()
+                    .all(|layer| self.reported_layers.contains(layer))
+        } else {
+            active
+                .iter()
+                .all(|layer| self.reported_layers.contains(layer))
+        };
+        // Never the only live copy of a layer (left as it is until the
+        // planned owners of the layers it reports run them).
+        if !adoptable || (worker_only && !self.reported_layers_owned) {
+            return None;
+        }
+        let (backup_seq, issued_at_ms) = if worker_only {
+            (None, self.now_ms)
+        } else {
+            let catalog = self.catalog?;
+            let mut newest: Option<&BackupEntry> = None;
+            for layer in &active {
+                let entry = catalog
+                    .latest_for_layer(*layer)
+                    .filter(|entry| entry.source_node == self.node_id)?;
+                if newest.is_none_or(|current| entry.seq > current.seq) {
+                    newest = Some(entry);
+                }
+            }
+            let newest = newest?;
+            (Some(newest.seq), newest.written_at_ms)
+        };
+        let mut hosted = self.reported_layers.to_vec();
+        hosted.sort_unstable();
+        Some(LoadSourceRecord {
+            hosted,
+            redundant: Vec::new(),
+            // Unknown: never describes a plan, so the placement is corrected.
+            desired_aarnn_depth: u32::MAX,
+            neuron_model: String::new(),
+            learning_rule: String::new(),
+            seed: 0,
+            fingerprint: reported,
+            backup_seq,
+            issued_at_ms,
+            placement_base: None,
+            authoritative: Some(active),
+            placement_chain: Vec::new(),
+            promoted_at_ms: BTreeMap::new(),
+            forced_seq: None,
+        })
+    }
+
+    /// The first layer the plan keeps active here whose authoritative line
+    /// this record holds, but whose restore point another node has written
+    /// since the record was issued (not the backup it loaded), with that
+    /// node. The node's live state of that layer has diverged from the
+    /// backups (its record outlived an eviction, G, or a record write was
+    /// lost), so the record is not trusted. An owner's own backups never
+    /// overtake it.
+    fn overtaken(&self, record: &LoadSourceRecord) -> Option<(u32, String)> {
+        let catalog = self.catalog?;
+        let active = self.active();
+        record
+            .authoritative_layers()
+            .into_iter()
+            .filter(|layer| active.contains(layer))
+            .find_map(|layer| {
+                // A layer promoted from a warm copy started its line when
+                // the change was issued: the previous owner's earlier
+                // backups do not overtake it.
+                let since = record
+                    .promoted_at_ms
+                    .get(&layer)
+                    .copied()
+                    .unwrap_or(record.issued_at_ms);
+                catalog
+                    .latest_for_layer(layer)
+                    .filter(|entry| {
+                        !entry.source_node.is_empty()
+                            && entry.source_node != self.node_id
+                            && Some(entry.seq) != record.backup_seq
+                            && entry.written_at_ms > since
+                    })
+                    .map(|entry| (layer, entry.source_node.clone()))
+            })
+    }
+
+    /// A placement-only load of a node that runs `previous` (or its base):
+    /// the record keeps where the live state came from and when.
+    fn placement_only(
+        &self,
+        previous: &LoadSourceRecord,
+        base: u64,
+        reason: LoadReason,
+        warning: Option<String>,
+    ) -> LoadPlan {
+        let LoadPlan::Issue {
+            source,
+            mut record,
+            reason,
+            warning,
+        } = self.record_for(PlannedSource::PlacementOnly, reason, warning)
+        else {
+            unreachable!("record_for always issues");
+        };
+        record.backup_seq = previous.backup_seq;
+        record.issued_at_ms = previous.issued_at_ms;
+        record.placement_base = Some(base);
+        // Every fingerprint of this live state the worker may still report
+        // (an earlier change may be in flight): a second change before the
+        // first applied is placement-only too, whichever it reports.
+        let mut chain = previous.placement_chain.clone();
+        chain.extend(previous.placement_base);
+        chain.push(previous.fingerprint);
+        let mut seen = HashSet::new();
+        let mut chain = chain
+            .into_iter()
+            .rev()
+            .filter(|fingerprint| {
+                *fingerprint != 0
+                    && *fingerprint != base
+                    && *fingerprint != record.fingerprint
+                    && seen.insert(*fingerprint)
+            })
+            .take(PLACEMENT_CHAIN_MAX)
+            .collect::<Vec<_>>();
+        chain.reverse();
+        record.placement_chain = chain;
+        // Layers it already ran keep their line. A layer it gains as the
+        // planned active owner while it holds a warm copy of it continues
+        // from that copy: from when the change applies (backups wait for the
+        // node to report it), its live state is the layer's truth. A copy is
+        // trusted unless it came from an empty held payload (a legacy
+        // record). A gained layer it did not hold warm keeps its line only
+        // if its replica came from the layer's restore point.
+        let kept = previous.authoritative_layers();
+        let previously_active = previous.active();
+        let trusted_copy = previous.authoritative.is_some()
+            || previous.backup_seq.is_some()
+            || previous.seed != empty_payload_seed();
+        let mut promoted = Vec::new();
+        let mut replica = Vec::new();
+        let authoritative = record
+            .active()
+            .into_iter()
+            .filter(|layer| {
+                if kept.contains(layer) {
+                    return true;
+                }
+                if previously_active.contains(layer) {
+                    return false;
+                }
+                if trusted_copy && previous.hosted.contains(layer) {
+                    promoted.push(*layer);
+                    return true;
+                }
+                let latest = self
+                    .catalog
+                    .and_then(|catalog| catalog.latest_for_layer(*layer))
+                    .map(|entry| entry.seq);
+                if latest.is_some() && latest != previous.backup_seq {
+                    replica.push(*layer);
+                }
+                self.catalog.is_some() && latest == previous.backup_seq
+            })
+            .collect();
+        record.authoritative = Some(authoritative);
+        let still = record.authoritative_layers();
+        record.promoted_at_ms = previous
+            .promoted_at_ms
+            .iter()
+            .map(|(layer, since)| (*layer, *since))
+            .chain(promoted.iter().map(|layer| (*layer, self.now_ms)))
+            .filter(|(layer, _)| still.contains(layer))
+            .collect();
+        let note = (!replica.is_empty()).then(|| {
+            format!(
+                "newly owned layers {replica:?} continue from its own replica, not from their newer owner backups, and are not backed up from it (per-layer merge into a running runner is M4)"
+            )
+        });
+        let warning = match (note, warning) {
+            (Some(note), Some(warning)) => Some(format!("{warning}; {note}")),
+            (note, warning) => note.or(warning),
+        };
+        let alert = (!promoted.is_empty()).then(|| {
+            let copy = previous.backup_seq.map_or_else(
+                || "the held payload".to_owned(),
+                |seq| format!("backup {seq}"),
+            );
+            let points = promoted
+                .iter()
+                .map(|layer| {
+                    match self
+                        .catalog
+                        .and_then(|catalog| catalog.latest_for_layer(*layer))
+                    {
+                        Some(point) => format!(
+                            "layer {layer} diverges from its restore point {} ({} at step {})",
+                            point.seq, point.source_node, point.step
+                        ),
+                        None => format!("layer {layer} has no restore point"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "{ALERT_PREFIX}promotes its warm copy of layers {promoted:?} (last loaded from {copy}): they are authoritative here once the change applies; {points}"
+            )
+        });
+        let warning = match (alert, warning) {
+            (Some(alert), Some(warning)) => Some(format!("{alert}; {warning}")),
+            (alert, warning) => alert.or(warning),
+        };
+        if !self.allow_placement_only {
+            return self.resend(previous, record, reason, warning);
+        }
+        LoadPlan::Issue {
+            source,
+            record,
+            reason,
+            warning,
+        }
+    }
+
+    /// A worker that cannot fetch payloads by reference (before 0.1.40) is
+    /// never sent an empty payload: it is sent the bytes its live state came
+    /// from again, as before placement-only loads existed. Identical bytes
+    /// change its placement only; `record` keeps the provenance computed for
+    /// the placement-only change.
+    fn resend(
+        &self,
+        previous: &LoadSourceRecord,
+        mut record: LoadSourceRecord,
+        reason: LoadReason,
+        warning: Option<String>,
+    ) -> LoadPlan {
+        let from_backup = previous
+            .backup_seq
+            .and_then(|seq| self.catalog?.entry(seq))
+            .filter(|entry| !entry.invalid);
+        let (source, seed) = match from_backup {
+            Some(entry) => (PlannedSource::Backup(entry.clone()), entry.load_seed),
+            None if previous.backup_seq.is_none() && !self.held_empty => {
+                (PlannedSource::Held, (self.held_seed)())
+            }
+            None => {
+                return LoadPlan::Unavailable {
+                    warning: "the worker cannot fetch payloads by reference and the payload its live state came from is gone: its placement is not changed".to_owned(),
+                };
+            }
+        };
+        record.seed = seed;
+        record.fingerprint = crate::distributed::network_load_command_fingerprint_from_seed(
+            seed,
+            &record.hosted,
+            &record.redundant,
+            record.desired_aarnn_depth,
+            &record.neuron_model,
+            &record.learning_rule,
+        );
+        record.placement_base = None;
+        record.placement_chain = Vec::new();
         LoadPlan::Issue {
             source,
             record,
@@ -1085,6 +3777,22 @@ impl LoadSourceRecord {
             .filter(|layer| !self.redundant.contains(layer))
             .collect()
     }
+
+    /// Active layers the node may be backed up for (see `authoritative`).
+    /// A record from before 12 Dec 2026 is trusted for its active layers if
+    /// it carried a payload; an empty "held payload" restore made whatever
+    /// copy the worker held the owner, so it is not.
+    pub fn authoritative_layers(&self) -> Vec<u32> {
+        let active = self.active();
+        match &self.authoritative {
+            Some(layers) => active
+                .into_iter()
+                .filter(|layer| layers.contains(layer))
+                .collect(),
+            None if self.backup_seq.is_some() || self.seed != empty_payload_seed() => active,
+            None => Vec::new(),
+        }
+    }
 }
 
 /// Decide one node's load of a network from the central backups (D7).
@@ -1097,10 +3805,20 @@ impl LoadSourceRecord {
 /// applies as a placement-only change; a held warm copy is reloaded from a
 /// newer backup at most once per `copy_refresh_after`.
 pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
-    let record = input.record.filter(|record| {
+    if let Some(entry) = input.forced {
+        return input.record_for(
+            PlannedSource::Backup(entry.clone()),
+            LoadReason::ForcedRestore,
+            None,
+        );
+    }
+    let adopted = input.record.is_none().then(|| input.adopted()).flatten();
+    let overtaken = input.record.and_then(|record| input.overtaken(record));
+    let record = input.record.or(adopted.as_ref()).filter(|record| {
         !input
             .catalog
             .is_some_and(|catalog| catalog.superseded(record.issued_at_ms))
+            && overtaken.is_none()
     });
     let describes = record.is_some_and(|record| {
         record.describes(
@@ -1111,11 +3829,23 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
             input.learning_rule,
         )
     });
-    let healthy = record.is_some_and(|record| input.reported == Some(record.fingerprint));
+    // The node runs the issued load, or still runs the live state an issued
+    // placement-only change applies to.
+    let runs_record = record.is_some_and(|record| input.reported == Some(record.fingerprint));
+    let healthy = runs_record
+        || record.is_some_and(|record| {
+            input
+                .reported
+                .is_some_and(|reported| record.runs_live_state(reported))
+        });
     let active = input.active();
-    let mut warning = None;
+    let mut warning = overtaken.map(|(layer, source)| {
+        format!(
+            "{ALERT_PREFIX}its live state of layer {layer} is behind the backup {source} wrote since its load: restored"
+        )
+    });
     if let Some(record) = record {
-        if describes && healthy {
+        if describes && runs_record {
             if active.is_empty()
                 && input.copy_refresh_slot_free
                 && input.copy_refresh_after.is_some_and(|after| {
@@ -1145,42 +3875,19 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
             };
         }
         let live = record.active();
+        let base = input.reported.unwrap_or(record.fingerprint);
         if healthy && !live.is_empty() {
-            let gained = active
-                .iter()
-                .copied()
-                .filter(|layer| !live.contains(layer))
-                .collect::<Vec<_>>();
-            let same_bytes = match record.backup_seq {
-                Some(seq) => input
-                    .catalog
-                    .and_then(|catalog| catalog.entry(seq))
-                    .filter(|entry| !entry.invalid)
-                    .map(|entry| PlannedSource::Backup(entry.clone())),
-                None => (record.seed == (input.held_seed)()).then_some(PlannedSource::Held),
+            let reason = if adopted.is_some() {
+                LoadReason::AdoptLiveState
+            } else {
+                LoadReason::KeepLiveState
             };
-            if let Some(source) = same_bytes {
-                let behind = input.catalog.map_or_else(Vec::new, |catalog| {
-                    gained
-                        .iter()
-                        .copied()
-                        .filter(|layer| {
-                            catalog
-                                .latest_for_layer(*layer)
-                                .is_some_and(|latest| Some(latest.seq) != record.backup_seq)
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let warning = (!behind.is_empty()).then(|| {
-                    format!(
-                        "keeps its live state of layers {live:?}; newly owned layers {behind:?} continue from its own replica, not from their newer owner backups (per-layer merge into a running runner is M4)"
-                    )
-                });
-                return input.record_for(source, LoadReason::KeepLiveState, warning);
-            }
-            warning = Some(format!(
-                "runs layers {live:?} but the bytes it loaded are gone: reloading it from the backups loses what it learned since"
-            ));
+            return input.placement_only(record, base, reason, None);
+        }
+        if healthy && active.is_empty() {
+            // A warm copy that stays warm: its held state is kept (a copy
+            // refresh replaces it when one is due).
+            return input.placement_only(record, base, LoadReason::KeepLiveState, None);
         }
     }
     let load_layers = if active.is_empty() {
@@ -1212,12 +3919,60 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
         );
         warning = Some(warning.map_or(note.clone(), |warning| format!("{warning}; {note}")));
     }
+    if input.held_empty {
+        let left = if input.record.is_none() && !input.reported_layers_owned {
+            "; it keeps running what it runs: adopting it would stop the only live copy of layers it reports whose planned owners do not run them"
+        } else {
+            ""
+        };
+        return LoadPlan::Unavailable {
+            warning: format!(
+                "no owner backup holds layers {load_layers:?} and the orchestrator holds no payload: nothing is loaded{left}"
+            ),
+        };
+    }
     input.record_for(PlannedSource::Held, LoadReason::Restore, warning)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A network id never resolves to the store root or outside it.
+    #[test]
+    fn every_network_id_names_one_directory_under_the_root() {
+        let root = Path::new("/srv/owner-backups");
+        for (network_id, expected) in [
+            ("", "_"),
+            (".", "_."),
+            ("..", "_.."),
+            ("...", "..."),
+            ("../etc", ".._etc"),
+            ("a/../..", "a_.._.."),
+            ("shared_brain_1", "shared_brain_1"),
+            ("fly.v2", "fly.v2"),
+            // Never the archive of retired generations, sanitised or not.
+            ("_retired", "__retired"),
+            ("#retired", "__retired"),
+            ("_retired_", "_retired_"),
+        ] {
+            let dir = network_dir(root, network_id);
+            assert_eq!(dir, root.join(expected), "{network_id:?}");
+            assert_eq!(dir.parent(), Some(root), "{network_id:?}");
+            assert_eq!(
+                dir.components().count(),
+                root.components().count() + 1,
+                "{network_id:?}"
+            );
+            assert!(
+                matches!(
+                    dir.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ),
+                "{network_id:?}"
+            );
+        }
+    }
 
     fn entry(seq: u64, layers: &[u32], written_at_ms: u64) -> BackupEntry {
         BackupEntry {
@@ -1233,6 +3988,11 @@ mod tests {
             load_seed: seq,
             source_node: format!("node-{seq}"),
             invalid: false,
+            aarnn_depth: None,
+            load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
+            point_reconstruction: None,
         }
     }
 
@@ -1242,6 +4002,77 @@ mod tests {
             catalog.record(entry);
         }
         catalog
+    }
+
+    /// An entry's cheaper figure is declared only by the build whose load
+    /// path it was estimated for. Any other build, an older one rolled back
+    /// to or a newer one with more bits, reads the legacy figure, in the
+    /// field every release reads.
+    #[test]
+    fn an_entry_declares_its_current_peak_only_for_its_own_model() {
+        use crate::runner::LOAD_MEMORY_MODEL_CURRENT;
+        let peaks = SnapshotLoadPeaks {
+            legacy: 45 << 30,
+            current: 6 << 30,
+            reconstruction: Default::default(),
+        };
+        let mut written = entry(1, &[0], 1);
+        written.set_load_memory(Some(peaks));
+        assert_eq!(written.load_memory_bytes, Some(peaks.legacy));
+        assert_eq!(written.current_load_memory_bytes, Some(peaks.current));
+        assert_eq!(written.load_memory_model, Some(LOAD_MEMORY_MODEL_CURRENT));
+        assert_eq!(
+            written.load_memory_bytes_for_this_build(),
+            Some(peaks.current)
+        );
+
+        // A newer build's figure, estimated for a path with a bit this build
+        // lacks, may be below this build's path.
+        let newer = BackupEntry {
+            load_memory_model: Some(LOAD_MEMORY_MODEL_CURRENT | 1 << 30),
+            ..written.clone()
+        };
+        assert_eq!(newer.load_memory_bytes_for_this_build(), Some(peaks.legacy));
+        // An older build's (fewer bits) is not this path's either.
+        let older = BackupEntry {
+            load_memory_model: Some(0),
+            ..written.clone()
+        };
+        assert_eq!(older.load_memory_bytes_for_this_build(), Some(peaks.legacy));
+
+        // What a release from before the model reads from the same entry:
+        // `load_memory_bytes`, the legacy peak, safe for its own workers.
+        #[derive(Deserialize)]
+        struct OlderRelease {
+            #[serde(default)]
+            load_memory_bytes: Option<u64>,
+        }
+        let json = serde_json::to_string(&written).expect("entry json");
+        let read: OlderRelease = serde_json::from_str(&json).expect("an older release reads it");
+        assert_eq!(read.load_memory_bytes, Some(peaks.legacy));
+
+        written.set_load_memory(None);
+        assert_eq!(written.load_memory_bytes_for_this_build(), None);
+        assert_eq!(written.load_memory_model, None);
+    }
+
+    /// An entry an older release wrote (no current figure, no model) parses,
+    /// and its one figure is the legacy path's, as it was estimated.
+    #[test]
+    fn an_older_catalog_entry_reads_its_peak_as_the_legacy_one() {
+        let mut json = serde_json::to_value(entry(4, &[0, 1], 9)).expect("entry json");
+        let object = json.as_object_mut().expect("an object");
+        assert!(!object.contains_key("current_load_memory_bytes"));
+        assert!(!object.contains_key("load_memory_model"));
+        object.insert("load_memory_bytes".to_owned(), (7u64 << 30).into());
+        let read: BackupEntry = serde_json::from_value(json).expect("an older entry parses");
+        assert_eq!(read.load_memory_bytes_for_this_build(), Some(7 << 30));
+        assert_eq!(read.current_load_memory_bytes, None);
+
+        let bare: BackupEntry =
+            serde_json::from_value(serde_json::to_value(entry(5, &[0], 9)).expect("entry json"))
+                .expect("an entry without peaks parses");
+        assert_eq!(bare.load_memory_bytes_for_this_build(), None);
     }
 
     #[test]
@@ -1337,6 +4168,56 @@ mod tests {
         );
     }
 
+    /// Review of #154 (third round): a catalog that exists but cannot be
+    /// read or decoded is never a reason to restore from the configured
+    /// file (an older checkpoint in place of the latest backup): the start
+    /// waits for it. Only a network with no catalog, or no valid backup in
+    /// it, keeps the pre-D7 path.
+    #[test]
+    fn an_unusable_catalog_never_falls_back_to_the_configured_file() {
+        let root = std::env::temp_dir().join(format!("nm-catalog-unusable-{}", fastrand::u64(..)));
+        let config = OwnerBackupConfig::with_root(root.clone());
+        assert_eq!(
+            startup_restore_path(&config, "net"),
+            Ok(None),
+            "no catalog: the pre-D7 path"
+        );
+        let path = catalog_path(&root, "net");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(matches!(
+            startup_restore_path(&config, "net"),
+            Err(CatalogUnavailable::Undecodable(_))
+        ));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&BackupCatalog::new("other")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                startup_restore_path(&config, "net"),
+                Err(CatalogUnavailable::Undecodable(_))
+            ),
+            "another network's catalog"
+        );
+        // Reading a directory fails (EISDIR) as an unreadable file does.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            startup_restore_path(&config, "net"),
+            Err(CatalogUnavailable::Unreadable(_))
+        ));
+        std::fs::remove_dir(&path).unwrap();
+        save_catalog(&root, &BackupCatalog::new("net")).unwrap();
+        assert_eq!(
+            startup_restore_path(&config, "net"),
+            Ok(None),
+            "no valid backup in it: the pre-D7 path"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn catalogs_round_trip_and_files_are_named_by_sequence_and_layers() {
         let root = std::env::temp_dir().join(format!("nm-catalog-{}", fastrand::u64(..)));
@@ -1366,6 +4247,11 @@ mod tests {
                 fingerprint: 2,
                 backup_seq: Some(1),
                 issued_at_ms: 3,
+                placement_base: None,
+                authoritative: None,
+                placement_chain: vec![4],
+                promoted_at_ms: BTreeMap::from([(1, 5)]),
+                forced_seq: Some(6),
             },
         );
         save_load_sources(&root, "shared brain/1", &records).unwrap();
@@ -1398,9 +4284,15 @@ mod tests {
             reported,
             queued: None,
             held_seed: &held_seed,
+            held_empty: false,
+            forced: None,
+            node_id: "node-3",
+            reported_layers: &[],
+            reported_layers_owned: true,
             catalog,
             copy_refresh_after: Some(std::time::Duration::from_secs(1800)),
             copy_refresh_slot_free: true,
+            allow_placement_only: true,
             now_ms,
         }
     }
@@ -1419,7 +4311,7 @@ mod tests {
 
     fn seq_of(source: &PlannedSource) -> Option<u64> {
         match source {
-            PlannedSource::Held => None,
+            PlannedSource::Held | PlannedSource::PlacementOnly => None,
             PlannedSource::Backup(entry) => Some(entry.seq),
         }
     }
@@ -1525,7 +4417,10 @@ mod tests {
             Some(&catalog),
             1,
         )));
-        catalog.record(entry(2, &[0, 1], 2_000));
+        // The owner's own newer backup.
+        let mut own = entry(2, &[0, 1], 2_000);
+        own.source_node = "node-3".to_owned();
+        catalog.record(own);
         assert_eq!(
             plan_load(&input(
                 &[0, 1],
@@ -1561,8 +4456,8 @@ mod tests {
             Some(&catalog),
             1,
         )));
-        // qc00 failed: qc02 now also owns layer 2. It is sent the same bytes
-        // (a placement-only change on the worker), and told layer 2 lags.
+        // qc00 failed: qc02 now also owns layer 2. It is sent no payload (a
+        // placement-only change on the worker), and told layer 2 lags.
         let (source, moved, reason, warning) = issued(plan_load(&input(
             &[0, 1, 2],
             &[],
@@ -1572,14 +4467,38 @@ mod tests {
             5,
         )));
         assert_eq!(
-            (seq_of(&source), reason),
-            (Some(3), LoadReason::KeepLiveState)
+            (&source, reason),
+            (&PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
         );
-        assert_eq!(moved.seed, record.seed);
+        assert_eq!(moved.seed, empty_payload_seed());
+        assert_eq!(
+            moved.seed,
+            crate::distributed::network_load_command_fingerprint_seed(&[])
+        );
+        assert_eq!(
+            (moved.backup_seq, moved.issued_at_ms, moved.placement_base),
+            (Some(3), record.issued_at_ms, Some(record.fingerprint)),
+            "the live state's origin and age are kept"
+        );
         assert!(warning.unwrap().contains("newly owned layers [2]"));
-        // Its bytes were pruned: reloaded from the backups, loudly.
-        let pruned = self::catalog(vec![entry(5, &[0, 1], 5_000)]);
-        let (source, _, reason, warning) = issued(plan_load(&input(
+        // Placement changes again before it applied the first: it still runs
+        // the base state, so it is not reloaded.
+        let (source, again, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[1],
+            Some(&moved),
+            Some(record.fingerprint),
+            Some(&catalog),
+            6,
+        )));
+        assert_eq!(source, PlannedSource::PlacementOnly);
+        assert_eq!(again.placement_base, Some(record.fingerprint));
+        // Its bytes were pruned (only its own newer backup is left): no
+        // bytes are needed to keep the live state.
+        let mut own = entry(5, &[0, 1], 5_000);
+        own.source_node = "node-3".to_owned();
+        let pruned = self::catalog(vec![own]);
+        let (source, _, reason, _) = issued(plan_load(&input(
             &[0, 1, 2],
             &[],
             Some(&record),
@@ -1587,8 +4506,41 @@ mod tests {
             Some(&pruned),
             6,
         )));
-        assert_eq!((seq_of(&source), reason), (Some(5), LoadReason::Restore));
-        assert!(warning.unwrap().contains("bytes it loaded are gone"));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
+        // Demoted to a warm copy, and a warm copy whose warm layers change:
+        // placement-only too.
+        let (source, demoted, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[0, 1],
+            Some(&record),
+            Some(record.fingerprint),
+            Some(&catalog),
+            7,
+        )));
+        assert_eq!(source, PlannedSource::PlacementOnly);
+        let (source, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[0, 1, 2],
+            Some(&demoted),
+            Some(demoted.fingerprint),
+            Some(&catalog),
+            8,
+        )));
+        assert_eq!(source, PlannedSource::PlacementOnly);
+        // A restarted node (it reports neither) is restored from the backups.
+        let (source, _, reason, _) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&moved),
+            Some(0),
+            Some(&catalog),
+            9,
+        )));
+        assert_eq!(reason, LoadReason::Restore);
+        assert!(matches!(source, PlannedSource::Backup(_)));
     }
 
     #[test]
@@ -1767,6 +4719,1435 @@ mod tests {
         assert!(register_file(&root, "shared", &source, &[], "x", 1).is_err());
         std::fs::write(entry_path(&root, "shared", &entry), "{}").unwrap();
         assert!(verify_entry(&root, "shared", &entry).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_forced_restore_stays_pending_until_the_node_reports_it() {
+        let root = std::env::temp_dir().join(format!("nm-forced-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(1, &[0, 1], 1_000), entry(5, &[0], 5_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        let known = BTreeSet::from(["shared".to_owned()]);
+        let directives =
+            ForceRestores::parse(r#"{"shared":{"native-qc02":5,"native-qc00":5}}"#).unwrap();
+        store.set_force_restores(directives.clone(), &known, 9);
+        assert!(store.referenced_seqs("shared").contains(&5));
+        // qc00 is planned to own layer 1, which backup 5 does not hold: it
+        // is handled normally and the directive stays pending...
+        assert!(
+            store
+                .forced_restore_for("shared", "native-qc00", &[1])
+                .is_none()
+        );
+        assert!(store.force_restores["shared"].contains_key("native-qc00"));
+        // ...until a placement the backup covers.
+        assert_eq!(
+            store
+                .forced_restore_for("shared", "native-qc00", &[0])
+                .map(|entry| entry.seq),
+            Some(5)
+        );
+        let entry = store
+            .forced_restore_for("shared", "native-qc02", &[0])
+            .expect("forced");
+        assert_eq!(entry.seq, 5);
+        // Planned is not applied: only the forced load's fingerprint
+        // confirms it.
+        assert_eq!(
+            store.forced_step("shared", "native-qc02", 5, 77, Some(70), false),
+            ForcedStep::Load
+        );
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc02", 76, 10)
+                .is_none()
+        );
+        assert!(
+            store
+                .forced_restore_for("shared", "native-qc02", &[0])
+                .is_some()
+        );
+        let write = store
+            .confirm_forced_restore("shared", "native-qc02", 77, 11)
+            .expect("applied");
+        // One-shot within the process...
+        assert!(
+            store
+                .forced_restore_for("shared", "native-qc02", &[0])
+                .is_none()
+        );
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc02", 77, 12)
+                .is_none()
+        );
+        write.write().unwrap();
+        let written = load_catalog(&root, "shared").unwrap().unwrap();
+        assert_eq!(
+            written
+                .forced_restore_applied("native-qc02", 5)
+                .map(|applied| applied.applied_at_ms),
+            Some(11)
+        );
+        // ...and across a restart once recorded; qc00 never reported it.
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(directives, &known, 13);
+        assert!(
+            store
+                .forced_restore_for("shared", "native-qc02", &[0])
+                .is_none()
+        );
+        assert!(
+            store
+                .forced_restore_for("shared", "native-qc00", &[0])
+                .is_some()
+        );
+        // Fix 2: a node that may run the forced bytes already (it reports
+        // the forced load, or its load came from the same bytes) unloads the
+        // network first: no worker re-applies the bytes it last loaded. A
+        // report from before the unload never confirms the restore.
+        assert_eq!(
+            store.forced_step("shared", "native-qc03", 5, 66, Some(50), true),
+            ForcedStep::Unload
+        );
+        assert_eq!(
+            store.forced_step("shared", "native-qc00", 5, 88, Some(88), false),
+            ForcedStep::Unload
+        );
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc00", 88, 14)
+                .is_none()
+        );
+        assert_eq!(
+            store.forced_step("shared", "native-qc00", 5, 88, Some(88), false),
+            ForcedStep::Unload,
+            "until it no longer reports the network"
+        );
+        assert_eq!(
+            store.forced_step("shared", "native-qc00", 5, 88, None, false),
+            ForcedStep::Load
+        );
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc00", 87, 14)
+                .is_none()
+        );
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc00", 88, 15)
+                .is_some(),
+            "the forced load, reported after the unload"
+        );
+        // Unknown networks and backups are ignored, never fatal.
+        store.set_force_restores(
+            ForceRestores::parse(r#"{"other":{"a":1},"shared":{"a":99}}"#).unwrap(),
+            &known,
+            14,
+        );
+        assert!(store.force_restores.is_empty());
+        // A bad entry is rejected (and ignored); malformed JSON fails.
+        let parsed = ForceRestores::parse(
+            r#"{"shared":{"a":"five","b":{"import":"../x","layers":[0],"source_node":"n"},
+                "c":{"import":"x","layers":[],"source_node":"n"},"d":3}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.rejected.len(), 3);
+        assert_eq!(
+            parsed.networks["shared"].get("d"),
+            Some(&ForceRestoreTarget::Seq(3))
+        );
+        assert!(ForceRestores::parse("{\"shared\":").is_err());
+        // A forced plan loads the entry whatever the node runs.
+        let healthy = issued(plan_load(&input(&[0], &[], None, None, Some(&catalog), 1))).1;
+        let mut plan = input(
+            &[0, 2],
+            &[2],
+            Some(&healthy),
+            Some(healthy.fingerprint),
+            Some(&catalog),
+            2,
+        );
+        plan.forced = Some(&entry);
+        let (source, _, reason, _) = issued(plan_load(&plan));
+        assert_eq!(
+            (seq_of(&source), reason),
+            (Some(5), LoadReason::ForcedRestore)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_forced_import_is_registered_once_by_digest_and_checked() {
+        let root = std::env::temp_dir().join(format!("nm-import-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let snapshot = crate::runner::Runner::new(
+            crate::config::LIFParams::default(),
+            crate::config::STDPParams::default(),
+            crate::config::NetworkConfig::default(),
+            crate::sim::NeuronModel::Aarnn,
+            crate::sim::Learning::Aarnn,
+        )
+        .export_network_json()
+        .unwrap();
+        let source = root.join("imports/l0-qc02.snapshot.json");
+        std::fs::write(&source, &snapshot).unwrap();
+        let sha256 = digest_file(&source).unwrap().1;
+        let known = BTreeSet::from(["shared".to_owned()]);
+        let directive = |file: &str, sha256: Option<&str>| {
+            let sha256 = sha256.map_or(String::new(), |sha256| {
+                format!(r#","sha256":"{}""#, sha256.to_ascii_uppercase())
+            });
+            ForceRestores::parse(&format!(
+                r#"{{"shared":{{"native-qc02":{{"import":"{file}","layers":[0],"source_node":"native-qc02"{sha256}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let entries = |store: &OwnerBackupStore| {
+            store
+                .catalogs
+                .get("shared")
+                .map_or(0, |catalog| catalog.entries.len())
+        };
+        let leftovers = || {
+            std::fs::read_dir(network_dir(&root, "shared"))
+                .map(|dir| {
+                    dir.filter_map(Result::ok)
+                        .filter(|file| file.file_name().to_string_lossy().ends_with(".partial"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        // A digest mismatch or a missing file: [alert], skipped, running.
+        store.set_force_restores(
+            directive("imports/l0-qc02.snapshot.json", Some(&"0".repeat(64))),
+            &known,
+            1,
+        );
+        store.set_force_restores(directive("imports/gone.snapshot.json", None), &known, 1);
+        assert!(store.force_restores.is_empty());
+        assert_eq!((entries(&store), leftovers()), (0, 0));
+        assert!(source.is_file(), "a mismatching file is left where it is");
+        // Fix 4: a matching import is digested without the store (the
+        // cluster lock), in place on the store's filesystem; installing it
+        // renames it to its sequence name. It is a backup of the given
+        // layers only, pending.
+        let prepared = prepare_force_restores(
+            &root,
+            &store.catalogs.clone(),
+            &known,
+            directive("imports/l0-qc02.snapshot.json", Some(&sha256)),
+        );
+        assert!(source.is_file() && entries(&store) == 0, "not yet moved");
+        assert_eq!(leftovers(), 0, "digested in place, not copied");
+        for write in store.install_force_restores(prepared, 2) {
+            write.write().unwrap();
+        }
+        let pending = store.force_restores["shared"]["native-qc02"].clone();
+        assert_eq!(pending.sha256.as_deref(), Some(sha256.as_str()));
+        let entry = store.catalogs["shared"].entry(pending.seq).unwrap().clone();
+        assert_eq!(
+            (entry.layers.as_slice(), entry.source_node.as_str()),
+            (&[0][..], "native-qc02")
+        );
+        assert_eq!(entry.sha256, sha256);
+        verify_entry(&root, "shared", &entry).unwrap();
+        // Never pruned before it is applied; the file was moved.
+        assert!(store.referenced_seqs("shared").contains(&pending.seq));
+        assert!(!source.is_file());
+        assert_eq!(leftovers(), 0);
+        // A restart reuses the entry, with or without the digest given: the
+        // file is recognised by its path once moved, never read again.
+        for sha256 in [None, Some(sha256.as_str())] {
+            let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+            store.set_force_restores(
+                directive("imports/l0-qc02.snapshot.json", sha256),
+                &known,
+                3,
+            );
+            assert_eq!(store.force_restores["shared"]["native-qc02"], pending);
+            assert_eq!((entries(&store), leftovers()), (1, 0));
+        }
+        // Applied once the node reports it; never again after a restart.
+        assert_eq!(
+            store.forced_step("shared", "native-qc02", pending.seq, 5, None, false),
+            ForcedStep::Load
+        );
+        store
+            .confirm_forced_restore("shared", "native-qc02", 5, 4)
+            .expect("applied")
+            .write()
+            .unwrap();
+        for sha256 in [None, Some(sha256.as_str())] {
+            let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+            store.set_force_restores(
+                directive("imports/l0-qc02.snapshot.json", sha256),
+                &known,
+                6,
+            );
+            assert!(store.force_restores.is_empty());
+            assert_eq!((entries(&store), leftovers()), (1, 0));
+        }
+        let applied = load_catalog(&root, "shared").unwrap().unwrap();
+        assert_eq!(
+            applied
+                .forced_import_applied("native-qc02", &sha256)
+                .map(|applied| applied.seq),
+            Some(pending.seq)
+        );
+        // Other bytes placed at the same path, given without a digest, are a
+        // new import (a different size or time); then reused by path.
+        std::fs::write(&source, format!("{snapshot}\n")).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(directive("imports/l0-qc02.snapshot.json", None), &known, 7);
+        let second = store.force_restores["shared"]["native-qc02"].clone();
+        assert_ne!(second.seq, pending.seq);
+        assert_ne!(second.sha256.as_deref(), Some(sha256.as_str()));
+        assert!(!source.is_file());
+        assert_eq!((entries(&store), leftovers()), (2, 0));
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(directive("imports/l0-qc02.snapshot.json", None), &known, 8);
+        assert_eq!(store.force_restores["shared"]["native-qc02"], second);
+        assert_eq!(entries(&store), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn snapshot_with_depth(depth: usize) -> String {
+        let net = crate::config::NetworkConfig {
+            aarnn_layer_depth: depth,
+            ..crate::config::NetworkConfig::default()
+        };
+        crate::runner::Runner::new(
+            crate::config::LIFParams::default(),
+            crate::config::STDPParams::default(),
+            net,
+            crate::sim::NeuronModel::Aarnn,
+            crate::sim::Learning::Aarnn,
+        )
+        .export_network_json()
+        .unwrap()
+    }
+
+    fn import_directive(network_node: &[(&str, &str)], file: &str) -> ForceRestores {
+        let networks = network_node
+            .iter()
+            .map(|(network, node)| {
+                format!(
+                    r#""{network}":{{"{node}":{{"import":"{file}","layers":[0],"source_node":"{node}"}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        ForceRestores::parse(&format!("{{{networks}}}")).unwrap()
+    }
+
+    // Third review, fix 4: a symbolic link is never renamed (or followed).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_import_is_refused() {
+        let root = std::env::temp_dir().join(format!("nm-import-link-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let target = root.join("elsewhere.snapshot.json");
+        std::fs::write(&target, snapshot_with_depth(3)).unwrap();
+        let link = root.join("imports/link.snapshot.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            import_directive(&[("shared", "native-qc02")], "imports/link.snapshot.json"),
+            &BTreeSet::from(["shared".to_owned()]),
+            1,
+        );
+        assert!(store.force_restores.is_empty());
+        assert!(
+            store
+                .catalogs
+                .get("shared")
+                .is_none_or(|catalog| catalog.entries.is_empty())
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(target.is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 6: a file two networks name is copied for each (a
+    // rename could serve only one); each entry records its runtime depth.
+    #[test]
+    fn an_import_two_networks_name_is_copied_for_each() {
+        let root = std::env::temp_dir().join(format!("nm-import-shared-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let source = root.join("imports/shared.snapshot.json");
+        std::fs::write(&source, snapshot_with_depth(3)).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            import_directive(&[("a", "n1"), ("b", "n2")], "imports/shared.snapshot.json"),
+            &BTreeSet::from(["a".to_owned(), "b".to_owned()]),
+            1,
+        );
+        for (network, node) in [("a", "n1"), ("b", "n2")] {
+            let seq = store.force_restores[network][node].seq;
+            let entry = store.catalogs[network].entry(seq).unwrap().clone();
+            verify_entry(&root, network, &entry).unwrap();
+            assert_eq!(entry.aarnn_depth, Some(3));
+        }
+        assert!(source.is_file(), "copied: the operator's file stays");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 5: the orchestrator restarted after the node applied
+    // its forced load and before it was confirmed. Its persisted record is
+    // that load and the node reports it: confirmed, never unloaded and
+    // applied again. A normal load of the same bytes is still unloaded.
+    #[test]
+    fn a_forced_load_applied_before_a_restart_is_confirmed_from_its_record() {
+        let root = std::env::temp_dir().join(format!("nm-forced-restart-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(1, &[0], 1_000), entry(5, &[0], 5_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            ForceRestores::parse(r#"{"shared":{"native-qc02":5,"native-qc00":5}}"#).unwrap(),
+            &BTreeSet::from(["shared".to_owned()]),
+            9,
+        );
+        let forced = store
+            .forced_restore_for("shared", "native-qc02", &[0])
+            .expect("forced");
+        let mut plan = input(&[0], &[], None, None, Some(&catalog), 10);
+        plan.forced = Some(&forced);
+        let (_, record, ..) = issued(plan_load(&plan));
+        assert_eq!(record.forced_seq, Some(5));
+        let fingerprint = record.fingerprint;
+        let mut normal = record.clone();
+        store.set_record("shared", "native-qc02", record);
+        assert_eq!(
+            store.forced_step(
+                "shared",
+                "native-qc02",
+                5,
+                fingerprint,
+                Some(fingerprint),
+                true
+            ),
+            ForcedStep::Load
+        );
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc02", fingerprint, 11)
+                .is_some()
+        );
+        normal.forced_seq = None;
+        store.set_record("shared", "native-qc00", normal);
+        assert_eq!(
+            store.forced_step(
+                "shared",
+                "native-qc00",
+                5,
+                fingerprint,
+                Some(fingerprint),
+                true
+            ),
+            ForcedStep::Unload
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 5: an applied forced restore whose catalog write
+    // fails stays pending in memory and is written again until it lands.
+    #[test]
+    fn an_applied_forced_restore_is_written_again_until_its_catalog_is() {
+        let root = std::env::temp_dir().join(format!("nm-forced-write-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(5, &[0], 5_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            ForceRestores::parse(r#"{"shared":{"native-qc02":5}}"#).unwrap(),
+            &BTreeSet::from(["shared".to_owned()]),
+            9,
+        );
+        assert_eq!(
+            store.forced_step("shared", "native-qc02", 5, 77, None, false),
+            ForcedStep::Load
+        );
+        let write = store
+            .confirm_forced_restore("shared", "native-qc02", 77, 11)
+            .expect("applied");
+        assert!(store.confirmation_unwritten("shared"));
+        // The write fails: the catalog's path is a directory.
+        let catalog_path = network_dir(&root, "shared").join(CATALOG_FILE);
+        std::fs::remove_file(&catalog_path).unwrap();
+        std::fs::create_dir_all(catalog_path.join("blocked")).unwrap();
+        assert!(write.write().is_err());
+        let hour = std::time::Duration::from_secs(3_600);
+        assert!(
+            store.unwritten_confirmations(hour).is_empty(),
+            "not yet due"
+        );
+        assert!(store.confirmation_unwritten("shared"));
+        let retry = store.unwritten_confirmations(std::time::Duration::ZERO);
+        assert_eq!(retry.len(), 1);
+        std::fs::remove_dir_all(&catalog_path).unwrap();
+        for write in retry {
+            write.write().unwrap();
+        }
+        assert!(
+            store
+                .unwritten_confirmations(std::time::Duration::ZERO)
+                .is_empty()
+        );
+        assert!(!store.confirmation_unwritten("shared"));
+        assert!(
+            load_catalog(&root, "shared")
+                .unwrap()
+                .unwrap()
+                .forced_restore_applied("native-qc02", 5)
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 8: opening the store reads no backup file. A runtime
+    // depth is the entry's own, else read once, only when needed, from the
+    // leading `net` object of an older entry's file (never its weights).
+    #[test]
+    fn runtime_depths_are_read_only_when_needed_and_only_from_the_net_prefix() {
+        let root = std::env::temp_dir().join(format!("nm-depths-{}", fastrand::u64(..)));
+        let mut old = catalog(vec![entry(1, &[0], 1_000), entry(2, &[0], 2_000)]);
+        old.network_id = "old".to_owned();
+        let file = entry_path(&root, "old", &old.entries[1]);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // The rest of the file is not even JSON: it is never read.
+        std::fs::write(
+            &file,
+            r#"{"net":{"num_hidden_layers":2,"aarnn_layer_depth":4},"weights":[1,2,"#,
+        )
+        .unwrap();
+        save_catalog(&root, &old).unwrap();
+        let mut new = catalog(vec![entry(1, &[0], 1_000)]);
+        new.network_id = "new".to_owned();
+        new.entries[0].aarnn_depth = Some(6);
+        save_catalog(&root, &new).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert!(store.runtime_depths.is_empty(), "nothing read at open");
+        // Recorded in the entry: its file (absent here) is not read.
+        assert_eq!(store.fallback_runtime_depth("new"), Some(6));
+        assert!(store.runtime_depths.is_empty());
+        assert_eq!(store.fallback_runtime_depth("old"), Some(4));
+        assert_eq!(store.runtime_depths.get("old"), Some(&Some(4)));
+        assert_eq!(store.fallback_runtime_depth("unknown"), None);
+        // A real snapshot: the prefix agrees with the full decode.
+        let real = root.join("real.snapshot.json");
+        std::fs::write(&real, snapshot_with_depth(3)).unwrap();
+        assert_eq!(snapshot_aarnn_depth(&real), Some(3));
+        assert_eq!(
+            crate::runner::decode_snapshot_metadata_from_path(&real)
+                .unwrap()
+                .net
+                .aarnn_layer_depth,
+            3
+        );
+        // `net` not first, or naming no depth: unknown.
+        std::fs::write(&real, r#"{"t":1,"net":{"aarnn_layer_depth":2}}"#).unwrap();
+        assert_eq!(snapshot_aarnn_depth(&real), None);
+        std::fs::write(&real, r#"{"net":{"num_hidden_layers":2},"t":1}"#).unwrap();
+        assert_eq!(snapshot_aarnn_depth(&real), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fixes 2 and 3: a configuration's depth wins over a
+    // snapshot's (the network file may be a snapshot, the config file not);
+    // a spec naming no file has the orchestrator's own configuration, a
+    // runtime depth (never recorded) when it came from a snapshot.
+    #[test]
+    fn the_configured_depth_prefers_a_configuration_over_a_snapshot() {
+        use ConfiguredDepth::{Config, RuntimeState};
+        let files = |path: &str| match path {
+            "snapshot" => Some(RuntimeState(1)),
+            "config" => Some(Config(6)),
+            _ => None,
+        };
+        let paths = |list: &[&str]| {
+            list.iter()
+                .map(|path| (*path).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            configured_startup_depth(&paths(&["snapshot", "config"]), files, Config(5)),
+            Some(Config(6))
+        );
+        assert_eq!(
+            configured_startup_depth(&paths(&["gone", "config"]), files, Config(5)),
+            Some(Config(6))
+        );
+        assert_eq!(
+            configured_startup_depth(&paths(&["snapshot", "gone"]), files, Config(5)),
+            Some(RuntimeState(1))
+        );
+        assert_eq!(
+            configured_startup_depth(&paths(&["gone"]), files, Config(5)),
+            None
+        );
+        assert_eq!(
+            configured_startup_depth(&[], files, Config(5)),
+            Some(Config(5))
+        );
+        let from_snapshot = resolve_desired_aarnn_depth(
+            None,
+            None,
+            || configured_startup_depth(&[], files, RuntimeState(1)),
+            None,
+            1,
+        );
+        assert_eq!(from_snapshot.depth, 1);
+        assert!(!from_snapshot.record && from_snapshot.alert);
+    }
+
+    #[test]
+    fn an_older_catalog_write_never_replaces_a_newer_one() {
+        let root = std::env::temp_dir().join(format!("nm-catalog-gen-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(1, &[0], 1_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        let older = store.catalog_write("shared").unwrap();
+        store
+            .catalogs
+            .get_mut("shared")
+            .unwrap()
+            .record(entry(2, &[0], 2_000));
+        let newer = store.catalog_write("shared").unwrap();
+        // The newer write finishes first; the older one is skipped.
+        newer.write().unwrap();
+        older.write().unwrap();
+        let written = load_catalog(&root, "shared").unwrap().unwrap();
+        assert!(written.entry(2).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn without_records_each_layer_is_seeded_on_its_restore_points_source() {
+        let mut entries = vec![
+            entry(1, &[0, 1], 1_000),
+            entry(2, &[2], 2_000),
+            entry(3, &[0], 3_000),
+        ];
+        entries[0].source_node = "qc02".to_owned();
+        entries[1].source_node = "qc00".to_owned();
+        entries[2].source_node = "qc03".to_owned();
+        let catalog = catalog(entries);
+        assert_eq!(
+            catalog.seed_placement(4),
+            BTreeMap::from([
+                ("qc00".to_owned(), vec![2, 3]),
+                ("qc02".to_owned(), vec![1]),
+                ("qc03".to_owned(), vec![0]),
+            ]),
+            "layer 3 has no backup: it joins the node with most layers (tie: smallest id)"
+        );
+        assert!(BackupCatalog::new("x").seed_placement(3).is_empty());
+    }
+
+    #[test]
+    fn the_catalog_source_keeps_its_live_state_without_a_record() {
+        // two_owner_catalog: entries 3 ([0, 1], node-3) and 4 ([2], node-4).
+        let catalog = two_owner_catalog();
+        let mut plan = input(&[0, 1, 2], &[2], None, Some(77), Some(&catalog), 9_000);
+        plan.reported_layers = &[0, 1, 2];
+        let (source, record, reason, _) = issued(plan_load(&plan));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::AdoptLiveState)
+        );
+        assert_eq!(record.placement_base, Some(77));
+        assert_eq!(record.backup_seq, Some(3));
+        assert_eq!(record.authoritative_layers(), vec![0, 1]);
+        // Not the source of every active layer, no load reported, or not
+        // hosting them: restored as before.
+        for (hosted, redundant, reported, layers) in [
+            (&[0u32, 1, 2][..], &[][..], Some(77), &[0u32, 1, 2][..]),
+            (&[0, 1], &[], Some(0), &[0, 1]),
+            (&[0, 1], &[], Some(77), &[2]),
+        ] {
+            let mut plan = input(hosted, redundant, None, reported, Some(&catalog), 9_000);
+            plan.reported_layers = layers;
+            let (_, _, reason, _) = issued(plan_load(&plan));
+            assert_eq!(reason, LoadReason::Restore);
+        }
+    }
+
+    #[test]
+    fn a_record_overtaken_by_another_nodes_backup_is_not_trusted() {
+        // node-3 restored layers 0-1 from entry 3 at 3.5 s.
+        let mut catalog = two_owner_catalog();
+        let (_, record, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            3_500,
+        )));
+        let plan = |catalog: &BackupCatalog, hosted: &[u32], redundant: &[u32]| {
+            plan_load(&input(
+                hosted,
+                redundant,
+                Some(&record),
+                Some(record.fingerprint),
+                Some(catalog),
+                9_000,
+            ))
+        };
+        assert!(matches!(
+            plan(&catalog, &[0, 1], &[]),
+            LoadPlan::Ready { .. }
+        ));
+        // Its own newer backup changes nothing.
+        let mut own = entry(5, &[0, 1], 5_000);
+        own.source_node = "node-3".to_owned();
+        catalog.record(own);
+        assert!(matches!(
+            plan(&catalog, &[0, 1], &[]),
+            LoadPlan::Ready { .. }
+        ));
+        // While it was away (evicted), node-6 owned layer 0 and backed it
+        // up: kept active, it restores instead of keeping a diverged line.
+        catalog.record(entry(6, &[0], 6_000));
+        let (source, _, reason, warning) = issued(plan(&catalog, &[0, 1], &[]));
+        assert_eq!(reason, LoadReason::Restore);
+        assert!(matches!(source, PlannedSource::Backup(_)));
+        assert!(warning.is_some_and(|warning| warning.contains("layer 0")));
+        // Kept only as a warm copy, its held state stays.
+        let (source, _, reason, _) = issued(plan(&catalog, &[0, 1], &[0, 1]));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
+        // Kept active for layer 1 only, whose line is still its own.
+        let (source, _, reason, _) = issued(plan(&catalog, &[0, 1], &[0]));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
+    }
+
+    #[test]
+    fn only_layers_with_an_authoritative_line_are_backed_up() {
+        let catalog = two_owner_catalog();
+        // Restored from the restore point of [0, 1]: both are authoritative.
+        let (_, restored, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert_eq!(restored.authoritative_layers(), vec![0, 1]);
+        // A partial restore: layer 2 comes from a replica.
+        let (_, partial, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert_eq!(partial.authoritative_layers(), vec![0, 1]);
+        // Kept through a placement-only change; gained layer 2's restore
+        // point is another entry, so it is not authoritative here.
+        let (_, moved, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&restored),
+            Some(restored.fingerprint),
+            Some(&catalog),
+            2,
+        )));
+        assert_eq!(moved.authoritative_layers(), vec![0, 1]);
+        // A warm copy refresh is never authoritative.
+        let (_, warm, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[0, 1],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert!(warm.authoritative_layers().is_empty());
+        // Legacy records: trusted if they carried a payload, not if they
+        // were an empty held payload.
+        let mut legacy = restored.clone();
+        legacy.authoritative = None;
+        assert_eq!(legacy.authoritative_layers(), vec![0, 1]);
+        legacy.backup_seq = None;
+        legacy.seed = empty_payload_seed();
+        assert!(legacy.authoritative_layers().is_empty());
+    }
+
+    // Fix 1: a layer a running node gains as its planned active owner, from
+    // a warm copy it holds, continues from that copy: authoritative once the
+    // change applies, with one alert naming the restore point it leaves.
+    #[test]
+    fn a_warm_copy_promoted_placement_only_is_authoritative_and_alerted() {
+        let catalog = two_owner_catalog();
+        // node-3 owns [0, 1] (restored from backup 3) and holds 2 warm.
+        let (_, owner, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[2],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert_eq!(owner.authoritative_layers(), vec![0, 1]);
+        // Layer 2's owner failed after its backup 4: node-3 owns it now.
+        let (source, promoted, reason, warning) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&owner),
+            Some(owner.fingerprint),
+            Some(&catalog),
+            5_000,
+        )));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
+        assert_eq!(promoted.authoritative_layers(), vec![0, 1, 2]);
+        let warning = warning.expect("alerted");
+        assert!(warning.starts_with(ALERT_PREFIX), "{warning}");
+        assert!(
+            warning.contains("promotes its warm copy of layers [2] (last loaded from backup 3)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("layer 2 diverges from its restore point 4 (node-4 at step 400)"),
+            "{warning}"
+        );
+        assert_eq!(promoted.promoted_at_ms, BTreeMap::from([(2, 5_000)]));
+        // The node applies the change and reports it: the old owner's backup
+        // from before the promotion does not overtake the promoted layer, so
+        // the next pass keeps it (no reload, its other layers stay live).
+        let ready = LoadPlan::Ready {
+            fingerprint: promoted.fingerprint,
+        };
+        assert_eq!(
+            plan_load(&input(
+                &[0, 1, 2],
+                &[],
+                Some(&promoted),
+                Some(promoted.fingerprint),
+                Some(&catalog),
+                6_000
+            )),
+            ready
+        );
+        // ...also while the change is queued and it still reports the state
+        // the change applies to.
+        let mut queued = input(
+            &[0, 1, 2],
+            &[],
+            Some(&promoted),
+            Some(owner.fingerprint),
+            Some(&catalog),
+            6_000,
+        );
+        queued.queued = Some(promoted.fingerprint);
+        assert_eq!(
+            plan_load(&queued),
+            LoadPlan::Queued {
+                fingerprint: promoted.fingerprint
+            }
+        );
+        // A backup another node writes after the promotion still does.
+        let mut later = catalog.clone();
+        later.record(entry(5, &[2], 5_500));
+        let (source, _, reason, _) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&promoted),
+            Some(promoted.fingerprint),
+            Some(&later),
+            6_000,
+        )));
+        assert_eq!(reason, LoadReason::Restore);
+        assert!(matches!(source, PlannedSource::Backup(_)));
+        // The E guard stays for a copy an empty held payload made (legacy).
+        let mut legacy = owner.clone();
+        legacy.authoritative = None;
+        legacy.backup_seq = None;
+        legacy.seed = empty_payload_seed();
+        let (_, from_legacy, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&legacy),
+            Some(legacy.fingerprint),
+            Some(&catalog),
+            2,
+        )));
+        assert!(from_legacy.authoritative_layers().is_empty());
+        // A pure warm copy made the owner has no live layer to continue: it
+        // is restored from the restore point, not promoted.
+        let (_, warm, ..) = issued(plan_load(&input(&[2], &[2], None, None, Some(&catalog), 1)));
+        let (source, restored, reason, _) = issued(plan_load(&input(
+            &[2],
+            &[],
+            Some(&warm),
+            Some(warm.fingerprint),
+            Some(&catalog),
+            2,
+        )));
+        assert_eq!((seq_of(&source), reason), (Some(4), LoadReason::Restore));
+        assert_eq!(restored.authoritative_layers(), vec![2]);
+    }
+
+    // A warm copy of a network only workers run that reports a layer whose
+    // planned owner does not run it is not adopted: its placement-only
+    // change would stop the only live copy of that layer.
+    #[test]
+    fn a_worker_only_warm_copy_is_adopted_only_when_its_layers_keep_an_owner() {
+        for owned in [false, true] {
+            let mut plan_input = input(&[0], &[0], None, Some(77), None, 1);
+            plan_input.held_empty = true;
+            plan_input.reported_layers = &[0, 1];
+            plan_input.reported_layers_owned = owned;
+            match plan_load(&plan_input) {
+                LoadPlan::Issue { source, reason, .. } if owned => {
+                    assert_eq!(
+                        (source, reason),
+                        (PlannedSource::PlacementOnly, LoadReason::AdoptLiveState)
+                    );
+                }
+                LoadPlan::Unavailable { warning } if !owned => {
+                    assert!(warning.contains("only live copy"), "{warning}");
+                }
+                other => panic!("owned {owned}: {other:?}"),
+            }
+        }
+    }
+
+    // Fix 5: a worker that cannot fetch payloads by reference (before
+    // 0.1.40) is never sent a placement-only load: the bytes its live state
+    // came from are sent again (identical bytes change its placement only).
+    #[test]
+    fn an_inline_worker_is_resent_its_bytes_instead_of_a_placement_change() {
+        let catalog = two_owner_catalog();
+        let (_, owner, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[2],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert_eq!(owner.backup_seq, Some(3));
+        let mut inline = input(
+            &[0, 1, 2],
+            &[1, 2],
+            Some(&owner),
+            Some(owner.fingerprint),
+            Some(&catalog),
+            2,
+        );
+        inline.allow_placement_only = false;
+        let (source, record, reason, _) = issued(plan_load(&inline));
+        assert_eq!(
+            (seq_of(&source), reason),
+            (Some(3), LoadReason::KeepLiveState)
+        );
+        assert_eq!((record.placement_base, record.backup_seq), (None, Some(3)));
+        assert!(record.placement_chain.is_empty());
+        // A load from the held payload is resent from it.
+        let (_, held, ..) = issued(plan_load(&input(&[0], &[], None, None, None, 1)));
+        let mut inline = input(&[0], &[0], Some(&held), Some(held.fingerprint), None, 2);
+        inline.allow_placement_only = false;
+        let (source, record, ..) = issued(plan_load(&inline));
+        assert_eq!(source, PlannedSource::Held);
+        assert_eq!(record.seed, HELD_SEED);
+        // Nothing to resend: the placement is not changed.
+        inline.held_empty = true;
+        assert!(matches!(plan_load(&inline), LoadPlan::Unavailable { .. }));
+    }
+
+    #[test]
+    fn an_empty_held_payload_is_never_sent_as_a_restore() {
+        let mut plan = input(&[0], &[], None, None, None, 1_000);
+        plan.held_empty = true;
+        assert!(matches!(plan_load(&plan), LoadPlan::Unavailable { .. }));
+        // A layer with a backup still restores from it.
+        let catalog = catalog(vec![entry(1, &[0], 500)]);
+        let mut plan = input(&[0], &[], None, None, Some(&catalog), 1_000);
+        plan.held_empty = true;
+        let (source, ..) = issued(plan_load(&plan));
+        assert_eq!(seq_of(&source), Some(1));
+    }
+
+    #[test]
+    fn desired_depth_never_comes_from_a_backups_runtime_depth() {
+        use ConfiguredDepth::{Config, RuntimeState};
+        let resolve = |spec, env, configured: Option<ConfiguredDepth>, recorded| {
+            let got = resolve_desired_aarnn_depth(spec, env, || configured, recorded, 1);
+            (got.depth, got.record, got.alert)
+        };
+        // The spec's pin wins and is recorded.
+        assert_eq!(
+            resolve(Some(6), Some(4), Some(Config(5)), Some(3)),
+            (6, true, false)
+        );
+        // The environment's applies to every network and is never recorded
+        // (the configured file is not even read).
+        let env = resolve_desired_aarnn_depth(
+            None,
+            Some(6),
+            || panic!("the configured file is not read"),
+            Some(3),
+            0,
+        );
+        assert_eq!(
+            (env.depth, env.source, env.record, env.alert),
+            (6, DESIRED_DEPTH_ENV, false, false)
+        );
+        // A readable configuration beats desired.json, and is recorded.
+        assert_eq!(
+            resolve(None, None, Some(Config(5)), Some(3)),
+            (5, true, false)
+        );
+        // desired.json when the configured file is gone or a snapshot.
+        assert_eq!(resolve(None, None, None, Some(3)), (3, false, false));
+        assert_eq!(
+            resolve(None, None, Some(RuntimeState(0)), Some(3)),
+            (3, false, false)
+        );
+        // Only when no operator depth is known is a runtime depth used,
+        // with an [alert].
+        assert_eq!(
+            resolve(None, None, Some(RuntimeState(0)), None),
+            (0, false, true)
+        );
+        assert_eq!(resolve(None, None, None, None), (1, false, true));
+    }
+
+    #[test]
+    fn desired_settings_round_trip_beside_the_backups() {
+        let root = std::env::temp_dir().join(format!("nm-desired-{}", fastrand::u64(..)));
+        assert_eq!(load_desired(&root, "shared"), None);
+        let desired = NetworkDesired {
+            desired_aarnn_depth: 6,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            source: "configured file".to_owned(),
+            recorded_at_ms: 7,
+        };
+        save_desired(&root, "shared", &desired).unwrap();
+        assert_eq!(load_desired(&root, "shared"), Some(desired.clone()));
+        let mut catalog = BackupCatalog::new("shared");
+        catalog.record(entry(1, &[0], 10));
+        save_catalog(&root, &catalog).unwrap();
+        let (store, errors) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert!(errors.is_empty());
+        assert_eq!(store.desired.get("shared"), Some(&desired));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    const RETIRED_SOURCE: &str = "770f3b162872295ec2bf92460225bf433ce7b9b7a16f1b9725998ce3b4c3ad3b";
+    const RETIRED_PREPARED: &str =
+        "ff6372e9c1b492b3560250acb75afec7904e242d9b1605cb7f76bc9dc48346a3";
+    const OTHER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const BACKUP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn retired(network_id: &str) -> RetiredNetwork {
+        RetiredNetwork {
+            version: TOMBSTONE_VERSION,
+            network_id: network_id.to_owned(),
+            retired_at_ms: 1_797_984_000_000,
+            reason: "placeholder".to_owned(),
+            backup_used: RETIRE_BACKUP_LATEST.to_owned(),
+            last_backup_seq: 7,
+            last_backup_sha256: BACKUP.to_owned(),
+            restore_points: vec![RetiredRestorePoint {
+                seq: 7,
+                sha256: BACKUP.to_owned(),
+                layers: vec![0],
+                file: backup_file_name(7, &[0]),
+                step: 700,
+                source_node: "qc02".to_owned(),
+            }],
+            source_sha256: Some(RETIRED_SOURCE.to_owned()),
+            prepared_sha256: Some(RETIRED_PREPARED.to_owned()),
+            holders: vec!["qc02".to_owned()],
+            unreadable: false,
+            directory: safe_name(network_id),
+        }
+    }
+
+    fn identity(source: Option<&str>, prepared: Option<&str>) -> ReleaseIdentity {
+        ReleaseIdentity {
+            source_sha256: source.map(str::to_owned),
+            prepared_sha256: prepared.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn only_a_spec_declaring_another_source_is_a_new_release() {
+        let tombstone = retired("drosophila_banc_0");
+        for (declared, new_release) in [
+            (identity(Some(OTHER), None), true),
+            (identity(None, Some(OTHER)), true),
+            (identity(Some(OTHER), Some(OTHER)), true),
+            // The retired generation's own source, prepared copy or backup.
+            (identity(Some(RETIRED_SOURCE), None), false),
+            (identity(None, Some(RETIRED_PREPARED)), false),
+            (identity(Some(OTHER), Some(RETIRED_PREPARED)), false),
+            // The prepared copy decides when declared: the same source
+            // prepared anew is a new release.
+            (identity(Some(RETIRED_SOURCE), Some(OTHER)), true),
+            (identity(Some(BACKUP), None), false),
+            // Nothing declared: it cannot be told from the retired one.
+            (identity(None, None), false),
+        ] {
+            let decision = tombstone.release_decision(&declared);
+            assert_eq!(
+                decision == ReleaseDecision::NewRelease,
+                new_release,
+                "{declared:?}: {decision:?}"
+            );
+        }
+        // A tombstone with no known source: any declared source differing
+        // from its backups is a new release.
+        let unknown = RetiredNetwork {
+            source_sha256: None,
+            prepared_sha256: None,
+            ..retired("net")
+        };
+        assert_eq!(
+            unknown.release_decision(&identity(Some(RETIRED_SOURCE), None)),
+            ReleaseDecision::NewRelease
+        );
+        assert!(matches!(
+            unknown.release_decision(&identity(None, Some(BACKUP))),
+            ReleaseDecision::StaysRetired(_)
+        ));
+    }
+
+    #[test]
+    fn declared_digests_are_64_hex_digits_in_lower_case() {
+        assert_eq!(
+            normalize_sha256(&format!(" {} ", RETIRED_SOURCE.to_ascii_uppercase())),
+            Ok(RETIRED_SOURCE.to_owned())
+        );
+        for bad in [
+            "",
+            "abc",
+            &RETIRED_SOURCE[1..],
+            &format!("{RETIRED_SOURCE}0"),
+        ] {
+            assert!(normalize_sha256(bad).is_err(), "{bad:?}");
+        }
+        assert!(normalize_sha256(&"g".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn utc_stamps_are_path_components() {
+        assert_eq!(utc_stamp(0), "19700101T000000Z");
+        assert_eq!(utc_stamp(1_797_984_000_000), "20261223T000000Z");
+        assert_eq!(utc_stamp(1_797_984_000_000 + 3_723_999), "20261223T010203Z");
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nm-retired-{name}-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A tombstoned directory is never loaded as a network: not its
+    /// catalog, not its load sources; an unreadable tombstone still
+    /// retires its network (fail closed), and the archive of retired
+    /// generations is never read as a network.
+    #[test]
+    fn tombstoned_and_archived_directories_are_never_loaded() {
+        let root = temp_root("load");
+        for network_id in ["live", "gone", "broken", "dangling"] {
+            let mut catalog = BackupCatalog::new(network_id);
+            catalog.record(entry(1, &[0], 10));
+            save_catalog(&root, &catalog).unwrap();
+        }
+        write_tombstone(&root, &retired("gone")).unwrap();
+        std::fs::write(tombstone_path(&root, "broken"), b"{ not json").unwrap();
+        // A tombstone that is a dangling link is no "not found": it retires.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("nowhere.json"), tombstone_path(&root, "dangling"))
+            .unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(tombstone_path(&root, "dangling"), b"").unwrap();
+        let archived = root.join(RETIRED_ARCHIVE_DIR).join("old-20261223T000000Z");
+        std::fs::create_dir_all(&archived).unwrap();
+        let mut catalog = BackupCatalog::new("old");
+        catalog.record(entry(1, &[0], 10));
+        std::fs::write(
+            archived.join(CATALOG_FILE),
+            serde_json::to_vec(&catalog).unwrap(),
+        )
+        .unwrap();
+
+        let (catalogs, errors) = load_catalogs(&root);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            catalogs
+                .iter()
+                .map(|catalog| catalog.network_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live"]
+        );
+        let (tombstones, errors) = load_tombstones(&root);
+        assert_eq!(
+            tombstones.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["broken", "dangling", "gone"]
+        );
+        assert_eq!(errors.len(), if cfg!(unix) { 2 } else { 1 }, "{errors:?}");
+        assert!(tombstones["broken"].unreadable && tombstones["dangling"].unreadable);
+        assert_eq!(tombstones["broken"].directory, "broken");
+        assert_eq!(
+            tombstones["gone"],
+            RetiredNetwork {
+                directory: "gone".to_owned(),
+                ..retired("gone")
+            }
+        );
+        // An unreadable tombstone stays retired whatever a spec declares.
+        assert!(matches!(
+            tombstones["broken"].release_decision(&identity(Some(OTHER), None)),
+            ReleaseDecision::StaysRetired(_)
+        ));
+
+        let (store, errors) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert_eq!(errors.len(), if cfg!(unix) { 2 } else { 1 }, "{errors:?}");
+        assert_eq!(store.catalogs.keys().collect::<Vec<_>>(), vec!["live"]);
+        assert!(store.is_retired("gone") && store.is_retired("broken"));
+        assert!(store.is_retired("dangling"));
+        assert!(!store.is_retired("live") && !store.is_retired("old"));
+        let config = OwnerBackupConfig::with_root(root.clone());
+        assert!(startup_restore_path(&config, "gone").is_err());
+        assert!(startup_restore_path(&config, "broken").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Backup files and catalogs are given their names without ever
+    /// replacing a file already there.
+    #[test]
+    fn a_new_name_never_replaces_a_file() {
+        let root = temp_root("link-new");
+        let (from, taken, free) = (root.join("a"), root.join("b"), root.join("c"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&taken, b"kept").unwrap();
+        let error = link_new(&from, &taken).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"kept");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        assert_eq!(link_new(&from, &free).unwrap(), NewName::Linked);
+        assert_eq!(std::fs::read(&free).unwrap(), b"new");
+        assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Backups never stop for want of a filesystem feature: without hard
+    /// links the name is given by `renameat2(RENAME_NOREPLACE)`, and without
+    /// that flag (the NFS client answers EINVAL) by a check and a rename.
+    /// Each step still refuses a name that is taken; any other error is
+    /// returned as it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_name_falls_back_when_the_filesystem_lacks_a_feature() {
+        let root = temp_root("link-fallback");
+        // This test's own record of alerted filesystems.
+        let seen = std::sync::Mutex::new(HashSet::new());
+        let errno = std::io::Error::from_raw_os_error;
+        let place_with =
+            |name: &str, link_error: i32, rename_error: Option<i32>, probe_error: Option<i32>| {
+                let (from, to) = (root.join(format!("{name}.partial")), root.join(name));
+                std::fs::write(&from, name).unwrap();
+                let placed = link_new_with(
+                    &from,
+                    &to,
+                    NewNamePrimitives {
+                        link: |_: &Path, _: &Path| Err(errno(link_error)),
+                        rename_noreplace: |from: &Path, to: &Path| match rename_error {
+                            Some(code) => Err(errno(code)),
+                            None => rename_noreplace(from, to),
+                        },
+                        probe: |to: &Path| match probe_error {
+                            Some(code) => Err(errno(code)),
+                            None => std::fs::symlink_metadata(to).map(|_| ()),
+                        },
+                        weakened: &seen,
+                    },
+                );
+                (placed, from, to)
+            };
+        let place = |name: &str, link_error: i32, rename_error: Option<i32>| {
+            place_with(name, link_error, rename_error, None)
+        };
+        // No hard links (EPERM, EXDEV, EOPNOTSUPP): the no-replace rename.
+        for (name, code) in [
+            ("eperm", libc::EPERM),
+            ("exdev", libc::EXDEV),
+            ("eopnotsupp", libc::EOPNOTSUPP),
+        ] {
+            let (placed, from, to) = place(name, code, None);
+            assert_eq!(placed.unwrap(), NewName::RenamedNoReplace, "{name}");
+            assert_eq!(std::fs::read(&to).unwrap(), name.as_bytes());
+            assert!(!from.exists());
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing weakened yet");
+        // Nor RENAME_NOREPLACE (EINVAL on NFS, ENOSYS, EOPNOTSUPP): a check
+        // and a rename.
+        for (name, code) in [
+            ("einval", libc::EINVAL),
+            ("enosys", libc::ENOSYS),
+            ("enotsup", libc::EOPNOTSUPP),
+        ] {
+            let (placed, from, to) = place(name, libc::EPERM, Some(code));
+            assert_eq!(placed.unwrap(), NewName::CheckedRename, "{name}");
+            assert_eq!(std::fs::read(&to).unwrap(), name.as_bytes());
+            assert!(!from.exists());
+        }
+        // A taken name is refused at every step.
+        std::fs::write(root.join("taken"), b"kept").unwrap();
+        for rename_error in [None, Some(libc::EINVAL)] {
+            let (placed, from, to) = place("taken", libc::EXDEV, rename_error);
+            assert_eq!(
+                placed.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "{rename_error:?}"
+            );
+            assert_eq!(std::fs::read(&to).unwrap(), b"kept");
+            assert!(from.exists(), "the new file is left for its writer");
+            std::fs::remove_file(from).unwrap();
+        }
+        // A check that fails other than with NotFound says nothing: the
+        // error is returned and nothing is renamed over the file there.
+        for code in [libc::EIO, libc::ESTALE, libc::EACCES] {
+            let (placed, from, to) =
+                place_with("taken", libc::EPERM, Some(libc::EINVAL), Some(code));
+            assert_eq!(placed.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(std::fs::read(&to).unwrap(), b"kept", "errno {code}");
+            assert!(from.exists());
+            std::fs::remove_file(from).unwrap();
+        }
+        // Other errors are not a missing feature: no fallback.
+        let (placed, from, to) = place("enoent", libc::ENOENT, Some(libc::EINVAL));
+        assert_eq!(placed.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+        assert!(from.exists() && !to.exists());
+        let (placed, _, to) = place("eacces", libc::EXDEV, Some(libc::EACCES));
+        assert_eq!(placed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert!(!to.exists());
+        // The weakened guarantee is logged once per filesystem: all of the
+        // above were on one.
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(!weakened_on(&seen, &root.join("any")), "already logged");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A retire that stopped before its catalog rename is finished at the
+    /// next start; a catalog beside one already renamed is kept (both).
+    #[test]
+    fn a_start_renames_a_retired_networks_catalog() {
+        let root = temp_root("redo-rename");
+        for network_id in ["stopped", "rolled-back"] {
+            let mut catalog = BackupCatalog::new(network_id);
+            catalog.record(entry(1, &[0], 10));
+            save_catalog(&root, &catalog).unwrap();
+            write_tombstone(&root, &retired(network_id)).unwrap();
+        }
+        let rolled_back = network_dir(&root, "rolled-back");
+        std::fs::write(rolled_back.join(RETIRED_CATALOG_FILE), b"retired").unwrap();
+        let (store, errors) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        let stopped = network_dir(&root, "stopped");
+        assert!(!stopped.join(CATALOG_FILE).exists());
+        assert!(stopped.join(RETIRED_CATALOG_FILE).exists());
+        assert!(rolled_back.join(CATALOG_FILE).exists());
+        assert_eq!(
+            std::fs::read(rolled_back.join(RETIRED_CATALOG_FILE)).unwrap(),
+            b"retired"
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(store.is_retired("stopped") && store.is_retired("rolled-back"));
+        assert!(store.catalogs.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A retired network's catalog is renamed (never deleted) so a release
+    /// that predates tombstones does not restore it; it is never written
+    /// again, and an unreadable tombstone still finds its network's id in it.
+    #[test]
+    fn a_retired_catalog_is_renamed_and_never_written_again() {
+        let root = temp_root("retire-catalog");
+        let mut store = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone())).0;
+        let mut catalog = BackupCatalog::new("net/1");
+        catalog.record(entry(1, &[0], 10));
+        store.catalogs.insert("net/1".to_owned(), catalog);
+        store.catalog_write("net/1").unwrap().write().unwrap();
+        let directory = network_dir(&root, "net/1");
+        let before = std::fs::read(directory.join(CATALOG_FILE)).unwrap();
+        let stale = store.catalog_write("net/1").unwrap();
+        std::fs::write(tombstone_path(&root, "net/1"), b"{ not json").unwrap();
+
+        assert_eq!(retire_catalog(&root, "net_1"), Ok(true));
+        assert!(!directory.join(CATALOG_FILE).exists());
+        assert_eq!(
+            std::fs::read(directory.join(RETIRED_CATALOG_FILE)).unwrap(),
+            before
+        );
+        // Nothing to rename the second time.
+        assert_eq!(retire_catalog(&root, "net_1"), Ok(false));
+        // A catalog write taken before the retire lands after it: skipped.
+        stale.write().unwrap();
+        assert!(!directory.join(CATALOG_FILE).exists());
+        let (tombstones, _) = load_tombstones(&root);
+        assert!(tombstones["net/1"].unreadable, "{tombstones:?}");
+        assert_eq!(tombstones["net/1"].directory, "net_1");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_retired_generation_is_moved_aside_whole_and_never_replaces_another() {
+        let root = temp_root("archive");
+        let mut catalog = BackupCatalog::new("net");
+        catalog.record(entry(1, &[0], 10));
+        save_catalog(&root, &catalog).unwrap();
+        std::fs::write(network_dir(&root, "net").join("b.json"), b"backup").unwrap();
+        write_tombstone(&root, &retired("net")).unwrap();
+        let at = 1_797_984_000_000;
+        let first = archive_retired_generation(&root, "net", at).unwrap();
+        assert_eq!(
+            first,
+            root.join(RETIRED_ARCHIVE_DIR).join("net-20261223T000000Z")
+        );
+        assert!(!network_dir(&root, "net").exists());
+        assert_eq!(std::fs::read(first.join("b.json")).unwrap(), b"backup");
+        assert!(first.join(RETIRED_FILE).exists() && first.join(CATALOG_FILE).exists());
+
+        // A second generation retired and released within the same second.
+        save_catalog(&root, &catalog).unwrap();
+        write_tombstone(&root, &retired("net")).unwrap();
+        let second = archive_retired_generation(&root, "net", at).unwrap();
+        assert_eq!(
+            second,
+            root.join(RETIRED_ARCHIVE_DIR)
+                .join("net-20261223T000000Z-1")
+        );
+        assert_eq!(std::fs::read(first.join("b.json")).unwrap(), b"backup");
+        assert!(second.join(RETIRED_FILE).exists());
+        // Nothing to move: an error, and nothing changed.
+        assert!(archive_retired_generation(&root, "net", at).is_err());
+        assert!(first.exists() && second.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

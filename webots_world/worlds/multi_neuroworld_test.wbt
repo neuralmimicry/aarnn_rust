@@ -379,7 +379,7 @@ Robot {
 }
 
 HexapodRobot {
-  translation 0.0000 0.0000 0.1900
+  translation 0.0000 0.0000 0.1300
   rotation 0.000000 0.000000 1.000000 0.00000
   name "HEXAPOD_01"
   controller "nao_nn_controller_uds"

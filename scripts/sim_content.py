@@ -334,7 +334,8 @@ def reference_world(kind, proto_name, proto_ref, controller_args=None):
     data=compile_catalog(); profile=next(p for p in data['profiles'] if p['id']==kind)
     habitat=next(h for h in data['habitats'] if h['id']==profile['habitat']); radius=habitat['half_extent_m']
     robot_kind='drosophila' if kind.startswith('drosophila') else kind
-    height={'celegans':.038,'drosophila':.028,'zebrafish':.14,'hexapod':.19,'nao':.34}[robot_kind]
+    # hexapod: the Freenove twin's spawn height (embodiment_legacy HEX_CHASSIS).
+    height={'celegans':.038,'drosophila':.028,'zebrafish':.14,'hexapod':.13,'nao':.34}[robot_kind]
     args=' '.join(json.dumps(a) for a in (controller_args or ['NM_BRAINS=default']))
     rotation='1 0 0 1.570796' if robot_kind in {'celegans','drosophila'} else '0 0 1 0'
     physics = 'basicTimeStep 8' if robot_kind == 'drosophila' else 'basicTimeStep 32'

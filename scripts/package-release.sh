@@ -30,6 +30,10 @@ Options:
   --skip-build                   Reuse existing release binaries instead of building them.
   -h, --help                     Show this help text.
 
+The nm-gpu GPU arbiter (crates/nm-gpu) is always built as well. It is
+installed in the Debian package and the archive, and is also published as
+its own archive (nm-gpu-VERSION-PLATFORM.tar.gz) for hosts without AARNN.
+
 Examples:
   ./scripts/package-release.sh --version 0.1.0 --output-dir ./dist
   ./scripts/package-release.sh --version 0.1.0 --output-dir ./dist --platform linux-x86_64 --deb-arch amd64
@@ -215,6 +219,21 @@ create_debian_package() {
     install -m 0755 "${BIN_PATHS[$idx]}" "$deb_root/usr/bin/${BUILD_TARGET_LIST[$idx]}"
     staged_bin_paths+=("$deb_root/usr/bin/${BUILD_TARGET_LIST[$idx]}")
   done
+  install -m 0755 "$NM_GPU_BIN" "$deb_root/usr/bin/nm-gpu"
+  staged_bin_paths+=("$deb_root/usr/bin/nm-gpu")
+  install -d -m 0755 "$deb_root/usr/lib/tmpfiles.d"
+  install -m 0644 "$NM_GPU_PACKAGING/nm-gpu.tmpfiles.conf" "$deb_root/usr/lib/tmpfiles.d/nm-gpu.conf"
+  install -m 0644 "$NM_GPU_PACKAGING/nm-gpu.toml.example" "$docs_root/nm-gpu.toml.example"
+  # Create /run/nm-gpu now; tmpfiles.d recreates it at every boot.
+  cat >"$deb_root/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/nm-gpu.conf || true
+fi
+exit 0
+POSTINST
+  chmod 0755 "$deb_root/DEBIAN/postinst"
 
   if [[ -f "$REPO_ROOT/config.json" ]]; then
     install -m 0644 "$REPO_ROOT/config.json" "$share_root/config.json"
@@ -273,6 +292,40 @@ build_binaries() {
     cd "$REPO_ROOT"
     "${args[@]}"
   )
+}
+
+# The GPU arbiter is its own small workspace crate so hosts without AARNN can
+# install it from its own archive.
+build_nm_gpu() {
+  local -a args=(cargo build --locked --release -p nm-gpu --bin nm-gpu)
+
+  if [[ -n "$TARGET_TRIPLE" ]]; then
+    args+=(--target "$TARGET_TRIPLE")
+  fi
+
+  (
+    cd "$REPO_ROOT"
+    "${args[@]}"
+  )
+}
+
+create_nm_gpu_archive() {
+  local basename stage payload archive
+  basename="nm-gpu-${VERSION}-${PLATFORM}"
+  if [[ -n "$ARTIFACT_SUFFIX" ]]; then
+    basename="${basename}-${ARTIFACT_SUFFIX}"
+  fi
+  stage="$OUTPUT_DIR/.nm-gpu-stage"
+  payload="$stage/$basename"
+  archive="$OUTPUT_DIR/${basename}.tar.gz"
+  rm -rf "$stage"
+  install -d -m 0755 "$payload"
+  install -m 0755 "$NM_GPU_BIN" "$payload/nm-gpu"
+  install -m 0644 "$NM_GPU_PACKAGING/nm-gpu.tmpfiles.conf" "$payload/nm-gpu.tmpfiles.conf"
+  install -m 0644 "$NM_GPU_PACKAGING/nm-gpu.toml.example" "$payload/nm-gpu.toml.example"
+  tar -C "$stage" -czf "$archive" "$basename"
+  artifacts+=("$archive")
+  rm -rf "$stage"
 }
 
 VERSION=
@@ -358,16 +411,21 @@ fi
 parse_build_targets
 BIN_DIR=$(binary_dir)
 resolve_binary_paths
+NM_GPU_BIN="${BIN_DIR}/nm-gpu"
+NM_GPU_PACKAGING="$REPO_ROOT/crates/nm-gpu/packaging"
 
 if (( ! SKIP_BUILD )); then
   log "building release binaries"
   build_binaries
+  log "building nm-gpu"
+  build_nm_gpu
 fi
 
 resolve_binary_paths
 for idx in "${!BUILD_TARGET_LIST[@]}"; do
   [[ -x "${BIN_PATHS[$idx]}" ]] || die "missing ${BUILD_TARGET_LIST[$idx]} binary: ${BIN_PATHS[$idx]}"
 done
+[[ -x "$NM_GPU_BIN" ]] || die "missing nm-gpu binary: $NM_GPU_BIN"
 
 ARCHIVE_BASENAME="aarnn_rust-${VERSION}-${PLATFORM}"
 if [[ -n "$ARTIFACT_SUFFIX" ]]; then
@@ -384,6 +442,7 @@ mkdir -p "$PAYLOAD_DIR/docs"
 for idx in "${!BUILD_TARGET_LIST[@]}"; do
   install -m 0755 "${BIN_PATHS[$idx]}" "$PAYLOAD_DIR/${BUILD_TARGET_LIST[$idx]}"
 done
+install -m 0755 "$NM_GPU_BIN" "$PAYLOAD_DIR/nm-gpu"
 if [[ -f "$REPO_ROOT/config.json" ]]; then
   install -m 0644 "$REPO_ROOT/config.json" "$PAYLOAD_DIR/config.json"
 fi
@@ -399,6 +458,7 @@ fi
 
 tar -C "$STAGE_ROOT" -czf "$ARCHIVE_PATH" "$ARCHIVE_BASENAME"
 artifacts=("$ARCHIVE_PATH")
+create_nm_gpu_archive
 
 if [[ -n "$DEB_ARCH" ]]; then
   create_debian_package

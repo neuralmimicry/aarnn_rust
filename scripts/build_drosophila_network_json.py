@@ -1772,9 +1772,11 @@ def build_projection_snapshot(
     net["aarnn_myelin_min_conduction_gain"] = 1.0
     net["aarnn_myelin_max_conduction_gain"] = 1.0
     net["aarnn_myelin_initial"] = 0.0
-    net["aarnn_import_topology_rewire_enabled"] = True
-    net["aarnn_import_topology_rewire_keep_fraction"] = 0.78
-    net["aarnn_import_topology_rewire_region_bias"] = 0.24
+    # An imported connectome keeps every neuron and synapse: no import
+    # rewiring (the runtime also skips it for anything marked a connectome).
+    net["aarnn_import_topology_rewire_enabled"] = False
+    net["aarnn_import_topology_rewire_keep_fraction"] = 1.0
+    net["aarnn_import_topology_rewire_region_bias"] = 0.0
     # Pin drosophila I/O contract on generated snapshots so runtime sensory
     # encoding/decoding matches the robot profile even when templates drift.
     spike_io = dict(net.get("spike_io") or {})
@@ -1834,6 +1836,11 @@ def build_projection_snapshot(
         "p_out": {"rows": o_count, "cols": out_cols, "data": p_out},
         "layer_range": None,
         "connectome_labels": {
+            "provenance": {
+                "kind": "connectome",
+                "importer": "build_drosophila_network_json.py",
+                "dataset": dataset_label,
+            },
             "species": "drosophila_melanogaster",
             "dataset": dataset_label,
             "source_files": source_files

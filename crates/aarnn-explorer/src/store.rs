@@ -17,10 +17,17 @@
 //! Objects are written to `tmp/`, fsynced, verified and renamed into place, so
 //! a crash leaves either the old state or the complete new object. An object
 //! is never modified after publication (`INV-012`).
+//!
+//! Large objects (a complete connectome's raw file and topology are several
+//! GB) are streamed both ways: [`Project::put_with`] and
+//! [`Project::put_file`] hash while they write, and [`Project::get_json`]
+//! parses an object past [`MAX_OBJECT_BYTES`] from a stream that is hashed
+//! as it is read and rejected unless the hash matches. Every object stays
+//! one file named by the sha256 of its bytes.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -29,9 +36,63 @@ use sha2::{Digest, Sha256};
 use crate::error::{ExplorerError, Result, invalid};
 
 pub const PROJECT_SCHEMA: u32 = 1;
-/// Upper bound on a single object read back into memory (decompression-bomb
-/// and oversized-input guard). Traces are segmented well below this.
+/// Upper bound on a single object read back whole into memory ([`Project::get`];
+/// decompression-bomb and oversized-input guard). Traces are segmented well
+/// below this.
 pub const MAX_OBJECT_BYTES: u64 = 1 << 30;
+/// Upper bound on an object parsed from a stream ([`Project::get_json`] past
+/// [`MAX_OBJECT_BYTES`]) and on a streamed import input. The BANC v888
+/// sparse file is 1.43 GB and its topology object about 3 GB.
+pub const MAX_STREAMED_OBJECT_BYTES: u64 = 64 << 30;
+
+/// A reader that hashes what passes through it.
+pub struct HashingReader<R> {
+    inner: R,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    pub fn new(inner: R) -> Self {
+        HashingReader {
+            inner,
+            hash: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    /// The sha256 (hex) and length of everything read so far.
+    pub fn finish(self) -> (String, u64) {
+        (hex::encode(self.hash.finalize()), self.bytes)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+/// A writer that hashes what passes through it.
+struct HashingWriter<W> {
+    inner: W,
+    hash: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -265,8 +326,82 @@ impl Project {
         Ok(hash)
     }
 
+    /// Publish an object written by `write`, streamed: the object is hashed
+    /// as it is written to `tmp/`, fsynced, renamed into place by its hash
+    /// and verified by reading it back. Never holds the object in memory.
+    pub fn put_with(&self, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<String> {
+        let tmp_dir = self.tmp_dir();
+        fs::create_dir_all(&tmp_dir)?;
+        let tmp = tmp_dir.join(format!(".{}-{}.tmp", std::process::id(), fastrand::u64(..)));
+        let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut w = HashingWriter {
+            inner: BufWriter::with_capacity(1 << 22, file),
+            hash: Sha256::new(),
+        };
+        let written = write(&mut w).and_then(|()| Ok(w.flush()?));
+        let HashingWriter { inner, hash } = w;
+        let file = match written.and_then(|()| {
+            inner
+                .into_inner()
+                .map_err(|e| ExplorerError::Io(e.error().to_string()))
+        }) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let hash = hex::encode(hash.finalize());
+        let publish = (|| -> Result<()> {
+            file.sync_all()?;
+            drop(file);
+            let path = self.object_path(&hash)?;
+            if path.exists() {
+                let _ = fs::remove_file(&tmp);
+                if sha256_file(&path)? != hash {
+                    return Err(ExplorerError::Internal(format!(
+                        "object {hash} is corrupt on disk"
+                    )));
+                }
+                return Ok(());
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(&tmp, &path)?;
+            if let Some(parent) = path.parent()
+                && let Ok(d) = File::open(parent)
+            {
+                let _ = d.sync_all();
+            }
+            if sha256_file(&path)? != hash {
+                return Err(ExplorerError::Io(format!(
+                    "object {hash} failed read-back verification"
+                )));
+            }
+            Ok(())
+        })();
+        if publish.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        publish.map(|()| hash)
+    }
+
+    /// Publish a file's bytes as an object (streamed copy); returns its
+    /// sha256.
+    pub fn put_file(&self, src: &Path) -> Result<String> {
+        self.put_with(|w| {
+            let mut f = File::open(src)
+                .map_err(|e| ExplorerError::InvalidInput(format!("{}: {e}", src.display())))?;
+            std::io::copy(&mut f, w)?;
+            Ok(())
+        })
+    }
+
+    /// Publish a value as pretty JSON, serialised straight into the object
+    /// (the bytes `serde_json::to_string_pretty` would give).
     pub fn put_json<T: Serialize>(&self, value: &T) -> Result<String> {
-        self.put(serde_json::to_string_pretty(value)?.as_bytes())
+        self.put_with(|w| Ok(serde_json::to_writer_pretty(w, value)?))
     }
 
     pub fn get(&self, hash: &str) -> Result<Vec<u8>> {
@@ -288,8 +423,46 @@ impl Project {
         Ok(bytes)
     }
 
+    /// Parse an object. Up to [`MAX_OBJECT_BYTES`] it is read whole; a
+    /// larger one (up to [`MAX_STREAMED_OBJECT_BYTES`]) is parsed from a
+    /// stream hashed as it is read, and the value is returned only if the
+    /// hash matches.
     pub fn get_json<T: for<'de> Deserialize<'de>>(&self, hash: &str) -> Result<T> {
-        Ok(serde_json::from_slice(&self.get(hash)?)?)
+        let path = self.object_path(hash)?;
+        let len = fs::metadata(&path)
+            .map_err(|e| ExplorerError::InvalidInput(format!("object {hash}: {e}")))?
+            .len();
+        if len <= MAX_OBJECT_BYTES {
+            return Ok(serde_json::from_slice(&self.get(hash)?)?);
+        }
+        self.get_json_streamed(hash)
+    }
+
+    /// Parse an object from a stream hashed as it is read (whatever its
+    /// size, up to [`MAX_STREAMED_OBJECT_BYTES`]); the value is returned
+    /// only if the bytes read are the object's.
+    pub fn get_json_streamed<T: for<'de> Deserialize<'de>>(&self, hash: &str) -> Result<T> {
+        let path = self.object_path(hash)?;
+        let len = fs::metadata(&path)
+            .map_err(|e| ExplorerError::InvalidInput(format!("object {hash}: {e}")))?
+            .len();
+        if len > MAX_STREAMED_OBJECT_BYTES {
+            return Err(ExplorerError::Budget(format!(
+                "object {hash} is {len} bytes (streamed limit {MAX_STREAMED_OBJECT_BYTES})"
+            )));
+        }
+        let mut r = BufReader::with_capacity(1 << 22, HashingReader::new(File::open(&path)?));
+        // The hash is checked over every byte, before the value (or a
+        // parse error) is reported: corruption is reported as corruption.
+        let value = serde_json::from_reader::<_, T>(&mut r);
+        std::io::copy(&mut r, &mut std::io::sink())?;
+        let (h, n) = r.into_inner().finish();
+        if h != hash || n != len {
+            return Err(ExplorerError::Internal(format!(
+                "object {hash} checksum mismatch"
+            )));
+        }
+        Ok(value?)
     }
 
     pub fn object_file(&self, hash: &str) -> Result<PathBuf> {

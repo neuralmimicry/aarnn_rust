@@ -87,6 +87,7 @@ collect_fingerprint_inputs() {
     Cargo.lock \
     build.rs \
     config.json \
+    crates/nm-gpu \
     docs/operations.md \
     docs/architecture.md \
     proto \

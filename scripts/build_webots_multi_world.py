@@ -2527,7 +2527,8 @@ def main() -> None:
         extern_lines.append(f'EXTERNPROTO "{fafb_ref}"')
 
     for i, brain in enumerate(hexapod_brains, 1):
-        entries.append(("HexapodRobot", f"HEXAPOD_{i:02d}", brain, 0.190, "hexapod"))
+        # Freenove twin spawn height (embodiment_legacy HEX_CHASSIS).
+        entries.append(("HexapodRobot", f"HEXAPOD_{i:02d}", brain, 0.130, "hexapod"))
     if hexapod_brains:
         if not args.hexapod_proto:
             raise SystemExit("hexapod brains are set but --hexapod-proto is missing.")

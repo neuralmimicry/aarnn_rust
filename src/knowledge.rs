@@ -92,7 +92,7 @@ impl NoiseRng {
     fn normal(&mut self) -> f64 {
         let u1 = self.uniform().max(1e-300);
         let u2 = self.uniform();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        (-2.0 * libm::log(u1)).sqrt() * libm::cos(std::f64::consts::TAU * u2)
     }
 }
 
@@ -116,7 +116,7 @@ fn rate_at(
     };
     match neuron {
         KnowledgeNeuron::Lif(p) => {
-            let decay = (-p.dt / p.tau_m.max(1e-9)).exp();
+            let decay = libm::exp(-p.dt / p.tau_m.max(1e-9));
             let (mut v, mut r) = (p.v_reset, 0i32);
             for t in 0..warmup + steps {
                 let next = lif_transition(v, r, drive(current), decay, *p);
@@ -134,7 +134,7 @@ fn rate_at(
         } => {
             let adaptive = *detail_depth >= 2 && bio.adaptive_threshold_enabled;
             let refractory_steps = (bio.izh_refractory_ms / params.dt.max(1e-9)).round() as i32;
-            let threshold_decay = (-params.dt / bio.adaptive_threshold_tau_ms.max(1e-9)).exp();
+            let threshold_decay = libm::exp(-params.dt / bio.adaptive_threshold_tau_ms.max(1e-9));
             let mut v = params.membrane_reset_potential_c;
             let mut u = params.recovery_sensitivity_b * v;
             let mut offset = 0.0f64;

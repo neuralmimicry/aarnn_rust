@@ -204,7 +204,7 @@ async fn health_readiness_and_errors_are_json() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn circuit_list_detail_and_netlist_follow_the_contract() {
     let e = env("list");
-    let (s, v) = get(&e.router, "/api/ames/v1/circuits").await;
+    let (s, v) = get(&e.router, "/api/ames/v1/circuits?sort=newest").await;
     assert_eq!(s, StatusCode::OK);
     let items = v.as_array().unwrap();
     assert_eq!(items.len(), 6);
@@ -556,7 +556,7 @@ async fn ingest_validates_and_stores_atomically() {
     );
     let index = std::fs::read_to_string(e.app.store.dir().join("index.jsonl")).unwrap();
     assert!(index.contains("osc-c9-cab1-0000000000000001"));
-    let (_, list) = get(&e.router, "/api/ames/v1/circuits?limit=1").await;
+    let (_, list) = get(&e.router, "/api/ames/v1/circuits?sort=newest&limit=1").await;
     assert_eq!(list[0]["id"], "osc-c9-cab1-0000000000000001");
     // Same content again: idempotent.
     let (s, v) = post_json(&e.router, "/api/ames/v1/circuits", &rec).await;

@@ -18,11 +18,12 @@
 //!     --example join_latency_probe -- --snapshot latest.snapshot.json --workers 6
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aarnn_rust::distributed::DistributedNode;
 use aarnn_rust::distributed::proto::distributed_neuromorphic_server::DistributedNeuromorphic;
 use aarnn_rust::distributed::proto::{JoinRequest, NetworkResources, NetworkStatus, Resources};
+use aarnn_rust::distributed::{DistributedNode, HeldNetworkPayload};
 
 const NETWORK_ID: &str = "neuralmimicry-shared-snn";
 
@@ -64,6 +65,9 @@ async fn main() {
         t.elapsed().as_secs_f64()
     );
 
+    // Prepared before the state lock is taken, as the orchestrator does: a
+    // large checkpoint takes seconds to parse.
+    let held = Arc::new(HeldNetworkPayload::prepare(snapshot_json));
     let node = DistributedNode::new("orchestrator".to_string(), true);
     {
         let mut state = node.state.write().await;
@@ -83,7 +87,7 @@ async fn main() {
         );
         state
             .network_snapshots
-            .insert(NETWORK_ID.to_string(), snapshot_json);
+            .insert_held(NETWORK_ID.to_string(), held);
     }
 
     let resources = Resources {
@@ -107,6 +111,7 @@ async fn main() {
                     layer_neuron_counts: HashMap::from([(0, 70), (1, 70), (2, 75)]),
                     avg_step_time_ms: 2.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: Vec::new(),

@@ -474,9 +474,11 @@ def build_webots_config(snapshot: dict[str, Any], config_path: Path) -> None:
     net.setdefault("use_aarnn_delays", True)
     net["aarnn_layer_depth"] = max(1, int(net.get("aarnn_layer_depth", 0) or 0))
     net.setdefault("sleep_enabled", True)
-    net.setdefault("aarnn_import_topology_rewire_enabled", True)
-    net.setdefault("aarnn_import_topology_rewire_keep_fraction", 0.74)
-    net.setdefault("aarnn_import_topology_rewire_region_bias", 0.30)
+    # The snapshot is an imported connectome, which keeps every neuron and
+    # synapse: import rewiring stays off whatever an older snapshot carried.
+    net["aarnn_import_topology_rewire_enabled"] = False
+    net["aarnn_import_topology_rewire_keep_fraction"] = 1.0
+    net["aarnn_import_topology_rewire_region_bias"] = 0.0
     config_path.write_text(json.dumps(net, indent=2), encoding="utf-8")
 
 

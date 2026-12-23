@@ -110,7 +110,16 @@ fn parse_config(json: &str) -> anyhow::Result<(IoMapping, Runner, Quantizer)> {
     let raw: serde_json::Value = serde_json::from_str(json)?;
     let has_spike_io = raw.get("spike_io").is_some()
         || raw.get("net").and_then(|net| net.get("spike_io")).is_some();
+    let present: std::collections::HashSet<String> = raw
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
     let mut cfg: Cfg = serde_json::from_value(raw)?;
+    if let Some(migration) =
+        crate::aarnn::nmda_retune::migrate_legacy_nmda_tuning(&mut cfg.net, &present)
+    {
+        migration.log_once();
+    }
     if let Some(sensory) = cfg.sensory {
         cfg.net.num_sensory_neurons = sensory;
     }
@@ -194,7 +203,27 @@ pub unsafe extern "C" fn nm_init(config_json: *const c_char) -> c_int {
     if STATE.set(Mutex::new(state_instance)).is_err() {
         return -4;
     }
+    #[cfg(feature = "opencl")]
+    spawn_idle_device_release();
     0
+}
+
+/// The host simulator steps this runner; while it is paused nothing does,
+/// so a device the GPU lease has taken back would stay held. Once a second,
+/// when no step holds the state, drop a given-back device (host state is
+/// authoritative between steps; the next step takes the current one).
+#[cfg(feature = "opencl")]
+fn spawn_idle_device_release() {
+    let _ = std::thread::Builder::new()
+        .name("nm-ffi-device-release".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if let Some(Ok(mut state)) = STATE.get().map(Mutex::try_lock) {
+                    state.bridge.runner.release_stale_device();
+                }
+            }
+        });
 }
 
 #[unsafe(no_mangle)]

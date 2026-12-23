@@ -97,7 +97,7 @@ impl Vec3 {
         let dx = self.x - other.x;
         let dy = self.y - other.y;
         let dz = self.z - other.z;
-        dx.hypot(dy).hypot(dz)
+        libm::hypot(libm::hypot(dx, dy), dz)
     }
 
     pub fn add(self, other: Self) -> Self {
@@ -1044,10 +1044,13 @@ pub enum MorphologyError {
     SpatialIndexCoordinateOverflow,
     #[error("no collision-free route candidate was found for connection {0}")]
     RouteUnavailable(u64),
+    #[error("point-only reconstruction cancelled")]
+    Cancelled,
     #[error(
         "point-only reconstruction skipped: {connections} connections exceed the budget of {budget} \
-         (route checks scale with the number of connections squared; set \
-         NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=0 to reconstruct anyway, or store a reconstruction in the snapshot)"
+         (every neuron and synapse is kept; request a larger reconstruction with \
+         Runner::request_point_reconstruction or NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS (0 = no limit), \
+         or store a reconstruction in the snapshot)"
     )]
     ReconstructionBudgetExceeded { connections: usize, budget: usize },
     #[error("schema or primitive validation failed: {0}")]
@@ -1161,16 +1164,20 @@ impl MorphologyState {
                 }
             }
         }
+        // Every path needs an element of its owner and kind. One set of
+        // (owner, kind) pairs instead of a scan of all elements per path,
+        // which was quadratic in the number of routes.
+        let owned_kinds = self
+            .elements
+            .values()
+            .map(|element| (element.owner, element.kind as u8))
+            .collect::<std::collections::HashSet<_>>();
         for (id, path) in &self.paths {
             if id != &path.id {
                 return Err(MorphologyError::InvalidOwnership);
             }
             path.validate()?;
-            if !self
-                .elements
-                .values()
-                .any(|element| element.owner == path.owner && element.kind == path.kind)
-            {
+            if !owned_kinds.contains(&(path.owner, path.kind as u8)) {
                 return Err(MorphologyError::InvalidOwnership);
             }
         }
@@ -1740,6 +1747,683 @@ struct OccupiedSegment {
     radius_mm: f64,
 }
 
+/// Cancellation and progress for [`reconstruct_point_only_connectome_with`].
+#[derive(Clone, Copy, Default)]
+pub struct ReconstructionHooks<'a> {
+    /// Checked before each batch of routes; once set the reconstruction
+    /// stops with [`MorphologyError::Cancelled`].
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Called after each batch of routes with `(connections routed, total)`.
+    pub progress: Option<&'a (dyn Fn(u64, u64) + Sync)>,
+}
+
+impl ReconstructionHooks<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn report(&self, done: usize, total: usize) {
+        if let Some(progress) = self.progress {
+            progress(done as u64, total as u64);
+        }
+    }
+}
+
+/// Connections whose route candidates are evaluated together. Fixed, so the
+/// work split never depends on the thread count (the result does not depend
+/// on it either: see [`reconstruct_point_only_connectome_with`]).
+const ROUTE_BATCH: usize = 64;
+
+/// Map in parallel where the `parallel` feature is on, keeping input order.
+#[cfg(feature = "parallel")]
+fn ordered_par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    use rayon::prelude::*;
+    items.par_iter().map(f).collect()
+}
+
+#[cfg(not(feature = "parallel"))]
+fn ordered_par_map<T, R>(items: &[T], f: impl Fn(&T) -> R) -> Vec<R> {
+    items.iter().map(f).collect()
+}
+
+/// Multiplicative hash for integer cell keys (the default SipHash costs more
+/// than the distance tests it guards).
+#[derive(Default, Clone, Copy)]
+struct CellHasher(u64);
+
+impl std::hash::Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte as u64);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+}
+
+type CellKey = (i64, i64, i64);
+type CellMap<V> = std::collections::HashMap<CellKey, V, std::hash::BuildHasherDefault<CellHasher>>;
+
+/// Per-thread scratch for [`RouteIndex`] queries: visit stamps that test
+/// each stored segment once per query, and the cell list of the query tube.
+#[derive(Default)]
+struct RouteScratch {
+    epoch: u32,
+    stamps: Vec<u32>,
+    cells: Vec<CellKey>,
+}
+
+thread_local! {
+    static ROUTE_SCRATCH: std::cell::RefCell<RouteScratch> =
+        std::cell::RefCell::new(RouteScratch::default());
+}
+
+/// Uniform-grid broad phase for route admission.
+///
+/// The grid only decides which stored segments and somas are tested; each
+/// test is the same exact distance comparison the linear scans make, so every
+/// query answers exactly what the scan answers. A stored segment is filed in
+/// every cell whose centre lies within half a cell diagonal of it (so in the
+/// cell of each of its points); a query visits every cell whose centre lies
+/// within the admission distance plus half a cell diagonal of the candidate.
+/// Any stored segment within the admission distance therefore shares a
+/// visited cell with the candidate. Somas are filed in the cell holding their
+/// centre and found the same way.
+struct RouteIndex {
+    cell: f64,
+    half_diagonal: f64,
+    segments: Vec<OccupiedSegment>,
+    max_segment_radius: f64,
+    segment_cells: CellMap<Vec<u32>>,
+    soma_cells: CellMap<Vec<Vec3>>,
+}
+
+impl RouteIndex {
+    /// `cell` is clamped so the grid spans at most 512 cells per axis of the
+    /// growth volume, which keeps every cell key small and finite.
+    fn new(cell: f64, environment: &GrowthEnvironment, somas: &[PointOnlyNeuron]) -> Self {
+        let volume = &environment.volume;
+        let extent = (volume.max.x - volume.min.x)
+            .max(volume.max.y - volume.min.y)
+            .max(volume.max.z - volume.min.z);
+        let mut cell = if cell.is_finite() && cell > 0.0 {
+            cell
+        } else {
+            extent / 16.0
+        };
+        if extent.is_finite() && extent > 0.0 {
+            cell = cell.max(extent / 512.0);
+        }
+        let cell = if cell.is_finite() && cell > 0.0 {
+            cell
+        } else {
+            1.0
+        };
+        let mut index = Self {
+            cell,
+            half_diagonal: 0.5 * cell * 3f64.sqrt(),
+            segments: Vec::new(),
+            max_segment_radius: 0.0,
+            segment_cells: CellMap::default(),
+            soma_cells: CellMap::default(),
+        };
+        for soma in somas {
+            let key = index.key(soma.position_mm);
+            index
+                .soma_cells
+                .entry(key)
+                .or_default()
+                .push(soma.position_mm);
+        }
+        index
+    }
+
+    fn key(&self, position: Vec3) -> CellKey {
+        // Positions lie inside the finite growth volume; `as` saturates.
+        (
+            (position.x / self.cell).floor() as i64,
+            (position.y / self.cell).floor() as i64,
+            (position.z / self.cell).floor() as i64,
+        )
+    }
+
+    /// Cells whose centre lies within `distance` plus half a cell diagonal of
+    /// the segment, with a relative margin for rounding. The segment is cut
+    /// into cell-length pieces so a long diagonal segment visits a tube of
+    /// cells, not its whole bounding box.
+    fn tube_cells(&self, start: Vec3, end: Vec3, distance: f64, out: &mut Vec<CellKey>) {
+        out.clear();
+        let reach = (distance + self.half_diagonal) * (1.0 + 1.0e-9) + 1.0e-9 * self.cell;
+        let length = start.distance(end);
+        let pieces = ((length / self.cell).ceil() as usize).clamp(1, 1 << 16);
+        let delta = end.sub(start);
+        for piece in 0..pieces {
+            let a = start.add(delta.scale(piece as f64 / pieces as f64));
+            let b = if piece + 1 == pieces {
+                end
+            } else {
+                start.add(delta.scale((piece + 1) as f64 / pieces as f64))
+            };
+            let low = self.key(Vec3 {
+                x: a.x.min(b.x) - reach,
+                y: a.y.min(b.y) - reach,
+                z: a.z.min(b.z) - reach,
+            });
+            let high = self.key(Vec3 {
+                x: a.x.max(b.x) + reach,
+                y: a.y.max(b.y) + reach,
+                z: a.z.max(b.z) + reach,
+            });
+            for x in low.0..=high.0 {
+                for y in low.1..=high.1 {
+                    for z in low.2..=high.2 {
+                        let centre = Vec3 {
+                            x: (x as f64 + 0.5) * self.cell,
+                            y: (y as f64 + 0.5) * self.cell,
+                            z: (z as f64 + 0.5) * self.cell,
+                        };
+                        if point_segment_distance(centre, start, end) <= reach {
+                            out.push((x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    fn len(&self) -> usize {
+        self.segments.len()
+    }
+
+    fn insert(&mut self, segment: OccupiedSegment) {
+        let id = u32::try_from(self.segments.len()).unwrap_or(u32::MAX);
+        let mut cells = Vec::new();
+        self.tube_cells(segment.start, segment.end, 0.0, &mut cells);
+        for key in cells {
+            self.segment_cells.entry(key).or_default().push(id);
+        }
+        self.max_segment_radius = self.max_segment_radius.max(segment.radius_mm);
+        self.segments.push(segment);
+    }
+
+    /// [`path_conflicts`] against the stored segments with index `from..`.
+    fn conflicts(&self, path: &PhysicalPath, environment: &GrowthEnvironment, from: usize) -> bool {
+        if self.segments.len() <= from {
+            return false;
+        }
+        ROUTE_SCRATCH.with(|scratch| {
+            let scratch = &mut *scratch.borrow_mut();
+            if scratch.stamps.len() < self.segments.len() {
+                scratch.stamps.resize(self.segments.len(), 0);
+            }
+            for candidate in route_segments(path) {
+                scratch.epoch = scratch.epoch.wrapping_add(1);
+                if scratch.epoch == 0 {
+                    scratch.stamps.iter_mut().for_each(|stamp| *stamp = 0);
+                    scratch.epoch = 1;
+                }
+                let broad =
+                    candidate.radius_mm + self.max_segment_radius + environment.clearance_mm;
+                let mut cells = std::mem::take(&mut scratch.cells);
+                self.tube_cells(candidate.start, candidate.end, broad, &mut cells);
+                let mut hit = false;
+                'cells: for key in &cells {
+                    let Some(ids) = self.segment_cells.get(key) else {
+                        continue;
+                    };
+                    for &id in ids {
+                        let id = id as usize;
+                        if id < from || scratch.stamps[id] == scratch.epoch {
+                            continue;
+                        }
+                        scratch.stamps[id] = scratch.epoch;
+                        let existing = &self.segments[id];
+                        if segment_distance(
+                            &candidate.start,
+                            &candidate.end,
+                            &existing.start,
+                            &existing.end,
+                        ) <= candidate.radius_mm + existing.radius_mm + environment.clearance_mm
+                        {
+                            hit = true;
+                            break 'cells;
+                        }
+                    }
+                }
+                scratch.cells = cells;
+                if hit {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// [`path_hits_foreign_soma`] over the indexed somas.
+    fn hits_soma(&self, path: &PhysicalPath, config: &ReconstructionConfig) -> bool {
+        ROUTE_SCRATCH.with(|scratch| {
+            let scratch = &mut *scratch.borrow_mut();
+            let mut cells = std::mem::take(&mut scratch.cells);
+            let mut hit = false;
+            'segments: for segment in route_segments(path) {
+                let threshold = config.soma_radius_mm + segment.radius_mm + config.clearance_mm;
+                self.tube_cells(segment.start, segment.end, threshold, &mut cells);
+                for key in &cells {
+                    let Some(somas) = self.soma_cells.get(key) else {
+                        continue;
+                    };
+                    if somas.iter().any(|&position| {
+                        point_segment_distance(position, segment.start, segment.end)
+                            <= config.soma_radius_mm + segment.radius_mm + config.clearance_mm
+                    }) {
+                        hit = true;
+                        break 'segments;
+                    }
+                }
+            }
+            scratch.cells = cells;
+            hit
+        })
+    }
+}
+
+/// The geometry shared by every route attempt of one connection.
+struct RouteFrame {
+    pre: NeuronId,
+    post: NeuronId,
+    pre_position: Vec3,
+    direction: Vec3,
+    lateral: Vec3,
+    start_offset: f64,
+    gap_half: f64,
+    self_connection: bool,
+    pre_start: Vec3,
+    post_start: Vec3,
+    midpoint: Vec3,
+}
+
+#[derive(Clone, Copy)]
+enum RouteRejection {
+    Unavailable,
+    OutsideEnvironment,
+    Conflict,
+}
+
+impl RouteRejection {
+    fn reason(self, connection_id: u64) -> String {
+        match self {
+            Self::Unavailable => MorphologyError::RouteUnavailable(connection_id).to_string(),
+            Self::OutsideEnvironment => "candidate leaves the finite environment".to_owned(),
+            Self::Conflict => "candidate conflicts with reserved swept volume".to_owned(),
+        }
+    }
+}
+
+/// One connection's route attempts against the routes committed before its
+/// batch: the first attempt that passes every check except conflicts within
+/// the batch, and the rejection of the last attempt before it.
+struct RoutePlan {
+    first_admissible: Option<(usize, PhysicalPath, PhysicalPath)>,
+    last_rejection: RouteRejection,
+}
+
+fn route_frame(
+    connection: &PointOnlyConnection,
+    pre: &PointOnlyNeuron,
+    post: &PointOnlyNeuron,
+    config: &ReconstructionConfig,
+) -> RouteFrame {
+    let vector = post.position_mm.sub(pre.position_mm);
+    let direction = if vector.norm() > f64::EPSILON {
+        vector.normalised()
+    } else {
+        deterministic_unit(config.seed, connection.id)
+    };
+    let mut lateral = direction
+        .cross(deterministic_unit(config.seed, connection.id ^ 0xA5A5))
+        .normalised();
+    if lateral.norm() <= f64::EPSILON {
+        lateral = direction
+            .cross(Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            })
+            .normalised();
+    }
+    if lateral.norm() <= f64::EPSILON {
+        lateral = Vec3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        };
+    }
+    let start_offset =
+        config.soma_radius_mm + config.neurite_radius_mm + config.clearance_mm + 1.0e-6;
+    RouteFrame {
+        pre: pre.id,
+        post: post.id,
+        pre_position: pre.position_mm,
+        direction,
+        lateral,
+        start_offset,
+        gap_half: config.synaptic_gap_mm * 0.5,
+        self_connection: pre.id == post.id,
+        pre_start: pre.position_mm.add(direction.scale(start_offset)),
+        post_start: post.position_mm.sub(direction.scale(start_offset)),
+        midpoint: pre.position_mm.add(post.position_mm).scale(0.5),
+    }
+}
+
+/// The axon and dendrite of one attempt, under the given path identities.
+fn route_attempt(
+    frame: &RouteFrame,
+    connection_id: u64,
+    attempt: usize,
+    config: &ReconstructionConfig,
+    axon_id: AnatomicalId,
+    dendrite_id: AnatomicalId,
+) -> (PhysicalPath, PhysicalPath) {
+    let lateral = frame.lateral;
+    let direction = frame.direction;
+    let start_offset = frame.start_offset;
+    let gap_half = frame.gap_half;
+    let sign = if attempt.is_multiple_of(2) { 1.0 } else { -1.0 };
+    let jitter = deterministic_unit(config.seed ^ connection_id, attempt as u64 + 0xC0DE);
+    let lateral_offset = lateral
+        .add(jitter.scale(0.35))
+        .normalised()
+        .scale(config.branch_offset_mm * (1.0 + attempt as f64 * 0.15) * sign);
+    let (contact, axon_bend, dendrite_bend) = if frame.self_connection {
+        let contact = frame
+            .pre_position
+            .add(lateral.scale(start_offset + gap_half))
+            .add(lateral_offset.scale(0.25));
+        let outer_axon = frame.pre_position.add(
+            direction
+                .add(lateral)
+                .normalised()
+                .scale(start_offset * 2.0),
+        );
+        let outer_dendrite = frame.pre_position.add(
+            lateral
+                .sub(direction)
+                .normalised()
+                .scale(start_offset * 2.0),
+        );
+        (contact, outer_axon, outer_dendrite)
+    } else {
+        let contact = frame.midpoint.add(lateral_offset.scale(0.25));
+        (
+            contact,
+            frame.pre_start.add(contact).scale(0.5),
+            frame.post_start.add(contact).scale(0.5),
+        )
+    };
+    let axon_end = contact.sub(lateral.scale(gap_half));
+    let dendrite_end = contact.add(lateral.scale(gap_half));
+    let axon = candidate_path(
+        axon_id,
+        frame.pre,
+        AnatomicalKind::Axon,
+        frame.pre_start,
+        axon_end,
+        axon_bend,
+        config.neurite_radius_mm,
+        config.conduction_velocity_m_per_s,
+    );
+    let dendrite = candidate_path(
+        dendrite_id,
+        frame.post,
+        AnatomicalKind::Dendrite,
+        frame.post_start,
+        dendrite_end,
+        dendrite_bend,
+        config.neurite_radius_mm,
+        config.conduction_velocity_m_per_s,
+    );
+    (axon, dendrite)
+}
+
+/// Every admission check of one attempt except conflicts with routes
+/// committed after `index` was frozen (those are checked at commit).
+fn admissible(
+    axon: &PhysicalPath,
+    dendrite: &PhysicalPath,
+    index: &RouteIndex,
+    environment: &GrowthEnvironment,
+    config: &ReconstructionConfig,
+    from: usize,
+) -> Result<(), RouteRejection> {
+    let valid_environment = axon
+        .samples
+        .windows(2)
+        .chain(dendrite.samples.windows(2))
+        .all(|pair| {
+            environment
+                .validate_step(
+                    pair[0].position_mm,
+                    pair[1].position_mm,
+                    config.neurite_radius_mm,
+                )
+                .is_ok()
+        });
+    if !valid_environment {
+        return Err(RouteRejection::OutsideEnvironment);
+    }
+    if path_conflicts(axon, &route_segments(dendrite), environment)
+        || path_conflicts(dendrite, &route_segments(axon), environment)
+        || index.hits_soma(axon, config)
+        || index.hits_soma(dendrite, config)
+        || index.conflicts(axon, environment, from)
+        || index.conflicts(dendrite, environment, from)
+    {
+        return Err(RouteRejection::Conflict);
+    }
+    Ok(())
+}
+
+fn plan_route(
+    frame: &RouteFrame,
+    connection_id: u64,
+    index: &RouteIndex,
+    environment: &GrowthEnvironment,
+    config: &ReconstructionConfig,
+    placeholder: AnatomicalId,
+) -> RoutePlan {
+    let mut last_rejection = RouteRejection::Unavailable;
+    for attempt in 0..config.max_route_attempts {
+        let (axon, dendrite) = route_attempt(
+            frame,
+            connection_id,
+            attempt,
+            config,
+            placeholder,
+            placeholder,
+        );
+        match admissible(&axon, &dendrite, index, environment, config, 0) {
+            Ok(()) => {
+                return RoutePlan {
+                    first_admissible: Some((attempt, axon, dendrite)),
+                    last_rejection,
+                };
+            }
+            Err(rejection) => last_rejection = rejection,
+        }
+    }
+    RoutePlan {
+        first_admissible: None,
+        last_rejection,
+    }
+}
+
+/// Record an admitted route: the same elements, paths, synapse and
+/// reservations, under the same identities, as the sequential admission.
+#[allow(clippy::too_many_arguments)]
+fn commit_route(
+    connection: &PointOnlyConnection,
+    mut axon: PhysicalPath,
+    mut dendrite: PhysicalPath,
+    soma_ids: &BTreeMap<NeuronId, AnatomicalId>,
+    state: &mut MorphologyState,
+    config: &ReconstructionConfig,
+    index: &mut RouteIndex,
+    next_id: &mut u64,
+) -> Result<ReconstructionConnectionResult, MorphologyError> {
+    let pre = axon.owner;
+    let post = dendrite.owner;
+    let id_at = |offset: u64| -> Result<AnatomicalId, MorphologyError> {
+        AnatomicalId::new(
+            next_id
+                .checked_add(offset)
+                .ok_or(MorphologyError::InvalidIdentity)?,
+            1,
+        )
+    };
+    axon.id = id_at(0)?;
+    dendrite.id = id_at(1)?;
+    let axon_element_id = id_at(2)?;
+    let dendrite_element_id = id_at(3)?;
+    let bouton_id = id_at(4)?;
+    let post_site_id = id_at(5)?;
+    let synapse_id = id_at(6)?;
+    state.elements.insert(
+        axon_element_id,
+        AnatomicalElement {
+            id: axon_element_id,
+            owner: pre,
+            kind: AnatomicalKind::Axon,
+            parent: Some(Attachment {
+                parent: soma_ids[&pre],
+                position: 0.0,
+            }),
+            lifecycle: LifecycleState::Active,
+        },
+    );
+    state.elements.insert(
+        dendrite_element_id,
+        AnatomicalElement {
+            id: dendrite_element_id,
+            owner: post,
+            kind: AnatomicalKind::Dendrite,
+            parent: Some(Attachment {
+                parent: soma_ids[&post],
+                position: 0.0,
+            }),
+            lifecycle: LifecycleState::Active,
+        },
+    );
+    state.elements.insert(
+        bouton_id,
+        AnatomicalElement {
+            id: bouton_id,
+            owner: pre,
+            kind: AnatomicalKind::Bouton,
+            parent: Some(Attachment {
+                parent: axon.id,
+                position: 1.0,
+            }),
+            lifecycle: LifecycleState::Active,
+        },
+    );
+    state.elements.insert(
+        post_site_id,
+        AnatomicalElement {
+            id: post_site_id,
+            owner: post,
+            kind: AnatomicalKind::PostsynapticSite,
+            parent: Some(Attachment {
+                parent: dendrite.id,
+                position: 1.0,
+            }),
+            lifecycle: LifecycleState::Active,
+        },
+    );
+    for segment in route_segments(&axon)
+        .into_iter()
+        .chain(route_segments(&dendrite))
+    {
+        index.insert(segment);
+    }
+    let axon_path_id = axon.id;
+    let dendrite_path_id = dendrite.id;
+    state.paths.insert(axon.id, axon.clone());
+    state.paths.insert(dendrite.id, dendrite.clone());
+    let route = SynapticRoute {
+        synapse_id,
+        axon,
+        dendrite: Some(dendrite),
+        synaptic_delay: TimeMs(config.synaptic_delay_ms),
+        receiving_response: TimeMs(config.receiving_response_ms),
+        effective_at: config.effective_at,
+        route_epoch: config.route_epoch,
+    };
+    state.synapses.insert(
+        synapse_id,
+        SynapseContract {
+            id: synapse_id,
+            pre_site: bouton_id,
+            post_site: post_site_id,
+            route,
+            effective_at: config.effective_at,
+            lifecycle: LifecycleState::Active,
+        },
+    );
+    *next_id = next_id
+        .checked_add(7)
+        .ok_or(MorphologyError::InvalidIdentity)?;
+    Ok(ReconstructionConnectionResult {
+        connection_id: connection.id,
+        pre: connection.pre,
+        post: connection.post,
+        status: ReconstructionConnectionStatus::Reconstructed {
+            synapse_id,
+            axon_path_id,
+            dendrite_path_id,
+        },
+    })
+}
+
+/// Grid cell for the route index: about one route segment long. A segment
+/// runs a quarter of the way between its two somas.
+fn route_index_cell(
+    connections: &[PointOnlyConnection],
+    neurons: &[PointOnlyNeuron],
+    position_of: &BTreeMap<NeuronId, usize>,
+    config: &ReconstructionConfig,
+) -> f64 {
+    let mut total = 0.0;
+    let mut count = 0usize;
+    for connection in connections {
+        if let (Some(&pre), Some(&post)) = (
+            position_of.get(&connection.pre),
+            position_of.get(&connection.post),
+        ) {
+            total += neurons[pre].position_mm.distance(neurons[post].position_mm);
+            count += 1;
+        }
+    }
+    let segment = if count > 0 {
+        0.25 * total / count as f64
+    } else {
+        0.0
+    };
+    segment.max(8.0 * (config.neurite_radius_mm + config.clearance_mm))
+}
+
 /// Reconstruct physical routes for a point-only connectome.
 ///
 /// Each connection is proposed as a paired axonal and dendritic branch. Both
@@ -1753,10 +2437,320 @@ pub fn reconstruct_point_only_connectome(
     environment: GrowthEnvironment,
     config: ReconstructionConfig,
 ) -> Result<PointOnlyReconstruction, MorphologyError> {
+    reconstruct_point_only_connectome_with(
+        connectome,
+        environment,
+        config,
+        ReconstructionHooks::default(),
+    )
+}
+
+/// [`reconstruct_point_only_connectome`] with cancellation and progress.
+///
+/// Connections are admitted in the canonical order (neurons by formation
+/// rank, each neuron's incident connections by id). A connection's first
+/// admissible attempt is the first that leaves the environment and every
+/// reserved route clear. Here admission runs in fixed batches: every
+/// connection of a batch tries its attempts in parallel against the routes
+/// committed before the batch, through a spatial index; the batch then
+/// commits in order, re-checking each chosen route only against the routes
+/// committed earlier in the same batch and falling back to later attempts
+/// where those conflict. That is the sequential admission step for step, so
+/// the result is bit-identical for every thread count and batch size.
+pub fn reconstruct_point_only_connectome_with(
+    connectome: PointOnlyConnectome,
+    environment: GrowthEnvironment,
+    config: ReconstructionConfig,
+    hooks: ReconstructionHooks<'_>,
+) -> Result<PointOnlyReconstruction, MorphologyError> {
+    #[cfg(test)]
+    if RECONSTRUCT_WITH_REFERENCE.with(std::cell::Cell::get) {
+        return reconstruct_point_only_connectome_reference(connectome, environment, config);
+    }
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/validate_input");
     connectome.validate()?;
     environment.validate()?;
     config.validate()?;
+    drop(span);
 
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/density_order");
+    let mut neurons = connectome.neurons.clone();
+    let centre = neurons
+        .iter()
+        .fold(Vec3::ZERO, |sum, neuron| sum.add(neuron.position_mm))
+        .scale(1.0 / neurons.len() as f64);
+    let counts = ordered_par_map(&neurons, |neuron| {
+        neurons
+            .iter()
+            .filter(|other| {
+                other.id != neuron.id
+                    && other.position_mm.distance(neuron.position_mm) <= config.density_radius_mm
+            })
+            .count()
+    });
+    let density = neurons
+        .iter()
+        .zip(counts)
+        .map(|(neuron, count)| (neuron.id, count))
+        .collect::<BTreeMap<_, _>>();
+    neurons.sort_by(|left, right| {
+        let left_radius = left.position_mm.distance(centre);
+        let right_radius = right.position_mm.distance(centre);
+        left_radius
+            .total_cmp(&right_radius)
+            .then_with(|| density[&right.id].cmp(&density[&left.id]))
+            .then_with(|| left.formation_order.cmp(&right.formation_order))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/soma_repair");
+    let mut geometry_neurons = neurons.clone();
+    let soma_position_repairs =
+        resolve_overlapping_soma_positions(&mut geometry_neurons, &environment, &config)?;
+
+    let mut state = MorphologyState::empty(&environment)?;
+    let mut next_id = 1u64;
+    let mut soma_ids = BTreeMap::new();
+    for neuron in &geometry_neurons {
+        environment.validate_step(
+            neuron.position_mm,
+            neuron.position_mm,
+            config.soma_radius_mm,
+        )?;
+        let id = next_anatomical_id(&mut next_id)?;
+        soma_ids.insert(neuron.id, id);
+        state.elements.insert(
+            id,
+            AnatomicalElement {
+                id,
+                owner: neuron.id,
+                kind: AnatomicalKind::Soma,
+                parent: None,
+                lifecycle: LifecycleState::Active,
+            },
+        );
+    }
+
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/routes");
+    let mut connection_list = connectome.connections.clone();
+    connection_list.sort_by_key(|connection| connection.id);
+    let rank = neurons
+        .iter()
+        .enumerate()
+        .map(|(index, neuron)| (neuron.id, index))
+        .collect::<BTreeMap<_, _>>();
+    // Connections incident to each neuron rank, in id order (the list is
+    // sorted by id); the admission order visits each neuron's incident
+    // connections and takes every connection at its first neuron.
+    let mut incident_by_rank: Vec<Vec<usize>> = vec![Vec::new(); neurons.len()];
+    for (index, connection) in connection_list.iter().enumerate() {
+        let pre_rank = rank[&connection.pre];
+        let post_rank = rank[&connection.post];
+        incident_by_rank[pre_rank].push(index);
+        if post_rank != pre_rank {
+            incident_by_rank[post_rank].push(index);
+        }
+    }
+    let mut ordered = vec![false; connection_list.len()];
+    let mut order = Vec::with_capacity(connection_list.len());
+    for neuron in &neurons {
+        for &index in &incident_by_rank[rank[&neuron.id]] {
+            if !ordered[index] {
+                ordered[index] = true;
+                order.push(index);
+            }
+        }
+    }
+    // Geometry (repaired) positions by neuron id; ids are unique (validated).
+    let position_of = geometry_neurons
+        .iter()
+        .enumerate()
+        .map(|(index, neuron)| (neuron.id, index))
+        .collect::<BTreeMap<_, _>>();
+    let mut index = RouteIndex::new(
+        route_index_cell(&connection_list, &geometry_neurons, &position_of, &config),
+        &environment,
+        &geometry_neurons,
+    );
+    let placeholder = AnatomicalId::new(1, 1)?;
+    let mut routed = std::collections::HashSet::<u64>::with_capacity(connection_list.len());
+    let mut connection_results = Vec::with_capacity(connection_list.len());
+    let total = order.len();
+    let mut done = 0usize;
+    hooks.report(done, total);
+    for batch in order.chunks(ROUTE_BATCH) {
+        if hooks.cancelled() {
+            return Err(MorphologyError::Cancelled);
+        }
+        let frames = batch
+            .iter()
+            .map(|&connection_index| {
+                let connection = &connection_list[connection_index];
+                let pre = position_of
+                    .get(&connection.pre)
+                    .map(|&at| &geometry_neurons[at])
+                    .ok_or(MorphologyError::InvalidConnectome)?;
+                let post = position_of
+                    .get(&connection.post)
+                    .map(|&at| &geometry_neurons[at])
+                    .ok_or(MorphologyError::InvalidConnectome)?;
+                Ok((connection, route_frame(connection, pre, post, &config)))
+            })
+            .collect::<Result<Vec<_>, MorphologyError>>()?;
+        let frozen = index.len();
+        let plans = ordered_par_map(&frames, |(connection, frame)| {
+            plan_route(
+                frame,
+                connection.id,
+                &index,
+                &environment,
+                &config,
+                placeholder,
+            )
+        });
+        for ((connection, frame), plan) in frames.iter().zip(plans) {
+            let mut last_rejection = plan.last_rejection;
+            let mut admitted = None;
+            if let Some((first, axon, dendrite)) = plan.first_admissible {
+                // Committed before this batch: already checked. Committed
+                // earlier in this batch: check now.
+                if index.conflicts(&axon, &environment, frozen)
+                    || index.conflicts(&dendrite, &environment, frozen)
+                {
+                    last_rejection = RouteRejection::Conflict;
+                    for attempt in first + 1..config.max_route_attempts {
+                        let (axon, dendrite) = route_attempt(
+                            frame,
+                            connection.id,
+                            attempt,
+                            &config,
+                            placeholder,
+                            placeholder,
+                        );
+                        match admissible(&axon, &dendrite, &index, &environment, &config, 0) {
+                            Ok(()) => {
+                                admitted = Some((axon, dendrite));
+                                break;
+                            }
+                            Err(rejection) => last_rejection = rejection,
+                        }
+                    }
+                } else {
+                    admitted = Some((axon, dendrite));
+                }
+            }
+            let result = match admitted {
+                Some((axon, dendrite)) => commit_route(
+                    connection,
+                    axon,
+                    dendrite,
+                    &soma_ids,
+                    &mut state,
+                    &config,
+                    &mut index,
+                    &mut next_id,
+                )?,
+                None => {
+                    next_id = next_id
+                        .checked_add(7)
+                        .ok_or(MorphologyError::InvalidIdentity)?;
+                    ReconstructionConnectionResult {
+                        connection_id: connection.id,
+                        pre: connection.pre,
+                        post: connection.post,
+                        status: ReconstructionConnectionStatus::Rejected {
+                            reason: last_rejection.reason(connection.id),
+                        },
+                    }
+                }
+            };
+            routed.insert(result.connection_id);
+            connection_results.push(result);
+        }
+        done += batch.len();
+        hooks.report(done, total);
+    }
+    // The ordered traversal above covers every valid edge. Keep a defensive
+    // pass so future ordering changes cannot accidentally omit an edge.
+    for connection in &connection_list {
+        if !routed.contains(&connection.id) {
+            connection_results.push(ReconstructionConnectionResult {
+                connection_id: connection.id,
+                pre: connection.pre,
+                post: connection.post,
+                status: ReconstructionConnectionStatus::Rejected {
+                    reason: MorphologyError::RouteUnavailable(connection.id).to_string(),
+                },
+            });
+        }
+    }
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/finish");
+    connection_results.sort_by_key(|result| result.connection_id);
+    state.revision = if connection_results.iter().any(|result| {
+        matches!(
+            result.status,
+            ReconstructionConnectionStatus::Reconstructed { .. }
+        )
+    }) {
+        2
+    } else {
+        1
+    };
+    state.topology_epoch = state.revision;
+    state.validate()?;
+    let neuron_order = geometry_neurons.iter().map(|neuron| neuron.id).collect();
+    let mut canonical_connectome = connectome;
+    canonical_connectome.neurons = neurons;
+    canonical_connectome.connections = connection_list;
+    let mut paths_by_owner = BTreeMap::<NeuronId, Vec<AnatomicalId>>::new();
+    for (path_id, path) in &state.paths {
+        paths_by_owner.entry(path.owner).or_default().push(*path_id);
+    }
+    drop(span);
+    Ok(PointOnlyReconstruction {
+        schema_version: SchemaVersion::new(PointOnlyReconstruction::SCHEMA_VERSION)?,
+        source: "point_only_connectome_procedural_reconstruction".to_owned(),
+        seed: config.seed,
+        soma_radius_mm: Some(config.soma_radius_mm),
+        heuristic_calibration: None,
+        source_positions: Vec::new(),
+        connectome: canonical_connectome,
+        soma_position_repairs,
+        environment,
+        state,
+        neuron_order,
+        soma_ids,
+        paths_by_owner,
+        connections: connection_results,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to run the sequential reference instead, so a whole
+    /// import can be compared with the code before the indexed router.
+    pub(crate) static RECONSTRUCT_WITH_REFERENCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The sequential admission as it was before the indexed, batched one:
+/// the reference the tests hold [`reconstruct_point_only_connectome_with`] to.
+#[cfg(test)]
+fn reconstruct_point_only_connectome_reference(
+    connectome: PointOnlyConnectome,
+    environment: GrowthEnvironment,
+    config: ReconstructionConfig,
+) -> Result<PointOnlyReconstruction, MorphologyError> {
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/validate_input");
+    connectome.validate()?;
+    environment.validate()?;
+    config.validate()?;
+    drop(span);
+
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/density_order");
     let mut neurons = connectome.neurons.clone();
     let centre = neurons
         .iter()
@@ -1783,6 +2777,8 @@ pub fn reconstruct_point_only_connectome(
             .then_with(|| left.id.cmp(&right.id))
     });
 
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/soma_repair");
     let mut geometry_neurons = neurons.clone();
     let soma_position_repairs =
         resolve_overlapping_soma_positions(&mut geometry_neurons, &environment, &config)?;
@@ -1812,6 +2808,8 @@ pub fn reconstruct_point_only_connectome(
         );
     }
 
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/routes");
     let mut occupied = Vec::new();
     let mut connection_list = connectome.connections.clone();
     connection_list.sort_by_key(|connection| connection.id);
@@ -1844,7 +2842,7 @@ pub fn reconstruct_point_only_connectome(
             if routed.contains(&connection.id) {
                 continue;
             }
-            let result = build_connection_route(
+            let result = build_connection_route_reference(
                 connection,
                 &geometry_connectome,
                 &soma_ids,
@@ -1872,6 +2870,8 @@ pub fn reconstruct_point_only_connectome(
             });
         }
     }
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/finish");
     connection_results.sort_by_key(|result| result.connection_id);
     state.revision = if connection_results.iter().any(|result| {
         matches!(
@@ -1893,6 +2893,7 @@ pub fn reconstruct_point_only_connectome(
     for (path_id, path) in &state.paths {
         paths_by_owner.entry(path.owner).or_default().push(*path_id);
     }
+    drop(span);
     Ok(PointOnlyReconstruction {
         schema_version: SchemaVersion::new(PointOnlyReconstruction::SCHEMA_VERSION)?,
         source: "point_only_connectome_procedural_reconstruction".to_owned(),
@@ -2145,6 +3146,7 @@ fn point_segment_distance(point: Vec3, start: Vec3, end: Vec3) -> f64 {
     point.distance(start.add(direction.scale(fraction.clamp(0.0, 1.0))))
 }
 
+#[cfg(test)]
 fn path_hits_foreign_soma(
     path: &PhysicalPath,
     connectome: &PointOnlyConnectome,
@@ -2190,7 +3192,9 @@ fn candidate_path(
     }
 }
 
-fn build_connection_route(
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_connection_route_reference(
     connection: &PointOnlyConnection,
     connectome: &PointOnlyConnectome,
     soma_ids: &BTreeMap<NeuronId, AnatomicalId>,
@@ -4040,5 +5044,221 @@ mod tests {
         assert_eq!(reconstruction.connectome.connections.len(), 3);
         assert_eq!(reconstruction.connections.len(), 3);
         assert!(reconstruction.state.validate().is_ok());
+    }
+
+    /// SplitMix64, for reproducible test connectomes.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A crowded random connectome: coincident somas (repairs), self
+    /// connections, parallel edges, and routes that collide or leave the
+    /// volume (rejections). Connection ids are shuffled.
+    fn crowded_connectome(
+        seed: u64,
+        neurons: usize,
+        connections: usize,
+        side_mm: f64,
+    ) -> PointOnlyConnectome {
+        let mut rng = TestRng(seed);
+        let mut cells: Vec<PointOnlyNeuron> = Vec::with_capacity(neurons);
+        for index in 0..neurons {
+            let position_mm = if index % 9 == 8 {
+                cells[index - 1].position_mm
+            } else {
+                Vec3 {
+                    x: (rng.unit() - 0.5) * side_mm,
+                    y: (rng.unit() - 0.5) * side_mm,
+                    z: (rng.unit() - 0.5) * side_mm,
+                }
+            };
+            cells.push(PointOnlyNeuron {
+                id: NeuronId::new(index as u64 + 1).unwrap(),
+                position_mm,
+                role: ConnectomeRole::Hidden,
+                layer: Some(0),
+                cell_type: format!("type{}", index % 4),
+                formation_order: index as u64,
+            });
+        }
+        let mut ids: Vec<u64> = (1..=connections as u64).map(|id| id * 3).collect();
+        for index in (1..ids.len()).rev() {
+            let other = rng.below(index + 1);
+            ids.swap(index, other);
+        }
+        let links = ids
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let pre = rng.below(neurons) as u64 + 1;
+                let post = if index % 15 == 0 {
+                    pre
+                } else {
+                    rng.below(neurons) as u64 + 1
+                };
+                PointOnlyConnection {
+                    id,
+                    pre: NeuronId::new(pre).unwrap(),
+                    post: NeuronId::new(post).unwrap(),
+                    kind: "recurrent".to_owned(),
+                }
+            })
+            .collect();
+        PointOnlyConnectome {
+            neurons: cells,
+            connections: links,
+        }
+    }
+
+    fn environment_around(side_mm: f64) -> GrowthEnvironment {
+        let half = 0.5 * side_mm + 0.06;
+        GrowthEnvironment {
+            revision: 1,
+            frame: CoordinateFrame::default(),
+            volume: AxisAlignedBox {
+                min: Vec3 {
+                    x: -half,
+                    y: -half,
+                    z: -half,
+                },
+                max: Vec3 {
+                    x: half,
+                    y: half,
+                    z: half,
+                },
+            },
+            forbidden: Vec::new(),
+            clearance_mm: 0.002,
+        }
+    }
+
+    fn as_json(result: &Result<PointOnlyReconstruction, MorphologyError>) -> String {
+        match result {
+            Ok(reconstruction) => serde_json::to_string(reconstruction).unwrap(),
+            Err(error) => format!("error: {error:?}"),
+        }
+    }
+
+    /// The indexed, batched router admits exactly what the sequential scan
+    /// admitted: same routes, same rejections and reasons, same identities.
+    #[test]
+    fn indexed_batched_reconstruction_matches_the_sequential_reference() {
+        let mut reconstructed = 0;
+        let mut rejected = 0;
+        let mut repaired = 0;
+        for (seed, neurons, connections, side_mm) in [
+            (1u64, 24, 160, 0.6),
+            (2, 60, 500, 1.0),
+            (3, 120, 900, 2.5),
+            (4, 40, 300, 0.7),
+            (5, 200, 150, 4.0),
+        ] {
+            let connectome = crowded_connectome(seed, neurons, connections, side_mm);
+            let environment = environment_around(side_mm);
+            let config = ReconstructionConfig {
+                seed: seed * 7 + 1,
+                ..ReconstructionConfig::default()
+            };
+            let expected = reconstruct_point_only_connectome_reference(
+                connectome.clone(),
+                environment.clone(),
+                config.clone(),
+            );
+            let actual = reconstruct_point_only_connectome(connectome, environment, config);
+            assert_eq!(as_json(&actual), as_json(&expected), "seed {seed}");
+            let reconstruction = actual.unwrap();
+            repaired += reconstruction.soma_position_repairs.len();
+            for result in &reconstruction.connections {
+                match result.status {
+                    ReconstructionConnectionStatus::Reconstructed { .. } => reconstructed += 1,
+                    ReconstructionConnectionStatus::Rejected { .. } => rejected += 1,
+                }
+            }
+        }
+        assert!(
+            reconstructed > 0 && rejected > 0 && repaired > 0,
+            "the cases must exercise routes ({reconstructed}), rejections ({rejected}) \
+             and soma repairs ({repaired})"
+        );
+    }
+
+    /// The thread count changes the speed only.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn reconstruction_is_identical_for_every_thread_count() {
+        let connectome = crowded_connectome(11, 90, 700, 1.4);
+        let environment = environment_around(1.4);
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    as_json(&reconstruct_point_only_connectome(
+                        connectome.clone(),
+                        environment.clone(),
+                        ReconstructionConfig::default(),
+                    ))
+                })
+        };
+        let one = run(1);
+        assert!(!one.starts_with("error"), "{one}");
+        for threads in [2, 3, 8] {
+            assert!(run(threads) == one, "{threads} threads differ from 1");
+        }
+    }
+
+    #[test]
+    fn reconstruction_reports_progress_and_stops_when_cancelled() {
+        let connectome = crowded_connectome(6, 50, 400, 1.0);
+        let environment = environment_around(1.0);
+        let reports = std::sync::Mutex::new(Vec::new());
+        let progress = |done: u64, total: u64| reports.lock().unwrap().push((done, total));
+        let hooks = ReconstructionHooks {
+            cancel: None,
+            progress: Some(&progress),
+        };
+        reconstruct_point_only_connectome_with(
+            connectome.clone(),
+            environment.clone(),
+            ReconstructionConfig::default(),
+            hooks,
+        )
+        .unwrap();
+        let reports = reports.into_inner().unwrap();
+        assert_eq!(reports.first(), Some(&(0, 400)));
+        assert_eq!(reports.last(), Some(&(400, 400)));
+        assert!(reports.windows(2).all(|pair| pair[0].0 < pair[1].0));
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let hooks = ReconstructionHooks {
+            cancel: Some(&cancel),
+            progress: None,
+        };
+        assert!(matches!(
+            reconstruct_point_only_connectome_with(
+                connectome,
+                environment,
+                ReconstructionConfig::default(),
+                hooks,
+            ),
+            Err(MorphologyError::Cancelled)
+        ));
     }
 }

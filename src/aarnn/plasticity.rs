@@ -241,8 +241,8 @@ pub fn homeostatic_scale_rows_tracked(
             Some(e) if e.is_finite() && *e != 0.0 => e.clamp(-1.0, 1.0),
             _ => continue,
         };
-        let up = (k * e).exp();
-        let down = (-k * e).exp();
+        let up = libm::exp(k * e);
+        let down = libm::exp(-k * e);
         let mut before = 0.0;
         let mut after = 0.0;
         for w in row.iter_mut() {
@@ -668,7 +668,7 @@ impl RateHomeostat {
         if dt_ms <= 0.0 {
             return;
         }
-        let alpha = 1.0 - (-dt_ms / tau_ms.max(dt_ms)).exp();
+        let alpha = 1.0 - libm::exp(-dt_ms / tau_ms.max(dt_ms));
         for (r, a) in rates.iter_mut().zip(activity) {
             *r += alpha * (a.clamp(0.0, 1.0) * 1000.0 / dt_ms - *r);
         }

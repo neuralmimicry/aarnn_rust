@@ -690,7 +690,7 @@ fn izh_membrane_to_unit(v: f64, p: IzhikevichParams, gain: f32) -> f32 {
     if !centered.is_finite() {
         return 0.5;
     }
-    (0.5 + 0.5 * (gain * centered).tanh()).clamp(0.0, 1.0)
+    (0.5 + 0.5 * libm::tanhf(gain * centered)).clamp(0.0, 1.0)
 }
 
 fn membrane_to_unit(
@@ -709,7 +709,7 @@ fn membrane_to_unit(
             let p = IzhikevichParams::from_preset(aarnn_izh_preset, lif.dt);
             izh_membrane_to_unit(v, p, gain)
         }
-        NeuronModel::Lif => (0.5 + 0.5 * (gain * v as f32).tanh()).clamp(0.0, 1.0),
+        NeuronModel::Lif => (0.5 + 0.5 * libm::tanhf(gain * v as f32)).clamp(0.0, 1.0),
     }
 }
 
@@ -753,7 +753,7 @@ fn fill_graded_outputs(
             let current_drive = if !current_drive.is_finite() {
                 0.5
             } else {
-                (0.5 + 0.5 * (current_gain * current_drive as f32).tanh()).clamp(0.0, 1.0)
+                (0.5 + 0.5 * libm::tanhf(current_gain * current_drive as f32)).clamp(0.0, 1.0)
             };
             ((1.0 - mix) * membrane + mix * current_drive).clamp(0.0, 1.0)
         } else {

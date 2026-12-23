@@ -29,7 +29,7 @@ use crate::aarnn::plasticity::{
 #[cfg(feature = "opencl")]
 use crate::cl_compute::{
     Buffer, CL_INVALID_VALUE, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_TRUE, ClError, ClResult,
-    ExecuteKernel, OpenCLManager, get_global_cl_manager,
+    ExecuteKernel, OpenCLManager,
 };
 use crate::config::{IzhikevichParams, LIFParams, NetworkConfig, STDPParams};
 use crate::network::BuiltNetwork;
@@ -237,10 +237,10 @@ pub fn theta_input_patterns(
 
     for t in 0..steps {
         phase = (phase + step) % std::f64::consts::TAU;
-        let gate = phase.sin() * 0.5 + 0.5;
+        let gate = libm::sin(phase) * 0.5 + 0.5;
         pattern_id[t] = if gate >= thresh { 1 } else { 0 };
         for i in 0..num_sensory_neurons {
-            let gate_i = (phase + offsets[i]).sin() * 0.5 + 0.5;
+            let gate_i = libm::sin(phase + offsets[i]) * 0.5 + 0.5;
             spikes[(t, i)] = if gate_i >= thresh { 1 } else { 0 };
         }
     }
@@ -301,7 +301,6 @@ fn stp_update_cpu(
 
 #[cfg(feature = "opencl")]
 struct ClStpContext {
-    cl: Arc<OpenCLManager>,
     pre_spk_s: Buffer<i8>,
     u_s: Buffer<f64>,
     x_s: Buffer<f64>,
@@ -310,6 +309,9 @@ struct ClStpContext {
     u_h: Vec<Buffer<f64>>,
     x_h: Vec<Buffer<f64>>,
     rel_h: Vec<Buffer<f64>>,
+    /// Declared last, so dropped last: the buffers free their device memory
+    /// before the manager (whose last reference gives the GPU lease back).
+    cl: Arc<OpenCLManager>,
 }
 
 #[cfg(feature = "opencl")]
@@ -595,6 +597,9 @@ fn disable_cl_stp(
 /// * `sensory_spikes`: Pre-generated input spike trains for the sensory layer.
 /// * `neuron_model`: The specific mathematical model to use for hidden/output neurons.
 /// * `learning`: The selected synaptic plasticity rule.
+///
+/// Returns the reason instead, without simulating, for a network this batch
+/// path cannot run ([`batch_simulator_refusal`]).
 pub fn run_snn(
     t_ms: f64,
     lif: &LIFParams,
@@ -604,7 +609,10 @@ pub fn run_snn(
     sensory_spikes: &Array2<i8>,
     neuron_model: NeuronModel,
     learning: Learning,
-) -> SimOut {
+) -> Result<SimOut, String> {
+    if let Some(msg) = batch_simulator_refusal(cfg, neuron_model) {
+        return Err(msg);
+    }
     let izh_params = match neuron_model {
         NeuronModel::Izh(p) => Some(p),
         NeuronModel::Aarnn => Some(IzhikevichParams::from_preset("RS", lif.dt)),
@@ -800,24 +808,43 @@ pub fn run_snn(
     let mut output_spike_recordings = Array2::<i8>::zeros((steps, num_output_neurons));
 
     // decays
-    let membrane_decay_factor = (-dt / lif.tau_m).exp();
-    let pre_synaptic_trace_decay_factor = (-dt / stdp.tau_pre).exp();
-    let post_synaptic_trace_decay_factor = (-dt / stdp.tau_post).exp();
+    let membrane_decay_factor = libm::exp(-dt / lif.tau_m);
+    let pre_synaptic_trace_decay_factor = libm::exp(-dt / stdp.tau_pre);
+    let post_synaptic_trace_decay_factor = libm::exp(-dt / stdp.tau_post);
     let stp_rec_decay = if use_stp {
-        (-dt / bio.stp_tau_rec_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.stp_tau_rec_ms.max(1e-6))
     } else {
         0.0
     };
     let stp_facil_decay = if use_stp {
-        (-dt / bio.stp_tau_facil_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.stp_tau_facil_ms.max(1e-6))
     } else {
         0.0
     };
     #[cfg(feature = "opencl")]
     let mut cl_stp: Option<ClStpContext> = None;
+    // The generation the STP context was built under: once the global
+    // manager is given back (the GPU lease is released only when every
+    // holder has dropped it), the run syncs STP state to the host and
+    // continues on the CPU.
+    // Only a run that can use the device starts the accelerator (and takes
+    // the GPU lease).
     #[cfg(feature = "opencl")]
-    if use_stp {
-        if let Some(cl) = get_global_cl_manager() {
+    let mut cl_stp_generation = 0;
+    // Counted in the GPU lease while the context lives.
+    #[cfg(feature = "opencl")]
+    let cl_stp_need = crate::gpu_lease::DeviceNeed::new();
+    #[cfg(feature = "opencl")]
+    // The run never waits for the accelerator to start (it starts on a
+    // background thread); until it has, the run is on the CPU.
+    if let Some(generation) = use_stp
+        .then(crate::cl_compute::global_cl_generation_starting_in_background)
+        .flatten()
+    {
+        cl_stp_generation = generation;
+        if let Some(cl) = crate::cl_compute::started_global_cl_manager()
+            .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::StpUpdate]))
+        {
             match ClStpContext::new(
                 cl,
                 num_sensory_neurons,
@@ -825,34 +852,39 @@ pub fn run_snn(
                 num_hidden_layers,
                 bio.stp_u,
             ) {
-                Ok(ctx) => cl_stp = Some(ctx),
+                Ok(ctx) => {
+                    cl_stp = Some(ctx);
+                    // u, x and release (f64) plus the spikes (i8) per cell.
+                    let cells = num_sensory_neurons + num_hidden_per_layer * num_hidden_layers;
+                    cl_stp_need.set((cells as u64).saturating_mul(25));
+                }
                 Err(e) => nm_log!("[warn] OpenCL STP init failed: {:?}", e),
             }
         }
     }
     let nmda_gate = NmdaGate::from_network(cfg);
     let syn_decay_ampa = if use_synaptic_filter {
-        (-dt / bio.ampa_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.ampa_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let syn_decay_nmda = if use_synaptic_filter {
-        (-dt / bio.nmda_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.nmda_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let syn_decay_gaba = if use_synaptic_filter {
-        (-dt / bio.gaba_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.gaba_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let thr_decay = if use_adaptive_threshold {
-        (-dt / bio.adaptive_threshold_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.adaptive_threshold_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let homeo_decay = if use_homeostasis {
-        (-dt / bio.homeostasis_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.homeostasis_tau_ms.max(1e-6))
     } else {
         0.0
     };
@@ -899,6 +931,22 @@ pub fn run_snn(
         vec![vec![0; cfg.num_hidden_per_layer_initial]; cfg.num_output_neurons];
 
     for t in 0..steps {
+        #[cfg(feature = "opencl")]
+        if cl_stp.is_some()
+            && crate::cl_compute::started_global_cl_generation() != Some(cl_stp_generation)
+        {
+            nm_log!(
+                "[compute.lease] run_snn=1 step={t} action=cpu_reference reason=\"the device was given back\""
+            );
+            disable_cl_stp(
+                &mut cl_stp,
+                &mut stp_u_sensory,
+                &mut stp_x_sensory,
+                &mut stp_u_hidden,
+                &mut stp_x_hidden,
+            );
+            cl_stp_need.set(0);
+        }
         if t % progress_interval == 0 {
             nm_log!(
                 "[info] Simulation progress: {}% (step {}/{})",
@@ -1621,7 +1669,7 @@ pub fn run_snn(
         }
     }
 
-    SimOut {
+    Ok(SimOut {
         spikes_h: hidden_spike_recordings,
         spikes_o: output_spike_recordings,
         weights: WeightsOut {
@@ -1632,7 +1680,45 @@ pub fn run_snn(
         },
         longterm_conn: longterm,
         total_conn: total,
+    })
+}
+
+/// Why the batch simulator ([`run_snn`]) cannot run `cfg` as a
+/// `neuron_model` network, if it cannot. It integrates only the net E-I sum
+/// as a current, with the RS preset for every AARNN cell, so it refuses the
+/// separate channels and conductance-based inhibition rather than run them
+/// as the net current-based form. A cell type's own reversal counts only in
+/// a `growth3d` build, as for the runner
+/// ([`crate::runner::synaptic_reversal_refusal`]).
+pub fn batch_simulator_refusal(cfg: &NetworkConfig, neuron_model: NeuronModel) -> Option<String> {
+    let mut asked = Vec::new();
+    if matches!(neuron_model, NeuronModel::Aarnn)
+        && cfg.aarnn_synaptic_integration == crate::config::SynapticIntegration::Separate
+    {
+        asked.push("aarnn_synaptic_integration = separate");
     }
+    let reversal_set = match neuron_model {
+        NeuronModel::Aarnn => {
+            cfg.aarnn_bio.inhibitory_reversal_mv.is_some()
+                || (cfg!(feature = "growth3d")
+                    && cfg
+                        .neuron_types
+                        .iter()
+                        .any(|t| t.bio_params.inhibitory_reversal_mv.is_some()))
+        }
+        NeuronModel::Izh(p) => p.inh_reversal_mv.is_some(),
+        _ => false,
+    };
+    if reversal_set {
+        asked.push("inhibitory_reversal_mv (conductance-based inhibition)");
+    }
+    (!asked.is_empty()).then(|| {
+        format!(
+            "{} is not implemented by the batch simulator (sim::run_snn); step the network \
+             with the Runner instead (`--continuous`, the UI or a distributed node)",
+            asked.join(" and ")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1732,9 +1818,36 @@ mod tests {
             &sensory_spikes,
             NeuronModel::Lif,
             Learning::Stdp,
-        );
+        )
+        .expect("a LIF network runs");
 
         assert_eq!(out.spikes_h.len(), cfg.num_hidden_layers);
         assert_eq!(out.spikes_o.shape(), &[10, cfg.num_output_neurons]);
+    }
+
+    /// A run without STP never uses the device, so it must not start the
+    /// accelerator (a probe, and the GPU lease where nm-gpu arbitrates).
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn a_run_without_stp_does_not_start_the_accelerator() {
+        use crate::cl_compute::GLOBAL_START_REQUESTS;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mut cfg = NetworkConfig::default();
+        cfg.aarnn_bio.stp_enabled = false;
+        let built = build_network(&cfg, &mut rng);
+        let sensory_spikes = Array2::<i8>::zeros((5, cfg.num_sensory_neurons));
+        let before = GLOBAL_START_REQUESTS.with(std::cell::Cell::get);
+        run_snn(
+            5.0,
+            &LIFParams::default(),
+            &STDPParams::default(),
+            &cfg,
+            built,
+            &sensory_spikes,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        )
+        .expect("the default AARNN network runs in batch mode");
+        assert_eq!(GLOBAL_START_REQUESTS.with(std::cell::Cell::get), before);
     }
 }

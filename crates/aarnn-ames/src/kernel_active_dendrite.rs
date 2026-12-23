@@ -1093,6 +1093,15 @@ pub fn evaluate(
     dev: &DeviceModel,
     cfg: &SfSimConfig,
 ) -> Result<AdMetrics> {
+    metrics_with(r, stims, &mut |s| simulate(d, r, s, dev, cfg))
+}
+
+/// Score a source of estimates (a design of any device family) on a suite.
+pub fn metrics_with(
+    r: &AdReference,
+    stims: &[AdStimulus],
+    run: &mut dyn FnMut(&AdStimulus) -> Result<(AdEstimate, f64)>,
+) -> Result<AdMetrics> {
     let mut m = AdMetrics::default();
     let mut nrmse = Vec::new();
     let mut noise_ss = (0.0, 0usize);
@@ -1100,7 +1109,7 @@ pub fn evaluate(
     let max_gain = (r.plateau_gain * r.bf()).min(2.0);
     for s in stims {
         let e = engine(r, s);
-        let (c, sfrac) = simulate(d, r, s, dev, cfg)?;
+        let (c, sfrac) = run(s)?;
         m.saturation = m.saturation.max(sfrac);
         let be: Vec<f64> = e.out.iter().zip(&s.curr).map(|(o, i)| o - i).collect();
         let bc: Vec<f64> = c.out.iter().zip(&s.curr).map(|(o, i)| o - i).collect();
