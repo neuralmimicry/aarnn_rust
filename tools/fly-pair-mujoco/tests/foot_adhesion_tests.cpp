@@ -1426,9 +1426,10 @@ void test_pull(Bench &b, const std::string &out) {
 // backwards along it, pulling the thorax (the measuring apparatus, as in test_pull; it never
 // runs in the closed loop). The hair cannot push. Its stiffness is an estimate of the
 // apparatus (FOOT_REBORA_K_N_M, real N/m, default 50: a 15 cm hair of ~60 um and E ~3 GPa);
-// Froude similarity scales it by S^2. The run ends when no pad is on the glass, the force
-// has fallen below half its peak after it, or the anchor has travelled FOOT_REBORA_MM (real
-// mm, default 0.8). Records the peak, the state of every foot at it, and when it fell.
+// Froude similarity scales it by S^2. The run ends when no pad is on the glass or the
+// anchor has travelled FOOT_REBORA_MM (real mm, default 0.8; the hair's force rings at a few
+// hundred Hz, so a fall of the force alone ends nothing). Records the peak, the state of
+// every foot at it, and the force and time at which the first pad let go.
 void test_rebora(Bench &b, const std::string &out) {
   std::ofstream o(out + "/rebora.jsonl");
   const Pose glass = poses()[4];
@@ -1451,6 +1452,7 @@ void test_rebora(Bench &b, const std::string &out) {
       const double dt = b.w.m->opt.timestep;
       double peak = 0.0, peak_ms = 0.0, moved_at_peak = 0.0, force = 0.0, hold_at_peak = 0.0;
       int pads_at_peak = 0, pads_min = 6;
+      double first_off_ms = -1.0, first_off_bw = 0.0, max_hold = 0.0;
       std::array<double, 6> f_at{}, c_at{}, s_at{}, l_at{};
       std::string why = "travel";
       const double t0 = b.w.now_ms;
@@ -1468,6 +1470,11 @@ void test_rebora(Bench &b, const std::string &out) {
         });
         const int on = b.pads_on();
         pads_min = std::min(pads_min, on);
+        max_hold = std::max(max_hold, b.hold());
+        if (on < 6 && first_off_ms < 0.0) {
+          first_off_ms = (b.w.now_ms - t0) / time_stretch();
+          first_off_bw = force / b.weight;
+        }
         if (force > peak) {
           peak = force;
           peak_ms = (b.w.now_ms - t0) / time_stretch();
@@ -1489,9 +1496,6 @@ void test_rebora(Bench &b, const std::string &out) {
         if (on == 0) {
           why = "no pad on the glass";
           done = true;
-        } else if (peak > b.weight && force < 0.5 * peak) {
-          why = "force fell below half its peak";
-          done = true;
         } else if (!b.finite()) {
           why = "non-finite state";
           done = true;
@@ -1509,13 +1513,16 @@ void test_rebora(Bench &b, const std::string &out) {
         << ",\"speed_real_um_s\":200,\"peak_bw\":" << peak / b.weight << ",\"literature_bw\":"
         << (dir_name == "pull_off" ? 39.7 : 133.4) << ",\"peak_real_ms\":" << peak_ms
         << ",\"moved_real_mm_at_peak\":" << moved_at_peak << ",\"pads_at_peak\":" << pads_at_peak
-        << ",\"pads_min\":" << pads_min << ",\"hold_bw_at_peak\":" << hold_at_peak << ",\"end\":\"" << why
+        << ",\"pads_min\":" << pads_min << ",\"hold_bw_at_peak\":" << hold_at_peak << ",\"max_hold_bw\":" << max_hold
+        << ",\"first_pad_off_real_ms\":" << first_off_ms << ",\"force_bw_at_first_off\":" << first_off_bw << ",\"end\":\"" << why
         << "\",\"feet\":\"lf lm lh rf rm rh\",\"force_bw\":" << arr(f_at) << ",\"contact\":" << arr(c_at)
         << ",\"shear_held_bw\":" << arr(s_at) << ",\"load_bw\":" << arr(l_at) << "}\n";
       o.flush();
-      std::printf("%s %s (posture %s): peak %.3f bw (literature %.1f) at %.0f ms real, moved %.3f mm, pads %d, end: %s\n",
+      std::printf("%s %s (posture %s): peak %.3f bw (literature %.1f) at %.0f ms real, moved %.3f mm, pads %d; "
+                  "first pad off at %.0f ms (%.3f bw); max summed F %.3f bw; end: %s\n",
                   sex(s), dir_name.c_str(), posture_env ? posture_env : "none", peak / b.weight,
-                  dir_name == "pull_off" ? 39.7 : 133.4, peak_ms, moved_at_peak, pads_at_peak, why.c_str());
+                  dir_name == "pull_off" ? 39.7 : 133.4, peak_ms, moved_at_peak, pads_at_peak, first_off_ms,
+                  first_off_bw, max_hold, why.c_str());
       std::fflush(stdout);
     }
 }
