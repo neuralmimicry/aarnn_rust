@@ -37,6 +37,7 @@ mod cluster_lock;
 mod cluster_snapshot;
 mod config;
 mod consistent_cut;
+mod control_auth;
 mod data_plane;
 mod deployment;
 mod deterministic;
@@ -625,9 +626,20 @@ struct Cli {
     cluster_control_network: Option<String>,
 
     /// Control action to send to the network specified by --cluster-control-network.
-    /// Accepted values: start, stop, reset, repeat, new
-    #[arg(long, value_parser = ["start", "stop", "reset", "repeat", "new"])]
+    /// Accepted values: start, stop, reset, repeat, new, retire.
+    /// `retire` retires the network for good: the orchestrator refuses it
+    /// unless the network has a confirmed central owner backup (it takes a
+    /// final one first), unloads it from every node and writes the tombstone
+    /// owner-backups/<network>/retired.json, so neither a restart nor a
+    /// worker's report brings it back. It needs an explicit
+    /// --cluster-control-network; nothing is deleted.
+    #[arg(long, value_parser = ["start", "stop", "reset", "repeat", "new", "retire"])]
     cluster_control_action: Option<String>,
+
+    /// Why the network is retired (`--cluster-control-action retire` only),
+    /// recorded in its tombstone.
+    #[arg(long)]
+    cluster_control_reason: Option<String>,
 
     /// Stream one node's live snapshot of a network into a NEW file, then
     /// exit: `--fetch-network-snapshot <ADDR> <NETWORK> <OUT>`. ADDR is the
@@ -1037,15 +1049,29 @@ fn configured_tokio_worker_threads() -> Option<usize> {
         .filter(|threads| *threads > 0)
 }
 
+/// Queue a command from a heartbeat response. A load of a network whose
+/// load is in flight is dropped (the orchestrator sends a pending load again
+/// until it is applied), but first `supersede` is asked to stop a warm-copy
+/// load of it that still waits for the load budget when this one is an
+/// owner load ([`crate::distributed::DistributedNode::supersede_waiting_warm_load`]):
+/// the lane is then free for the owner load when it is sent again, rather
+/// than after the owner loads ahead of the warm copy (M0d).
 fn queue_received_worker_command(
     pending: &mut std::collections::VecDeque<crate::distributed::proto::NetworkCommand>,
     in_flight_loads: &std::collections::HashSet<String>,
     command: crate::distributed::proto::NetworkCommand,
+    supersede: impl FnOnce(&crate::distributed::proto::NetworkCommand) -> bool,
 ) -> bool {
     let is_load = command.r#type
         == crate::distributed::proto::network_command::CommandType::LoadNetwork as i32;
     if is_load {
         if in_flight_loads.contains(&command.network_id) {
+            if supersede(&command) {
+                nm_log!(
+                    "[info] Network {}: an owner load arrived while its warm-copy load waits for the load budget; the warm load stops, and the owner load is applied when the orchestrator sends it again",
+                    command.network_id
+                );
+            }
             return false;
         }
         if let Some(existing) = pending.iter_mut().find(|existing| {
@@ -1109,6 +1135,32 @@ struct OrchestratorNetworkSpec {
     /// precedence, see `central_backup::resolve_desired_aarnn_depth`).
     #[serde(default)]
     desired_aarnn_depth: Option<u32>,
+    /// The pinned SHA-256 of the release's source snapshot (the fleet
+    /// entry's `source_sha256`). For a retired network id, a spec whose
+    /// declared source differs from the retired generation's is a new
+    /// release (see `central_backup::RetiredNetwork::release_decision`).
+    #[serde(default)]
+    source_sha256: Option<String>,
+    /// The pinned SHA-256 of the prepared (staged) copy (`prepared_sha256`).
+    #[serde(default)]
+    prepared_sha256: Option<String>,
+}
+
+impl OrchestratorNetworkSpec {
+    /// The source this spec declares (checked by
+    /// `check_startup_spec_settings`; a malformed digest is left out).
+    fn release_identity(&self) -> crate::central_backup::ReleaseIdentity {
+        let digest = |value: &Option<String>| {
+            value
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .and_then(|value| crate::central_backup::normalize_sha256(value).ok())
+        };
+        crate::central_backup::ReleaseIdentity {
+            source_sha256: digest(&self.source_sha256),
+            prepared_sha256: digest(&self.prepared_sha256),
+        }
+    }
 }
 
 fn selected_infrastructure_roots(
@@ -2244,6 +2296,14 @@ impl StartupNetworkJob {
             Self::Spec { network_id, .. } | Self::Default { network_id } => network_id,
         }
     }
+
+    /// The source its spec declares (none for the default network).
+    fn release_identity(&self) -> crate::central_backup::ReleaseIdentity {
+        match self {
+            Self::Spec { spec, .. } => spec.release_identity(),
+            Self::Default { .. } => crate::central_backup::ReleaseIdentity::default(),
+        }
+    }
 }
 
 /// The startup networks by name, and what their builds share. Parses the
@@ -2369,6 +2429,16 @@ fn check_startup_spec_settings(
         .unwrap_or_else(|| args.learning.to_str().to_string());
     sim_learning_for_startup_spec(&learning_rule)
         .with_context(|| format!("startup network '{}'", network_id))?;
+    for (field, value) in [
+        ("source_sha256", spec.source_sha256.as_deref()),
+        ("prepared_sha256", spec.prepared_sha256.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+            crate::central_backup::normalize_sha256(value)
+                .map_err(|error| anyhow::anyhow!(error))
+                .with_context(|| format!("startup network '{}': {}", network_id, field))?;
+        }
+    }
     Ok(())
 }
 
@@ -3039,11 +3109,32 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
         "reset" => control_update::Action::Reset,
         "repeat" => control_update::Action::Repeat,
         "new" => control_update::Action::New,
+        "retire" => control_update::Action::Retire,
         other => anyhow::bail!(
-            "Unknown control action '{}'; accepted: start stop reset repeat new",
+            "Unknown control action '{}'; accepted: start stop reset repeat new retire",
             other
         ),
     };
+    let reason = args
+        .cluster_control_reason
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if action == control_update::Action::Retire && explicit_network_id.is_none() {
+        // Never retire a network picked for the operator.
+        anyhow::bail!("--cluster-control-action retire needs --cluster-control-network");
+    }
+    if action != control_update::Action::Retire && !reason.is_empty() {
+        anyhow::bail!("--cluster-control-reason applies to --cluster-control-action retire only");
+    }
+    let node_id = args
+        .node_id
+        .clone()
+        .or_else(|| std::env::var("NM_NODE_ID").ok())
+        .or_else(|| std::env::var("AARNN_NODE_ID").ok())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
 
     let detected_addr = autodetected_orchestrator_addr(args);
     let addr = args
@@ -3073,6 +3164,12 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
                 .unwrap_or(&value)
                 .to_owned()
         });
+    if action == control_update::Action::Retire && bearer_token.is_none() {
+        // The orchestrator refuses a retire without one: say so here.
+        anyhow::bail!(
+            "--cluster-control-action retire needs the control bearer in NM_ORCHESTRATOR_BEARER_TOKEN"
+        );
+    }
     rt.block_on(async move {
         let endpoint = crate::management::grpc_client_endpoint(&addr)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -3129,6 +3226,7 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
             network_id: network_id.clone(),
             update: Some(network_update_request::Update::Control(ControlUpdate {
                 action: action as i32,
+                reason,
             })),
         };
         let mut request = Request::new(req);
@@ -3140,14 +3238,46 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
                     .map_err(|error| anyhow::anyhow!("invalid orchestrator bearer token: {error}"))?,
             );
         }
-        client
+        if action == control_update::Action::Retire
+            && crate::node_auth::live_causal_transport_enabled()
+        {
+            // With live mTLS the orchestrator also requires this node's
+            // session identity for a retire.
+            crate::node_auth::attach_node_metadata(&mut request, &node_id)
+                .map_err(|error| anyhow::anyhow!("live node transport: {error}"))?;
+        }
+        let response = client
             .update_network(request)
             .await
-            .map_err(|s| anyhow::anyhow!("gRPC error: {}", s))?;
+            .map_err(|s| anyhow::anyhow!("gRPC error: {}", s))?
+            .into_inner();
         println!(
             "Sent {} to network '{}' via {}",
             action_str, network_id, addr
         );
+        if !response.detail.is_empty() {
+            println!("{}", response.detail);
+        }
+        if action == control_update::Action::Retire {
+            // An orchestrator that predates RETIRE refuses it above; one that
+            // answers without a retirement did not retire anything.
+            let Some(retirement) = response.retirement else {
+                anyhow::bail!(
+                    "orchestrator {} answered without a retirement: network '{}' was not retired",
+                    addr,
+                    network_id
+                );
+            };
+            println!(
+                "backup_used={} last_backup_seq={} last_backup_sha256={} unloaded_nodes={} tombstone={} already_retired={}",
+                retirement.backup_used,
+                retirement.last_backup_seq,
+                retirement.last_backup_sha256,
+                retirement.unloaded_nodes.join(","),
+                retirement.tombstone_path,
+                retirement.already_retired
+            );
+        }
         anyhow::Ok(())
     })
 }
@@ -5095,6 +5225,20 @@ fn main() -> anyhow::Result<()> {
                 let force_restores = crate::central_backup::ForceRestores::from_env()
                     .map_err(|error| anyhow::anyhow!(error))?;
                 rt.block_on(async move {
+                    // A retired network (a tombstone in the owner backups)
+                    // is built only as a new release: a spec declaring a
+                    // source other than the retired generation's. Its old
+                    // directory is then moved aside; any other spec for it
+                    // is dropped, loudly.
+                    let release_specs = startup_jobs
+                        .iter()
+                        .map(|job| (job.network_id().to_owned(), job.release_identity()))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    let still_retired = node.resolve_retired_startup_networks(&release_specs).await;
+                    let startup_jobs = startup_jobs
+                        .into_iter()
+                        .filter(|job| !still_retired.contains(job.network_id()))
+                        .collect::<Vec<_>>();
                     let startup_ids = startup_jobs
                         .iter()
                         .map(|job| job.network_id().to_owned())
@@ -6898,18 +7042,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             .map_err(|error| anyhow::anyhow!(error))?;
         crate::management::required_management_grpc_tls()
             .map_err(|error| anyhow::anyhow!(error))?;
-        let mut policy = Policy::default();
-        for principal in std::env::var("NM_MANAGEMENT_PRINCIPALS")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|principal| !principal.is_empty())
-        {
-            policy.grant(principal, crate::management::Capability::Operate);
-            policy.grant(principal, crate::management::Capability::Read);
-            policy.grant(principal, crate::management::Capability::Reset);
-            policy.grant(principal, crate::management::Capability::Export);
-        }
+        // Retiring a network is granted on its own list (empty by default):
+        // an operator is never a retirer by being an operator.
+        let policy = Policy::from_principal_lists(
+            &std::env::var(crate::management::MANAGEMENT_PRINCIPALS_ENV).unwrap_or_default(),
+            &std::env::var(crate::management::MANAGEMENT_RETIRE_PRINCIPALS_ENV).unwrap_or_default(),
+        );
         let state_path = std::env::var("NM_MANAGEMENT_STATE_PATH").map_err(|_| {
             anyhow::anyhow!("NM_MANAGEMENT_STATE_PATH is required when management_v1 is enabled")
         })?;
@@ -7006,6 +7144,11 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     let checkpoint_transfer_service =
         crate::checkpoint_transfer::StableCheckpointTransferService::from_env(node_id.clone())
             .map_err(|error| anyhow::anyhow!(error))?;
+    if is_orchestrator && let Some(config) = crate::central_backup::OwnerBackupConfig::from_env() {
+        // Before anything is served: a worker reporting a retired network
+        // is refused, and the status lists it, while the store opens.
+        node.read_tombstones_early(config.root).await;
+    }
     let mut shutdown_rx_server = shutdown_rx.clone();
     tokio::spawn(async move {
         let grpc_max_msg_bytes = grpc_max_message_bytes();
@@ -7131,6 +7274,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         // the store before any network is placed, then back up and watch.
         node.enable_owner_backups(config).await;
         node.spawn_owner_backup_task(shutdown_rx.clone());
+    } else if is_orchestrator {
+        // The tombstones live in the store: without it nothing is known
+        // to be retired.
+        nm_err!(
+            "[alert] Owner backups off (NM_OWNER_BACKUP_DIR unset): retired networks are not enforced, so a worker reporting one registers it again, and no network can be retired"
+        );
     }
 
     // Orchestrator runtime stalls, for the eviction stall discount (returns
@@ -7577,6 +7726,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                     &mut pending_commands,
                                     &in_flight_loads,
                                     command,
+                                    |command| node_inner.supersede_waiting_warm_load(command),
                                 );
                             }
                             while let Some(command) = pending_commands.pop_front() {
@@ -7901,12 +8051,14 @@ mod worker_command_queue_tests {
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            first.clone()
+            first.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            first.clone()
+            first.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&first));
@@ -7915,19 +8067,30 @@ mod worker_command_queue_tests {
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            revised.clone()
+            revised.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&revised));
 
         let load_in_flight = HashSet::from(["alpha".to_owned()]);
+        let mut asked = Vec::new();
         assert!(!queue_received_worker_command(
             &mut pending,
             &load_in_flight,
-            load_command(b"snapshot-c")
+            load_command(b"snapshot-c"),
+            |command| {
+                asked.push(command.network_id.clone());
+                true
+            }
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&revised));
+        assert_eq!(
+            asked,
+            vec!["alpha".to_owned()],
+            "the in-flight network's waiting warm load is asked to stop"
+        );
     }
 }
 
