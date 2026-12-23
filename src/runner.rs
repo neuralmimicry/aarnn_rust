@@ -199,6 +199,59 @@ pub struct Matrix2 {
     pub csr: Option<crate::aarnn::sparse::Csr<f64>>,
 }
 
+impl Matrix2 {
+    /// Synapses it holds, as the metadata pass counts them
+    /// ([`SnapshotMatrixMetadata::known_synapses`]): the entries of its CSR
+    /// form, else the values of its dense `data` other than zero (`-0.0` is
+    /// zero).
+    pub fn present_synapses(&self) -> u64 {
+        match &self.csr {
+            Some(csr) => csr.indptr.last().copied().unwrap_or(0),
+            None => self.data.iter().filter(|&&w| w != 0.0).count() as u64,
+        }
+    }
+}
+
+/// The synapses present in each weight matrix of the network a snapshot was
+/// written from, counted by its writer ([`Runner::snapshot`], the streaming
+/// export): a dense matrix's weights other than zero, a sparse one's stored
+/// entries. An import that builds its morphology routes one synapse on
+/// each, so the load estimate charges that morphology by them
+/// ([`SnapshotMetadata::matrix_synapses`]); a snapshot written before them
+/// is counted by the metadata pass instead. A stored morphology is restored
+/// as it is and charged by its own records
+/// ([`SnapshotMetadata::stored_morphology_synapses`]).
+///
+/// Additive: an older build ignores it, and it is not part of the
+/// snapshot's fingerprint (`distributed::snapshot_fingerprint`). A
+/// skeleton snapshot (`neuron_shard::skeleton_snapshot_json`) keeps the
+/// counts of the network whose morphology it stores, though its matrices
+/// are shape-only.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PresentSynapses {
+    pub w_in: u64,
+    pub w_hh_fwd: Vec<u64>,
+    pub w_hh_bwd: Vec<u64>,
+    pub w_hh_rec: Vec<u64>,
+    pub w_out: u64,
+}
+
+impl PresentSynapses {
+    /// Counted from `snapshot`'s own matrices ([`Matrix2::present_synapses`]),
+    /// for a snapshot whose matrices were replaced after it was taken.
+    pub fn of_snapshot(snapshot: &Snapshot) -> Self {
+        let each = |ms: &[Matrix2]| ms.iter().map(Matrix2::present_synapses).collect();
+        Self {
+            w_in: snapshot.w_in.present_synapses(),
+            w_hh_fwd: each(&snapshot.w_hh_fwd),
+            w_hh_bwd: each(&snapshot.w_hh_bwd),
+            w_hh_rec: each(&snapshot.w_hh_rec),
+            w_out: snapshot.w_out.present_synapses(),
+        }
+    }
+}
+
 /// Hidden layers wider than this save their electrical synapses as a
 /// junction list (`Snapshot::w_gap_sparse`) instead of a dense `w_gap`
 /// matrix, which would take 8 n^2 bytes (283 GB for 188,000 cells).
@@ -818,6 +871,11 @@ pub struct Snapshot {
     /// `sparse::SNAPSHOT_FORMAT_VERSION` is refused at import.
     #[serde(skip_serializing_if = "sparse::is_unversioned_format")]
     pub format_version: u32,
+    /// The synapses of each weight matrix, counted when the snapshot was
+    /// written ([`PresentSynapses`]); absent (and not written) in a
+    /// snapshot from an older build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub present_synapses: Option<PresentSynapses>,
 }
 
 /// The generator seed a snapshot without `rng_seed` is imported with (and
@@ -868,6 +926,7 @@ impl Default for Snapshot {
             runtime_state: None,
             connectome_labels: None,
             format_version: 0,
+            present_synapses: None,
         }
     }
 }
@@ -1110,24 +1169,41 @@ pub struct SnapshotMetadata {
     pub w_in: SnapshotMatrixMetadata,
     pub w_hh_rec: Vec<SnapshotMatrixMetadata>,
     pub w_out: SnapshotMatrixMetadata,
+    /// The forward and backward matrices between layers (dense): shape and
+    /// synapses counted, for [`Self::matrix_synapses`].
+    pub w_hh_fwd: Vec<SnapshotMatrixMetadata>,
+    pub w_hh_bwd: Vec<SnapshotMatrixMetadata>,
+    /// The synapse counts the snapshot's writer recorded; `None` in a
+    /// snapshot from an older build.
+    pub present_synapses: Option<PresentSynapses>,
     /// Bytes the JSON decoder holds for the presence matrices given as CSR.
     pub presence_csr_decoded_bytes: u64,
     /// Bytes the JSON decoder holds for the presence matrices given as
     /// dense `data`, whichever way their weights load.
     pub presence_dense_decoded_bytes: u64,
-    /// Upper bound of the heap the full decode gives the stored morphology
+    /// Estimate of the heap the full decode gives the stored morphology
     /// (`runtime_state.morph`), counted as the metadata pass skips it
-    /// ([`DecodedFootprint`]); 0 without one.
+    /// ([`DecodedFootprint`]: generous on the types it is run on, not a
+    /// strict bound); 0 without one.
     pub decoded_morph_bytes: u64,
-    /// Upper bound of the heap the full decode gives everything else the
-    /// estimate does not model item by item: the rest of the runtime
-    /// state, the topology, the procedural reconstruction, the skull
-    /// membrane, the electrical junction lists and the connectome labels
-    /// ([`DecodedFootprint`]). A shared-brain checkpoint's bulk is here.
+    /// Estimate of the heap the full decode gives everything else the
+    /// estimate does not model item by item: the configuration, the rest of
+    /// the runtime state, the topology, the procedural reconstruction, the
+    /// skull membrane, the electrical junction lists and the connectome
+    /// labels
+    /// ([`DecodedFootprint`], as above). A shared-brain checkpoint's bulk is
+    /// here.
     pub decoded_rest_bytes: u64,
-    /// Whether the snapshot stores a morphology (`runtime_state.morph`),
-    /// which the import restores.
+    /// Whether the snapshot stores a morphology (`runtime_state.morph`, not
+    /// `null`), which the import restores as it is, never rebuilding it
+    /// from the weights.
     pub stores_morphology: bool,
+    /// Synapse records of the stored morphology
+    /// (`runtime_state.morph.synapses`), counted by the metadata pass; 0
+    /// without one. They, not the matrices' present synapses, are the ones
+    /// the restored network routes.
+    #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
+    pub stored_morphology_synapses: u64,
     /// Whether it carries its runtime state (`runtime_state`): import
     /// rewiring, which sparse layers do not run, runs only without it.
     pub has_runtime_state: bool,
@@ -1138,8 +1214,85 @@ pub struct SnapshotMetadata {
 /// gives it and the rest ([`DecodedFootprint`]), nothing stored.
 #[derive(Default)]
 struct SnapshotRuntimeStateMetadata {
-    morph: Option<DecodedFootprint>,
+    morph: Option<StoredMorphologyCensus>,
     rest: u64,
+}
+
+/// A stored morphology (`runtime_state.morph`) as the metadata pass sees
+/// it: what the full decode gives it ([`DecodedFootprint`]) and its
+/// synapse records (the length of `synapses`), counted as the decoder walks
+/// it, nothing stored.
+#[derive(Clone, Copy, Debug, Default)]
+struct StoredMorphologyCensus {
+    footprint: DecodedFootprint,
+    synapses: u64,
+}
+
+/// The census of `runtime_state.morph`: `None` when it is `null`, which the
+/// import reads as no stored morphology (it builds one, as without the
+/// field).
+struct StoredMorphologySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for StoredMorphologySeed {
+    type Value = Option<StoredMorphologyCensus>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StoredMorphologySeed {
+    type Value = Option<StoredMorphologyCensus>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a morphology object or null")
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+    /// A struct given as a sequence (which the full decode also reads):
+    /// counted, its synapses not.
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        let census = FootprintCensus {
+            placement: FootprintPlacement::Field { repeated: false },
+        };
+        serde::de::Visitor::visit_seq(census, seq).map(|footprint| {
+            Some(StoredMorphologyCensus {
+                footprint,
+                synapses: 0,
+            })
+        })
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        // As `DecodedFootprint` counts a section, the length of `synapses`
+        // kept.
+        let mut object = FootprintObject::new(FootprintPlacement::Field { repeated: false });
+        let mut synapses = 0;
+        while let Some(key) = map.next_key::<FootprintKey>()? {
+            object.add_key(&key);
+            let value = map.next_value_seed(FootprintCensus {
+                placement: object.value_placement(),
+            })?;
+            if key.is_synapses {
+                synapses = value.elements;
+            }
+            object.add_value(value);
+        }
+        Ok(Some(StoredMorphologyCensus {
+            footprint: object.finish(),
+            synapses,
+        }))
+    }
 }
 
 impl<'de> Deserialize<'de> for SnapshotRuntimeStateMetadata {
@@ -1156,10 +1309,14 @@ impl<'de> Deserialize<'de> for SnapshotRuntimeStateMetadata {
             ) -> Result<Self::Value, A::Error> {
                 let mut state = SnapshotRuntimeStateMetadata::default();
                 while let Some(key) = map.next_key::<FootprintKey>()? {
-                    let value = map.next_value::<DecodedFootprint>()?;
                     if key.is_morph {
-                        state.morph = Some(value);
+                        state.morph = map.next_value_seed(StoredMorphologySeed)?;
+                        if state.morph.is_none() {
+                            // `null`: an absent morphology, in its parent.
+                            state.rest = state.rest.saturating_add(DecodedFootprint::NULL.bytes());
+                        }
                     } else {
+                        let value = map.next_value::<DecodedFootprint>()?;
                         state.rest = state.rest.saturating_add(value.bytes());
                     }
                 }
@@ -1170,122 +1327,298 @@ impl<'de> Deserialize<'de> for SnapshotRuntimeStateMetadata {
     }
 }
 
-/// An upper bound of the heap the full decode gives a JSON value that the
+/// An estimate of the heap the full decode gives a JSON value that the
 /// metadata pass does not otherwise read, counted as the decoder walks it
-/// (nothing is stored, so it costs about what skipping it does).
+/// (nothing is stored, so it costs about what skipping it does). The
+/// census sees JSON, not the Rust types it decodes into, so it is not a
+/// strict bound; the rules below are chosen to stay above what the types
+/// it is run on take.
 ///
 /// - A scalar is charged 8 bytes in its parent (an `f64`, a `u64` or an
-///   enum at most); a string or a vector, a 24-byte header, and the
-///   string its bytes on the heap.
+///   enum at most); a `null` 24 (an absent `Option` of a vector, a string
+///   or a value of up to 16 bytes); a string or a vector, a 24-byte header,
+///   and the string its bytes on the heap.
 /// - A vector's elements are charged at the capacity that growth by
 ///   doubling leaves after one push at a time (the decoder knows no length
 ///   ahead): `len.next_power_of_two()`, at least 4, times its largest
-///   element.
-/// - An object is a struct, its fields inline, unless its keys are all
-///   integers or it has more than 64 of them. It is then a map: a hash
-///   table at load factor 7/8 of 24-byte keys beside its largest value, a
-///   control byte a bucket, and its keys' bytes.
+///   element. Elements some of which are `null` are `Option`s: 8 bytes
+///   more each (the tag, padded).
+/// - An object read as a map is a hash table at load factor 7/8 of 24-byte
+///   keys beside its largest value, a control byte a bucket, 16 control
+///   bytes, and its keys' bytes. An object read as a struct has its fields
+///   inline. An object whose keys are all integers, or that has more than
+///   64 of them, is a map. Otherwise an object inside a collection (an
+///   element of a vector or a value of a map, and the structs nested in
+///   it) is a struct, with 8 bytes of margin an element (below). Its key
+///   sets cannot tell a map: the structs of the morphology leave fields out
+///   when they hold their default (`skip_serializing_if`), so their
+///   elements' keys differ. An object outside any collection (a section,
+///   its fields) is charged the larger of the two: there are few of them.
+///
+/// Not seen, and covered only by the margin and by the scalars that take
+/// less than 8 bytes (the `f32`, `u32` and `bool` fields of the
+/// morphology's segments): fields absent from the JSON (`serde(skip)`,
+/// `skip_serializing_if`, defaults), an `Option<f64>` or `Option<u64>`
+/// field present in a struct (16 bytes, charged 8), an absent `Option` of
+/// a struct larger than 24 bytes, struct padding, and a collection of maps
+/// of 64 or fewer string keys (charged as structs).
+/// `tests/load_memory_allocation.rs` measures it against the allocator on
+/// the snapshots it is run on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DecodedFootprint {
     /// Bytes in the parent: the value itself, or its container's header.
     inline: u64,
     /// Bytes on the heap beneath it.
     heap: u64,
+    /// A struct that is an element of a collection: its slot gets the
+    /// margin.
+    element_struct: bool,
+    /// A JSON `null`.
+    null: bool,
+    /// The elements of a vector (an array); 0 for any other value.
+    elements: u64,
+}
+
+/// Where a JSON value sits, as [`DecodedFootprint`] charges an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FootprintPlacement {
+    /// An element of a vector or a value of a map: an object is a struct
+    /// with a margin.
+    Element,
+    /// A field of a struct, or a section. Inside a collection
+    /// (`repeated`) an object is a struct; outside any, the larger of a
+    /// struct and a map.
+    Field { repeated: bool },
 }
 
 impl DecodedFootprint {
-    const SCALAR: Self = Self { inline: 8, heap: 0 };
+    const SCALAR: Self = Self {
+        inline: 8,
+        heap: 0,
+        element_struct: false,
+        null: false,
+        elements: 0,
+    };
+    const NULL: Self = Self {
+        inline: 24,
+        heap: 0,
+        element_struct: false,
+        null: true,
+        elements: 0,
+    };
     const HEADER: u64 = 24;
     /// More entries than this: an object is a map.
     const STRUCT_MAX_FIELDS: u64 = 64;
+    /// An `Option`'s tag, padded to the 8 bytes its value aligns to.
+    const OPTION_TAG: u64 = 8;
+    /// Margin an element of a collection of structs, for a field the JSON
+    /// leaves out, an `Option` tag or padding.
+    const STRUCT_ELEMENT_MARGIN: u64 = 8;
 
     pub(crate) fn bytes(self) -> u64 {
         self.inline.saturating_add(self.heap)
     }
 
-    fn string(len: u64) -> Self {
+    fn settled(inline: u64, heap: u64) -> Self {
         Self {
-            inline: Self::HEADER,
-            heap: len,
+            inline,
+            heap,
+            element_struct: false,
+            null: false,
+            elements: 0,
         }
     }
 
-    fn vector(len: u64, largest: u64, heap: u64) -> Self {
-        let capacity = match len {
+    fn string(len: u64) -> Self {
+        Self::settled(Self::HEADER, len)
+    }
+
+    fn vector(elements: &FootprintElements) -> Self {
+        let capacity = match elements.len {
             0 => 0,
             n => n.next_power_of_two().max(4),
         };
+        let (slot, heap) = elements.settle();
         Self {
-            inline: Self::HEADER,
-            heap: capacity.saturating_mul(largest).saturating_add(heap),
-        }
-    }
-
-    /// An object of `entries` whose keys take `key_bytes`, all integers when
-    /// `integer_keys`; `inline` and `heap` are its values' sums, `largest`
-    /// the largest value's inline bytes.
-    fn object(
-        entries: u64,
-        integer_keys: bool,
-        key_bytes: u64,
-        inline: u64,
-        largest: u64,
-        heap: u64,
-    ) -> Self {
-        if entries == 0 || (!integer_keys && entries <= Self::STRUCT_MAX_FIELDS) {
-            return Self { inline, heap };
-        }
-        let buckets = entries
-            .saturating_mul(8)
-            .div_ceil(7)
-            .next_power_of_two()
-            .max(4);
-        let slot = Self::HEADER.saturating_add(largest);
-        Self {
-            inline: 2 * Self::HEADER,
-            heap: buckets
-                .saturating_mul(slot.saturating_add(1))
-                .saturating_add(16)
-                .saturating_add(key_bytes)
-                .saturating_add(heap),
+            elements: elements.len,
+            ..Self::settled(
+                Self::HEADER,
+                capacity.saturating_mul(slot).saturating_add(heap),
+            )
         }
     }
 
     /// The footprint of a value already decoded (`connectome_labels`).
     pub(crate) fn of_value(value: &serde_json::Value) -> Self {
+        Self::of_value_at(value, FootprintPlacement::Field { repeated: false })
+    }
+
+    fn of_value_at(value: &serde_json::Value, placement: FootprintPlacement) -> Self {
         use serde_json::Value;
         match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) => Self::SCALAR,
+            Value::Null => Self::NULL,
+            Value::Bool(_) | Value::Number(_) => Self::SCALAR,
             Value::String(text) => Self::string(text.len() as u64),
             Value::Array(items) => {
-                let (largest, heap) =
-                    items
-                        .iter()
-                        .map(Self::of_value)
-                        .fold((0u64, 0u64), |(largest, heap), item| {
-                            (largest.max(item.inline), heap.saturating_add(item.heap))
-                        });
-                Self::vector(items.len() as u64, largest, heap)
+                let mut elements = FootprintElements::default();
+                for item in items {
+                    elements.add(Self::of_value_at(item, FootprintPlacement::Element));
+                }
+                Self::vector(&elements)
             }
             Value::Object(fields) => {
-                let mut integer_keys = true;
-                let (mut key_bytes, mut inline, mut largest, mut heap) = (0u64, 0u64, 0u64, 0u64);
+                let mut object = FootprintObject::new(placement);
                 for (key, field) in fields {
-                    integer_keys &= is_integer_key(key);
-                    key_bytes = key_bytes.saturating_add(key.len() as u64);
-                    let field = Self::of_value(field);
-                    inline = inline.saturating_add(field.inline);
-                    largest = largest.max(field.inline);
-                    heap = heap.saturating_add(field.heap);
+                    object.add_key(&FootprintKey::of(key));
+                    let at = object.value_placement();
+                    object.add_value(Self::of_value_at(field, at));
                 }
-                Self::object(
-                    fields.len() as u64,
-                    integer_keys,
-                    key_bytes,
-                    inline,
-                    largest,
-                    heap,
+                object.finish()
+            }
+        }
+    }
+}
+
+/// The elements of a vector, or the values of a map, as they are counted.
+#[derive(Default)]
+struct FootprintElements {
+    len: u64,
+    nulls: u64,
+    /// The largest element, with its margin if it is a struct, and the
+    /// elements' heaps.
+    largest: u64,
+    heap: u64,
+}
+
+impl FootprintElements {
+    fn add(&mut self, item: DecodedFootprint) {
+        self.len += 1;
+        if item.null {
+            self.nulls += 1;
+            return;
+        }
+        let margin = match item.element_struct {
+            true => DecodedFootprint::STRUCT_ELEMENT_MARGIN,
+            false => 0,
+        };
+        self.largest = self.largest.max(item.inline.saturating_add(margin));
+        self.heap = self.heap.saturating_add(item.heap);
+    }
+
+    /// The bytes of one element's slot, and the elements' heaps.
+    fn settle(&self) -> (u64, u64) {
+        let mut slot = self.largest;
+        if self.nulls > 0 {
+            slot = match self.nulls < self.len {
+                true => slot.saturating_add(DecodedFootprint::OPTION_TAG),
+                false => DecodedFootprint::NULL.inline,
+            };
+        }
+        (slot, self.heap)
+    }
+}
+
+/// An object as it is counted, read both as a struct and as a map until
+/// it is settled ([`DecodedFootprint`]).
+struct FootprintObject {
+    placement: FootprintPlacement,
+    entries: u64,
+    integer_keys: bool,
+    key_bytes: u64,
+    /// Read as a struct: its fields inline, and their heaps.
+    inline: u64,
+    heap: u64,
+    /// Read as a map: its values, a collection's elements.
+    values: FootprintElements,
+}
+
+impl FootprintObject {
+    fn new(placement: FootprintPlacement) -> Self {
+        Self {
+            placement,
+            entries: 0,
+            integer_keys: true,
+            key_bytes: 0,
+            inline: 0,
+            heap: 0,
+            values: FootprintElements::default(),
+        }
+    }
+
+    fn reads_as_map(&self) -> bool {
+        self.entries > 0
+            && (self.integer_keys || self.entries > DecodedFootprint::STRUCT_MAX_FIELDS)
+    }
+
+    fn add_key(&mut self, key: &FootprintKey) {
+        self.entries += 1;
+        self.integer_keys &= key.integer;
+        self.key_bytes = self.key_bytes.saturating_add(key.len);
+    }
+
+    /// Where the value of the key just added sits: a map's values are a
+    /// collection's elements, a struct's its fields.
+    fn value_placement(&self) -> FootprintPlacement {
+        match (self.reads_as_map(), self.placement) {
+            (true, _) => FootprintPlacement::Element,
+            (false, FootprintPlacement::Element) => FootprintPlacement::Field { repeated: true },
+            (false, field) => field,
+        }
+    }
+
+    fn add_value(&mut self, value: DecodedFootprint) {
+        self.inline = self.inline.saturating_add(value.inline);
+        self.heap = self.heap.saturating_add(value.heap);
+        self.values.add(value);
+    }
+
+    /// Read as a map: a header of two words and its table.
+    fn as_map(&self) -> (u64, u64) {
+        let (slot, values_heap) = self.values.settle();
+        let table = match self.entries {
+            0 => 0,
+            entries => entries
+                .saturating_mul(8)
+                .div_ceil(7)
+                .next_power_of_two()
+                .max(4)
+                .saturating_mul(
+                    DecodedFootprint::HEADER
+                        .saturating_add(slot)
+                        .saturating_add(1),
                 )
+                .saturating_add(16),
+        };
+        (
+            2 * DecodedFootprint::HEADER,
+            table
+                .saturating_add(self.key_bytes)
+                .saturating_add(values_heap),
+        )
+    }
+
+    fn finish(self) -> DecodedFootprint {
+        let (map_inline, map_heap) = self.as_map();
+        if self.reads_as_map() {
+            return DecodedFootprint::settled(map_inline, map_heap);
+        }
+        match self.placement {
+            FootprintPlacement::Element => DecodedFootprint {
+                inline: self.inline,
+                heap: self.heap,
+                element_struct: true,
+                null: false,
+                elements: 0,
+            },
+            FootprintPlacement::Field { repeated: true } => {
+                DecodedFootprint::settled(self.inline, self.heap)
+            }
+            FootprintPlacement::Field { repeated: false } => {
+                if map_inline.saturating_add(map_heap) > self.inline.saturating_add(self.heap) {
+                    DecodedFootprint::settled(map_inline, map_heap)
+                } else {
+                    DecodedFootprint::settled(self.inline, self.heap)
+                }
             }
         }
     }
@@ -1297,11 +1630,24 @@ fn is_integer_key(key: &str) -> bool {
 }
 
 /// An object key as [`DecodedFootprint`] needs it: its length, whether it
-/// is an integer, and whether it is `morph`, without allocating.
+/// is an integer, and whether it is `morph` or `synapses`, without
+/// allocating.
 struct FootprintKey {
     len: u64,
     integer: bool,
     is_morph: bool,
+    is_synapses: bool,
+}
+
+impl FootprintKey {
+    fn of(key: &str) -> Self {
+        Self {
+            len: key.len() as u64,
+            integer: is_integer_key(key),
+            is_morph: key == "morph",
+            is_synapses: key == "synapses",
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for FootprintKey {
@@ -1313,91 +1659,92 @@ impl<'de> Deserialize<'de> for FootprintKey {
                 f.write_str("an object key")
             }
             fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
-                Ok(FootprintKey {
-                    len: key.len() as u64,
-                    integer: is_integer_key(key),
-                    is_morph: key == "morph",
-                })
+                Ok(FootprintKey::of(key))
             }
         }
         deserializer.deserialize_str(Key)
     }
 }
 
+/// The census of one JSON value at `placement` ([`DecodedFootprint`]).
+#[derive(Clone, Copy)]
+struct FootprintCensus {
+    placement: FootprintPlacement,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for FootprintCensus {
+    type Value = DecodedFootprint;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for FootprintCensus {
+    type Value = DecodedFootprint;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(DecodedFootprint::SCALAR)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(DecodedFootprint::SCALAR)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(DecodedFootprint::SCALAR)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(DecodedFootprint::SCALAR)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(DecodedFootprint::NULL)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(DecodedFootprint::NULL)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(DecodedFootprint::string(text.len() as u64))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut elements = FootprintElements::default();
+        let element = FootprintCensus {
+            placement: FootprintPlacement::Element,
+        };
+        while let Some(item) = seq.next_element_seed(element)? {
+            elements.add(item);
+        }
+        Ok(DecodedFootprint::vector(&elements))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = FootprintObject::new(self.placement);
+        while let Some(key) = map.next_key::<FootprintKey>()? {
+            object.add_key(&key);
+            let value = map.next_value_seed(FootprintCensus {
+                placement: object.value_placement(),
+            })?;
+            object.add_value(value);
+        }
+        Ok(object.finish())
+    }
+}
+
 impl<'de> Deserialize<'de> for DecodedFootprint {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Census;
-        impl<'de> serde::de::Visitor<'de> for Census {
-            type Value = DecodedFootprint;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(DecodedFootprint::SCALAR)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(DecodedFootprint::SCALAR)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(DecodedFootprint::SCALAR)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(DecodedFootprint::SCALAR)
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(DecodedFootprint::SCALAR)
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(DecodedFootprint::SCALAR)
-            }
-            fn visit_some<D: serde::Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<Self::Value, D::Error> {
-                DecodedFootprint::deserialize(deserializer)
-            }
-            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
-                Ok(DecodedFootprint::string(text.len() as u64))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let (mut len, mut largest, mut heap) = (0u64, 0u64, 0u64);
-                while let Some(item) = seq.next_element::<DecodedFootprint>()? {
-                    len += 1;
-                    largest = largest.max(item.inline);
-                    heap = heap.saturating_add(item.heap);
-                }
-                Ok(DecodedFootprint::vector(len, largest, heap))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut integer_keys = true;
-                let (mut entries, mut key_bytes, mut inline, mut largest, mut heap) =
-                    (0u64, 0u64, 0u64, 0u64, 0u64);
-                while let Some(key) = map.next_key::<FootprintKey>()? {
-                    let field = map.next_value::<DecodedFootprint>()?;
-                    entries += 1;
-                    integer_keys &= key.integer;
-                    key_bytes = key_bytes.saturating_add(key.len);
-                    inline = inline.saturating_add(field.inline);
-                    largest = largest.max(field.inline);
-                    heap = heap.saturating_add(field.heap);
-                }
-                Ok(DecodedFootprint::object(
-                    entries,
-                    integer_keys,
-                    key_bytes,
-                    inline,
-                    largest,
-                    heap,
-                ))
-            }
-        }
-        deserializer.deserialize_any(Census)
+        serde::de::DeserializeSeed::deserialize(
+            FootprintCensus {
+                placement: FootprintPlacement::Field { repeated: false },
+            },
+            deserializer,
+        )
     }
 }
 
@@ -1419,8 +1766,10 @@ struct SnapshotMetadataRaw {
     t_ms: f64,
     w_in: SnapshotMatrixMetadata,
     w_hh_fwd: Vec<SnapshotMatrixMetadata>,
+    w_hh_bwd: Vec<SnapshotMatrixMetadata>,
     w_hh_rec: Vec<SnapshotMatrixMetadata>,
     w_out: SnapshotMatrixMetadata,
+    present_synapses: Option<PresentSynapses>,
     w_gap: Vec<SnapshotMatrixMetadata>,
     w_gap_out: Vec<SnapshotMatrixMetadata>,
     p_in: Option<SnapshotPresenceMetadata>,
@@ -1609,8 +1958,9 @@ impl RunnerMemoryEstimate {
     /// High-water mark of a load that first reads the snapshot's
     /// `payload_bytes` of text: the text beside its decoded copy and the
     /// runner the import fills, or (text freed) the import, whichever is
-    /// higher. An upper bound on its own, without the payload floor
-    /// ([`Self::worker_load_peak`]).
+    /// higher. It covers the measured load on its own, without the payload
+    /// floor ([`Self::worker_load_peak`]), as far as the census of the
+    /// sections it does not model does ([`DecodedFootprint`]).
     pub fn load_peak_with_text(&self, payload_bytes: u64) -> u64 {
         self.import_peak
             .max(self.decoded.saturating_add(payload_bytes))
@@ -1634,23 +1984,24 @@ pub const WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE: u64 = 8;
 /// charged: [`WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE`] times the payload.
 ///
 /// [`estimate_runner_memory`] models the dense matrices, the presence
-/// counters and ledger, and 4 KiB a hidden cell. For a network that loads
-/// dense it charges nothing for the morphology. Under `morpho` and
+/// counters and ledger, and 4 KiB a hidden cell. Under `morpho` and
 /// `growth3d` the import restores the morphology the checkpoint stores
 /// (`runtime_state.morph`: its decoded copy and the runner's segments,
 /// boutons and synaptic gaps) or builds one (`rebuild_morphology`), a few
-/// hundred bytes a synapse either way. The per-cell term was fitted on
-/// small designed networks and on the shared brain's 11 Dec 2026 audit,
-/// before its morphology grew.
+/// hundred bytes a synapse either way: the estimate charges the restored
+/// one's synapse records, or the synapses the build routes (present ones,
+/// as the snapshot's writer recorded them or the metadata pass counted
+/// them; [`ImportMorphology`]). The per-cell term was fitted on small
+/// designed networks and on the shared brain's 11 Dec 2026 audit, before
+/// its morphology grew.
 ///
 /// The metadata pass counts what the full decode gives the sections it
 /// does not model item by item ([`DecodedFootprint`]): the 3D topology
 /// (`topo`), the procedural reconstruction, the skull membrane, the
 /// runtime state with its stored morphology, sparse gap junctions and the
 /// connectome labels. The text phase of a load, the text beside its
-/// decoded copy, is then an upper bound on its own. What the import builds
-/// from a dense load's stored morphology (segments, boutons, synaptic gaps,
-/// routing caches) is still charged only through the per-cell term.
+/// decoded copy, is then charged on its own (as far as that census goes:
+/// generous on the types it is run on, not a strict bound).
 ///
 /// On 20 Dec 2026 the shared brain's 2,870 MB checkpoint (dense, with a
 /// stored morphology) was charged 7,914 MB, 2.76 times its payload. The load
@@ -1662,11 +2013,11 @@ pub const WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE: u64 = 8;
 /// The node admits a load only into 80 % of its headroom above the memory
 /// pacer's Warn band (`node_loads`). With this floor, a load charged at
 /// 8 times its payload is admitted only where 10 times its payload is free
-/// above that band. Until the model charges the morphology of dense loads
-/// too (the per-synapse terms of sparse loads, applied to the present
-/// synapses of dense matrices), a load is charged at least this floor. A
-/// checkpoint whose bulk is dense matrices is modelled above it (a fly
-/// connectome: about 24 times its payload) and is not affected.
+/// above that band. A load is charged at least this floor until the
+/// estimate's morphology terms have been checked against production loads
+/// of the shared brain. A checkpoint whose bulk is dense matrices is
+/// modelled above it (a fly connectome: about 24 times its payload) and is
+/// not affected.
 pub fn worker_load_peak_floor(payload_bytes: u64) -> u64 {
     static MULTIPLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let multiple = *MULTIPLE.get_or_init(|| {
@@ -1713,6 +2064,33 @@ const ESTIMATE_PRETTY_BYTES_PER_CSR_OFFSET: u64 = 16;
 /// and the male CNS held 325-326 bytes a synapse more with it than without,
 /// after a few steps (`examples/mem_audit.rs`, 19 Dec 2026).
 const ESTIMATE_MORPH_BYTES_PER_SYNAPSE: u64 = 336;
+/// Per synapse of a matrix that loads dense, the morphology routed on it
+/// that the runner holds (its boutons, synaptic gaps and path segments) and
+/// its routing caches (receive lists, index maps, path caches), at morphology
+/// format [`ESTIMATE_DENSE_MORPH_FORMAT`]. Measured with a counting
+/// allocator (`tests/load_memory_allocation.rs`, which requires this to
+/// cover it): two networks of 2 x 400 cells routed on their dense weights at
+/// densities 0.02 and 0.08 (about 14,000 and 52,000 synapses), built
+/// (`Runner::new`) and loaded from their snapshots (which store the
+/// morphology); the growth of the heap between them, less what the rest of
+/// the model charges for it (the presence counters), per synapse added. On
+/// 23 Dec 2026: 337 bytes built (presence counters included), 212 loaded;
+/// charged about 4 % above the larger, for the run-to-run spread of the
+/// random weights (328 bytes built between 0.02 and 0.1). A morphology the
+/// import restores (`runtime_state.morph`) is charged this per synapse
+/// record, whichever way its matrices load: the larger of the two rates,
+/// and above the 212 bytes measured loaded.
+pub const ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE: u64 = 352;
+/// The morphology format ([`MORPH_SNAPSHOT_FORMAT`], `morph_format`)
+/// [`ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`] was measured at. A build
+/// whose format differs does not compile until the rate is measured again.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+pub const ESTIMATE_DENSE_MORPH_FORMAT: u32 = 1;
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+const _: () = assert!(
+    ESTIMATE_DENSE_MORPH_FORMAT == MORPH_SNAPSHOT_FORMAT,
+    "the morphology format changed: measure ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE again"
+);
 /// Per morphology synapse, what the import holds on top while it builds the
 /// morphology (19-46 bytes measured on BANC and the male CNS).
 const ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE: u64 = 40;
@@ -1765,31 +2143,74 @@ fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>
     (out, sizes)
 }
 
-/// Synapses of the morphology a network that loads sparse holds once it is
-/// imported, zero if it holds none: the import restores the morphology its
-/// snapshot stores, or builds one (`rebuild_morphology`, whatever
-/// `use_morphology` says) unless the realtime policy skips the build
-/// (`NM_REALTIME_DISABLE_MORPHO`). Counted as the build routes them, one per
-/// non-zero weight (a dense row skips its zeros): the stored sparse
-/// synapses and the non-zero values the decoder counted; every cell of a
-/// forward or backward matrix, whose values it skips. The policy compares
-/// the import's upper bound (`morpho_synapse_upper_bound`: every dense
-/// cell and stored sparse synapse). A dense load is not charged here: its
-/// per-cell term covers the small designed networks it was fitted on. (The
-/// estimate itself charges it per matrix,
-/// [`estimate_runner_memory_breakdown`].)
+/// Synapses of the morphology a network holds once it is imported, zero if
+/// it holds none ([`import_morphology`]).
 #[cfg(test)]
 pub(crate) fn estimate_morphology_synapses(meta: &SnapshotMetadata) -> u64 {
     let (shapes, sizes) = snapshot_weight_shapes(meta);
     let loads = sparse::snapshot_sparse_loads(meta, sizes.len(), true);
-    morphology_synapses_per_matrix(meta, &shapes, &loads)
-        .into_iter()
-        .fold(0, u64::saturating_add)
+    import_morphology(meta, &morphology_synapses_per_matrix(meta, &shapes, &loads)).synapses()
 }
 
-/// [`estimate_morphology_synapses`] per matrix of `shapes` (with their
-/// `loads`): a matrix that loads sparse counts its stored entries, one that
-/// loads dense every cell; all zero when nothing is charged.
+/// How the import comes by the morphology a network holds, as the estimate
+/// charges it ([`RunnerMemoryBreakdown::morphology`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportMorphology {
+    /// It holds none: this build has no morphology (`morpho` and
+    /// `growth3d`), or the realtime policy skips the build
+    /// (`NM_REALTIME_DISABLE_MORPHO`).
+    #[default]
+    None,
+    /// It restores the morphology its snapshot stores, as it is (never
+    /// rebuilt from the weights): this many synapse records
+    /// ([`SnapshotMetadata::stored_morphology_synapses`]).
+    #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
+    Restored { synapses: u64 },
+    /// It builds one (`rebuild_morphology`), a synapse per present synapse
+    /// of each matrix ([`MatrixMemoryCharge::morph_synapses`]).
+    Built { synapses: u64 },
+}
+
+impl ImportMorphology {
+    /// Synapses of the morphology it holds.
+    pub fn synapses(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Restored { synapses } | Self::Built { synapses } => synapses,
+        }
+    }
+}
+
+/// [`ImportMorphology`] of `meta`, given what the build would route on
+/// each matrix (`per_matrix`, [`morphology_synapses_per_matrix`]).
+#[cfg_attr(
+    not(all(feature = "morpho", feature = "growth3d")),
+    allow(unused_variables)
+)]
+fn import_morphology(meta: &SnapshotMetadata, per_matrix: &[u64]) -> ImportMorphology {
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    if meta.stores_morphology {
+        return ImportMorphology::Restored {
+            synapses: meta.stored_morphology_synapses,
+        };
+    }
+    match per_matrix.iter().copied().fold(0, u64::saturating_add) {
+        0 => ImportMorphology::None,
+        synapses => ImportMorphology::Built { synapses },
+    }
+}
+
+/// Synapses the import's morphology build routes on each matrix of
+/// `shapes` (with their `loads`): one per synapse, a matrix that loads
+/// sparse its stored entries, one that loads dense its synapses as the
+/// snapshot's writer recorded them or the metadata pass counted them
+/// ([`SnapshotMetadata::matrix_synapses`]), never every cell; a matrix with
+/// no count is charged none (the payload floor covers it, and the metadata
+/// pass warns). All zero when the import builds none: the snapshot stores a
+/// morphology (restored instead, [`import_morphology`]), or the realtime
+/// policy skips the build (`NM_REALTIME_DISABLE_MORPHO`; it compares the
+/// import's upper bound, `morpho_synapse_upper_bound`: every dense cell and
+/// stored sparse synapse). The build runs whatever `use_morphology` says.
 #[cfg_attr(
     not(all(feature = "morpho", feature = "growth3d")),
     allow(unused_variables)
@@ -1799,15 +2220,8 @@ fn morphology_synapses_per_matrix(
     shapes: &[(u64, u64)],
     loads: &[Option<sparse::SparseLoad>],
 ) -> Vec<u64> {
-    let none = vec![0; shapes.len()];
-    // Nothing loads sparse (on the path `loads` were decided for).
-    if loads.iter().all(Option::is_none) {
-        return none;
-    }
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    {
-        // What the import's policy compares: every dense cell and stored
-        // sparse synapse (`morpho_synapse_upper_bound`).
+    if !meta.stores_morphology {
         let upper_bound = shapes
             .iter()
             .zip(loads)
@@ -1817,23 +2231,39 @@ fn morphology_synapses_per_matrix(
             })
             .fold(0, u64::saturating_add);
         let upper_bound = usize::try_from(upper_bound).unwrap_or(usize::MAX);
-        // What the build routes: one synapse per non-zero weight. A dense
-        // matrix whose values the decoder skips counts every cell.
-        let known = sparse::snapshot_known_synapses(meta, loads.len() / 3);
-        let per_matrix: Vec<u64> = shapes
-            .iter()
-            .zip(loads)
-            .zip(&known)
-            .map(|((&(r, c), load), known)| match load {
-                Some(load) => load.entries,
-                None => known.unwrap_or(r.saturating_mul(c)),
-            })
-            .collect();
-        if meta.stores_morphology || !realtime_policy_skips_morphology(upper_bound) {
-            return per_matrix;
+        if !realtime_policy_skips_morphology(upper_bound) {
+            let counts = meta.matrix_synapses(loads.len() / 3);
+            return shapes
+                .iter()
+                .zip(loads)
+                .zip(&counts)
+                .map(|((&(r, c), load), count)| match load {
+                    Some(load) => load.entries,
+                    None => count.unwrap_or(0).min(r.saturating_mul(c)),
+                })
+                .collect();
         }
     }
-    none
+    vec![0; shapes.len()]
+}
+
+/// The matrices of `meta` whose synapses are not known
+/// ([`SnapshotMetadata::matrix_synapses`]), by name, when the import
+/// builds its morphology on them: that morphology is charged only by the
+/// payload floor. None when the snapshot stores its morphology (restored,
+/// its records counted) or this build has none.
+fn uncounted_synapse_matrices(meta: &SnapshotMetadata) -> Vec<String> {
+    if meta.stores_morphology || !cfg!(all(feature = "morpho", feature = "growth3d")) {
+        return Vec::new();
+    }
+    let (shapes, sizes) = snapshot_weight_shapes(meta);
+    meta.matrix_synapses(sizes.len())
+        .iter()
+        .zip(&shapes)
+        .zip(snapshot_weight_names(sizes.len()))
+        .filter(|((count, (r, c)), _)| count.is_none() && r.saturating_mul(*c) > 0)
+        .map(|(_, name)| name)
+        .collect()
 }
 
 /// One weight matrix as [`estimate_runner_memory`] charges it.
@@ -1856,7 +2286,9 @@ pub struct MatrixMemoryCharge {
     /// presence-ledger track.
     pub weights: u64,
     pub ledger: u64,
-    /// Morphology synapses charged for it ([`estimate_morphology_synapses`]).
+    /// Synapses the import's morphology build routes on it
+    /// ([`morphology_synapses_per_matrix`]): 0 when it builds none, a
+    /// restored morphology included ([`RunnerMemoryBreakdown::morphology`]).
     pub morph_synapses: u64,
 }
 
@@ -1878,6 +2310,9 @@ pub struct RunnerMemoryBreakdown {
     /// The export peak: the steady heap, the snapshot copy and its pretty
     /// JSON text.
     pub export: Vec<(&'static str, u64)>,
+    /// The morphology the loaded network holds, and how the import comes
+    /// by it.
+    pub morphology: ImportMorphology,
 }
 
 /// Saturating sum of a breakdown list.
@@ -1898,6 +2333,11 @@ impl RunnerMemoryBreakdown {
         }
     }
 }
+
+/// [`RunnerMemoryBreakdown::steady`] (and `import_built`) item: what any
+/// runner takes, whatever its size (configuration, caches, allocator
+/// overhead).
+pub const BREAKDOWN_RUNNER_BASE: &str = "runner base";
 
 /// [`RunnerMemoryBreakdown::import_built`] and
 /// [`RunnerMemoryBreakdown::import_decoded`] item: the decoded snapshot
@@ -1980,8 +2420,9 @@ pub const LOAD_MEMORY_MODEL_DENSITY_SPARSE: u32 = 2;
 /// ignored. Removing a bit never lowers the estimate: each figure is the
 /// largest of the paths with at least `model`'s bits. The density rule
 /// alone does not order them: a small matrix above the crossover density
-/// is charged more sparse than dense, and only a sparse load is charged
-/// its morphology per synapse. A worker may then trust a peak estimated
+/// is charged more sparse than dense, and a sparse load's morphology at
+/// another rate a synapse than a dense one's. A worker may then trust a
+/// peak estimated
 /// for fewer bits than its own (`load_command_bytes` in `distributed`).
 ///
 /// Each figure is the largest on its own, so the three may come from
@@ -2060,12 +2501,78 @@ fn hidden_weight_bytes(n: u64, layers: usize) -> u64 {
         .saturating_mul(8)
 }
 
+/// At most the synapses `Runner::new(net)` (of `neuron_model`) routes its
+/// initial morphology on: the non-zero weights `build_network` draws
+/// (`p_in`, at most six a sensory cell; `p_hidden` in every recurrent,
+/// forward and backward matrix; `p_out`, and one an output at least), each
+/// matrix's expected count with four standard deviations more, and the
+/// output fan-in the I/O floor may add (`ensure_sparse_io_connectivity_floor`,
+/// up to 32 an output). None without the morphology features, when the
+/// realtime policy skips the build, and for an AARNN network that routes
+/// through its morphology (`use_morphology`, as every distributed AARNN load
+/// runs): its build zeroes the weights (AARNN grows its synapses).
+#[cfg_attr(
+    not(all(feature = "morpho", feature = "growth3d")),
+    allow(unused_variables)
+)]
+fn configured_morphology_synapses(
+    net: &crate::config::NetworkConfig,
+    neuron_model: NeuronModel,
+) -> u64 {
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    {
+        let net = runner_network_config(net, neuron_model);
+        if matches!(neuron_model, NeuronModel::Aarnn) && net.use_morphology {
+            return 0;
+        }
+        let n = net.num_hidden_per_layer_initial as u64;
+        let layers = net.num_hidden_layers.max(1) as u64;
+        let (sensory, outputs) = (
+            net.num_sensory_neurons as u64,
+            net.num_output_neurons as u64,
+        );
+        // A matrix of `cells` cells, each drawn with probability `p`.
+        let drawn = |cells: u64, p: f64| {
+            let p = if p.is_finite() {
+                p.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let mean = cells as f64 * p;
+            let bound = mean + 4.0 * (mean * (1.0 - p)).sqrt();
+            (bound.ceil() as u64).min(cells)
+        };
+        let square = n.saturating_mul(n);
+        let between = 2 * layers.saturating_sub(1);
+        let synapses = sensory
+            .saturating_mul(n.min(6))
+            .saturating_add(
+                drawn(square, net.p_hidden).saturating_mul(layers.saturating_add(between)),
+            )
+            .saturating_add(drawn(outputs.saturating_mul(n), net.p_out))
+            .saturating_add(outputs.saturating_mul(n.min(33)));
+        // What the import's policy compares: every dense cell.
+        let cells = square
+            .saturating_mul(layers.saturating_add(between))
+            .saturating_add(n.saturating_mul(sensory.saturating_add(outputs)));
+        if !realtime_policy_skips_morphology(usize::try_from(cells).unwrap_or(usize::MAX)) {
+            return synapses;
+        }
+    }
+    0
+}
+
 /// Memory `Runner::new(net)` holds once built: its dense weights
 /// ([`configured_hidden_weight_bytes`], plus `w_in` and `w_out`), their
-/// presence counters and ledger, the per-cell state and the runner's base.
+/// presence counters and ledger, the per-cell state, the morphology routed
+/// on its weights ([`configured_morphology_synapses`], at
+/// [`ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`]) and the runner's base.
 /// Admits the configured builds that are not snapshot imports (a Reset, a
 /// preload's fallback), which have no snapshot to estimate from.
-pub fn estimate_configured_runner_bytes(net: &crate::config::NetworkConfig) -> u64 {
+pub fn estimate_configured_runner_bytes(
+    net: &crate::config::NetworkConfig,
+    neuron_model: NeuronModel,
+) -> u64 {
     let n = net.num_hidden_per_layer_initial as u64;
     let layers = net.num_hidden_layers.max(1) as u64;
     let io_cells = n
@@ -2083,6 +2590,10 @@ pub fn estimate_configured_runner_bytes(net: &crate::config::NetworkConfig) -> u
         .saturating_add(
             n.saturating_mul(layers)
                 .saturating_mul(ESTIMATE_BYTES_PER_CELL),
+        )
+        .saturating_add(
+            configured_morphology_synapses(net, neuron_model)
+                .saturating_mul(ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE),
         )
         .saturating_add(ESTIMATE_BASE_BYTES)
 }
@@ -2159,10 +2670,28 @@ pub fn estimate_runner_memory_breakdown_for(
     };
     let sparse_entries: u64 = sparse_shapes().map(|(_, load)| load.entries).sum();
     let morph_per_matrix = morphology_synapses_per_matrix(meta, &shapes, &loads);
-    let morph_synapses = morph_per_matrix
-        .iter()
-        .copied()
-        .fold(0, u64::saturating_add);
+    let morphology = import_morphology(meta, &morph_per_matrix);
+    let morph_synapses = morphology.synapses();
+    // The morphology and routing caches the loaded runner holds. A restored
+    // one: its synapse records at the larger (dense) rate, at least what
+    // its decode gives it (a morphology of few synapses on many cells is
+    // its arbors). A built one: at the rate measured for the way each
+    // matrix loads.
+    let morph_held = match morphology {
+        ImportMorphology::Restored { synapses } => synapses
+            .saturating_mul(ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE)
+            .max(meta.decoded_morph_bytes),
+        ImportMorphology::None | ImportMorphology::Built { .. } => morph_per_matrix
+            .iter()
+            .zip(&loads)
+            .map(|(&synapses, load)| {
+                synapses.saturating_mul(match load {
+                    Some(_) => ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
+                    None => ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+                })
+            })
+            .fold(0, u64::saturating_add),
+    };
     let steady = vec![
         (BREAKDOWN_DENSE_WEIGHTS, dense_weights),
         ("sparse weight rows", sparse_weights),
@@ -2173,11 +2702,8 @@ pub fn estimate_runner_memory_breakdown_for(
             "sparse synapses running",
             sparse_entries.saturating_mul(ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING),
         ),
-        (
-            "morphology and routing caches",
-            morph_synapses.saturating_mul(ESTIMATE_MORPH_BYTES_PER_SYNAPSE),
-        ),
-        ("runner base", ESTIMATE_BASE_BYTES),
+        ("morphology and routing caches", morph_held),
+        (BREAKDOWN_RUNNER_BASE, ESTIMATE_BASE_BYTES),
     ];
 
     // The decoded snapshot: each matrix in a vector grown by doubling (a
@@ -2217,7 +2743,10 @@ pub fn estimate_runner_memory_breakdown_for(
     // counted as one cell per layer. On the legacy path, `Runner::new` of
     // the configuration for a snapshot that loads dense: dense weights at
     // the configured initial layer size (BANC v888: six layers of 18,189
-    // cells, 39.4 GiB), only for the import to replace them.
+    // cells, 39.4 GiB), only for the import to replace them. No morphology
+    // is routed on them: a distributed load runs the AARNN model through
+    // its morphology unless it names another (`load_runs_full_aarnn`), and
+    // that build zeroes the weights ([`configured_morphology_synapses`]).
     let (initial_item, initial) = match import_shell || loads_sparse {
         true => (
             BREAKDOWN_IMPORT_SHELL,
@@ -2240,8 +2769,8 @@ pub fn estimate_runner_memory_breakdown_for(
     // space, or the decoded copy of the stored one, whose vectors grew by
     // doubling (counted as a second copy, unmeasured).
     // The decoded copy of a stored morphology is at least what its decode
-    // gives it (`decoded_morph_bytes`, counted also when its synapses are
-    // not charged: a network that loads dense).
+    // gives it (`decoded_morph_bytes`; charged also by a build without the
+    // morphology, whose decoder skips it).
     let morph_transient = match meta.stores_morphology {
         true => morph_synapses
             .saturating_mul(ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE)
@@ -2315,8 +2844,14 @@ pub fn estimate_runner_memory_breakdown_for(
         })
         .sum();
     // The morphology's copy and its pretty JSON (`runtime_state.morph`):
-    // at connectome scale, the bulk of the export.
-    let morph_copy = morph_synapses.saturating_mul(ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE);
+    // at connectome scale, the bulk of the export. A restored one's copy is
+    // at least what its decode gave it.
+    let morph_copy = morph_synapses
+        .saturating_mul(ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE)
+        .max(match morphology {
+            ImportMorphology::Restored { .. } => meta.decoded_morph_bytes,
+            ImportMorphology::None | ImportMorphology::Built { .. } => 0,
+        });
     let morph_text = morph_synapses.saturating_mul(ESTIMATE_PRETTY_BYTES_PER_MORPH_SYNAPSE);
     let pretty_text = payload_bytes.max(
         cells
@@ -2394,6 +2929,7 @@ pub fn estimate_runner_memory_breakdown_for(
         import_built,
         import_decoded,
         export,
+        morphology,
     }
 }
 
@@ -2435,12 +2971,12 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         .as_object()
         .map(|object| object.keys().cloned().collect())
         .unwrap_or_default();
-    let decoded_morph_bytes = raw
-        .runtime_state
-        .as_ref()
-        .and_then(|state| state.morph)
-        .map_or(0, DecodedFootprint::bytes);
+    let stored_morphology = raw.runtime_state.as_ref().and_then(|state| state.morph);
+    let decoded_morph_bytes = stored_morphology.map_or(0, |morph| morph.footprint.bytes());
+    // The configuration's own heap (its strings, lists and maps) is counted
+    // with the rest.
     let decoded_rest_bytes = [
+        Some(DecodedFootprint::of_value(&net_value)),
         raw.topo,
         raw.procedural_reconstruction,
         raw.procedural_reconstruction_error,
@@ -2574,14 +3110,14 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         )
         .map(|m| m.decoded_dense)
         .sum();
-    Ok(SnapshotMetadata {
+    let metadata = SnapshotMetadata {
         net,
         t: raw.t,
         t_ms: raw.t_ms,
         input_rows: raw.w_in.rows,
         hidden_weight_shapes: raw
             .w_hh_fwd
-            .into_iter()
+            .iter()
             .map(|matrix| (matrix.rows, matrix.cols))
             .collect(),
         output_rows: raw.w_out.rows,
@@ -2597,16 +3133,25 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         w_in: raw.w_in,
         w_hh_rec: raw.w_hh_rec,
         w_out: raw.w_out,
+        w_hh_fwd: raw.w_hh_fwd,
+        w_hh_bwd: raw.w_hh_bwd,
+        present_synapses: raw.present_synapses,
         presence_csr_decoded_bytes,
         presence_dense_decoded_bytes,
         decoded_morph_bytes,
         decoded_rest_bytes,
-        stores_morphology: raw
-            .runtime_state
-            .as_ref()
-            .is_some_and(|state| state.morph.is_some()),
+        stores_morphology: stored_morphology.is_some(),
+        stored_morphology_synapses: stored_morphology.map_or(0, |morph| morph.synapses),
         has_runtime_state: raw.runtime_state.is_some(),
-    })
+    };
+    let uncounted = uncounted_synapse_matrices(&metadata);
+    if !uncounted.is_empty() {
+        nm_log!(
+            "[warn] snapshot metadata: no synapse count for {}; the load estimate charges no morphology for them, and only the payload floor covers it",
+            uncounted.join(", ")
+        );
+    }
+    Ok(metadata)
 }
 
 /// Where one released synapse sits: its presynaptic axon segment and its
@@ -12054,8 +12599,10 @@ impl Runner {
             runtime_state: Some(self.snapshot_runtime_state()),
             connectome_labels: self.connectome_labels.clone(),
             format_version: 0,
+            present_synapses: None,
         };
         snap.format_version = sparse::snapshot_format_of(&snap);
+        snap.present_synapses = Some(PresentSynapses::of_snapshot(&snap));
         snap
     }
 

@@ -214,6 +214,7 @@ pub fn import_into_new_runner(
         match crate::node_loads::admit_configured_build(
             &format!("node {label}: the fallback build after a failed snapshot import"),
             cfg,
+            recipe.model,
         ) {
             Ok(permit) => {
                 drop(runner);
@@ -255,6 +256,7 @@ pub fn preload_startup_runner(
             true => crate::node_loads::admit_configured_build(
                 &format!("node {label}: the fallback build for a snapshot that does not decode"),
                 cfg,
+                recipe.model,
             )
             .map(Some),
             false => Ok(None),

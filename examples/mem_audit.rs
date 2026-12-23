@@ -904,9 +904,18 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
 
     let breakdown = aarnn_rust::runner::estimate_runner_memory_breakdown(&meta, payload_bytes);
     let estimate = breakdown.estimate();
-    let morph_bytes = |synapses: u64| synapses.saturating_mul(336);
+    // The morphology at the rate for the way the matrix loads: 336 B a
+    // synapse sparse (`ESTIMATE_MORPH_BYTES_PER_SYNAPSE`), the dense rate
+    // otherwise.
+    let morph_bytes = |m: &aarnn_rust::runner::MatrixMemoryCharge| {
+        m.morph_synapses.saturating_mul(match m.loads_sparse {
+            true => 336,
+            false => aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+        })
+    };
     println!(
-        "\nestimate per matrix (synapses charged vs present: non-zero values as stored; morphology at 336 B a synapse; sparse*: charged dense, loads sparse by its density):"
+        "\nestimate per matrix (synapses charged vs present: non-zero values as stored; morphology at 336 B a synapse sparse, {} B dense; sparse*: charged dense, loads sparse by its density):",
+        aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
     );
     for m in &breakdown.matrices {
         let present = matrices
@@ -935,11 +944,38 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
             mib_u(m.weights),
             mib_u(m.ledger),
             m.morph_synapses,
-            mib_u(morph_bytes(m.morph_synapses))
+            mib_u(morph_bytes(m))
         );
     }
-    // The morphology charged against what the import routes (one synapse
-    // per non-zero weight), at the model's own per-synapse rates.
+    // A stored morphology is restored as it is: charged its records (the
+    // metadata pass's count, checked against this census's), not the
+    // matrices' present synapses.
+    if let aarnn_rust::runner::ImportMorphology::Restored { synapses } = breakdown.morphology {
+        let present: u64 = matrices
+            .iter()
+            .filter(|m| m.name.starts_with("w_"))
+            .map(MatrixCensus::present)
+            .sum();
+        let charged = breakdown
+            .steady
+            .iter()
+            .find(|(name, _)| name.starts_with("morphology"))
+            .map_or(0, |&(_, bytes)| bytes);
+        println!(
+            "  morphology: restored as stored, charged its {synapses} synapse records ({} B each, at least its {:.1} MiB decoded): {:.1} MiB; {present} present weights not routed by it{}",
+            aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+            mib_u(meta.decoded_morph_bytes),
+            mib_u(charged),
+            match stored_morph_synapses {
+                Some(census) if census != synapses => {
+                    format!(" (MISMATCH: this census counts {census} records)")
+                }
+                _ => String::new(),
+            }
+        );
+    }
+    // The morphology charged against what the import's build routes (one
+    // synapse per non-zero weight), at the model's own per-synapse rates.
     let charged_morph: u64 = breakdown.matrices.iter().map(|m| m.morph_synapses).sum();
     if charged_morph > 0 {
         let present_morph: u64 = breakdown
@@ -1038,6 +1074,8 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
             "stored_morph_synapses": stored_morph_synapses,
             "loads_sparse": meta.loads_sparse(),
             "stores_morphology": meta.stores_morphology,
+            "metadata_stored_morphology_synapses": meta.stored_morphology_synapses,
+            "morphology_path": format!("{:?}", breakdown.morphology),
             "charged_matrices": breakdown.matrices.iter().map(|m| serde_json::json!({
                 "name": m.name, "rows": m.rows, "cols": m.cols,
                 "loads_sparse": m.loads_sparse, "csr": m.csr, "synapses": m.synapses,

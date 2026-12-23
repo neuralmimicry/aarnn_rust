@@ -823,23 +823,42 @@ pub(super) fn snapshot_sparse_loads(
     out
 }
 
-/// For the weight matrices [`snapshot_sparse_loads`] lists, the synapses the
-/// decoder counted ([`SnapshotMatrixMetadata::known_synapses`]) for `w_in`,
-/// the recurrent matrices and `w_out`; `None` for the forward and backward
-/// matrices, whose values it skips. For the morphology charge.
-#[cfg(all(feature = "morpho", feature = "growth3d"))]
-pub(super) fn snapshot_known_synapses(meta: &SnapshotMetadata, layers: usize) -> Vec<Option<u64>> {
-    let layers = layers.max(1);
-    let mut out = vec![None; 3 * layers];
-    out[0] = meta.w_in.known_synapses();
-    for l in 0..layers {
-        out[2 * layers - 1 + l] = meta
-            .w_hh_rec
-            .get(l)
-            .and_then(SnapshotMatrixMetadata::known_synapses);
+impl SnapshotMetadata {
+    /// The synapses of each weight matrix, in the order
+    /// [`snapshot_sparse_loads`] lists them (`w_in`, the forward and
+    /// backward matrices between layers by pairs, the recurrent ones,
+    /// `w_out`), for the morphology charge: the larger of the count its
+    /// writer recorded ([`super::PresentSynapses`]) and the one the metadata
+    /// pass made ([`SnapshotMatrixMetadata::known_synapses`]; a shape-only
+    /// matrix holds none). The two agree for a file one writer wrote; a
+    /// skeleton snapshot's shape-only matrices keep the recorded counts of
+    /// the morphology it stores. `None` for a matrix the snapshot does not
+    /// have and whose count was not recorded: never every cell.
+    pub fn matrix_synapses(&self, layers: usize) -> Vec<Option<u64>> {
+        let layers = layers.max(1);
+        let counted =
+            |m: Option<&SnapshotMatrixMetadata>| m.map(|m| m.known_synapses().unwrap_or(0));
+        let written = self.present_synapses.as_ref();
+        let recorded = |pick: fn(&super::PresentSynapses) -> &[u64], l: usize| {
+            written.and_then(|w| pick(w).get(l).copied())
+        };
+        let larger = |counted: Option<u64>, written: Option<u64>| match (counted, written) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let mut out = vec![None; 3 * layers];
+        out[0] = larger(counted(Some(&self.w_in)), written.map(|w| w.w_in));
+        for l in 0..layers - 1 {
+            out[1 + 2 * l] = larger(counted(self.w_hh_fwd.get(l)), recorded(|w| &w.w_hh_fwd, l));
+            out[2 + 2 * l] = larger(counted(self.w_hh_bwd.get(l)), recorded(|w| &w.w_hh_bwd, l));
+        }
+        for l in 0..layers {
+            out[2 * layers - 1 + l] =
+                larger(counted(self.w_hh_rec.get(l)), recorded(|w| &w.w_hh_rec, l));
+        }
+        out[3 * layers - 1] = larger(counted(Some(&self.w_out)), written.map(|w| w.w_out));
+        out
     }
-    out[3 * layers - 1] = meta.w_out.known_synapses();
-    out
 }
 
 /// Heap bytes of a sparse matrix of `rows` rows holding `entries` synapses

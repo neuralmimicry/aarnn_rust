@@ -7887,6 +7887,7 @@ mod worker_command_queue_tests {
             load_memory_bytes: 0,
             load_memory_model: 0,
             legacy_load_memory_bytes: 0,
+            control_issued_at_ms: 0,
         }
     }
 

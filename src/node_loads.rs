@@ -69,8 +69,9 @@ pub fn estimate_load_bytes(payload_bytes: u64, declared_peak_bytes: u64) -> u64 
 pub fn admit_configured_build(
     what: &str,
     net: &crate::config::NetworkConfig,
+    neuron_model: crate::sim::NeuronModel,
 ) -> Result<LoadPermit, String> {
-    let bytes = crate::runner::estimate_configured_runner_bytes(net);
+    let bytes = crate::runner::estimate_configured_runner_bytes(net, neuron_model);
     LoadBudget::node().try_acquire_now(bytes).map_err(|refused| {
         format!(
             "{what} refused: building its configured network ({} hidden layers of {} cells) needs about {} MB, and this node can allocate only {} MB beside what it runs and loads now",
@@ -444,6 +445,12 @@ impl LoadBudget {
     /// It never overtakes the loads that come first in line: the room of a
     /// starved load (waiting [`STARVATION_AFTER`]), and with no load running
     /// that of the oldest waiting one (the next to start), is kept for them.
+    /// That room is kept even for a waiting load that will itself be
+    /// refused (larger than the node can give it) until it is judged, at
+    /// its next look (when a load ends, or within 5 s): a Reset in that
+    /// window is refused, and can be sent again. Accepted: judging the
+    /// waiter's own admission here would duplicate `acquire_beside`'s rules
+    /// under this lock.
     pub fn try_acquire_now(self: &Arc<Self>, bytes: u64) -> Result<LoadPermit, LoadRefused> {
         let permit = |budget: Option<Arc<LoadBudget>>, bytes: u64| LoadPermit {
             budget,

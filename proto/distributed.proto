@@ -513,6 +513,10 @@ message ControlRefusal {
   // When it refused, in milliseconds since the Unix epoch: the orchestrator
   // acts once per refusal.
   uint64 refused_at_ms = 4;
+  // The refused command's NetworkCommand.control_issued_at_ms. The
+  // orchestrator ignores a refusal of a command older than its own last
+  // control of the network: a later Reset or Start superseded it.
+  uint64 command_issued_at_ms = 5;
 }
 
 // A load a worker refused, rather than risk the networks it runs.
@@ -666,6 +670,13 @@ message NetworkCommand {
   // The estimate for the legacy path, the costliest: a worker whose path
   // lacks a bit of load_memory_model charges at least this. Zero: unknown.
   uint64 legacy_load_memory_bytes = 13;
+  // A START, STOP, RESET or REPEAT the orchestrator issued to every node of
+  // the network: when, in milliseconds since the Unix epoch, strictly
+  // increasing per network. A worker echoes it in a ControlRefusal, and
+  // clears that refusal once a later-issued START, RESET or REPEAT of the
+  // network succeeds. Zero: a node-local control (a migration's pause or
+  // resume), or an older orchestrator.
+  uint64 control_issued_at_ms = 14;
 }
 
 message LoadPayloadRequest {

@@ -1091,10 +1091,10 @@ fn dense_presence_is_charged_when_its_weights_load_sparse() {
 }
 
 /// The census of a section the metadata pass does not model item by item
-/// (`DecodedFootprint`) charges an upper bound of the heap its decode
-/// gives it, the same streamed as from a value already decoded.
+/// (`DecodedFootprint`) charges what its decode gives it by the rules its
+/// documentation gives, the same streamed as from a value already decoded.
 #[test]
-fn the_decoded_footprint_bounds_a_skipped_section() {
+fn the_decoded_footprint_charges_a_skipped_section() {
     let footprint = |json: &str| {
         let streamed: DecodedFootprint = serde_json::from_str(json).expect("census");
         let value: serde_json::Value = serde_json::from_str(json).expect("value");
@@ -1102,37 +1102,61 @@ fn the_decoded_footprint_bounds_a_skipped_section() {
         streamed.bytes()
     };
     assert_eq!(footprint("1.5"), 8);
+    // An absent `Option` of a vector or a string takes their header.
+    assert_eq!(footprint("null"), 24);
     assert_eq!(footprint("\"abc\""), 24 + 3);
     assert_eq!(footprint("[]"), 24);
     // Five numbers: a header and room for eight.
     assert_eq!(footprint("[1, 2, 3, 4, 5]"), 24 + 8 * 8);
-    // A struct: its fields inline.
-    assert_eq!(footprint(r#"{"x": 1.0, "y": [1, 2]}"#), 8 + 24 + 4 * 8);
-    // Integer keys: a map, three entries in four buckets of a 24-byte key
-    // beside the largest value and a control byte, then 16 control bytes
-    // and the keys.
+    // Some of them `null`: `Option`s, a tag each.
+    assert_eq!(footprint("[1.5, null, 2.5]"), 24 + 4 * 16);
+    assert_eq!(footprint("[null, null]"), 24 + 4 * 24);
+    // An object outside any collection: the larger of a struct (its fields
+    // inline) and a map, here the map: two entries in four buckets of a
+    // 24-byte key beside the largest value and a control byte, then 16
+    // control bytes, the keys and the values' heaps.
+    assert_eq!(
+        footprint(r#"{"x": 1.0, "y": [1, 2]}"#),
+        48 + 4 * (24 + 24 + 1) + 16 + 2 + 4 * 8
+    );
+    // Integer keys: a map wherever it is.
     assert_eq!(
         footprint(r#"{"1": 1, "2": 2, "30": 3}"#),
         48 + 4 * (24 + 8 + 1) + 16 + 4
     );
-    // A vector of structs: its largest element in every slot.
+    // A vector of objects with the same keys: structs, the largest in
+    // every slot with its margin, its fields' heaps beneath.
+    assert_eq!(
+        footprint(r#"[{"x": 1.0, "y": [1, 2]}]"#),
+        24 + 4 * (8 + 24 + 8) + 4 * 8
+    );
+    assert_eq!(
+        footprint(r#"[{"a": 1, "b": "xy"}, {"a": 2, "b": "z"}]"#),
+        24 + 4 * (8 + 24 + 8) + 3
+    );
+    // With different keys too: structs that leave a default field out
+    // (`skip_serializing_if`), the largest in every slot.
     assert_eq!(
         footprint(r#"[{"a": 1}, {"a": 1, "b": "xy"}]"#),
-        24 + 4 * (8 + 24) + 2
+        24 + 4 * (8 + 24 + 8) + 2
     );
+    // A struct nested in a struct in a collection is a struct.
+    assert_eq!(footprint(r#"[{"p": {"x": 1, "y": 2}}]"#), 24 + 4 * (16 + 8));
 
     // A snapshot's stored morphology and other unmodelled sections are
     // counted, and the decoded phase charges them.
     let json = small_network(1, false, true, false);
     let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
-    v["runtime_state"]["morph"] = serde_json::json!({"segments": vec![[0.5f32; 3]; 1000]});
+    let morph = serde_json::json!({"segments": vec![[0.5f32; 3]; 1000]});
+    v["runtime_state"]["morph"] = morph.clone();
     v["topo"] = serde_json::json!({"positions": vec![[0.25f64; 3]; 500]});
     let text = v.to_string();
     let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
     assert!(meta.stores_morphology);
     // Each point: a vector of three, room for four.
     let segments = 24 + 1024 * 24 + 1000 * 4 * 8;
-    assert_eq!(meta.decoded_morph_bytes, segments as u64);
+    assert_eq!(meta.decoded_morph_bytes, footprint(&morph.to_string()));
+    assert!(meta.decoded_morph_bytes >= segments as u64);
     assert!(meta.decoded_rest_bytes >= (24 + 512 * 24 + 500 * 4 * 8) as u64);
     let estimate = estimate_runner_memory(&meta, text.len() as u64);
     assert!(estimate.decoded >= meta.decoded_morph_bytes + meta.decoded_rest_bytes);
@@ -1620,6 +1644,16 @@ fn snapshot_metadata_reads_csr_matrices() {
     assert_eq!(forced.w_hh_rec[0].data.values, cells);
 }
 
+/// The steady estimate's morphology item (`morphology and routing caches`).
+fn morphology_charge(meta: &SnapshotMetadata, payload: u64) -> u64 {
+    estimate_runner_memory_breakdown(meta, payload)
+        .steady
+        .iter()
+        .find(|(item, _)| item.starts_with("morphology"))
+        .map(|&(_, bytes)| bytes)
+        .expect("a morphology item")
+}
+
 /// The estimate of a sparse snapshot models its loaded connections (rows,
 /// presence counters, ledger) as the runner holds them; a dense
 /// snapshot's estimate does not change with the storage it could have.
@@ -1651,7 +1685,7 @@ fn sparse_estimate_follows_the_loaded_runner() {
     let modeled = estimate.steady
         - cells * ESTIMATE_BYTES_PER_CELL_SPARSE
         - synapses * ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING
-        - estimate_morphology_synapses(&meta) * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
+        - morphology_charge(&meta, text.len() as u64)
         - ESTIMATE_BASE_BYTES;
     let held = connection_heap_bytes(&r);
     let error = modeled as f64 / held as f64 - 1.0;
@@ -1832,7 +1866,7 @@ fn the_configured_build_estimate_covers_the_runner_it_builds() {
     cfg.num_output_neurons = 4;
     cfg.num_hidden_layers = 3;
     cfg.num_hidden_per_layer_initial = 40;
-    let estimate = estimate_configured_runner_bytes(&cfg);
+    let estimate = estimate_configured_runner_bytes(&cfg, NeuronModel::Lif);
     let r = Runner::new(
         LIFParams::default(),
         STDPParams::default(),
@@ -1849,10 +1883,26 @@ fn the_configured_build_estimate_covers_the_runner_it_builds() {
         .sum();
     assert!(weights > 0);
     assert!(estimate >= weights, "{estimate} < {weights}");
+    // Follow-up 6: the morphology `Runner::new` routes on the weights is
+    // charged, except for an AARNN network that routes through its
+    // morphology, whose build zeroes the weights.
+    let mut routed = cfg.clone();
+    routed.use_morphology = true;
+    let mut weights_routed = cfg.clone();
+    weights_routed.use_morphology = false;
+    let aarnn_routed = estimate_configured_runner_bytes(&routed, NeuronModel::Aarnn);
+    let on_weights = estimate_configured_runner_bytes(&weights_routed, NeuronModel::Aarnn);
+    match cfg!(all(feature = "morpho", feature = "growth3d")) {
+        true => assert!(on_weights > aarnn_routed, "{on_weights} <= {aarnn_routed}"),
+        false => assert_eq!(on_weights, aarnn_routed),
+    }
     let mut banc = cfg;
     banc.num_hidden_layers = 6;
     banc.num_hidden_per_layer_initial = 18_189;
-    assert!(estimate_configured_runner_bytes(&banc) > configured_hidden_weight_bytes(&banc));
+    assert!(
+        estimate_configured_runner_bytes(&banc, NeuronModel::Aarnn)
+            > configured_hidden_weight_bytes(&banc)
+    );
     assert!(configured_hidden_weight_bytes(&banc) > 39 << 30);
 }
 
@@ -1900,12 +1950,42 @@ fn the_memory_breakdown_sums_exactly_to_the_estimate() {
             "{name}"
         );
         let morph: u64 = matrices.iter().map(|m| m.morph_synapses).sum();
-        assert_eq!(morph, estimate_morphology_synapses(&meta), "{name}");
         assert_eq!(
-            morph * ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
-            item("morphology"),
+            breakdown.morphology.synapses(),
+            estimate_morphology_synapses(&meta),
             "{name}"
         );
+        match breakdown.morphology {
+            // A restored morphology: its records at the dense rate, at
+            // least its decoded census; the build routes nothing.
+            ImportMorphology::Restored { synapses } => {
+                assert!(meta.stores_morphology, "{name}");
+                assert_eq!(synapses, meta.stored_morphology_synapses, "{name}");
+                assert_eq!(morph, 0, "{name}");
+                assert_eq!(
+                    item("morphology"),
+                    (synapses * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE)
+                        .max(meta.decoded_morph_bytes),
+                    "{name}"
+                );
+            }
+            // A built one: each matrix at the rate measured for the way it
+            // loads.
+            ImportMorphology::Built { .. } | ImportMorphology::None => {
+                assert_eq!(morph, breakdown.morphology.synapses(), "{name}");
+                let held: u64 = matrices
+                    .iter()
+                    .map(|m| {
+                        m.morph_synapses
+                            * match m.loads_sparse {
+                                true => ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
+                                false => ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+                            }
+                    })
+                    .sum();
+                assert_eq!(held, item("morphology"), "{name}");
+            }
+        }
         let layers = meta.hidden_weight_shapes.len() + 1;
         assert_eq!(
             matrices.len(),
@@ -1974,8 +2054,9 @@ fn connectome_scale_csr_snapshot_is_not_estimated_dense() {
 
 /// The estimate charges the morphology a network that loads sparse ends up
 /// holding: built at import unless the realtime policy skips the build,
-/// restored when the snapshot stores one (the policy aside); never for a
-/// dense load.
+/// restored when the snapshot stores one (the policy aside), by its synapse
+/// records. A dense load is charged too (follow-up 6): the records of the
+/// morphology it stores, which the import restores as they are.
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 #[test]
 fn estimate_charges_the_morphology_a_sparse_import_holds() {
@@ -1998,8 +2079,11 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     skip(true);
     assert_eq!(estimate_morphology_synapses(&unstored), 0);
     let without = estimate_runner_memory(&unstored, 0);
-    // Restored whatever the policy says.
-    assert_eq!(estimate_morphology_synapses(&stored), synapses);
+    // Restored whatever the policy says: its records, counted by the
+    // metadata pass.
+    let records = built.morph.synapses.len() as u64;
+    assert_eq!(stored.stored_morphology_synapses, records);
+    assert_eq!(estimate_morphology_synapses(&stored), records);
     skip(false);
     assert_eq!(
         with.steady - without.steady,
@@ -2014,15 +2098,123 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     );
     assert!(
         estimate_runner_memory(&stored, 0).import_peak
-            >= with.import_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+            >= with.import_peak + records * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
                 - synapses * ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE
     );
 
-    // A dense load is not charged.
+    // A dense load that stores its morphology is charged that morphology's
+    // records at the dense rate (at least its decoded census): the ones the
+    // import restores, not its weights' present synapses.
     let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
-    let dense = meta(&serde_json::to_string(&dense.snapshot()).expect("snapshot json"));
-    assert!(dense.stores_morphology && !dense.loads_sparse());
-    assert_eq!(estimate_morphology_synapses(&dense), 0);
+    let snapshot = dense.snapshot();
+    let present = snapshot.present_synapses.clone().expect("counted");
+    let recorded = present.w_in
+        + present.w_out
+        + [&present.w_hh_fwd, &present.w_hh_bwd, &present.w_hh_rec]
+            .into_iter()
+            .flatten()
+            .sum::<u64>();
+    let text = serde_json::to_string(&snapshot).expect("snapshot json");
+    let dense_meta = meta(&text);
+    assert!(dense_meta.stores_morphology && !dense_meta.loads_sparse());
+    assert_eq!(dense_meta.present_synapses.as_ref(), Some(&present));
+    assert!(recorded > 0);
+    let records = dense.morph.synapses.len() as u64;
+    assert_eq!(dense_meta.stored_morphology_synapses, records);
+    assert_eq!(estimate_morphology_synapses(&dense_meta), records);
+    assert_eq!(
+        morphology_charge(&dense_meta, text.len() as u64),
+        (records * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE).max(dense_meta.decoded_morph_bytes)
+    );
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        dense_meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        false,
+    );
+    r.set_morpho_async(false);
+    r.import_snapshot(decode(&text)).expect("import");
+    let routed = r.morph.synapses.len() as u64;
+    eprintln!("dense load: {recorded} synapses recorded, {routed} in the stored morphology");
+    assert!(routed > 0);
+    assert_eq!(routed, records, "restored as stored");
+
+    // A stored morphology of few synapses on present weights (the shared
+    // brain's 11 Dec 2026 checkpoint: 48 records, 23.5 M non-zero weights)
+    // is charged its records and census, not the weights: the import
+    // restores it as it is.
+    let mut few = dense.snapshot();
+    let state = few.runtime_state.as_mut().expect("runtime state");
+    state
+        .morph
+        .as_mut()
+        .expect("stored morphology")
+        .synapses
+        .truncate(3);
+    // With their per-synapse routes.
+    state.syn_ax_len.truncate(3);
+    state.syn_den_len.truncate(3);
+    state.syn_myelin.truncate(3);
+    state.syn_ax_steps.truncate(3);
+    let few_text = serde_json::to_string(&few).expect("snapshot json");
+    let few_meta = meta(&few_text);
+    assert_eq!(few_meta.stored_morphology_synapses, 3);
+    assert_eq!(few_meta.matrix_synapses(1), dense_meta.matrix_synapses(1));
+    assert_eq!(estimate_morphology_synapses(&few_meta), 3);
+    let few_charge = morphology_charge(&few_meta, few_text.len() as u64);
+    assert_eq!(
+        few_charge,
+        (3 * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE).max(few_meta.decoded_morph_bytes)
+    );
+    assert!(few_charge < morphology_charge(&dense_meta, text.len() as u64));
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        few_meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        false,
+    );
+    r.set_morpho_async(false);
+    r.import_snapshot(decode(&few_text)).expect("import");
+    assert_eq!(r.morph.synapses.len(), 3, "restored, not rebuilt");
+
+    // `morph: null` is no stored morphology, for the metadata as for the
+    // import, which builds one on the present synapses.
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+    value["runtime_state"]["morph"] = serde_json::Value::Null;
+    let null_text = value.to_string();
+    let null_meta = meta(&null_text);
+    assert!(!null_meta.stores_morphology && null_meta.has_runtime_state);
+    assert_eq!(
+        (
+            null_meta.stored_morphology_synapses,
+            null_meta.decoded_morph_bytes
+        ),
+        (0, 0)
+    );
+    assert_eq!(estimate_morphology_synapses(&null_meta), recorded);
+    assert_eq!(
+        morphology_charge(&null_meta, null_text.len() as u64),
+        recorded * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
+    );
+    let mut r = Runner::for_snapshot_import(
+        LIFParams::default(),
+        STDPParams::default(),
+        null_meta.net.clone(),
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        false,
+    );
+    r.set_morpho_async(false);
+    r.import_snapshot(decode(&null_text)).expect("import");
+    let built_routes = r.morph.synapses.len() as u64;
+    assert!(
+        built_routes > 0 && built_routes <= recorded,
+        "{built_routes} built, {recorded} recorded"
+    );
 }
 
 /// The metadata decoder counts a dense matrix's values and the non-zero
@@ -2285,4 +2477,123 @@ fn shell_import_matches_new() {
     for (k, r) in runners.iter().enumerate() {
         assert_eq!(text_of(r), ran, "runner {k} after 60 steps");
     }
+}
+
+/// Follow-up 6: a snapshot's writer records each matrix's synapses
+/// (`present_synapses`), the owned copy and the streaming export alike; a
+/// snapshot without them (an older build's) is counted by the metadata
+/// pass, the forward and backward matrices included; a matrix with no
+/// count is charged none, never every cell.
+#[test]
+fn snapshot_synapse_counts_are_recorded_or_counted_never_every_cell() {
+    let r = twin(&small_network(2, true, true, false), WeightStorage::Dense);
+    let snapshot = r.snapshot();
+    let present = snapshot.present_synapses.clone().expect("recorded");
+    assert_eq!(present, PresentSynapses::of_snapshot(&snapshot));
+    assert_eq!(present.w_hh_fwd.len(), 1);
+    assert_eq!(present.w_hh_bwd.len(), 1);
+    assert_eq!(present.w_hh_rec.len(), 2);
+    let nonzero = |m: &Array2<f64>| m.iter().filter(|w| **w != 0.0).count() as u64;
+    assert_eq!(present.w_hh_fwd[0], nonzero(&r.w_hh_fwd[0]));
+    assert_eq!(present.w_hh_bwd[0], nonzero(&r.w_hh_bwd[0]));
+    assert!(present.w_hh_fwd[0] > 0 && present.w_hh_bwd[0] > 0);
+    // The streaming export writes the same counts.
+    let streamed = r.export_network_json().expect("export");
+    let decoded: Snapshot = serde_json::from_str(&streamed).expect("decode");
+    assert_eq!(decoded.present_synapses.as_ref(), Some(&present));
+
+    // In the metadata, in the order the estimate lists the matrices.
+    let text = serde_json::to_string(&snapshot).expect("snapshot json");
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert_eq!(meta.present_synapses.as_ref(), Some(&present));
+    let expected = vec![
+        Some(present.w_in),
+        Some(present.w_hh_fwd[0]),
+        Some(present.w_hh_bwd[0]),
+        Some(present.w_hh_rec[0]),
+        Some(present.w_hh_rec[1]),
+        Some(present.w_out),
+    ];
+    assert_eq!(meta.matrix_synapses(2), expected);
+    assert!(uncounted_synapse_matrices(&meta).is_empty());
+
+    // Written by an older build: the metadata pass counts the same.
+    let mut older = snapshot.clone();
+    older.present_synapses = None;
+    let older_text = serde_json::to_string(&older).expect("snapshot json");
+    assert!(!older_text.contains("present_synapses"));
+    let older_meta = decode_snapshot_metadata_from_slice(older_text.as_bytes()).expect("metadata");
+    assert_eq!(older_meta.present_synapses, None);
+    assert_eq!(older_meta.matrix_synapses(2), expected);
+    // Neither part of the fingerprint.
+    let mut a = decode(&text);
+    let mut b = decode(&older_text);
+    assert_eq!(
+        crate::distributed::snapshot_fingerprint(&mut a),
+        crate::distributed::snapshot_fingerprint(&mut b)
+    );
+    assert_eq!(a.present_synapses.as_ref(), Some(&present), "restored");
+
+    // A skeleton's shape-only matrices keep the counts of the morphology
+    // it stores.
+    let mut skeleton = snapshot.clone();
+    for m in skeleton
+        .w_hh_fwd
+        .iter_mut()
+        .chain(skeleton.w_hh_bwd.iter_mut())
+    {
+        m.data.clear();
+    }
+    let skeleton_text = serde_json::to_string(&skeleton).expect("snapshot json");
+    let skeleton_meta =
+        decode_snapshot_metadata_from_slice(skeleton_text.as_bytes()).expect("metadata");
+    assert_eq!(skeleton_meta.matrix_synapses(2), expected);
+
+    // No backward matrix and no recorded count, for a load that builds its
+    // morphology (none stored): charged none (the payload floor covers it,
+    // and the metadata pass warns), not its 24 x 24 cells.
+    let mut value: serde_json::Value = serde_json::from_str(&older_text).expect("json");
+    if let Some(state) = value["runtime_state"].as_object_mut() {
+        state.remove("morph");
+    }
+    let built_text = value.to_string();
+    value.as_object_mut().expect("object").remove("w_hh_bwd");
+    let missing = decode_snapshot_metadata_from_slice(value.to_string().as_bytes()).expect("meta");
+    assert!(!missing.stores_morphology);
+    let counts = missing.matrix_synapses(2);
+    assert_eq!(counts[2], None);
+    assert_eq!(counts[1], expected[1]);
+    let warned = match cfg!(all(feature = "morpho", feature = "growth3d")) {
+        true => vec!["w_hh_bwd[0]".to_owned()],
+        false => Vec::new(),
+    };
+    assert_eq!(uncounted_synapse_matrices(&missing), warned);
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    {
+        let (shapes, sizes) = snapshot_weight_shapes(&missing);
+        let loads = sparse::snapshot_sparse_loads(&missing, sizes.len(), true);
+        let per_matrix = morphology_synapses_per_matrix(&missing, &shapes, &loads);
+        assert_eq!(per_matrix[2], 0);
+        assert_eq!(per_matrix[1], present.w_hh_fwd[0]);
+        // Built on every counted matrix.
+        let built = decode_snapshot_metadata_from_slice(built_text.as_bytes()).expect("meta");
+        assert_eq!(
+            estimate_morphology_synapses(&built),
+            expected.iter().flatten().sum::<u64>()
+        );
+        // Restored when stored: its records, whatever the matrices say;
+        // a matrix without a count is no warning then.
+        assert_eq!(
+            estimate_morphology_synapses(&older_meta),
+            r.morph.synapses.len() as u64
+        );
+        let mut value: serde_json::Value = serde_json::from_str(&older_text).expect("json");
+        value.as_object_mut().expect("object").remove("w_hh_bwd");
+        let stored =
+            decode_snapshot_metadata_from_slice(value.to_string().as_bytes()).expect("meta");
+        assert!(stored.stores_morphology);
+        assert!(uncounted_synapse_matrices(&stored).is_empty());
+    }
+    #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+    let _ = built_text;
 }
