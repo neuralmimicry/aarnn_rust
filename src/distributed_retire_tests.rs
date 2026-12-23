@@ -12,8 +12,8 @@ use super::central_backup_tests::{
 };
 use super::*;
 use crate::central_backup::{
-    BackupEntry, OwnerBackupConfig, RETIRED_ARCHIVE_DIR, RETIRED_FILE, ReleaseIdentity,
-    RetiredNetwork,
+    BackupEntry, CATALOG_FILE, OwnerBackupConfig, RETIRED_ARCHIVE_DIR, RETIRED_CATALOG_FILE,
+    RETIRED_FILE, ReleaseIdentity, RetiredNetwork,
 };
 use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
 use std::path::Path;
@@ -269,11 +269,22 @@ async fn retire_takes_a_final_backup_unloads_every_holder_and_writes_its_tombsto
             .tombstone_path
             .ends_with(&format!("net/{RETIRED_FILE}"))
     );
-    // Nothing was deleted: every file is still there, beside the tombstone.
+    // Nothing was deleted: every file is still there, beside the tombstone;
+    // the catalog is renamed so a release that predates tombstones does not
+    // restore it.
     let files_after = file_names(&crate::central_backup::network_dir(&root, "net"));
     for name in &files_before {
-        assert!(files_after.contains(name), "{name} is kept");
+        let kept = if name == CATALOG_FILE {
+            RETIRED_CATALOG_FILE
+        } else {
+            name
+        };
+        assert!(
+            files_after.iter().any(|after| after == kept),
+            "{name} is kept"
+        );
     }
+    assert!(!files_after.contains(&CATALOG_FILE.to_owned()));
     assert!(files_after.contains(&RETIRED_FILE.to_owned()));
 
     // The owner applies its unload as any release does.
@@ -579,7 +590,13 @@ async fn a_spec_for_the_retired_generation_stays_retired() {
         // The same source.
         ReleaseIdentity {
             source_sha256: Some(OLD_SOURCE.to_owned()),
-            prepared_sha256: Some(NEW_SOURCE.to_owned()),
+            prepared_sha256: None,
+        },
+        // Another source, prepared as the retired generation's backup: the
+        // prepared copy (what is loaded) decides.
+        ReleaseIdentity {
+            source_sha256: Some(NEW_SOURCE.to_owned()),
+            prepared_sha256: Some(entry.sha256.clone()),
         },
         // None declared: it cannot be told from the retired generation.
         ReleaseIdentity::default(),
@@ -604,12 +621,16 @@ async fn a_spec_for_the_retired_generation_stays_retired() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Mixed releases: nodes are sent only `UnloadNetwork` (wire value 1 in
-/// every release; an older worker reads an unknown command type as STOP),
-/// and an orchestrator that predates RETIRE refuses it rather than reading
-/// it as another action.
+/// Mixed releases. No older binary runs here: this checks the wire facts
+/// an older node or orchestrator relies on. Nodes are sent only
+/// `UnloadNetwork` (wire value 1 in every release, which an older worker
+/// applies as it always has); a control action an orchestrator does not
+/// know (as RETIRE is to an older one) decodes as an unknown value that is
+/// refused as an invalid argument, never read as another action; and an
+/// older orchestrator's bare `success` carries no retirement.
 #[tokio::test]
-async fn older_nodes_and_orchestrators_never_misread_a_retire() {
+async fn nodes_get_only_unload_and_an_unknown_action_is_refused() {
+    use prost::Message;
     use proto::control_update::Action;
     use proto::network_command::CommandType;
     assert_eq!(unload_type(), 1, "UNLOAD_NETWORK keeps its wire value");
@@ -677,7 +698,7 @@ async fn older_nodes_and_orchestrators_never_misread_a_retire() {
             .contains_key("net")
     );
 
-    // A worker that predates RETIRE applies the unload it is sent.
+    // A worker applies the unload it is sent, as before RETIRE existed.
     let worker = DistributedNode::new("qc02".to_owned(), false);
     worker
         .handle_command(NetworkCommand {
@@ -695,13 +716,9 @@ async fn older_nodes_and_orchestrators_never_misread_a_retire() {
     assert!(!worker.state.read().await.networks.contains_key("net"));
 }
 
-/// The final backup streams from the owner with the cluster lock free:
-/// every other network's heartbeats and controls go on meanwhile.
-#[tokio::test]
-async fn a_retire_never_holds_the_cluster_lock_while_its_final_backup_waits() {
-    let root = temp_root("retire-lock");
-    let (orchestrator, _owner, _) = running_network(&root).await;
-    // Accepts TCP (kernel backlog) but never speaks HTTP/2.
+/// Point the orchestrator's `node_id` at a listener that accepts TCP
+/// (kernel backlog) but never speaks HTTP/2: an owner that hangs.
+async fn silent(orchestrator: &DistributedNode, node_id: &str) -> tokio::net::TcpListener {
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -711,8 +728,32 @@ async fn a_retire_never_holds_the_cluster_lock_while_its_final_backup_waits() {
         .write()
         .await
         .peers
-        .insert("qc02".to_owned(), address);
+        .insert(node_id.to_owned(), address);
+    silent
+}
+
+/// Wait (bounded) until `done` holds.
+async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !done().await {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The final backup streams from the owner with the cluster lock free and
+/// only this network's backup gate held: other networks' heartbeats,
+/// controls and backups go on. An owner that hangs holds it for the retire
+/// bound only (`NM_RETIRE_BACKUP_TIMEOUT_SECS`), then the newest confirmed
+/// backup is used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_owner_holds_only_its_networks_gate_for_the_retire_bound() {
+    let root = temp_root("retire-lock");
+    let (mut orchestrator, _owner, entry) = running_network(&root).await;
+    orchestrator.retire_backup_timeout = Duration::from_millis(1500);
+    let _silent = silent(&orchestrator, "qc02").await;
     let retiring = orchestrator.clone();
+    let started = std::time::Instant::now();
     let task = tokio::spawn(async move { retiring.retire_network("net", "lock test").await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!task.is_finished(), "the final backup is still waiting");
@@ -729,10 +770,49 @@ async fn a_retire_never_holds_the_cluster_lock_while_its_final_backup_waits() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!crate::central_backup::tombstone_path(&root, "net").exists());
-    task.abort();
-    let _ = task.await;
-    // Cancelled before the tombstone: nothing changed, and the backup gate
-    // is free for the next retire or scheduled backup.
+    assert!(
+        orchestrator.network_backup_gate("net").try_lock().is_err(),
+        "this network's backups wait for the retire"
+    );
+    assert!(
+        orchestrator.network_backup_gate("other").try_lock().is_ok(),
+        "another network's backups do not"
+    );
+
+    let retirement = task
+        .await
+        .expect("the retire task")
+        .expect("retired from the newest confirmed backup")
+        .retirement
+        .expect("a retirement");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(1400) && waited < Duration::from_secs(10),
+        "the hung owner held the retire for its bound, not 1800 s: {waited:?}"
+    );
+    assert_eq!(
+        retirement.backup_used,
+        crate::central_backup::RETIRE_BACKUP_LATEST
+    );
+    assert_eq!(retirement.last_backup_seq, entry.seq);
+    assert!(orchestrator.network_backup_gate("net").try_lock().is_ok());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A client that gives up (a cancelled RPC drops its handler) never leaves
+/// a retire half done: it runs to completion as its own task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_retire_still_runs_to_completion() {
+    let root = temp_root("retire-cancel");
+    let (mut orchestrator, _owner, _) = running_network(&root).await;
+    orchestrator.retire_backup_timeout = Duration::from_millis(800);
+    let _silent = silent(&orchestrator, "qc02").await;
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(200),
+        orchestrator.update_network(retire_request("net", "cancelled")),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the client gave up first");
     assert!(
         orchestrator
             .state
@@ -741,8 +821,353 @@ async fn a_retire_never_holds_the_cluster_lock_while_its_final_backup_waits() {
             .network_registry
             .contains_key("net")
     );
-    assert!(orchestrator.owner_backup_gate.try_lock().is_ok());
-    drop(silent);
+    let directory = crate::central_backup::network_dir(&root, "net");
+    eventually("the retire to finish", async || {
+        let state = orchestrator.state.read().await;
+        !state.network_registry.contains_key("net")
+            && state.network_retired("net")
+            && queued_for(&state, "qc02", "net") == vec![unload_type()]
+            && directory.join(RETIRED_CATALOG_FILE).exists()
+    })
+    .await;
+    let written = tombstone(&root, "net");
+    assert_eq!(written.reason, "cancelled");
+    assert_eq!(
+        written.backup_used,
+        crate::central_backup::RETIRE_BACKUP_LATEST
+    );
+    assert!(!directory.join(CATALOG_FILE).exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The scheduled job of `net` on qc02, as `next_owner_backup` makes it.
+async fn scheduled_job(orchestrator: &DistributedNode) -> OwnerBackupJob {
+    OwnerBackupJob {
+        network_id: "net".to_owned(),
+        owner: "qc02".to_owned(),
+        layers: owned_layers(orchestrator, "qc02").await,
+        playing: true,
+        prune: true,
+    }
+}
+
+/// Every file under `directory` with its bytes.
+fn contents(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+    file_names(directory)
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(directory.join(&name)).expect("read");
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// Review B1: a scheduled backup that was waiting behind a retire finds the
+/// network retired and touches nothing: no fresh catalog (in memory or on
+/// disk), no backup file written or removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_backup_queued_behind_a_retire_touches_nothing() {
+    let root = temp_root("retire-queued");
+    let (mut orchestrator, _owner, _) = running_network(&root).await;
+    orchestrator.retire_backup_timeout = Duration::from_millis(800);
+    let job = scheduled_job(&orchestrator).await;
+    let _silent = silent(&orchestrator, "qc02").await;
+    let retiring = orchestrator.clone();
+    let retire = tokio::spawn(async move { retiring.retire_network("net", "queued").await });
+    eventually("the retire to hold the gate", async || {
+        orchestrator.network_backup_gate("net").try_lock().is_err()
+    })
+    .await;
+    let scheduler = orchestrator.clone();
+    let queued = tokio::spawn(async move { scheduler.run_owner_backup(&job).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!queued.is_finished(), "queued behind the retire");
+    retire.await.expect("task").expect("retired");
+    let directory = crate::central_backup::network_dir(&root, "net");
+    let retired = contents(&directory);
+
+    assert!(
+        !queued.await.expect("task"),
+        "nothing backed up of a retired network"
+    );
+    assert_eq!(
+        contents(&directory),
+        retired,
+        "no file written, replaced or removed"
+    );
+    assert!(!directory.join(CATALOG_FILE).exists(), "no fresh catalog");
+    let state = orchestrator.state.read().await;
+    let store = state.owner_backups.as_ref().expect("store");
+    assert!(!store.catalogs.contains_key("net"));
+    drop(state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Review B1: an export already reserved when the network is retired is
+/// neither recorded nor removed when it finishes; the catalog is not
+/// written again.
+#[tokio::test]
+async fn an_export_finishing_after_a_retire_is_kept_and_not_recorded() {
+    let root = temp_root("retire-late-export");
+    let (orchestrator, owner, _) = running_network(&root).await;
+    let job = scheduled_job(&orchestrator).await;
+    let OwnerBackupStart::Export(mut reservation) = orchestrator.start_owner_backup(&job).await
+    else {
+        panic!("an export is due");
+    };
+    // Written even at the step of the last backup.
+    reservation.previous = None;
+    let late_file = reservation.path.clone();
+    let stream = owner
+        .stream_network_snapshot(Request::new(NetworkSnapshotRequest {
+            network_id: "net".to_owned(),
+            cut_epoch: 0,
+            compact_json: true,
+            pause_for_handoff: false,
+        }))
+        .await
+        .expect("owner exports")
+        .into_inner();
+    let transfer = write_owner_backup(&reservation, stream).await;
+    assert!(matches!(transfer, Ok(Some(_))), "{transfer:?}");
+    unreachable(&orchestrator, "qc02").await;
+    orchestrator
+        .retire_network("net", "late export")
+        .await
+        .expect("retired");
+    let directory = crate::central_backup::network_dir(&root, "net");
+    let retired = contents(&directory);
+
+    let outcome = orchestrator
+        .finish_owner_backup(&job, reservation, transfer, std::time::Instant::now())
+        .await;
+    assert_eq!(outcome, OwnerBackupOutcome::default());
+    assert!(late_file.exists(), "the export's file is kept");
+    assert_eq!(contents(&directory), retired);
+    assert!(!directory.join(CATALOG_FILE).exists());
+    assert!(
+        !orchestrator
+            .state
+            .read()
+            .await
+            .owner_backups
+            .as_ref()
+            .expect("store")
+            .catalogs
+            .contains_key("net")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A tombstoned network that is registered again (as a release that
+/// predates tombstones would do) is never backed up, and a retire finishes
+/// from its tombstone: unloads and forgets it, takes no backup and leaves
+/// the tombstone as it was.
+#[tokio::test]
+async fn a_retired_network_registered_again_retires_again_from_its_tombstone() {
+    let root = temp_root("retire-again");
+    let (orchestrator, _owner, _) = running_network(&root).await;
+    let job = scheduled_job(&orchestrator).await;
+    let status = orchestrator.state.read().await.network_registry["net"].clone();
+    unreachable(&orchestrator, "qc02").await;
+    orchestrator
+        .retire_network("net", "first")
+        .await
+        .expect("retired");
+    let directory = crate::central_backup::network_dir(&root, "net");
+    let retired = contents(&directory);
+    {
+        let mut state = orchestrator.state.write().await;
+        state.network_registry.insert("net".to_owned(), status);
+        state.pending_commands.clear();
+    }
+
+    assert!(!orchestrator.run_owner_backup(&job).await);
+    assert_eq!(contents(&directory), retired, "no backup of it");
+    let again = orchestrator
+        .retire_network("net", "second")
+        .await
+        .expect("retired again")
+        .retirement
+        .expect("a retirement");
+    assert!(again.already_retired);
+    assert!(again.unloaded_nodes.contains(&"qc02".to_owned()));
+    assert_eq!(
+        tombstone(&root, "net").reason,
+        "first",
+        "the tombstone's own"
+    );
+    let state = orchestrator.state.read().await;
+    assert!(!state.network_registry.contains_key("net"));
+    assert_eq!(queued_for(&state, "qc02", "net"), vec![unload_type()]);
+    drop(state);
+    assert_eq!(contents(&directory), retired, "the tombstone is unchanged");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Review S2: a paused network whose owner is still at the step of its
+/// last confirmed backup is confirmed, never exported again (no file, no
+/// memory peak on the owner): the backup used is final.
+#[tokio::test]
+async fn a_paused_network_at_its_last_backup_is_confirmed_not_exported() {
+    let root = temp_root("retire-paused");
+    let (orchestrator, _owner, entry) = running_network(&root).await;
+    {
+        let mut state = orchestrator.state.write().await;
+        state
+            .network_registry
+            .get_mut("net")
+            .expect("registered")
+            .playing = false;
+        // The owner's report, as it runs the load it was issued.
+        let reported = state
+            .network_runtime_metrics
+            .get_mut("net")
+            .and_then(|metrics| metrics.get_mut("qc02"))
+            .expect("the owner reports net");
+        reported.playing = false;
+        reported.steps = entry.step;
+    }
+    // An export would fail at once: the owner is not reachable.
+    unreachable(&orchestrator, "qc02").await;
+    let directory = crate::central_backup::network_dir(&root, "net");
+    let mut before = file_names(&directory);
+    let retirement = orchestrator
+        .retire_network("net", "paused")
+        .await
+        .expect("retired")
+        .retirement
+        .expect("a retirement");
+    assert_eq!(
+        retirement.backup_used,
+        crate::central_backup::RETIRE_BACKUP_FINAL,
+        "the paused owner's last backup is current"
+    );
+    assert_eq!(retirement.last_backup_seq, entry.seq);
+    before.retain(|name| name != CATALOG_FILE);
+    let mut expected = before;
+    expected.extend([RETIRED_CATALOG_FILE.to_owned(), RETIRED_FILE.to_owned()]);
+    expected.sort();
+    assert_eq!(file_names(&directory), expected, "no new export");
+    let _ = std::fs::remove_dir_all(root);
+
+    // A paused network that stepped since its backup is exported (here it
+    // fails, so the newest confirmed backup is used instead).
+    let root = temp_root("retire-paused-moved");
+    let (orchestrator, _owner, entry) = running_network(&root).await;
+    {
+        let mut state = orchestrator.state.write().await;
+        state
+            .network_registry
+            .get_mut("net")
+            .expect("registered")
+            .playing = false;
+        // The owner's report, as it runs the load it was issued.
+        let reported = state
+            .network_runtime_metrics
+            .get_mut("net")
+            .and_then(|metrics| metrics.get_mut("qc02"))
+            .expect("the owner reports net");
+        reported.playing = false;
+        reported.steps = entry.step + 10;
+    }
+    unreachable(&orchestrator, "qc02").await;
+    let retirement = orchestrator
+        .retire_network("net", "paused, moved on")
+        .await
+        .expect("retired")
+        .retirement
+        .expect("a retirement");
+    assert_eq!(
+        retirement.backup_used,
+        crate::central_backup::RETIRE_BACKUP_LATEST
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Review B1: a catalog not in memory is read from disk before a backup
+/// starts; one that cannot be read refuses the backup and is left alone.
+#[tokio::test]
+async fn a_scheduled_backup_never_starts_a_fresh_catalog_over_one_on_disk() {
+    let root = temp_root("retire-catalog-disk");
+    let (orchestrator, _owner, entry) = running_network(&root).await;
+    let job = scheduled_job(&orchestrator).await;
+    let path = crate::central_backup::network_dir(&root, "net").join(CATALOG_FILE);
+    let take_catalog = async || {
+        orchestrator
+            .state
+            .write()
+            .await
+            .owner_backups
+            .as_mut()
+            .expect("store")
+            .catalogs
+            .remove("net")
+            .expect("a catalog")
+    };
+
+    let in_memory = take_catalog().await;
+    let OwnerBackupStart::Export(reservation) = orchestrator.start_owner_backup(&job).await else {
+        panic!("an export is due");
+    };
+    assert!(reservation.seq > entry.seq, "the catalog on disk was read");
+    {
+        let state = orchestrator.state.read().await;
+        let catalog = &state.owner_backups.as_ref().expect("store").catalogs["net"];
+        assert!(catalog.entry(entry.seq).is_some());
+        assert_eq!(catalog.entries.len(), in_memory.entries.len());
+    }
+
+    take_catalog().await;
+    std::fs::write(&path, b"{ damaged").expect("damage the catalog");
+    assert!(matches!(
+        orchestrator.start_owner_backup(&job).await,
+        OwnerBackupStart::Done(false)
+    ));
+    assert_eq!(std::fs::read(&path).expect("catalog"), b"{ damaged");
+    assert!(
+        !orchestrator
+            .state
+            .read()
+            .await
+            .owner_backups
+            .as_ref()
+            .expect("store")
+            .catalogs
+            .contains_key("net")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The management API's retire (`OperationKind::Retire`, authorised by its
+/// own Retire capability) takes the same path as the control RPC.
+#[tokio::test]
+async fn the_management_api_retires_through_the_same_path() {
+    let root = temp_root("retire-management");
+    let (orchestrator, _owner, entry) = running_network(&root).await;
+    unreachable(&orchestrator, "qc02").await;
+    orchestrator
+        .execute_management_operation("net", crate::management::OperationKind::Retire)
+        .await
+        .expect("retired");
+    let written = tombstone(&root, "net");
+    assert_eq!(written.reason, "retired through the management API");
+    assert_eq!(written.last_backup_seq, entry.seq);
+    let state = orchestrator.state.read().await;
+    assert!(!state.network_registry.contains_key("net"));
+    assert!(state.network_retired("net"));
+    assert_eq!(queued_for(&state, "qc02", "net"), vec![unload_type()]);
+    drop(state);
+    let status = orchestrator
+        .get_system_status(Request::new(StatusRequest {}))
+        .await
+        .expect("status")
+        .into_inner();
+    assert_eq!(
+        status.retired_networks,
+        vec!["net".to_owned()],
+        "published, so a web UI never steps or saves its copy"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

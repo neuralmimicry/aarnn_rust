@@ -508,9 +508,36 @@ where
 /// ([`crate::central_backup::LoadSeed`]), computed on the way so a central
 /// backup never rereads its file to describe it.
 pub async fn write_snapshot_stream_to_file_seeded<S>(
+    stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    write_snapshot_stream(stream, path, skip, true).await
+}
+
+/// [`write_snapshot_stream_to_file_seeded`] into a file that must not exist
+/// yet: an existing `path` is never replaced (the transfer fails instead).
+/// Central owner backups are written this way, so no backup file is ever
+/// overwritten.
+pub async fn write_snapshot_stream_to_new_file_seeded<S>(
+    stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    write_snapshot_stream(stream, path, skip, false).await
+}
+
+async fn write_snapshot_stream<S>(
     mut stream: S,
     path: &std::path::Path,
     skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+    replace: bool,
 ) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
 where
     S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
@@ -603,9 +630,21 @@ where
             .await
             .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
         drop(file);
-        tokio::fs::rename(&temp, path)
-            .await
-            .map_err(|error| format!("cannot rename to {}: {error}", path.display()))?;
+        if replace {
+            tokio::fs::rename(&temp, path)
+                .await
+                .map_err(|error| format!("cannot rename to {}: {error}", path.display()))?;
+        } else {
+            // A hard link never replaces a file already at `path`.
+            tokio::fs::hard_link(&temp, path).await.map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("{} already exists: it is never replaced", path.display())
+                } else {
+                    format!("cannot link to {}: {error}", path.display())
+                }
+            })?;
+            let _ = tokio::fs::remove_file(&temp).await;
+        }
         // Make the rename itself durable.
         if let Ok(directory) = tokio::fs::File::open(parent).await {
             let _ = directory.sync_all().await;
@@ -732,6 +771,38 @@ mod tests {
         assert!(error.contains("ended"), "{error}");
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Owner backups are written create-new: a file already at the path is
+    /// never replaced, and no temporary file is left behind.
+    #[tokio::test]
+    async fn a_new_file_write_never_replaces_an_existing_file() {
+        let expected = response("w".repeat(SNAPSHOT_TRANSFER_CHUNK_BYTES + 3));
+        let dir = temp_dir("new");
+        let path = dir.join("b00000001-l0.snapshot.json");
+        let chunks = || {
+            tokio_stream::iter(
+                SnapshotChunkEncoder::new(expected.clone())
+                    .map(Ok::<_, Status>)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        write_snapshot_stream_to_new_file_seeded(chunks(), &path, |_| false)
+            .await
+            .expect("written")
+            .expect("not skipped");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            expected.snapshot_json
+        );
+        std::fs::write(&path, b"an existing backup").expect("existing");
+        let error = write_snapshot_stream_to_new_file_seeded(chunks(), &path, |_| false)
+            .await
+            .expect_err("never replaced");
+        assert!(error.contains("never replaced"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("file"), b"an existing backup");
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

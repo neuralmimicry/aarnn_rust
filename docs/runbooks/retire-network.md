@@ -62,25 +62,48 @@ backup_used=final last_backup_seq=412 last_backup_sha256=... unloaded_nodes=qc02
 ```
 
 If you run the command again, the reply comes from the tombstone with
-`already_retired=true`, and nothing changes.
+`already_retired=true`. No backup is taken and the tombstone does not
+change. If the network was registered again in the meantime (for example
+under a release that predates tombstones), it is unloaded and forgotten
+again.
 
 A secured management API (`management_v1`) offers the same operation as
 `OperationKind.RETIRE`. It needs the `Retire` capability, which is
-control-level: holding `Operate` does not grant it. The web UI cannot
-retire a network.
+control-level. Holding `Operate` does not grant it, and neither does
+`NM_MANAGEMENT_PRINCIPALS`. Only the principals named in
+`NM_MANAGEMENT_RETIRE_PRINCIPALS` (comma-separated, empty by default) have
+it, and that list grants nothing else. The web UI cannot retire a network.
+
+The retire runs on the orchestrator as its own task. If the client gives
+up or its connection drops, the retire still runs to the end. Run the
+command again to see the result. The reply then comes from the tombstone.
 
 ## What the orchestrator does, in order
 
 1. **It refuses unless a backup is confirmed.** It first tries to take a
-   final backup of every layer from that layer's owner. While it does, it
-   holds the backup gate so that scheduled backups wait, and it takes no
-   cluster lock. If an owner cannot be reached, it uses that layer's
-   newest confirmed backup instead. Every backup file it names is checked
-   against its catalog's size and SHA-256. If any layer has no confirmed
-   backup, or a file fails the check, the retire is refused with
-   `FAILED_PRECONDITION ... nothing changed`. `backup_used` is `final`
-   when every layer's backup was taken or confirmed during this retire, and
-   `latest` otherwise. Final backups taken by a retire are never pruned.
+   final backup of every layer from that layer's owner:
+   - It holds this network's backup gate, so its scheduled backups wait.
+     Other networks' backups go on, and no cluster lock is held.
+   - Each owner gets `NM_RETIRE_BACKUP_TIMEOUT_SECS` (default 120 s), from
+     connecting to the end of the export, not the scheduled backups' 30
+     minutes. A scheduled backup of this network that is already running
+     is waited for within the same bound. If it takes longer, the retire is
+     refused with `UNAVAILABLE`, and nothing changes.
+   - A paused owner that is still at the step of its last confirmed
+     backup is not exported again. That backup is confirmed instead, so
+     the owner has no export memory peak. Any other owner is exported,
+     paused or not.
+   - If an owner cannot be reached or runs out of time, that layer's
+     newest confirmed backup is used instead.
+
+   Every backup file it names is checked against its catalog's size and
+   SHA-256. If any layer has no confirmed backup, or a file fails the
+   check, the retire is refused with `FAILED_PRECONDITION ... nothing
+   changed`. `backup_used` is `final` when every layer's backup was taken
+   or confirmed during this retire, and `latest` otherwise. Backup files
+   are always written as new files and never replace one already there.
+   From the moment the retire picks its restore points, the files it names
+   are never pruned.
 2. **It writes the tombstone** to `owner-backups/<network>/retired.json`.
    The tombstone records `retired_at_ms`, `reason`, `backup_used`,
    `last_backup_seq`, `last_backup_sha256`, every layer's restore point,
@@ -96,6 +119,14 @@ retire a network.
    runtime metrics, held payloads, load records, pins, alerts, and queued
    commands are all cleared. The cluster lock is held only for this
    in-memory step. No I/O or network call is made while it is held.
+5. **It renames the catalog** from `catalog.json` to
+   `catalog.retired.json` in the same directory. Nothing is deleted. A
+   release that predates tombstones then finds no catalog to restore from.
+   The catalog is never written again while the network is retired.
+
+A scheduled backup of the network that was waiting behind the retire, or
+an export that finishes after it, finds the network retired. It records
+nothing, writes no catalog, and removes no file.
 
 Networks on the stable-worker profile are refused, because their workers
 ignore a legacy unload. Retire them through a stable migration.
@@ -110,6 +141,11 @@ ignore a legacy unload. Retire them through a stable migration.
 - **Worker reports.** A worker that joins or heartbeats while still
   reporting the network is not registered for it. Its metrics are ignored,
   one `UnloadNetwork` is queued for it, and an `[alert]` is logged.
+- **The web UI's workspace copy.** `GetSystemStatus` lists the network
+  in `retired_networks`. A web UI that reads it leaves its local copy of
+  the network alone, as it does for a network the cluster runs. It does
+  not step it, and it does not save it over
+  `runtime/users/system/workspaces/<network>/latest.snapshot.json`.
 - **Startup (fleet) specs** with the retired id are handled as described
   next.
 
@@ -124,18 +160,20 @@ release was built from:
 ```
 
 At start, before any startup network registers, the orchestrator decides
-each retired id from what its spec declares:
+each retired id from what its spec declares. One digest decides: the
+`prepared_sha256` when the spec declares one, since the prepared copy is
+what is loaded, and otherwise the `source_sha256`. The same source
+prepared anew is therefore a new release.
 
-- **A new release.** The spec declares a `source_sha256` or
-  `prepared_sha256`, and none of its digests matches the retired
+- **A new release.** The deciding digest is none of the retired
   generation's. The retired generation's digests are its declared source,
   its prepared copy, and its backups. The old directory is renamed to
   `owner-backups/_retired/<network>-<YYYYMMDDTHHMMSSZ>/`, and nothing is
   deleted. An archive with the same name is never replaced. The new
   release then starts fresh, with no restore point.
-- **Stays retired.** The spec declares the same digest, or declares no
-  digest at all, or the tombstone cannot be read. The orchestrator logs an
-  `[alert]`, and the spec is not built or registered.
+- **Stays retired.** The deciding digest is the retired generation's, or
+  the spec declares no digest at all, or the tombstone cannot be read. The
+  orchestrator logs an `[alert]`, and the spec is not built or registered.
 
 A malformed digest in a spec stops the orchestrator at start.
 
@@ -154,6 +192,23 @@ aarnn_rust \
 The placeholder's spec does not declare the BANC source hashes. When the
 real connectome ships under the same id, its fleet spec must carry
 `source_sha256` and `prepared_sha256`. Without them it stays retired.
+
+Before the real connectome is released:
+
+1. **Move the web UI's copy aside.** A web UI that predates
+   `retired_networks`, or one that cannot reach the orchestrator, still
+   steps and saves its own copy of the placeholder. Pause the
+   `drosophila_banc_0` workspace in the web UI. Then move
+   `runtime/users/system/workspaces/drosophila_banc_0/latest.snapshot.json`
+   aside, renaming it rather than deleting it, so that the placeholder
+   cannot be restored from it.
+2. **Do not roll the orchestrator back past this release.** A release that
+   predates tombstones does not read `retired.json`. If you must roll back,
+   pause the network again afterwards. The rolled-back orchestrator does
+   not find `catalog.json`, so it does not restore the placeholder from
+   its backups. A worker that still reports the network does register it
+   again under the old release, which starts a new catalog in the same
+   directory.
 
 ## Other control actions: audit now, enforcement next
 
@@ -205,8 +260,15 @@ are not counted.
   prepared must register first.
 - A node keeps reporting the network until it applies its unload. Those
   reports are refused, as described above.
-- `_retired` is reserved as a directory name under the backup root, so no
-  network can use it as an id.
-- To undo a retire, do it by hand: stop the orchestrator, then move
-  `retired.json` out of the network's directory. The catalog and backups
-  next to it are intact.
+- `_retired` is reserved as a directory name under the backup root. A
+  network id that would map to it, such as `_retired` or `#retired`, gets
+  the directory `__retired` instead.
+- Tombstones live in the backup store. An orchestrator without
+  `NM_OWNER_BACKUP_DIR`, or one whose store cannot be opened or listed,
+  logs an `[alert]` at start, because it cannot enforce retired networks:
+  a worker reporting one registers it again. A `retired.json` that cannot
+  be read, including a dangling link, still retires its network.
+- To undo a retire, do it by hand. Stop the orchestrator, move
+  `retired.json` out of the network's directory, and rename
+  `catalog.retired.json` back to `catalog.json`. The backups next to them
+  are intact.

@@ -3,7 +3,7 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 use crate::distributed::proto::{
-    StatusRequest, distributed_neuromorphic_client::DistributedNeuromorphicClient,
+    StatusRequest, StatusResponse, distributed_neuromorphic_client::DistributedNeuromorphicClient,
 };
 use crate::engine::{EnginePayloadKind, EngineSpec, RunnerEngine};
 use crate::morphology_contract::{AxisAlignedBox, DisplayMode, DisplaySnapshot};
@@ -1574,12 +1574,20 @@ async fn orchestrator_network_ids(
         .await
         .context("failed to query orchestrator status")?
         .into_inner();
-    Ok(status
+    Ok(cluster_network_ids(status))
+}
+
+/// The networks a web UI leaves to the orchestrator: those it runs and those
+/// it retired. A retired network's local copy is never stepped or saved
+/// either, so it cannot come back from the web UI's workspace file.
+fn cluster_network_ids(status: StatusResponse) -> std::collections::BTreeSet<String> {
+    status
         .networks
         .into_iter()
         .map(|network| network.network_id)
+        .chain(status.retired_networks)
         .filter(|network_id| !network_id.trim().is_empty())
-        .collect())
+        .collect()
 }
 
 impl RuntimeManager {
@@ -5345,7 +5353,10 @@ mod persistence_tests {
         })
         .await
         .unwrap();
-        runtime.set_cluster_networks_for_test(&["shared-brain"]);
+        // The orchestrator runs "shared-brain" and retired "retired": the
+        // retired one is left alone the same way (see
+        // `a_retired_network_is_left_to_the_orchestrator`).
+        runtime.set_cluster_networks_for_test(&["shared-brain", "retired"]);
         let cluster = workspace(&runtime, "shared-brain").await;
         let local = workspace(&runtime, "local").await;
         wait_for("the cluster flag", || cluster.runs_in_cluster()).await;
@@ -5406,6 +5417,32 @@ mod persistence_tests {
         );
         assert_eq!(std::fs::read(cluster.manifest_path()).unwrap(), manifest);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A retired network is no longer in the orchestrator's `networks`: it
+    /// is still left to the orchestrator (never stepped, never saved), so
+    /// the web UI's copy cannot come back as `latest.snapshot.json`.
+    #[test]
+    fn a_retired_network_is_left_to_the_orchestrator() {
+        use crate::distributed::proto::NetworkStatus;
+        let ids = cluster_network_ids(StatusResponse {
+            networks: vec![
+                NetworkStatus {
+                    network_id: "shared-brain".to_owned(),
+                    ..Default::default()
+                },
+                NetworkStatus::default(),
+            ],
+            retired_networks: vec!["drosophila_banc_0".to_owned(), " ".to_owned()],
+            ..Default::default()
+        });
+        assert_eq!(
+            ids,
+            ["drosophila_banc_0", "shared-brain"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

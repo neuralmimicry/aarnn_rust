@@ -825,7 +825,8 @@ message NetworkRetirement {
   repeated string unloaded_nodes = 4;
   // The tombstone the orchestrator wrote.
   string tombstone_path = 5;
-  // The network was already retired: nothing changed.
+  // The network was already retired: no backup was taken and its tombstone
+  // is unchanged (any node still holding it is sent the unload again).
   bool already_retired = 6;
 }
 
@@ -844,6 +845,10 @@ message StatusResponse {
   // Whether this node has a control bearer configured
   // (NM_ORCHESTRATOR_BEARER_TOKEN or NM_MANAGEMENT_BEARER_TOKEN).
   bool control_bearer_configured = 6;
+  // Orchestrator: networks retired here (each has a tombstone). A web UI
+  // never steps or saves its own copy of one, as for a network the
+  // cluster runs.
+  repeated string retired_networks = 7;
 }
 
 // Control updates of one action that lacked a valid bearer.

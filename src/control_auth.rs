@@ -36,7 +36,7 @@ pub const AUDIT_LOG_INTERVAL: Duration = Duration::from_secs(600);
 /// A longer `authorization` value is refused unread.
 const MAX_BEARER_BYTES: usize = 4096;
 /// Bound on the (peer, action) rate-limit table.
-const AUDIT_KEYS_MAX: usize = 4096;
+pub const AUDIT_KEYS_MAX: usize = 4096;
 
 /// How a control update's bearer compares with the configured ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -162,7 +162,22 @@ pub struct AuditCount {
 #[derive(Default)]
 struct AuditState {
     last_logged: HashMap<(String, &'static str), Instant>,
+    /// When the "table full" line was last logged.
+    table_full_logged: Option<Instant>,
     counts: BTreeMap<(&'static str, Verdict), AuditCount>,
+}
+
+/// What to log for one audited control update.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum AuditLine {
+    /// The `[security]` line for this caller and action.
+    Log,
+    /// The rate-limit table is full of recent callers, so this caller's
+    /// line cannot be rate limited: one line says so instead, at most once
+    /// per [`AUDIT_LOG_INTERVAL`]. The update is counted all the same.
+    TableFull,
+    /// Nothing: this caller and action were logged recently.
+    Quiet,
 }
 
 /// A node's control-plane credentials and the audit of control updates
@@ -209,8 +224,8 @@ impl ControlAuth {
     }
 
     /// Count a control update `action` whose bearer was not valid. Returns
-    /// whether to log it: the first time for its (peer, action), then at
-    /// most once per [`AUDIT_LOG_INTERVAL`].
+    /// what to log: its line the first time for its (peer, action), then at
+    /// most once per [`AUDIT_LOG_INTERVAL`] (see [`AuditLine`]).
     pub fn record(
         &self,
         action: &'static str,
@@ -219,7 +234,7 @@ impl ControlAuth {
         node_id: Option<&str>,
         now: Instant,
         now_ms: u64,
-    ) -> bool {
+    ) -> AuditLine {
         let peer_label = peer.map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
         // The port changes with every connection: the host is the caller.
         let peer_key = peer.map_or_else(|| "unknown".to_owned(), |peer| peer.ip().to_string());
@@ -238,20 +253,26 @@ impl ControlAuth {
             .get(&key)
             .is_some_and(|logged| now.saturating_duration_since(*logged) < AUDIT_LOG_INTERVAL)
         {
-            return false;
+            return AuditLine::Quiet;
         }
         if audit.last_logged.len() >= AUDIT_KEYS_MAX {
             audit
                 .last_logged
                 .retain(|_, logged| now.saturating_duration_since(*logged) < AUDIT_LOG_INTERVAL);
             if audit.last_logged.len() >= AUDIT_KEYS_MAX {
-                // Still full of recent callers: the count goes on, the line
-                // waits (a flood of hosts never grows the table).
-                return false;
+                // Still full of recent callers: the count goes on and a
+                // flood of hosts never grows the table; one line says so.
+                if audit.table_full_logged.is_some_and(|logged| {
+                    now.saturating_duration_since(logged) < AUDIT_LOG_INTERVAL
+                }) {
+                    return AuditLine::Quiet;
+                }
+                audit.table_full_logged = Some(now);
+                return AuditLine::TableFull;
             }
         }
         audit.last_logged.insert(key, now);
-        true
+        AuditLine::Log
     }
 
     /// Every audited (action, verdict) with its count.
@@ -394,36 +415,57 @@ mod tests {
         let start = Instant::now();
         let peer = |port| Some(SocketAddr::from(([192, 168, 1, 30], port)));
         let other = Some(SocketAddr::from(([192, 168, 1, 31], 5000)));
-        assert!(auth.record("stop", Verdict::Missing, peer(40000), None, start, 1));
+        let record = |action, verdict, peer, node_id, now, now_ms| {
+            auth.record(action, verdict, peer, node_id, now, now_ms)
+        };
+        assert_eq!(
+            record("stop", Verdict::Missing, peer(40000), None, start, 1),
+            AuditLine::Log
+        );
         // Same host from another connection, same action: counted, quiet.
-        assert!(!auth.record(
-            "stop",
-            Verdict::Missing,
-            peer(40001),
-            Some("qc02"),
-            start,
-            2
-        ));
-        assert!(!auth.record(
-            "stop",
-            Verdict::Invalid,
-            peer(40002),
-            None,
-            start + AUDIT_LOG_INTERVAL - Duration::from_secs(1),
-            3
-        ));
+        assert_eq!(
+            record(
+                "stop",
+                Verdict::Missing,
+                peer(40001),
+                Some("qc02"),
+                start,
+                2
+            ),
+            AuditLine::Quiet
+        );
+        assert_eq!(
+            record(
+                "stop",
+                Verdict::Invalid,
+                peer(40002),
+                None,
+                start + AUDIT_LOG_INTERVAL - Duration::from_secs(1),
+                3
+            ),
+            AuditLine::Quiet
+        );
         // Another action, another host: logged.
-        assert!(auth.record("reset", Verdict::Missing, peer(40003), None, start, 4));
-        assert!(auth.record("stop", Verdict::Missing, other, None, start, 5));
+        assert_eq!(
+            record("reset", Verdict::Missing, peer(40003), None, start, 4),
+            AuditLine::Log
+        );
+        assert_eq!(
+            record("stop", Verdict::Missing, other, None, start, 5),
+            AuditLine::Log
+        );
         // Ten minutes later: logged again.
-        assert!(auth.record(
-            "stop",
-            Verdict::Missing,
-            peer(40004),
-            None,
-            start + AUDIT_LOG_INTERVAL,
-            6
-        ));
+        assert_eq!(
+            record(
+                "stop",
+                Verdict::Missing,
+                peer(40004),
+                None,
+                start + AUDIT_LOG_INTERVAL,
+                6
+            ),
+            AuditLine::Log
+        );
         let counts = auth.audit_counts();
         let stop_missing = counts
             .iter()
@@ -448,15 +490,43 @@ mod tests {
     fn a_flood_of_hosts_never_grows_the_rate_limit_table() {
         let auth = ControlAuth::default();
         let now = Instant::now();
-        for host in 0..(AUDIT_KEYS_MAX as u32 + 10) {
-            let peer = SocketAddr::from((std::net::Ipv4Addr::from(0x0a00_0000 + host), 1));
-            auth.record("new", Verdict::Missing, Some(peer), None, now, 0);
+        let host = |index: u32| {
+            Some(SocketAddr::from((
+                std::net::Ipv4Addr::from(0x0a00_0000 + index),
+                1,
+            )))
+        };
+        let mut lines = HashMap::<AuditLine, u32>::new();
+        for index in 0..(AUDIT_KEYS_MAX as u32 + 10) {
+            *lines
+                .entry(auth.record("new", Verdict::Missing, host(index), None, now, 0))
+                .or_default() += 1;
         }
+        assert_eq!(lines[&AuditLine::Log], AUDIT_KEYS_MAX as u32);
+        assert_eq!(
+            lines[&AuditLine::TableFull],
+            1,
+            "one line says the table is full, not one per caller"
+        );
+        assert_eq!(lines[&AuditLine::Quiet], 9);
+        // Ten minutes on, the table is freed and new callers log again.
+        assert_eq!(
+            auth.record(
+                "new",
+                Verdict::Missing,
+                host(u32::MAX >> 8),
+                None,
+                now + AUDIT_LOG_INTERVAL,
+                0
+            ),
+            AuditLine::Log
+        );
         let audit = auth.audit.lock().unwrap();
         assert!(audit.last_logged.len() <= AUDIT_KEYS_MAX);
         assert_eq!(
             audit.counts[&("new", Verdict::Missing)].count,
-            AUDIT_KEYS_MAX as u64 + 10
+            AUDIT_KEYS_MAX as u64 + 11,
+            "every update is counted"
         );
     }
 }

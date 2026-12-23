@@ -7028,20 +7028,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             .map_err(|error| anyhow::anyhow!(error))?;
         crate::management::required_management_grpc_tls()
             .map_err(|error| anyhow::anyhow!(error))?;
-        let mut policy = Policy::default();
-        for principal in std::env::var("NM_MANAGEMENT_PRINCIPALS")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|principal| !principal.is_empty())
-        {
-            policy.grant(principal, crate::management::Capability::Operate);
-            policy.grant(principal, crate::management::Capability::Read);
-            policy.grant(principal, crate::management::Capability::Reset);
-            policy.grant(principal, crate::management::Capability::Export);
-            // The control-level principals retire networks too.
-            policy.grant(principal, crate::management::Capability::Retire);
-        }
+        // Retiring a network is granted on its own list (empty by default):
+        // an operator is never a retirer by being an operator.
+        let policy = Policy::from_principal_lists(
+            &std::env::var(crate::management::MANAGEMENT_PRINCIPALS_ENV).unwrap_or_default(),
+            &std::env::var(crate::management::MANAGEMENT_RETIRE_PRINCIPALS_ENV).unwrap_or_default(),
+        );
         let state_path = std::env::var("NM_MANAGEMENT_STATE_PATH").map_err(|_| {
             anyhow::anyhow!("NM_MANAGEMENT_STATE_PATH is required when management_v1 is enabled")
         })?;
@@ -7263,6 +7255,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         // the store before any network is placed, then back up and watch.
         node.enable_owner_backups(config).await;
         node.spawn_owner_backup_task(shutdown_rx.clone());
+    } else if is_orchestrator {
+        // The tombstones live in the store: without it nothing is known
+        // to be retired.
+        nm_err!(
+            "[alert] Owner backups off (NM_OWNER_BACKUP_DIR unset): retired networks are not enforced, so a worker reporting one registers it again, and no network can be retired"
+        );
     }
 
     // Orchestrator runtime stalls, for the eviction stall discount (returns

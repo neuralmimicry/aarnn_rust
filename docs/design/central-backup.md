@@ -771,9 +771,20 @@ is [retire-network.md](../runbooks/retire-network.md). The retire first
 confirms a central backup: a final backup it takes itself, or else the
 newest confirmed one. It then writes `owner-backups/<network>/retired.json`,
 unloads the network from every holder, and the orchestrator forgets it.
+Its catalog is renamed to `catalog.retired.json`.
 The store does not load a tombstoned directory's catalog or restore its
 network. Worker reports do not re-register it. A startup spec for the same
-id is a new release only when it declares a `source_sha256` or
-`prepared_sha256` that differs from the retired generation's. In that case
-the old directory is moved to `owner-backups/_retired/<network>-<UTC>/`
-and the new release starts fresh. No file is deleted.
+id is a new release only when its deciding digest differs from the retired
+generation's. The deciding digest is `prepared_sha256` when the spec
+declares one, and `source_sha256` otherwise. In that case the old
+directory is moved to `owner-backups/_retired/<network>-<UTC>/` and the
+new release starts fresh. No file is deleted.
+
+Owner backups serialise per network, through a gate that each network has
+on its own. A backup that starts or finishes while its network is retired,
+being retired or no longer registered touches nothing. A fresh catalog is
+never started over one on disk: a catalog that is not in memory is read
+first, and one that cannot be read refuses the backup. Backup files are
+written as new files (a hard link from the temporary file) and never
+replace one already there. A retired network's catalog is never written
+again.
