@@ -710,18 +710,25 @@ pub(super) struct SparseLoad {
 /// For the weight matrices [`super::estimate_runner_memory`] models (input;
 /// forward and backward between each pair of the `layers` hidden layers;
 /// recurrent; output), each one that loads sparse, `None` for one that
-/// loads dense. Forward and backward matrices are always dense.
+/// loads dense. Forward and backward matrices are always dense. `density`:
+/// a matrix may load sparse by its density (M7.2b), as this build's import
+/// decides; without it, by the network's storage alone, as a worker that
+/// predates the density rule decides.
 pub(super) fn snapshot_sparse_loads(
     meta: &SnapshotMetadata,
     layers: usize,
+    density: bool,
 ) -> Vec<Option<SparseLoad>> {
     let layers = layers.max(1);
     let sparse = |m: &SnapshotMatrixMetadata| {
-        m.loads_sparse(&meta.net, meta.has_runtime_state)
-            .then(|| SparseLoad {
-                entries: m.sparse_entries(),
-                csr: m.csr_entries.is_some(),
-            })
+        match density {
+            true => m.loads_sparse(&meta.net, meta.has_runtime_state),
+            false => m.stores_sparse(&meta.net),
+        }
+        .then(|| SparseLoad {
+            entries: m.sparse_entries(),
+            csr: m.csr_entries.is_some(),
+        })
     };
     let mut out = vec![None; 3 * layers];
     out[0] = sparse(&meta.w_in);

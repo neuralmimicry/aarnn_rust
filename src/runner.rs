@@ -1472,7 +1472,7 @@ fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>
 #[cfg(test)]
 pub(crate) fn estimate_morphology_synapses(meta: &SnapshotMetadata) -> u64 {
     let (shapes, sizes) = snapshot_weight_shapes(meta);
-    let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
+    let loads = sparse::snapshot_sparse_loads(meta, sizes.len(), true);
     morphology_synapses_per_matrix(meta, &shapes, &loads)
         .into_iter()
         .fold(0, u64::saturating_add)
@@ -1491,7 +1491,8 @@ fn morphology_synapses_per_matrix(
     loads: &[Option<sparse::SparseLoad>],
 ) -> Vec<u64> {
     let none = vec![0; shapes.len()];
-    if !meta.loads_sparse() {
+    // Nothing loads sparse (on the path `loads` were decided for).
+    if loads.iter().all(Option::is_none) {
         return none;
     }
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -1636,17 +1637,39 @@ pub const LOAD_MEMORY_MODEL_LEGACY: u32 = 0;
 /// advertises every bit, and [`LOAD_MEMORY_MODEL_LEGACY`]'s to the rest: a
 /// worker that predates a bit takes the costlier path, and was OOM-killed
 /// when it was charged the cheaper one.
-pub const LOAD_MEMORY_MODEL_CURRENT: u32 = LOAD_MEMORY_MODEL_IMPORT_SHELL;
+pub const LOAD_MEMORY_MODEL_CURRENT: u32 =
+    LOAD_MEMORY_MODEL_IMPORT_SHELL | LOAD_MEMORY_MODEL_DENSITY_SPARSE;
+
+/// [`LOAD_MEMORY_MODEL_CURRENT`] bit: a nearly empty dense-stored matrix
+/// loads sparse by its density (M7.2b). A worker without it loads that
+/// matrix dense (BANC's empty 18,189-square recurrent matrix: 2.65 GB),
+/// though a density-sparse runner exports it as CSR under dense storage.
+pub const LOAD_MEMORY_MODEL_DENSITY_SPARSE: u32 = 2;
 
 /// [`estimate_runner_memory`] for a worker whose load path has the bits
 /// `model` (`LOAD_MEMORY_MODEL_*`); a bit this build does not know is
-/// ignored. Removing a bit never lowers the estimate.
+/// ignored. Removing a bit never lowers the estimate: each figure is the
+/// largest of the paths with at least `model`'s bits. The density rule
+/// alone does not order them: a small matrix above the crossover density
+/// is charged more sparse than dense, and only a sparse load is charged
+/// its morphology per synapse. A worker may then trust a peak estimated
+/// for fewer bits than its own (`load_command_bytes` in `distributed`).
 pub fn estimate_runner_memory_for(
     meta: &SnapshotMetadata,
     payload_bytes: u64,
     model: u32,
 ) -> RunnerMemoryEstimate {
-    estimate_runner_memory_breakdown_for(meta, payload_bytes, model).estimate()
+    let model = model & LOAD_MEMORY_MODEL_CURRENT;
+    (0..=LOAD_MEMORY_MODEL_CURRENT)
+        .filter(|&path| path & model == model && path & !LOAD_MEMORY_MODEL_CURRENT == 0)
+        .map(|path| estimate_runner_memory_breakdown_for(meta, payload_bytes, path).estimate())
+        .fold(RunnerMemoryEstimate::default(), |most, path| {
+            RunnerMemoryEstimate {
+                steady: most.steady.max(path.steady),
+                import_peak: most.import_peak.max(path.import_peak),
+                export_peak: most.export_peak.max(path.export_peak),
+            }
+        })
 }
 
 /// [`estimate_runner_memory`] item by item.
@@ -1712,9 +1735,10 @@ pub fn estimate_runner_memory_breakdown_for(
     model: u32,
 ) -> RunnerMemoryBreakdown {
     let import_shell = model & LOAD_MEMORY_MODEL_IMPORT_SHELL != 0;
+    let density = model & LOAD_MEMORY_MODEL_DENSITY_SPARSE != 0;
     let (shapes, sizes) = snapshot_weight_shapes(meta);
     // The matrices of `shapes` that load sparse; the others are dense.
-    let loads = sparse::snapshot_sparse_loads(meta, sizes.len());
+    let loads = sparse::snapshot_sparse_loads(meta, sizes.len(), density);
     let dense_shapes = || {
         shapes
             .iter()
@@ -1761,7 +1785,10 @@ pub fn estimate_runner_memory_breakdown_for(
                 .sum::<u64>(),
         );
     let cells_hidden: u64 = sizes.iter().sum();
-    let loads_sparse = meta.loads_sparse();
+    let loads_sparse = match density {
+        true => meta.loads_sparse(),
+        false => meta.loads_sparse_by_storage(),
+    };
     // The sparse per-cell rate was fitted on complete connectomes (sparse by
     // their storage); a network sparse only by its density keeps the dense
     // rate, which covers its cells' morphology.

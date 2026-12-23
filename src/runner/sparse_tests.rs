@@ -930,6 +930,48 @@ fn density_decides_storage_below_its_threshold_from_its_size() {
     );
 }
 
+/// Review of M7.2b: a density-sparse runner exports its matrix as CSR under
+/// dense storage. The current metadata charges it sparse, but a worker that
+/// predates the density rule loads it dense. Its estimate
+/// (`LOAD_MEMORY_MODEL_DENSITY_SPARSE` absent) charges that matrix dense, so
+/// an orchestrator can declare it what that worker allocates.
+#[test]
+fn a_worker_without_the_density_rule_is_charged_the_matrix_dense() {
+    let json = small_network(1, false, true, false);
+    let s = density_twin(&json, EVERY_MATRIX, 0);
+    assert!(s.rec_is_sparse(0));
+    let text = serde_json::to_string(&s.snapshot()).expect("snapshot json");
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.loads_sparse() && !meta.loads_sparse_by_storage());
+    let payload = text.len() as u64;
+    let item = |model: u32, wanted: &str| {
+        estimate_runner_memory_breakdown_for(&meta, payload, model)
+            .steady
+            .iter()
+            .find(|(item, _)| *item == wanted)
+            .map_or(0, |&(_, bytes)| bytes)
+    };
+    let without = LOAD_MEMORY_MODEL_IMPORT_SHELL;
+    let rec = meta.w_hh_rec[0];
+    let rec_dense = (rec.rows * rec.cols * 8) as u64;
+    assert!(rec_dense > 0);
+    assert!(
+        item(without, BREAKDOWN_DENSE_WEIGHTS)
+            >= item(LOAD_MEMORY_MODEL_CURRENT, BREAKDOWN_DENSE_WEIGHTS) + rec_dense
+    );
+    assert!(item(LOAD_MEMORY_MODEL_CURRENT, "sparse weight rows") > 0);
+    assert_eq!(item(without, "sparse weight rows"), 0);
+    for model in [without, LOAD_MEMORY_MODEL_LEGACY] {
+        let older = estimate_runner_memory_for(&meta, payload, model);
+        let current = estimate_runner_memory(&meta, payload);
+        // At least the current path's peak, by construction: on this small,
+        // dense fixture (a third of its cells) the sparse path is charged
+        // more, its morphology included.
+        assert!(older.import_peak >= current.import_peak, "model {model}");
+        assert!(older.steady >= current.steady, "model {model}");
+    }
+}
+
 /// The step's per-cell passes on Rayon (graded release and the sparse
 /// graded drive, the synaptic filter, short-term plasticity, threshold and
 /// homeostat decay, active dendrites, the sparse row walks) give the serial
@@ -1596,10 +1638,16 @@ fn the_legacy_load_path_is_charged_the_configured_runner() {
         let legacy = estimate_runner_memory_for(&meta, payload, LOAD_MEMORY_MODEL_LEGACY);
         let current = estimate_runner_memory(&meta, payload);
         assert!(legacy.import_peak >= current.import_peak, "{name}");
-        assert_eq!(legacy.steady, current.steady, "{name}");
-        // A snapshot that loads sparse imported into a shell on either path.
-        if meta.loads_sparse() {
-            assert_eq!(legacy, current, "{name}");
+        // A matrix sparse only by its density loads dense on older paths.
+        assert!(legacy.steady >= current.steady, "{name}");
+        // A snapshot sparse by its storage imported into a shell on either
+        // path.
+        if meta.loads_sparse_by_storage() {
+            assert_eq!(
+                legacy,
+                estimate_runner_memory_for(&meta, payload, LOAD_MEMORY_MODEL_IMPORT_SHELL),
+                "{name}"
+            );
         }
     }
 }

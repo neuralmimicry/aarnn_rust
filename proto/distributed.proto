@@ -546,8 +546,9 @@ message HeartbeatRequest {
   // The LoadNetwork path this worker takes, as bits of the memory model the
   // orchestrator charges loads by (LOAD_MEMORY_MODEL_* in the runner): 1 =
   // every snapshot imports into an import shell, without building the
-  // configured network first. Zero or absent: an older worker, which is
-  // declared the legacy charge (the costliest path).
+  // configured network first; 2 = a nearly empty dense matrix loads sparse
+  // by its density. Zero or absent: an older worker, which is declared the
+  // legacy charge (the costliest path).
   uint32 load_memory_model = 9;
 }
 
