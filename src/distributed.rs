@@ -1739,10 +1739,100 @@ fn reported_layers_keep_an_owner(
         .collect()
 }
 
+/// A command [`plan_backed_node_load`] planned for one node. Nothing is
+/// announced, recorded or charged to the copy-refresh slot until the caller
+/// sends it ([`Self::send`]). A load the node refused for lack of memory,
+/// and still lacks room for, is planned again on every placement pass and
+/// held back each time: it leaves no trace. Announcing and recording it on
+/// each pass logged "load layers ..." about 40 times a minute per refusing
+/// node, rewrote the node's load-source record (a new issue time, so a new
+/// record write) each pass, and could hold the network's one copy-refresh
+/// slot. A load already queued is recorded as before
+/// ([`Self::keep_queued`]), but not announced again.
+struct PlannedBackedLoad {
+    command: PendingCommand,
+    issue: Option<PlannedIssue>,
+}
+
+/// What sending a planned load records and announces.
+struct PlannedIssue {
+    record: crate::central_backup::LoadSourceRecord,
+    reason: crate::central_backup::LoadReason,
+    described: String,
+    hosted: Vec<u32>,
+    redundant: Vec<u32>,
+    warning: Option<String>,
+}
+
+impl PlannedBackedLoad {
+    /// A command sent as it is (the unload before a forced restore).
+    fn plain(command: PendingCommand) -> Self {
+        Self {
+            command,
+            issue: None,
+        }
+    }
+
+    /// The same load is already queued for `node_id`: it is recorded as
+    /// issued, as it is, and not announced again.
+    fn keep_queued(
+        self,
+        store: &mut crate::central_backup::OwnerBackupStore,
+        network_id: &str,
+        node_id: &str,
+    ) {
+        if let Some(issue) = self.issue {
+            store.set_record(network_id, node_id, issue.record);
+        }
+    }
+
+    /// The command to queue for `node_id`: the load is recorded as issued,
+    /// so a newer backup never changes what a healthy worker is expected to
+    /// run, and announced once, as it is sent.
+    fn send(
+        self,
+        store: &mut crate::central_backup::OwnerBackupStore,
+        network_id: &str,
+        node_id: &str,
+        copy_refresh_slot_free: &mut bool,
+    ) -> PendingCommand {
+        use crate::central_backup::LoadReason;
+        let Some(issue) = self.issue else {
+            return self.command;
+        };
+        if issue.reason == LoadReason::CopyRefresh {
+            *copy_refresh_slot_free = false;
+        }
+        nm_log!(
+            "[info] Network {} on {}: load layers {:?} (warm {:?}) from {} [{}]",
+            network_id,
+            node_id,
+            issue.hosted,
+            issue.redundant,
+            issue.described,
+            match issue.reason {
+                LoadReason::Restore => "restore",
+                LoadReason::KeepLiveState => "placement change, live state kept",
+                LoadReason::CopyRefresh => "warm copy refresh",
+                LoadReason::ForcedRestore => "operator forced restore, live state replaced",
+                LoadReason::AdoptLiveState => "live state adopted and kept",
+            }
+        );
+        if let Some(warning) = issue.warning {
+            match warning.strip_prefix(crate::central_backup::ALERT_PREFIX) {
+                Some(alert) => nm_err!("[alert] Network {} on {}: {}", network_id, node_id, alert),
+                None => nm_err!("[warn] Network {} on {}: {}", network_id, node_id, warning),
+            }
+        }
+        store.set_record(network_id, node_id, issue.record);
+        self.command
+    }
+}
+
 /// D7: the load fingerprint a node must report for its assignment of a
 /// network, and the command to queue when it must load
-/// ([`crate::central_backup::plan_load`]). The issued load is recorded, so
-/// a newer backup never changes what a healthy worker is expected to run.
+/// ([`crate::central_backup::plan_load`]). The planned command changes
+/// nothing until it is sent ([`PlannedBackedLoad::send`]).
 #[allow(clippy::too_many_arguments)]
 fn plan_backed_node_load(
     store: &mut crate::central_backup::OwnerBackupStore,
@@ -1755,9 +1845,9 @@ fn plan_backed_node_load(
     reported: Option<&NetworkResources>,
     reported_layers_owned: bool,
     queued: Option<u64>,
-    copy_refresh_slot_free: &mut bool,
+    copy_refresh_slot_free: bool,
     allow_placement_only: bool,
-) -> (u64, Option<PendingCommand>) {
+) -> (u64, Option<PlannedBackedLoad>) {
     let reported_layers = reported
         .map(|metrics| {
             let mut layers = metrics
@@ -1804,7 +1894,7 @@ fn plan_backed_node_load(
         reported_layers_owned,
         catalog: store.restore_catalog(network_id),
         copy_refresh_after: store.config.copy_refresh,
-        copy_refresh_slot_free: *copy_refresh_slot_free,
+        copy_refresh_slot_free,
         allow_placement_only,
         now_ms: now_ms(),
     });
@@ -1831,9 +1921,6 @@ fn plan_backed_node_load(
         }
     };
     forget_unavailable_alert(store, network_id, node_id);
-    if reason == LoadReason::CopyRefresh {
-        *copy_refresh_slot_free = false;
-    }
     let fingerprint = record.fingerprint;
     if reason == LoadReason::ForcedRestore
         && let PlannedSource::Backup(entry) = &source
@@ -1864,7 +1951,7 @@ fn plan_backed_node_load(
                 load_fingerprint: 0,
                 load_memory_bytes: 0,
             };
-            return (fingerprint, Some(unload.into()));
+            return (fingerprint, Some(PlannedBackedLoad::plain(unload.into())));
         }
         if reported == Some(fingerprint) || queued == Some(fingerprint) {
             store.set_record(network_id, node_id, record);
@@ -1920,29 +2007,20 @@ fn plan_backed_node_load(
             ),
         ),
     };
-    nm_log!(
-        "[info] Network {} on {}: load layers {:?} (warm {:?}) from {} [{}]",
-        network_id,
-        node_id,
-        hosted,
-        redundant,
-        described,
-        match reason {
-            LoadReason::Restore => "restore",
-            LoadReason::KeepLiveState => "placement change, live state kept",
-            LoadReason::CopyRefresh => "warm copy refresh",
-            LoadReason::ForcedRestore => "operator forced restore, live state replaced",
-            LoadReason::AdoptLiveState => "live state adopted and kept",
-        }
-    );
-    if let Some(warning) = warning {
-        match warning.strip_prefix(crate::central_backup::ALERT_PREFIX) {
-            Some(alert) => nm_err!("[alert] Network {} on {}: {}", network_id, node_id, alert),
-            None => nm_err!("[warn] Network {} on {}: {}", network_id, node_id, warning),
-        }
-    }
-    store.set_record(network_id, node_id, record);
-    (fingerprint, Some(pending))
+    (
+        fingerprint,
+        Some(PlannedBackedLoad {
+            command: pending,
+            issue: Some(PlannedIssue {
+                record,
+                reason,
+                described,
+                hosted: hosted.to_vec(),
+                redundant: redundant.to_vec(),
+                warning,
+            }),
+        }),
+    )
 }
 
 /// Whether `node_id` may already run the bytes of the forced backup
@@ -22958,7 +23036,7 @@ impl DistributedNode {
                             .and_then(|metrics| metrics.get(&node_id)),
                         true,
                         queued_load_fingerprint(pending_commands, &node_id, net_id),
-                        &mut copy_refresh_slot_free,
+                        copy_refresh_slot_free,
                         !inline_only_nodes.contains(&node_id),
                     )
                 });
@@ -23002,9 +23080,17 @@ impl DistributedNode {
                     net_id,
                     expected_load_fingerprint,
                 );
-                if let Some((_, command)) = backed_load {
-                    if let Some(command) = command.filter(|_| !pending_load_exists) {
-                        all_pending.push((node_id.clone(), command));
+                if let Some((_, planned)) = backed_load {
+                    if let Some(planned) = planned
+                        && let Some(store) = backed_loads.as_deref_mut()
+                    {
+                        if pending_load_exists {
+                            planned.keep_queued(store, net_id, &node_id);
+                        } else {
+                            let command =
+                                planned.send(store, net_id, &node_id, &mut copy_refresh_slot_free);
+                            all_pending.push((node_id.clone(), command));
+                        }
                     }
                 } else if !assignment_ready && !pending_load_exists {
                     let cmd = NetworkCommand {
@@ -23267,7 +23353,7 @@ impl DistributedNode {
                                 .and_then(|metrics| metrics.get(&node_id)),
                             reported_layers_owned.get(&node_id).copied().unwrap_or(true),
                             queued_load_fingerprint(pending_commands, &node_id, net_id),
-                            &mut copy_refresh_slot_free,
+                            copy_refresh_slot_free,
                             !inline_only_nodes.contains(&node_id),
                         )
                     });
@@ -23329,11 +23415,21 @@ impl DistributedNode {
                             refusal.load_fingerprint == 0
                                 || refusal.load_fingerprint == expected_load_fingerprint
                         });
-                    if let Some((_, command)) = backed_load {
-                        if let Some(command) =
-                            command.filter(|_| !pending_load_exists && !refused_here)
+                    if let Some((_, planned)) = backed_load {
+                        if let Some(planned) = planned
+                            && let Some(store) = backed_loads.as_deref_mut()
                         {
-                            all_pending.push((node_id.clone(), command));
+                            if pending_load_exists {
+                                planned.keep_queued(store, net_id, &node_id);
+                            } else if !refused_here {
+                                let command = planned.send(
+                                    store,
+                                    net_id,
+                                    &node_id,
+                                    &mut copy_refresh_slot_free,
+                                );
+                                all_pending.push((node_id.clone(), command));
+                            }
                         }
                     } else if !assignment_ready && !pending_load_exists && !refused_here {
                         let cmd = NetworkCommand {
@@ -43573,6 +43669,76 @@ mod central_backup_tests {
             })
     }
 
+    /// A planned load leaves no trace until it is sent. A load held back on
+    /// every placement pass (the node refused it for lack of memory and
+    /// still lacks room) is not recorded and not announced; sending it
+    /// records it; once it is queued nothing more is planned.
+    #[test]
+    fn a_planned_load_changes_nothing_until_it_is_sent() {
+        use crate::central_backup::OwnerBackupStore;
+        let root = temp_root("planned-unsent");
+        let (mut store, errors) =
+            OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert!(errors.is_empty(), "{errors:?}");
+        let held = Arc::new(HeldNetworkPayload::prepare("{}".to_owned()));
+        let status = NetworkStatus {
+            network_id: "net".to_owned(),
+            num_layers: 2,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            ..Default::default()
+        };
+        let plan = |store: &mut OwnerBackupStore, queued: Option<u64>| {
+            plan_backed_node_load(
+                store,
+                "net",
+                "qc03",
+                &[0, 1],
+                &[],
+                &status,
+                &held,
+                None,
+                true,
+                queued,
+                true,
+                true,
+            )
+        };
+        let (fingerprint, planned) = plan(&mut store, None);
+        assert_ne!(fingerprint, 0);
+        assert!(planned.is_some(), "the held payload is to be loaded");
+        drop(planned);
+        assert!(store.record("net", "qc03").is_none());
+        assert!(store.take_dirty_load_sources().is_none());
+
+        // The next pass plans the same load; sent, it is recorded.
+        let (again, planned) = plan(&mut store, None);
+        assert_eq!(again, fingerprint);
+        let mut copy_refresh_slot_free = true;
+        let command = planned.expect("planned again").send(
+            &mut store,
+            "net",
+            "qc03",
+            &mut copy_refresh_slot_free,
+        );
+        assert_eq!(command.load_fingerprint(), Some(fingerprint));
+        assert!(
+            copy_refresh_slot_free,
+            "a restore takes no copy-refresh slot"
+        );
+        assert_eq!(
+            store.record("net", "qc03").map(|record| record.fingerprint),
+            Some(fingerprint)
+        );
+        assert!(store.take_dirty_load_sources().is_some());
+
+        // Queued: nothing more to send, and nothing recorded again.
+        let (queued, planned) = plan(&mut store, Some(fingerprint));
+        assert_eq!(queued, fingerprint);
+        assert!(planned.is_none());
+        assert!(store.take_dirty_load_sources().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[cfg(all(feature = "growth3d", feature = "morpho"))]
     fn step_runner(runner: &mut Runner, steps: std::ops::Range<usize>, salt: u64) {
         use crate::runner::ownership_tests::drive;
