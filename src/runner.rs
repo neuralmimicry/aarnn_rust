@@ -1115,6 +1115,16 @@ pub struct SnapshotMetadata {
     /// Bytes the JSON decoder holds for the presence matrices given as
     /// dense `data`, whichever way their weights load.
     pub presence_dense_decoded_bytes: u64,
+    /// Upper bound of the heap the full decode gives the stored morphology
+    /// (`runtime_state.morph`), counted as the metadata pass skips it
+    /// ([`DecodedFootprint`]); 0 without one.
+    pub decoded_morph_bytes: u64,
+    /// Upper bound of the heap the full decode gives everything else the
+    /// estimate does not model item by item: the rest of the runtime
+    /// state, the topology, the procedural reconstruction, the skull
+    /// membrane, the electrical junction lists and the connectome labels
+    /// ([`DecodedFootprint`]). A shared-brain checkpoint's bulk is here.
+    pub decoded_rest_bytes: u64,
     /// Whether the snapshot stores a morphology (`runtime_state.morph`),
     /// which the import restores.
     pub stores_morphology: bool,
@@ -1123,12 +1133,272 @@ pub struct SnapshotMetadata {
     pub has_runtime_state: bool,
 }
 
-/// Whether a snapshot stores its morphology (`runtime_state.morph`); the
-/// rest of the runtime state is skipped.
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
+/// A snapshot's runtime state as the metadata pass sees it: whether it
+/// stores a morphology (`runtime_state.morph`), and what the full decode
+/// gives it and the rest ([`DecodedFootprint`]), nothing stored.
+#[derive(Default)]
 struct SnapshotRuntimeStateMetadata {
-    morph: Option<serde::de::IgnoredAny>,
+    morph: Option<DecodedFootprint>,
+    rest: u64,
+}
+
+impl<'de> Deserialize<'de> for SnapshotRuntimeStateMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = SnapshotRuntimeStateMetadata;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a runtime state object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut state = SnapshotRuntimeStateMetadata::default();
+                while let Some(key) = map.next_key::<FootprintKey>()? {
+                    let value = map.next_value::<DecodedFootprint>()?;
+                    if key.is_morph {
+                        state.morph = Some(value);
+                    } else {
+                        state.rest = state.rest.saturating_add(value.bytes());
+                    }
+                }
+                Ok(state)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+/// An upper bound of the heap the full decode gives a JSON value that the
+/// metadata pass does not otherwise read, counted as the decoder walks it
+/// (nothing is stored, so it costs about what skipping it does).
+///
+/// - A scalar is charged 8 bytes in its parent (an `f64`, a `u64` or an
+///   enum at most); a string or a vector, a 24-byte header, and the
+///   string its bytes on the heap.
+/// - A vector's elements are charged at the capacity that growth by
+///   doubling leaves after one push at a time (the decoder knows no length
+///   ahead): `len.next_power_of_two()`, at least 4, times its largest
+///   element.
+/// - An object is a struct, its fields inline, unless its keys are all
+///   integers or it has more than 64 of them. It is then a map: a hash
+///   table at load factor 7/8 of 24-byte keys beside its largest value, a
+///   control byte a bucket, and its keys' bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecodedFootprint {
+    /// Bytes in the parent: the value itself, or its container's header.
+    inline: u64,
+    /// Bytes on the heap beneath it.
+    heap: u64,
+}
+
+impl DecodedFootprint {
+    const SCALAR: Self = Self { inline: 8, heap: 0 };
+    const HEADER: u64 = 24;
+    /// More entries than this: an object is a map.
+    const STRUCT_MAX_FIELDS: u64 = 64;
+
+    pub(crate) fn bytes(self) -> u64 {
+        self.inline.saturating_add(self.heap)
+    }
+
+    fn string(len: u64) -> Self {
+        Self {
+            inline: Self::HEADER,
+            heap: len,
+        }
+    }
+
+    fn vector(len: u64, largest: u64, heap: u64) -> Self {
+        let capacity = match len {
+            0 => 0,
+            n => n.next_power_of_two().max(4),
+        };
+        Self {
+            inline: Self::HEADER,
+            heap: capacity.saturating_mul(largest).saturating_add(heap),
+        }
+    }
+
+    /// An object of `entries` whose keys take `key_bytes`, all integers when
+    /// `integer_keys`; `inline` and `heap` are its values' sums, `largest`
+    /// the largest value's inline bytes.
+    fn object(
+        entries: u64,
+        integer_keys: bool,
+        key_bytes: u64,
+        inline: u64,
+        largest: u64,
+        heap: u64,
+    ) -> Self {
+        if entries == 0 || (!integer_keys && entries <= Self::STRUCT_MAX_FIELDS) {
+            return Self { inline, heap };
+        }
+        let buckets = entries
+            .saturating_mul(8)
+            .div_ceil(7)
+            .next_power_of_two()
+            .max(4);
+        let slot = Self::HEADER.saturating_add(largest);
+        Self {
+            inline: 2 * Self::HEADER,
+            heap: buckets
+                .saturating_mul(slot.saturating_add(1))
+                .saturating_add(16)
+                .saturating_add(key_bytes)
+                .saturating_add(heap),
+        }
+    }
+
+    /// The footprint of a value already decoded (`connectome_labels`).
+    pub(crate) fn of_value(value: &serde_json::Value) -> Self {
+        use serde_json::Value;
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Self::SCALAR,
+            Value::String(text) => Self::string(text.len() as u64),
+            Value::Array(items) => {
+                let (largest, heap) =
+                    items
+                        .iter()
+                        .map(Self::of_value)
+                        .fold((0u64, 0u64), |(largest, heap), item| {
+                            (largest.max(item.inline), heap.saturating_add(item.heap))
+                        });
+                Self::vector(items.len() as u64, largest, heap)
+            }
+            Value::Object(fields) => {
+                let mut integer_keys = true;
+                let (mut key_bytes, mut inline, mut largest, mut heap) = (0u64, 0u64, 0u64, 0u64);
+                for (key, field) in fields {
+                    integer_keys &= is_integer_key(key);
+                    key_bytes = key_bytes.saturating_add(key.len() as u64);
+                    let field = Self::of_value(field);
+                    inline = inline.saturating_add(field.inline);
+                    largest = largest.max(field.inline);
+                    heap = heap.saturating_add(field.heap);
+                }
+                Self::object(
+                    fields.len() as u64,
+                    integer_keys,
+                    key_bytes,
+                    inline,
+                    largest,
+                    heap,
+                )
+            }
+        }
+    }
+}
+
+fn is_integer_key(key: &str) -> bool {
+    let digits = key.strip_prefix('-').unwrap_or(key);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// An object key as [`DecodedFootprint`] needs it: its length, whether it
+/// is an integer, and whether it is `morph`, without allocating.
+struct FootprintKey {
+    len: u64,
+    integer: bool,
+    is_morph: bool,
+}
+
+impl<'de> Deserialize<'de> for FootprintKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Key;
+        impl serde::de::Visitor<'_> for Key {
+            type Value = FootprintKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object key")
+            }
+            fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
+                Ok(FootprintKey {
+                    len: key.len() as u64,
+                    integer: is_integer_key(key),
+                    is_morph: key == "morph",
+                })
+            }
+        }
+        deserializer.deserialize_str(Key)
+    }
+}
+
+impl<'de> Deserialize<'de> for DecodedFootprint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Census;
+        impl<'de> serde::de::Visitor<'de> for Census {
+            type Value = DecodedFootprint;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(DecodedFootprint::SCALAR)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(DecodedFootprint::SCALAR)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(DecodedFootprint::SCALAR)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(DecodedFootprint::SCALAR)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DecodedFootprint::SCALAR)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(DecodedFootprint::SCALAR)
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                DecodedFootprint::deserialize(deserializer)
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(DecodedFootprint::string(text.len() as u64))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (mut len, mut largest, mut heap) = (0u64, 0u64, 0u64);
+                while let Some(item) = seq.next_element::<DecodedFootprint>()? {
+                    len += 1;
+                    largest = largest.max(item.inline);
+                    heap = heap.saturating_add(item.heap);
+                }
+                Ok(DecodedFootprint::vector(len, largest, heap))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut integer_keys = true;
+                let (mut entries, mut key_bytes, mut inline, mut largest, mut heap) =
+                    (0u64, 0u64, 0u64, 0u64, 0u64);
+                while let Some(key) = map.next_key::<FootprintKey>()? {
+                    let field = map.next_value::<DecodedFootprint>()?;
+                    entries += 1;
+                    integer_keys &= key.integer;
+                    key_bytes = key_bytes.saturating_add(key.len);
+                    inline = inline.saturating_add(field.inline);
+                    largest = largest.max(field.inline);
+                    heap = heap.saturating_add(field.heap);
+                }
+                Ok(DecodedFootprint::object(
+                    entries,
+                    integer_keys,
+                    key_bytes,
+                    inline,
+                    largest,
+                    heap,
+                ))
+            }
+        }
+        deserializer.deserialize_any(Census)
+    }
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1137,6 +1407,14 @@ struct SnapshotMetadataRaw {
     runtime_state: Option<SnapshotRuntimeStateMetadata>,
     net: Option<serde_json::Value>,
     connectome_labels: Option<serde_json::Value>,
+    // What the estimate does not model item by item, counted
+    // ([`SnapshotMetadata::decoded_rest_bytes`]).
+    topo: Option<DecodedFootprint>,
+    procedural_reconstruction: Option<DecodedFootprint>,
+    procedural_reconstruction_error: Option<DecodedFootprint>,
+    procedural_reconstruction_budget: Option<DecodedFootprint>,
+    skull_membrane: Option<DecodedFootprint>,
+    w_gap_sparse: Option<DecodedFootprint>,
     t: usize,
     t_ms: f64,
     w_in: SnapshotMatrixMetadata,
@@ -1321,16 +1599,21 @@ pub struct RunnerMemoryEstimate {
     /// High-water mark while the loaded runner writes a full snapshot
     /// (`export_network_json`: the `snapshot()` copy plus its pretty JSON).
     pub export_peak: u64,
+    /// What is live beside the snapshot's text while it is decoded: the
+    /// whole decoded snapshot and the runner the import fills, before the
+    /// import ([`RunnerMemoryBreakdown::import_decoded`]).
+    pub decoded: u64,
 }
 
 impl RunnerMemoryEstimate {
     /// High-water mark of a load that first reads the snapshot's
-    /// `payload_bytes` of text: the text and its decoded copy, then (text
-    /// freed) the import on top of the decoded copy.
+    /// `payload_bytes` of text: the text beside its decoded copy and the
+    /// runner the import fills, or (text freed) the import, whichever is
+    /// higher. An upper bound on its own, without the payload floor
+    /// ([`Self::worker_load_peak`]).
     pub fn load_peak_with_text(&self, payload_bytes: u64) -> u64 {
         self.import_peak
-            .saturating_sub(self.steady)
-            .saturating_add(self.steady.max(payload_bytes))
+            .max(self.decoded.saturating_add(payload_bytes))
     }
 
     /// The peak a worker's `LoadNetwork` of this checkpoint is charged: the
@@ -1358,11 +1641,16 @@ pub const WORKER_LOAD_PEAK_PAYLOAD_MULTIPLE: u64 = 8;
 /// boutons and synaptic gaps) or builds one (`rebuild_morphology`), a few
 /// hundred bytes a synapse either way. The per-cell term was fitted on
 /// small designed networks and on the shared brain's 11 Dec 2026 audit,
-/// before its morphology grew. The metadata pass also skips the 3D topology
-/// (`topo`), the procedural reconstruction, the skull membrane, the rest of
-/// the runtime state, sparse gap junctions and the connectome labels. A
-/// checkpoint whose bulk is those sections is charged little more than its
-/// text.
+/// before its morphology grew.
+///
+/// The metadata pass counts what the full decode gives the sections it
+/// does not model item by item ([`DecodedFootprint`]): the 3D topology
+/// (`topo`), the procedural reconstruction, the skull membrane, the
+/// runtime state with its stored morphology, sparse gap junctions and the
+/// connectome labels. The text phase of a load, the text beside its
+/// decoded copy, is then an upper bound on its own. What the import builds
+/// from a dense load's stored morphology (segments, boutons, synaptic gaps,
+/// routing caches) is still charged only through the per-cell term.
 ///
 /// On 20 Dec 2026 the shared brain's 2,870 MB checkpoint (dense, with a
 /// stored morphology) was charged 7,914 MB, 2.76 times its payload. The load
@@ -1606,9 +1894,16 @@ impl RunnerMemoryBreakdown {
             steady: breakdown_sum(&self.steady),
             import_peak: breakdown_sum(&self.import_built).max(breakdown_sum(&self.import_decoded)),
             export_peak: breakdown_sum(&self.export),
+            decoded: breakdown_sum(&self.import_decoded),
         }
     }
 }
+
+/// [`RunnerMemoryBreakdown::import_built`] and
+/// [`RunnerMemoryBreakdown::import_decoded`] item: the decoded snapshot
+/// outside its matrices and morphology
+/// ([`SnapshotMetadata::decoded_rest_bytes`]).
+pub const BREAKDOWN_DECODED_REST: &str = "decoded snapshot outside the matrices";
 
 /// [`RunnerMemoryBreakdown::steady`] item: the dense weights, which the
 /// import moves out of the decoded snapshot (so `import_built` leaves it
@@ -1706,6 +2001,7 @@ fn estimate_runner_memory_for(
                 steady: most.steady.max(path.steady),
                 import_peak: most.import_peak.max(path.import_peak),
                 export_peak: most.export_peak.max(path.export_peak),
+                decoded: most.decoded.max(path.decoded),
             }
         })
 }
@@ -1713,11 +2009,8 @@ fn estimate_runner_memory_for(
 /// The peak a worker whose load path has the bits `model` is charged for
 /// loading a checkpoint of `payload_bytes` with `meta`: the largest
 /// [`RunnerMemoryEstimate::worker_load_peak`] of the paths with at least
-/// `model`'s bits, each on its own path's estimate. The peak of the
-/// componentwise largest estimate would mix paths:
-/// [`RunnerMemoryEstimate::load_peak_with_text`] falls as `steady` rises
-/// while `steady` is below the payload, so one path's import peak beside
-/// another's larger steady figure can fall below either path's peak.
+/// `model`'s bits, each on its own path's estimate, never a mix of the
+/// paths' figures.
 pub fn worker_load_peak_for(meta: &SnapshotMetadata, payload_bytes: u64, model: u32) -> u64 {
     load_paths_with(model)
         .map(|path| {
@@ -1946,10 +2239,18 @@ pub fn estimate_runner_memory_breakdown_for(
     // On top of the morphology it ends up holding: the build's working
     // space, or the decoded copy of the stored one, whose vectors grew by
     // doubling (counted as a second copy, unmeasured).
-    let morph_transient = morph_synapses.saturating_mul(match meta.stores_morphology {
-        true => ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE,
-        false => ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE,
-    });
+    // The decoded copy of a stored morphology is at least what its decode
+    // gives it (`decoded_morph_bytes`, counted also when its synapses are
+    // not charged: a network that loads dense).
+    let morph_transient = match meta.stores_morphology {
+        true => morph_synapses
+            .saturating_mul(ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE)
+            .max(meta.decoded_morph_bytes),
+        false => morph_synapses.saturating_mul(ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE),
+    };
+    // The decoded snapshot outside its matrices and morphology, which the
+    // import moves into the runner or drops: live at both moments.
+    let decoded_rest = meta.decoded_rest_bytes;
     let mut import_built = vec![
         ("decoded dense weights and presence", decoded_dense),
         (initial_item, initial),
@@ -1967,9 +2268,18 @@ pub fn estimate_runner_memory_breakdown_for(
         },
         morph_transient,
     ));
+    import_built.push((BREAKDOWN_DECODED_REST, decoded_rest));
     let import_decoded = vec![
         ("decoded dense weights and presence", decoded_dense),
         ("decoded CSR matrices and presence", decoded_csr),
+        (
+            "decoded stored morphology",
+            match meta.stores_morphology {
+                true => morph_transient,
+                false => 0,
+            },
+        ),
+        (BREAKDOWN_DECODED_REST, decoded_rest),
         (initial_item, initial),
     ];
     // The export: a copy of the weights and presence counters (dense, or
@@ -2125,6 +2435,29 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         .as_object()
         .map(|object| object.keys().cloned().collect())
         .unwrap_or_default();
+    let decoded_morph_bytes = raw
+        .runtime_state
+        .as_ref()
+        .and_then(|state| state.morph)
+        .map_or(0, DecodedFootprint::bytes);
+    let decoded_rest_bytes = [
+        raw.topo,
+        raw.procedural_reconstruction,
+        raw.procedural_reconstruction_error,
+        raw.procedural_reconstruction_budget,
+        raw.skull_membrane,
+        raw.w_gap_sparse,
+        raw.connectome_labels
+            .as_ref()
+            .map(DecodedFootprint::of_value),
+    ]
+    .into_iter()
+    .flatten()
+    .map(DecodedFootprint::bytes)
+    .fold(
+        raw.runtime_state.as_ref().map_or(0, |state| state.rest),
+        u64::saturating_add,
+    );
     let mut profile_source = serde_json::Map::new();
     profile_source.insert("net".to_owned(), net_value.clone());
     if let Some(labels) = raw.connectome_labels {
@@ -2266,6 +2599,8 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         w_out: raw.w_out,
         presence_csr_decoded_bytes,
         presence_dense_decoded_bytes,
+        decoded_morph_bytes,
+        decoded_rest_bytes,
         stores_morphology: raw
             .runtime_state
             .as_ref()

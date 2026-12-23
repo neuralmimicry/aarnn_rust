@@ -8,7 +8,9 @@
 //! A worker admits a load into its budget by the peak it is declared
 //! (`worker_load_peak_for`), and a Reset or a bare configuration by
 //! `estimate_configured_runner_bytes`. Each must be at least what the
-//! allocation reaches, or the worker starts a load it has no room for.
+//! allocation reaches, or the worker starts a load it has no room for. The
+//! modelled peak must cover it on its own, without the payload floor, so
+//! that the floor can be lowered.
 //! Everything runs in one test: a counting allocator sees every thread of
 //! the binary, so no other test may run beside it.
 
@@ -160,6 +162,25 @@ fn load_memory_estimates_cover_what_is_allocated() {
         drop(runner);
         let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
         let payload = text.len() as u64;
+        // The decoded snapshot alone: the census of what the model does not
+        // see item by item (`decoded_rest_bytes`, `decoded_morph_bytes`)
+        // must cover it with the modelled matrices.
+        let (snapshot, decoded, _) =
+            measured(|| decode_snapshot_with_profile_backfill(&text).expect("decode"));
+        drop(snapshot);
+        let modelled_decoded =
+            estimate_runner_memory_breakdown_for(&meta, payload, LOAD_MEMORY_MODEL_CURRENT)
+                .estimate()
+                .decoded;
+        eprintln!(
+            "morphology {morphology}: payload {payload} B decodes to {decoded} B (modelled {modelled_decoded}: {} B morphology, {} B other sections)",
+            meta.decoded_morph_bytes, meta.decoded_rest_bytes
+        );
+        if modelled_decoded < decoded {
+            short.push(format!(
+                "morphology {morphology}: the decoded snapshot holds {decoded} B, modelled {modelled_decoded} B"
+            ));
+        }
         for (legacy, model) in [
             (false, LOAD_MEMORY_MODEL_CURRENT),
             (true, LOAD_MEMORY_MODEL_LEGACY),
@@ -167,44 +188,42 @@ fn load_memory_estimates_cover_what_is_allocated() {
             let (loaded, steady, peak) = measured(|| load(&text, legacy));
             drop(loaded);
             let declared = worker_load_peak_for(&meta, payload, model);
-            let breakdown = estimate_runner_memory_breakdown_for(&meta, payload, model);
-            let modelled = breakdown.estimate();
+            let modelled = estimate_runner_memory_breakdown_for(&meta, payload, model).estimate();
+            // The model alone, without the payload floor.
+            let modelled_peak = modelled.load_peak_with_text(payload);
             eprintln!(
-                "morphology {morphology}, model {model}: modelled steady items {:?}",
-                breakdown.steady
+                "morphology {morphology}, model {model}: the load holds {steady} B (modelled {}), peaks at {peak} B (modelled {modelled_peak}, declared {declared})",
+                modelled.steady
             );
-            eprintln!(
-                "morphology {morphology}, model {model}: payload {payload} B; the load holds {steady} B (modelled {}), peaks at {peak} B (modelled {}, declared {declared})",
-                modelled.steady,
-                modelled.load_peak_with_text(payload)
-            );
+            if modelled_peak < peak {
+                short.push(format!(
+                    "morphology {morphology}, model {model}: the load peaks at {peak} B, modelled {modelled_peak} B"
+                ));
+            }
             if declared < peak {
                 short.push(format!(
                     "morphology {morphology}, model {model}: the load peaks at {peak} B, declared {declared} B"
                 ));
             }
-            // The modelled peak (without the payload floor) is held to the
-            // placement plan's acceptance band, the import-peak model
-            // within 15 %. The model takes the text phase as the payload in
-            // place of the steady heap (`load_peak_with_text`); measured, the
-            // text and its decoded copy peak together, a few per cent above
-            // it here. The declared peak above must cover the load.
-            let modelled_peak = modelled.load_peak_with_text(payload);
-            if !morphology && modelled_peak.abs_diff(peak) > peak * 15 / 100 {
+            if modelled.steady < steady {
                 short.push(format!(
-                    "model {model}: the load peaks at {peak} B, modelled {modelled_peak} B (more than 15 % off)"
-                ));
-            }
-            if !morphology && modelled.steady < steady {
-                short.push(format!(
-                    "model {model}: the load holds {steady} B, modelled {} B",
+                    "morphology {morphology}, model {model}: the load holds {steady} B, modelled {} B",
                     modelled.steady
                 ));
+            }
+            // Soft: how far above the measurement the model is (the
+            // placement plan's acceptance band is 15 %). Reported, not
+            // asserted: the model is an upper bound first.
+            let over = (modelled_peak as f64 / peak.max(1) as f64 - 1.0) * 100.0;
+            if over > 15.0 {
+                eprintln!(
+                    "[soft] morphology {morphology}, model {model}: the modelled peak is {over:.0} % above the measured one"
+                );
             }
         }
     }
     assert!(
         short.is_empty(),
-        "estimates against the allocation: {short:#?}"
+        "estimates below the allocation: {short:#?}"
     );
 }

@@ -978,31 +978,26 @@ fn a_worker_without_the_density_rule_is_charged_the_matrix_dense() {
 
 /// Second review of the stack, finding 5: the peak a worker is charged is
 /// the largest of its paths' peaks, each on its own path's estimate. The
-/// componentwise largest estimate mixes paths, and its peak can fall below
-/// a path's: `load_peak_with_text` falls as `steady` rises below the
-/// payload.
+/// peak (`load_peak_with_text`) is the text beside the decoded snapshot,
+/// or the import, whichever is higher: it rises with each figure, so the
+/// largest path's peak is the most any mix of the paths' figures gives.
 #[test]
 fn a_worker_is_charged_its_largest_paths_peak() {
     let a = RunnerMemoryEstimate {
         steady: 10,
         import_peak: 100,
         export_peak: 0,
+        decoded: 40,
     };
     let b = RunnerMemoryEstimate {
         steady: 60,
         import_peak: 105,
         export_peak: 0,
-    };
-    // What `estimate_runner_memory_for` gives for the two paths.
-    let mixed = RunnerMemoryEstimate {
-        steady: a.steady.max(b.steady),
-        import_peak: a.import_peak.max(b.import_peak),
-        export_peak: 0,
+        decoded: 20,
     };
     let payload = 80;
-    assert_eq!(a.load_peak_with_text(payload), 170);
-    assert_eq!(b.load_peak_with_text(payload), 125);
-    assert!(mixed.load_peak_with_text(payload) < a.load_peak_with_text(payload));
+    assert_eq!(a.load_peak_with_text(payload), 120, "the text phase");
+    assert_eq!(b.load_peak_with_text(payload), 105, "the import");
 
     let json = small_network(1, false, true, false);
     let s = density_twin(&json, EVERY_MATRIX, 0);
@@ -1092,6 +1087,57 @@ fn dense_presence_is_charged_when_its_weights_load_sparse() {
         charged_on,
         decoded(&meta_off, &off),
         "the same dense data is decoded"
+    );
+}
+
+/// The census of a section the metadata pass does not model item by item
+/// (`DecodedFootprint`) charges an upper bound of the heap its decode
+/// gives it, the same streamed as from a value already decoded.
+#[test]
+fn the_decoded_footprint_bounds_a_skipped_section() {
+    let footprint = |json: &str| {
+        let streamed: DecodedFootprint = serde_json::from_str(json).expect("census");
+        let value: serde_json::Value = serde_json::from_str(json).expect("value");
+        assert_eq!(streamed, DecodedFootprint::of_value(&value), "{json}");
+        streamed.bytes()
+    };
+    assert_eq!(footprint("1.5"), 8);
+    assert_eq!(footprint("\"abc\""), 24 + 3);
+    assert_eq!(footprint("[]"), 24);
+    // Five numbers: a header and room for eight.
+    assert_eq!(footprint("[1, 2, 3, 4, 5]"), 24 + 8 * 8);
+    // A struct: its fields inline.
+    assert_eq!(footprint(r#"{"x": 1.0, "y": [1, 2]}"#), 8 + 24 + 4 * 8);
+    // Integer keys: a map, three entries in four buckets of a 24-byte key
+    // beside the largest value and a control byte, then 16 control bytes
+    // and the keys.
+    assert_eq!(
+        footprint(r#"{"1": 1, "2": 2, "30": 3}"#),
+        48 + 4 * (24 + 8 + 1) + 16 + 4
+    );
+    // A vector of structs: its largest element in every slot.
+    assert_eq!(
+        footprint(r#"[{"a": 1}, {"a": 1, "b": "xy"}]"#),
+        24 + 4 * (8 + 24) + 2
+    );
+
+    // A snapshot's stored morphology and other unmodelled sections are
+    // counted, and the decoded phase charges them.
+    let json = small_network(1, false, true, false);
+    let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+    v["runtime_state"]["morph"] = serde_json::json!({"segments": vec![[0.5f32; 3]; 1000]});
+    v["topo"] = serde_json::json!({"positions": vec![[0.25f64; 3]; 500]});
+    let text = v.to_string();
+    let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+    assert!(meta.stores_morphology);
+    // Each point: a vector of three, room for four.
+    let segments = 24 + 1024 * 24 + 1000 * 4 * 8;
+    assert_eq!(meta.decoded_morph_bytes, segments as u64);
+    assert!(meta.decoded_rest_bytes >= (24 + 512 * 24 + 500 * 4 * 8) as u64);
+    let estimate = estimate_runner_memory(&meta, text.len() as u64);
+    assert!(estimate.decoded >= meta.decoded_morph_bytes + meta.decoded_rest_bytes);
+    assert!(
+        estimate.load_peak_with_text(text.len() as u64) >= estimate.decoded + text.len() as u64
     );
 }
 
