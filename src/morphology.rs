@@ -7410,6 +7410,11 @@ impl Morphology {
         let mut new_dendrite_branches = Vec::new();
         let mut new_axon_branches = Vec::new();
         let mut new_syns = Vec::new();
+        // Migrations are admitted while they are planned, before they move
+        // any pair or per-cell count (see `MigrationGate`).
+        let mut migration_gate = MigrationGate::new(
+            config.morpho_synapse_migration_enabled && ctx.synapse_elimination_allowed,
+        );
 
         // Axon Sprouting (Refined: tree root style, space-aware)
         for l_idx in -1..=(num_layers as isize) {
@@ -7988,7 +7993,16 @@ impl Morphology {
                                                 let pre_pos = neuron_positions[pre_idx];
                                                 let new_d2 = tip.dist_sq(pre_pos);
                                                 let tip_e = tip_energy;
-                                                if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                                if tip_e > 0.2
+                                                    && new_d2 < max_d2 * 0.7
+                                                    && migration_gate.admits(
+                                                        &self.synapses,
+                                                        &synapse_effective,
+                                                        si,
+                                                        l_idx,
+                                                        j,
+                                                    )
+                                                {
                                                     migration_idx = Some(si);
                                                     true
                                                 } else {
@@ -8022,7 +8036,16 @@ impl Morphology {
                                                 let pre_pos = neuron_positions[pre_idx];
                                                 let new_d2 = tip.dist_sq(pre_pos);
                                                 let tip_e = tip_energy;
-                                                if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                                if tip_e > 0.2
+                                                    && new_d2 < max_d2 * 0.7
+                                                    && migration_gate.admits(
+                                                        &self.synapses,
+                                                        &synapse_effective,
+                                                        si,
+                                                        l_idx,
+                                                        j,
+                                                    )
+                                                {
                                                     migration_idx = Some(si);
                                                     true
                                                 } else {
@@ -8095,6 +8118,13 @@ impl Morphology {
                                                             .saturating_sub(1);
                                                     }
 
+                                                    migration_gate.record(
+                                                        &self.synapses,
+                                                        &synapse_effective,
+                                                        si,
+                                                        l_idx,
+                                                        j,
+                                                    );
                                                     res.migrations.push(MigrationInfo {
                                                         syn_idx: si,
                                                         new_pre_l: al,
@@ -8293,7 +8323,16 @@ impl Morphology {
                                             let tip_e = tip_energy;
                                             let near_thresh = (max_d2 * 0.7)
                                                 .max(contact_dist * contact_dist * 0.25);
-                                            if tip_e > 0.2 && new_d2 < near_thresh {
+                                            if tip_e > 0.2
+                                                && new_d2 < near_thresh
+                                                && migration_gate.admits(
+                                                    &self.synapses,
+                                                    &synapse_effective,
+                                                    si,
+                                                    l_idx,
+                                                    j,
+                                                )
+                                            {
                                                 migration_idx = Some(si);
                                                 true
                                             } else {
@@ -8337,7 +8376,16 @@ impl Morphology {
                                             let tip_e = tip_energy;
                                             let near_thresh = (max_d2 * 0.7)
                                                 .max(contact_dist * contact_dist * 0.25);
-                                            if tip_e > 0.2 && new_d2 < near_thresh {
+                                            if tip_e > 0.2
+                                                && new_d2 < near_thresh
+                                                && migration_gate.admits(
+                                                    &self.synapses,
+                                                    &synapse_effective,
+                                                    si,
+                                                    l_idx,
+                                                    j,
+                                                )
+                                            {
                                                 migration_idx = Some(si);
                                                 true
                                             } else {
@@ -8421,6 +8469,13 @@ impl Morphology {
                                                     conn_counts[post_idx_old].saturating_sub(1);
                                             }
 
+                                            migration_gate.record(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            );
                                             res.migrations.push(MigrationInfo {
                                                 syn_idx: si,
                                                 new_pre_l: al,
@@ -8646,7 +8701,16 @@ impl Morphology {
                                     let (new_d2, _) =
                                         dist2_point_to_segment(tip, aseg.from, aseg.to);
                                     let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                    if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                    if tip_e > 0.2
+                                        && new_d2 < max_d2 * 0.7
+                                        && migration_gate.admits(
+                                            &self.synapses,
+                                            &synapse_effective,
+                                            si,
+                                            l_idx,
+                                            j,
+                                        )
+                                    {
                                         migration_idx = Some(si);
                                         true
                                     } else {
@@ -8680,7 +8744,16 @@ impl Morphology {
                                     let (new_d2, _) =
                                         dist2_point_to_segment(tip, aseg.from, aseg.to);
                                     let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                    if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                    if tip_e > 0.2
+                                        && new_d2 < max_d2 * 0.7
+                                        && migration_gate.admits(
+                                            &self.synapses,
+                                            &synapse_effective,
+                                            si,
+                                            l_idx,
+                                            j,
+                                        )
+                                    {
                                         migration_idx = Some(si);
                                         true
                                     } else {
@@ -8783,6 +8856,13 @@ impl Morphology {
                                                 conn_counts[post_idx_old].saturating_sub(1);
                                         }
 
+                                        migration_gate.record(
+                                            &self.synapses,
+                                            &synapse_effective,
+                                            si,
+                                            l_idx,
+                                            j,
+                                        );
                                         res.migrations.push(MigrationInfo {
                                             syn_idx: si,
                                             new_pre_l: al,
@@ -9022,7 +9102,16 @@ impl Morphology {
                                         let (new_d2, _) =
                                             dist2_point_to_segment(tip, aseg.from, aseg.to);
                                         let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                        if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                        if tip_e > 0.2
+                                            && new_d2 < max_d2 * 0.7
+                                            && migration_gate.admits(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            )
+                                        {
                                             migration_idx = Some(si);
                                             true
                                         } else {
@@ -9056,7 +9145,16 @@ impl Morphology {
                                         let (new_d2, _) =
                                             dist2_point_to_segment(tip, aseg.from, aseg.to);
                                         let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                        if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                        if tip_e > 0.2
+                                            && new_d2 < max_d2 * 0.7
+                                            && migration_gate.admits(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            )
+                                        {
                                             migration_idx = Some(si);
                                             true
                                         } else {
@@ -9150,6 +9248,13 @@ impl Morphology {
                                                     conn_counts[post_idx_old].saturating_sub(1);
                                             }
 
+                                            migration_gate.record(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            );
                                             res.migrations.push(MigrationInfo {
                                                 syn_idx: si,
                                                 new_pre_l: al,
@@ -9379,6 +9484,7 @@ impl Morphology {
                         }
                     }
                 }
+                migration_gate.note_new_contact(syn.post_layer(), syn.post_id());
                 self.synapses.push(syn);
             }
         }
@@ -9452,6 +9558,13 @@ impl Morphology {
                             && best_d2 < cur_d2 * 0.7
                             && best_d2 < contact2
                             && tip_e > 0.2
+                            && migration_gate.admit(
+                                &self.synapses,
+                                &synapse_effective,
+                                si,
+                                in_l as isize,
+                                best_j,
+                            )
                         {
                             // Plan migration
                             let new_dsi = 0usize.min(
@@ -9564,6 +9677,13 @@ impl Morphology {
                             && best_d2 < cur_d2 * 0.7
                             && best_d2 < contact2
                             && tip_e > 0.2
+                            && migration_gate.admit(
+                                &self.synapses,
+                                &synapse_effective,
+                                si,
+                                num_layers as isize,
+                                out_id,
+                            )
                         {
                             let new_asi = 0usize
                                 .min(self.axons[pre_l][best_i].segments.len().saturating_sub(1));
@@ -10269,21 +10389,140 @@ pub(crate) fn synapse_elimination_mask(
     breaking
 }
 
-/// Drops the planned migrations that the elimination rules forbid. Moving a
-/// contact withdraws it from its origin pair, whose weight then goes with it
-/// (or, at a sensory or output migration, from its postsynaptic cell), so:
-/// - no contact moves while the development stage does not allow
-///   elimination: contacts formed during pathfinding, arborisation and
-///   synaptogenesis stay where they formed until refinement;
+/// Plan-time admission of contact migrations under the elimination rules.
+/// Moving a contact withdraws it from its origin pair, whose weight then
+/// goes with it (or, at a sensory or output migration, from its postsynaptic
+/// cell), so:
+/// - no contact moves while migration is off or the development stage does
+///   not allow elimination: contacts formed during pathfinding,
+///   arborisation and synaptogenesis stay where they formed until
+///   refinement;
 /// - no migration takes a cell's last effective afferent contact to another
 ///   cell, the rule [`synapse_elimination_mask`] applies to breaking
 ///   contacts (trophic support). A contact without efficacy (`effective`
 ///   false) is not input and may move.
 ///
-/// Migrations are checked in order, so of a cell's contacts all planned to
-/// move away the last one stays. A contact planned to move twice on one call
-/// (two passes chose a target for it) moves once, to the first target: the
-/// second plan was made from where the contact was before the first.
+/// The contact-formation pass asks [`Self::admits`] before it chooses a
+/// migration, because planning one already moves the pair and per-cell
+/// counts the caps read: a plan dropped afterwards would leave its origin
+/// counted one contact short, and a later contact on the same call could
+/// pass the cap. [`Self::record`] then books the planned move. Of a cell's
+/// contacts all asked to move away, the last one stays; a contact moves at
+/// most once per call (a second plan would be made from where it stood
+/// before the first move). Contacts without an `effective` entry (formed on
+/// this call) count as effective.
+pub(crate) struct MigrationGate {
+    allowed: bool,
+    /// Effective afferent contacts per postsynaptic cell, counted on first
+    /// use.
+    afferents: Option<HashMap<(isize, usize), usize>>,
+    planned: HashSet<usize>,
+}
+
+impl MigrationGate {
+    pub(crate) fn new(allowed: bool) -> Self {
+        Self {
+            allowed,
+            afferents: None,
+            planned: HashSet::new(),
+        }
+    }
+
+    fn afferents(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+    ) -> &mut HashMap<(isize, usize), usize> {
+        self.afferents.get_or_insert_with(|| {
+            let mut afferents = HashMap::new();
+            for (i, s) in synapses.iter().enumerate() {
+                if effective.get(i).copied().unwrap_or(true) {
+                    *afferents.entry((s.post_layer(), s.post_id())).or_default() += 1;
+                }
+            }
+            afferents
+        })
+    }
+
+    /// Whether contact `si` may move to postsynaptic cell `(post_l, post_id)`.
+    pub(crate) fn admits(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+        si: usize,
+        post_l: isize,
+        post_id: usize,
+    ) -> bool {
+        if !self.allowed || self.planned.contains(&si) {
+            return false;
+        }
+        let Some(s) = synapses.get(si) else {
+            return false;
+        };
+        let from = (s.post_layer(), s.post_id());
+        if from == (post_l, post_id) || !effective.get(si).copied().unwrap_or(true) {
+            return true;
+        }
+        self.afferents(synapses, effective)
+            .get(&from)
+            .copied()
+            .unwrap_or(0)
+            > 1
+    }
+
+    /// Books the move of contact `si` to `(post_l, post_id)`; call it only
+    /// after [`Self::admits`] said yes.
+    pub(crate) fn record(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+        si: usize,
+        post_l: isize,
+        post_id: usize,
+    ) {
+        self.planned.insert(si);
+        let Some(s) = synapses.get(si) else {
+            return;
+        };
+        let from = (s.post_layer(), s.post_id());
+        if from == (post_l, post_id) || !effective.get(si).copied().unwrap_or(true) {
+            return;
+        }
+        let afferents = self.afferents(synapses, effective);
+        if let Some(left) = afferents.get_mut(&from) {
+            *left = left.saturating_sub(1);
+        }
+        *afferents.entry((post_l, post_id)).or_default() += 1;
+    }
+
+    /// [`Self::admits`], then [`Self::record`] on a yes.
+    pub(crate) fn admit(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+        si: usize,
+        post_l: isize,
+        post_id: usize,
+    ) -> bool {
+        let yes = self.admits(synapses, effective, si, post_l, post_id);
+        if yes {
+            self.record(synapses, effective, si, post_l, post_id);
+        }
+        yes
+    }
+
+    /// Counts a contact appended to the synapses after the counts were
+    /// taken.
+    pub(crate) fn note_new_contact(&mut self, post_l: isize, post_id: usize) {
+        if let Some(afferents) = self.afferents.as_mut() {
+            *afferents.entry((post_l, post_id)).or_default() += 1;
+        }
+    }
+}
+
+/// Drops the planned migrations that [`MigrationGate`] does not admit, in
+/// order. The contact-formation pass already plans through the gate; this
+/// keeps the rule for any plan made another way.
 pub(crate) fn retain_admissible_migrations(
     synapses: &[Synapse],
     effective: &[bool],
@@ -10294,37 +10533,8 @@ pub(crate) fn retain_admissible_migrations(
         migrations.clear();
         return;
     }
-    if migrations.is_empty() {
-        return;
-    }
-    let is_effective = |i: usize| effective.get(i).copied().unwrap_or(true);
-    let mut afferents: HashMap<(isize, usize), usize> = HashMap::new();
-    for (i, s) in synapses.iter().enumerate() {
-        if is_effective(i) {
-            *afferents.entry((s.post_layer(), s.post_id())).or_default() += 1;
-        }
-    }
-    let mut planned: HashSet<usize> = HashSet::new();
-    migrations.retain(|m| {
-        let Some(s) = synapses.get(m.syn_idx) else {
-            return false;
-        };
-        if !planned.insert(m.syn_idx) {
-            return false;
-        }
-        let from = (s.post_layer(), s.post_id());
-        let to = (m.new_post_l, m.new_post_id);
-        if from == to || !is_effective(m.syn_idx) {
-            return true;
-        }
-        let left = afferents.get(&from).copied().unwrap_or(0);
-        if left <= 1 {
-            return false;
-        }
-        afferents.insert(from, left - 1);
-        *afferents.entry(to).or_default() += 1;
-        true
-    });
+    let mut gate = MigrationGate::new(true);
+    migrations.retain(|m| gate.admit(synapses, effective, m.syn_idx, m.new_post_l, m.new_post_id));
 }
 
 /// Keeps in `broken` only the pairs that no longer have any contact: a pair
@@ -10626,6 +10836,55 @@ mod tests {
             .map(|m| (m.syn_idx, m.new_post_id))
             .collect();
         assert_eq!(kept, vec![(1, 1), (3, 1), (4, 4)]);
+    }
+
+    /// The contact-formation pass asks the gate before it plans a migration,
+    /// because planning moves the pair and per-cell counts the caps read; a
+    /// refused plan must leave them as they were. So a refusal books
+    /// nothing, and only a recorded move changes what is admitted next.
+    #[test]
+    fn the_migration_gate_refuses_before_anything_is_booked() {
+        let syns = vec![
+            // Cell (1, 0): one effective input and one silent contact.
+            contact(0, 0, 1, 0, 1.0),
+            contact(0, 3, 1, 0, 1.0),
+            // Cell (1, 1): two effective inputs.
+            contact(0, 1, 1, 1, 1.0),
+            contact(0, 2, 1, 1, 1.0),
+        ];
+        let effective = [true, false, true, true];
+
+        // Before refinement (or with migration off) nothing is admitted.
+        let mut off = MigrationGate::new(false);
+        assert!(!off.admits(&syns, &effective, 2, 1, 0));
+        assert!(!off.admit(&syns, &effective, 2, 1, 0));
+
+        let mut gate = MigrationGate::new(true);
+        // Cell (1, 0)'s last effective input stays; its silent contact may go.
+        assert!(!gate.admits(&syns, &effective, 0, 1, 1));
+        assert!(gate.admits(&syns, &effective, 1, 1, 1));
+        // Asking books nothing: the same question, the same answer.
+        assert!(gate.admits(&syns, &effective, 2, 1, 0));
+        assert!(gate.admits(&syns, &effective, 2, 1, 0));
+        assert!(gate.admits(&syns, &effective, 3, 1, 0));
+        // Moving contact 2 to (1, 0) leaves (1, 1) one input and gives
+        // (1, 0) a second one.
+        gate.record(&syns, &effective, 2, 1, 0);
+        assert!(
+            !gate.admits(&syns, &effective, 2, 1, 2),
+            "moves once per call"
+        );
+        assert!(
+            !gate.admits(&syns, &effective, 3, 1, 0),
+            "(1, 1)'s last input"
+        );
+        assert!(gate.admits(&syns, &effective, 0, 1, 1));
+        // A contact formed on this call counts as input.
+        gate.note_new_contact(1, 1);
+        assert!(gate.admits(&syns, &effective, 3, 1, 0));
+        // A move that keeps the postsynaptic cell (an output migration
+        // changes the presynaptic one) takes no input away.
+        assert!(gate.admits(&syns, &effective, 3, 1, 1));
     }
 
     #[test]

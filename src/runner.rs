@@ -5472,10 +5472,11 @@ pub struct Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_rx: Option<std::sync::Arc<std::sync::Mutex<Receiver<MorphoAsyncResult>>>>,
     /// Release stabilisation applied while a background evolve call runs,
-    /// by contact index at its start: the worker's morphology replaces this
-    /// copy, so the boosts are applied again to it.
+    /// indexed by contact at its start (0 where none): the worker's
+    /// morphology replaces this copy, so the boosts are applied again to it.
+    /// Cleared, not freed, between calls.
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    morpho_async_boosts: BTreeMap<usize, f32>,
+    morpho_async_boosts: Vec<f32>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_seq: u64,
     /// This network's own `Morphology::evolve` state (call count and
@@ -12407,7 +12408,7 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_rx: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            morpho_async_boosts: BTreeMap::new(),
+            morpho_async_boosts: Vec::new(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: 0,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -27481,7 +27482,11 @@ impl Runner {
                 self.morph.synapses[idx].stimuli =
                     (self.morph.synapses[idx].stimuli + boost).min(1.0);
                 if self.morpho_async_rx.is_some() {
-                    *self.morpho_async_boosts.entry(idx).or_default() += boost;
+                    if self.morpho_async_boosts.len() <= idx {
+                        self.morpho_async_boosts
+                            .resize(self.morph.synapses.len(), 0.0);
+                    }
+                    self.morpho_async_boosts[idx] += boost;
                 }
 
                 // Also boost the physical segments (Activity-regulated growth/maintenance)
@@ -27732,19 +27737,21 @@ impl Runner {
         if self.morpho_async_rx.is_none() {
             // The releases since the worker started were applied to this copy;
             // they carry over only if the worker's morphology replaces it.
-            let boosts = std::mem::take(&mut self.morpho_async_boosts);
-            if let Some(done) = done {
-                if done.seq != self.morpho_async_seq {
-                    // A topology change occurred while this worker was running.
-                    // Its cloned morphology is no longer an admissible base state.
-                    return;
-                }
+            let mut boosts = std::mem::take(&mut self.morpho_async_boosts);
+            // A result from before a topology change (its seq is stale) is
+            // dropped: its cloned morphology is no longer an admissible
+            // base state.
+            if let Some(done) = done
+                && done.seq == self.morpho_async_seq
+            {
                 self.morph = done.morph;
                 self.morpho_evolve = done.evolve;
-                self.reapply_release_boosts(&done.res, boosts);
+                self.reapply_release_boosts(&done.res, &boosts);
                 self.apply_morpho_evolution_result(done.res);
                 self.morpho_async_seq = done.seq;
             }
+            boosts.clear();
+            self.morpho_async_boosts = boosts;
         }
     }
 
@@ -27753,9 +27760,13 @@ impl Runner {
     /// start). The worker evolved the morphology as it was when it started,
     /// so without this every release during a background call was lost.
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn reapply_release_boosts(&mut self, res: &EvolutionResult, boosts: BTreeMap<usize, f32>) {
+    fn reapply_release_boosts(&mut self, res: &EvolutionResult, boosts: &[f32]) {
         let num_layers = self.net.num_hidden_layers;
-        for (before, boost) in boosts {
+        for (before, &boost) in boosts.iter().enumerate() {
+            // 0: the contact did not release while the worker ran.
+            if boost == 0.0 {
+                continue;
+            }
             let Some(idx) = res.contact_index_after(before) else {
                 continue;
             };
@@ -42544,6 +42555,20 @@ mod tests {
             0,
             "a contact migrated before refinement"
         );
+        // The refused migration books nothing, so the sensory cell, at its
+        // cap of one contact, gains none on the same call.
+        let sensory_contacts = |r: &Runner| {
+            r.morph
+                .synapses
+                .iter()
+                .filter(|s| s.pre_layer() == -1 && s.pre_id() == 0)
+                .count()
+        };
+        assert_eq!(
+            sensory_contacts(&r),
+            1,
+            "the capped sensory cell gained a contact"
+        );
 
         // In refinement it may move, but not when it is neuron 0's last
         // effective input (F3): with weight it stays, and keeps its weight.
@@ -42557,6 +42582,11 @@ mod tests {
             "neuron 0's last input migrated away"
         );
         assert_eq!(r.in_weight(0, 0), 0.5);
+        assert_eq!(
+            sensory_contacts(&r),
+            1,
+            "the capped sensory cell gained a contact"
+        );
 
         // Without weight it is no input, and it moves.
         r.set_in_weight(0, 0, 0.0);
