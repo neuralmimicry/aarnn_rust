@@ -329,9 +329,11 @@ pub struct SpikingClass {
     #[serde(default)]
     pub izh_preset: Option<String>,
     /// Spike threshold above the preset's, as the depolarising current that
-    /// cancels it (mV/ms). An RS cell's rest and threshold are 15 mV apart
-    /// at 0 and `25 sqrt(0.36 + 0.16 x)` mV apart at `x`. The runner's
-    /// adaptive offset never falls below it; spikes add to it as usual.
+    /// cancels it (mV/ms). An RS cell's rest and saddle (threshold) are the
+    /// roots `-60 -+ 5 sqrt(x + 4)` mV of `0.04 v^2 + 4.8 v + 140 - x = 0`, so
+    /// they are 20 mV apart at 0 and `10 sqrt(x + 4)` mV apart at `x`. The
+    /// runner's adaptive offset never falls below it; spikes add to it as
+    /// usual.
     #[serde(default)]
     pub threshold_offset: Option<f64>,
     /// Release of the cells' own output synapses: fraction of the available
