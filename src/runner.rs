@@ -1204,6 +1204,16 @@ pub struct SnapshotMetadata {
     /// the restored network routes.
     #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
     pub stored_morphology_synapses: u64,
+    /// Whether it stores its point-only reconstruction
+    /// (`procedural_reconstruction`, not `null`), which the import keeps
+    /// rather than routing one ([`point_reconstruction_connections`]).
+    #[cfg_attr(not(feature = "growth3d"), allow(dead_code))]
+    pub stores_point_reconstruction: bool,
+    /// Connections of the reconstruction budget its network requested
+    /// (`procedural_reconstruction_budget.max_connections`; 0: no limit),
+    /// if it records one.
+    #[cfg_attr(not(feature = "growth3d"), allow(dead_code))]
+    pub recorded_point_reconstruction_connections: Option<usize>,
     /// Whether it carries its runtime state (`runtime_state`): import
     /// rewiring, which sparse layers do not run, runs only without it.
     pub has_runtime_state: bool,
@@ -1759,7 +1769,9 @@ struct SnapshotMetadataRaw {
     topo: Option<DecodedFootprint>,
     procedural_reconstruction: Option<DecodedFootprint>,
     procedural_reconstruction_error: Option<DecodedFootprint>,
-    procedural_reconstruction_budget: Option<DecodedFootprint>,
+    // Read for its connections too ([`SnapshotMetadata::
+    // recorded_point_reconstruction_connections`]): a few bytes.
+    procedural_reconstruction_budget: Option<serde_json::Value>,
     skull_membrane: Option<DecodedFootprint>,
     w_gap_sparse: Option<DecodedFootprint>,
     t: usize,
@@ -2063,7 +2075,7 @@ const ESTIMATE_PRETTY_BYTES_PER_CSR_OFFSET: u64 = 16;
 /// runner's routing caches (receive lists, index maps, path caches). BANC
 /// and the male CNS held 325-326 bytes a synapse more with it than without,
 /// after a few steps (`examples/mem_audit.rs`, 19 Dec 2026).
-const ESTIMATE_MORPH_BYTES_PER_SYNAPSE: u64 = 336;
+pub const ESTIMATE_MORPH_BYTES_PER_SYNAPSE: u64 = 336;
 /// Per synapse of a matrix that loads dense, the morphology routed on it
 /// that the runner holds (its boutons, synaptic gaps and path segments) and
 /// its routing caches (receive lists, index maps, path caches), at morphology
@@ -2074,12 +2086,16 @@ const ESTIMATE_MORPH_BYTES_PER_SYNAPSE: u64 = 336;
 /// (`Runner::new`) and loaded from their snapshots (which store the
 /// morphology); the growth of the heap between them, less what the rest of
 /// the model charges for it (the presence counters), per synapse added. On
-/// 23 Dec 2026: 337 bytes built (presence counters included), 212 loaded;
-/// charged about 4 % above the larger, for the run-to-run spread of the
-/// random weights (328 bytes built between 0.02 and 0.1). A morphology the
-/// import restores (`runtime_state.morph`) is charged this per synapse
-/// record, whichever way its matrices load: the larger of the two rates,
-/// and above the 212 bytes measured loaded.
+/// 23 Dec 2026: 337-339 bytes built (presence counters included), and 339
+/// loaded per stored record, neither load routing a point-only
+/// reconstruction (the 212 bytes first measured loaded were depressed by
+/// one the import built at the lower density only); charged about 4 %
+/// above the larger, for the run-to-run spread of the random weights (328
+/// bytes built between 0.02 and 0.1). A morphology the import restores
+/// (`runtime_state.morph`) is charged this per synapse record for its
+/// routing caches, whichever way its matrices load (the larger of the two
+/// rates), on top of what its decode gives the morphology itself
+/// (`decoded_morph_bytes`).
 pub const ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE: u64 = 352;
 /// The morphology format ([`MORPH_SNAPSHOT_FORMAT`], `morph_format`)
 /// [`ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`] was measured at. A build
@@ -2093,7 +2109,7 @@ const _: () = assert!(
 );
 /// Per morphology synapse, what the import holds on top while it builds the
 /// morphology (19-46 bytes measured on BANC and the male CNS).
-const ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE: u64 = 40;
+pub const ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE: u64 = 40;
 /// Per morphology synapse, the copy of the morphology a snapshot holds (the
 /// export's `snapshot()`, or a decoded snapshot that stores one): 276
 /// bytes on BANC and the male CNS.
@@ -2157,13 +2173,22 @@ pub(crate) fn estimate_morphology_synapses(meta: &SnapshotMetadata) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImportMorphology {
     /// It holds none: this build has no morphology (`morpho` and
-    /// `growth3d`), or the realtime policy skips the build
-    /// (`NM_REALTIME_DISABLE_MORPHO`).
+    /// `growth3d`), or its matrices hold no synapse to route one on. The
+    /// realtime policy (`NM_REALTIME_IPC`, `NM_REALTIME_DISABLE_MORPHO`),
+    /// which may skip the build, is not consulted: it is the worker's, not
+    /// the estimating process's, so the bound assumes the build runs.
     #[default]
     None,
     /// It restores the morphology its snapshot stores, as it is (never
     /// rebuilt from the weights): this many synapse records
-    /// ([`SnapshotMetadata::stored_morphology_synapses`]).
+    /// ([`SnapshotMetadata::stored_morphology_synapses`]). One exception is
+    /// not charged: a stored morphology whose per-layer somas, axons or
+    /// dendrites do not match the topology is rebuilt on every weight
+    /// (`resize_io_morphology`) when an I/O resize follows the import
+    /// (`restore_configured_io_dimensions`, or `apply_config` on a reload).
+    /// The metadata pass does not read those per-layer counts, and only an
+    /// incompatible legacy import writes such a snapshot: that rebuild is
+    /// covered only by the payload floor.
     #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
     Restored { synapses: u64 },
     /// It builds one (`rebuild_morphology`), a synapse per present synapse
@@ -2207,10 +2232,12 @@ fn import_morphology(meta: &SnapshotMetadata, per_matrix: &[u64]) -> ImportMorph
 /// ([`SnapshotMetadata::matrix_synapses`]), never every cell; a matrix with
 /// no count is charged none (the payload floor covers it, and the metadata
 /// pass warns). All zero when the import builds none: the snapshot stores a
-/// morphology (restored instead, [`import_morphology`]), or the realtime
-/// policy skips the build (`NM_REALTIME_DISABLE_MORPHO`; it compares the
-/// import's upper bound, `morpho_synapse_upper_bound`: every dense cell and
-/// stored sparse synapse). The build runs whatever `use_morphology` says.
+/// morphology (restored instead, [`import_morphology`]). The build runs
+/// whatever `use_morphology` says. The realtime policy that may skip it
+/// (`NM_REALTIME_IPC` above `NM_REALTIME_MORPHO_MAX_SYNAPSES`, or
+/// `NM_REALTIME_DISABLE_MORPHO`) is read from the environment of the
+/// process that imports, not of the one that estimates (an orchestrator
+/// declaring a worker's peak), so this upper bound assumes the build runs.
 #[cfg_attr(
     not(all(feature = "morpho", feature = "growth3d")),
     allow(unused_variables)
@@ -2222,27 +2249,16 @@ fn morphology_synapses_per_matrix(
 ) -> Vec<u64> {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     if !meta.stores_morphology {
-        let upper_bound = shapes
+        let counts = meta.matrix_synapses(loads.len() / 3);
+        return shapes
             .iter()
             .zip(loads)
-            .map(|(&(r, c), load)| match load {
+            .zip(&counts)
+            .map(|((&(r, c), load), count)| match load {
                 Some(load) => load.entries,
-                None => r.saturating_mul(c),
+                None => count.unwrap_or(0).min(r.saturating_mul(c)),
             })
-            .fold(0, u64::saturating_add);
-        let upper_bound = usize::try_from(upper_bound).unwrap_or(usize::MAX);
-        if !realtime_policy_skips_morphology(upper_bound) {
-            let counts = meta.matrix_synapses(loads.len() / 3);
-            return shapes
-                .iter()
-                .zip(loads)
-                .zip(&counts)
-                .map(|((&(r, c), load), count)| match load {
-                    Some(load) => load.entries,
-                    None => count.unwrap_or(0).min(r.saturating_mul(c)),
-                })
-                .collect();
-        }
+            .collect();
     }
     vec![0; shapes.len()]
 }
@@ -2264,6 +2280,88 @@ fn uncounted_synapse_matrices(meta: &SnapshotMetadata) -> Vec<String> {
         .filter(|((count, (r, c)), _)| count.is_none() && r.saturating_mul(*c) > 0)
         .map(|(_, name)| name)
         .collect()
+}
+
+/// The connections of a recorded reconstruction budget (`max_connections`).
+fn recorded_point_reconstruction_connections(budget: Option<&serde_json::Value>) -> Option<usize> {
+    #[cfg(feature = "growth3d")]
+    {
+        budget
+            .cloned()
+            .and_then(|value| serde_json::from_value::<PointReconstructionBudget>(value).ok())
+            .map(|budget| budget.max_connections)
+    }
+    #[cfg(not(feature = "growth3d"))]
+    {
+        let _ = budget;
+        None
+    }
+}
+
+/// Bytes the point-only reconstruction holds per connection it routes,
+/// as [`point_reconstruction_budget`] assumes (0.27-0.4 KB measured).
+#[cfg(feature = "growth3d")]
+pub const ESTIMATE_POINT_RECONSTRUCTION_BYTES_PER_CONNECTION: u64 =
+    POINT_RECONSTRUCTION_BYTES_PER_CONNECTION;
+/// Pretty JSON of one reconstructed connection in a full snapshot (about
+/// 460 bytes, [`POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS`]).
+#[cfg(feature = "growth3d")]
+const ESTIMATE_PRETTY_BYTES_PER_RECONSTRUCTED_CONNECTION: u64 = 512;
+
+/// Connections the import's point-only reconstruction routes, at most
+/// (`reconstruct_point_only_import`, the derived anatomy a load builds for
+/// a snapshot that stores none): its non-zero weights between known cells.
+/// None without `growth3d`, or when the snapshot stores its reconstruction
+/// (kept, its decode counted with the rest). The import counts them first
+/// and builds nothing above its budget: `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`,
+/// else the network's recorded request, else
+/// [`POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS`]; 0, no limit. Above
+/// it, none when every matrix's synapses are known; with a matrix not
+/// counted (charged every cell), at most the budget. The budget is read
+/// from this process's environment, as the importing worker's: a
+/// deployment sets it alike on every node, and its default (where neither
+/// sets it) builds at most 50,000.
+fn point_reconstruction_connections(meta: &SnapshotMetadata, shapes: &[(u64, u64)]) -> u64 {
+    #[cfg(feature = "growth3d")]
+    {
+        if meta.stores_point_reconstruction {
+            return 0;
+        }
+        let recorded = meta
+            .recorded_point_reconstruction_connections
+            .map(|max_connections| PointReconstructionBudget {
+                tier: PointReconstructionTier::Resources,
+                max_connections,
+            });
+        let budget =
+            PointReconstructionBudget::max_connections_of(PointReconstructionBudget::requested(
+                std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
+                    .ok()
+                    .as_deref(),
+                recorded,
+            )) as u64;
+        let counts = meta.matrix_synapses(shapes.len() / 3);
+        let known = counts.iter().all(Option::is_some);
+        let connections = shapes
+            .iter()
+            .zip(&counts)
+            .map(|(&(r, c), count)| {
+                count
+                    .unwrap_or(r.saturating_mul(c))
+                    .min(r.saturating_mul(c))
+            })
+            .fold(0, u64::saturating_add);
+        match (budget, known) {
+            (0, _) => connections,
+            (budget, true) if connections > budget => 0,
+            (budget, _) => connections.min(budget),
+        }
+    }
+    #[cfg(not(feature = "growth3d"))]
+    {
+        let _ = (meta, shapes);
+        0
+    }
 }
 
 /// One weight matrix as [`estimate_runner_memory`] charges it.
@@ -2357,6 +2455,10 @@ pub const BREAKDOWN_IMPORT_SHELL: &str = "import shell before the import";
 /// [`RunnerMemoryBreakdown`] import item on the legacy path: the runner
 /// built from the configuration before a dense import.
 pub const BREAKDOWN_CONFIGURED_RUNNER: &str = "configured runner before the import";
+
+/// [`RunnerMemoryBreakdown::steady`] item: the point-only reconstruction
+/// the import routes ([`point_reconstruction_connections`]).
+pub const BREAKDOWN_POINT_RECONSTRUCTION: &str = "point-only reconstruction";
 
 /// Memory a runner built from this snapshot needs, for admission control
 /// and placement before loading it. The model follows the representation:
@@ -2453,9 +2555,20 @@ fn estimate_runner_memory_for(
 /// `model`'s bits, each on its own path's estimate, never a mix of the
 /// paths' figures.
 pub fn worker_load_peak_for(meta: &SnapshotMetadata, payload_bytes: u64, model: u32) -> u64 {
+    worker_load_peak_for_build(meta, payload_bytes, model, LegacyBuild::FullAarnn)
+}
+
+/// [`worker_load_peak_for`] of a load whose legacy path builds `build`
+/// before a dense import ([`estimate_runner_memory_breakdown_for_build`]).
+pub fn worker_load_peak_for_build(
+    meta: &SnapshotMetadata,
+    payload_bytes: u64,
+    model: u32,
+    build: LegacyBuild,
+) -> u64 {
     load_paths_with(model)
         .map(|path| {
-            estimate_runner_memory_breakdown_for(meta, payload_bytes, path)
+            estimate_runner_memory_breakdown_for_build(meta, payload_bytes, path, build)
                 .estimate()
                 .worker_load_peak(payload_bytes)
         })
@@ -2497,7 +2610,7 @@ pub fn configured_hidden_weight_bytes(net: &crate::config::NetworkConfig) -> u64
 fn hidden_weight_bytes(n: u64, layers: usize) -> u64 {
     let layers = layers.max(1) as u64;
     n.saturating_mul(n)
-        .saturating_mul(layers.saturating_add(2 * layers.saturating_sub(1)))
+        .saturating_mul(layers.saturating_add(layers.saturating_sub(1).saturating_mul(2)))
         .saturating_mul(8)
 }
 
@@ -2507,78 +2620,137 @@ fn hidden_weight_bytes(n: u64, layers: usize) -> u64 {
 /// forward and backward matrix; `p_out`, and one an output at least), each
 /// matrix's expected count with four standard deviations more, and the
 /// output fan-in the I/O floor may add (`ensure_sparse_io_connectivity_floor`,
-/// up to 32 an output). None without the morphology features, when the
-/// realtime policy skips the build, and for an AARNN network that routes
-/// through its morphology (`use_morphology`, as every distributed AARNN load
-/// runs): its build zeroes the weights (AARNN grows its synapses).
-#[cfg_attr(
-    not(all(feature = "morpho", feature = "growth3d")),
-    allow(unused_variables)
-)]
-fn configured_morphology_synapses(
+/// up to 32 an output). None without the morphology features, and for an
+/// AARNN network that routes through its morphology (`use_morphology`, as
+/// every distributed AARNN load runs): its build zeroes the weights (AARNN
+/// grows its synapses). The realtime policy that may skip the build is the
+/// building process's, not the estimating one's: this bound assumes the
+/// build runs ([`morphology_synapses_per_matrix`]).
+pub fn configured_morphology_synapses(
     net: &crate::config::NetworkConfig,
     neuron_model: NeuronModel,
 ) -> u64 {
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    {
-        let net = runner_network_config(net, neuron_model);
-        if matches!(neuron_model, NeuronModel::Aarnn) && net.use_morphology {
-            return 0;
-        }
-        let n = net.num_hidden_per_layer_initial as u64;
-        let layers = net.num_hidden_layers.max(1) as u64;
-        let (sensory, outputs) = (
-            net.num_sensory_neurons as u64,
-            net.num_output_neurons as u64,
-        );
-        // A matrix of `cells` cells, each drawn with probability `p`.
-        let drawn = |cells: u64, p: f64| {
-            let p = if p.is_finite() {
-                p.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let mean = cells as f64 * p;
-            let bound = mean + 4.0 * (mean * (1.0 - p)).sqrt();
-            (bound.ceil() as u64).min(cells)
+    if !cfg!(all(feature = "morpho", feature = "growth3d")) {
+        return 0;
+    }
+    let net = runner_network_config(net, neuron_model);
+    if matches!(neuron_model, NeuronModel::Aarnn) && net.use_morphology {
+        return 0;
+    }
+    let n = net.num_hidden_per_layer_initial as u64;
+    let layers = net.num_hidden_layers.max(1) as u64;
+    let (sensory, outputs) = (
+        net.num_sensory_neurons as u64,
+        net.num_output_neurons as u64,
+    );
+    // A matrix of `cells` cells, each drawn with probability `p`.
+    let drawn = |cells: u64, p: f64| {
+        let p = if p.is_finite() {
+            p.clamp(0.0, 1.0)
+        } else {
+            1.0
         };
-        let square = n.saturating_mul(n);
-        let between = 2 * layers.saturating_sub(1);
-        let synapses = sensory
-            .saturating_mul(n.min(6))
-            .saturating_add(
-                drawn(square, net.p_hidden).saturating_mul(layers.saturating_add(between)),
-            )
-            .saturating_add(drawn(outputs.saturating_mul(n), net.p_out))
-            .saturating_add(outputs.saturating_mul(n.min(33)));
-        // What the import's policy compares: every dense cell.
-        let cells = square
-            .saturating_mul(layers.saturating_add(between))
-            .saturating_add(n.saturating_mul(sensory.saturating_add(outputs)));
-        if !realtime_policy_skips_morphology(usize::try_from(cells).unwrap_or(usize::MAX)) {
-            return synapses;
+        let mean = cells as f64 * p;
+        let bound = mean + 4.0 * (mean * (1.0 - p)).sqrt();
+        (bound.ceil() as u64).min(cells)
+    };
+    let square = n.saturating_mul(n);
+    let between = layers.saturating_sub(1).saturating_mul(2);
+    sensory
+        .saturating_mul(n.min(6))
+        .saturating_add(drawn(square, net.p_hidden).saturating_mul(layers.saturating_add(between)))
+        .saturating_add(drawn(outputs.saturating_mul(n), net.p_out))
+        .saturating_add(outputs.saturating_mul(n.min(33)))
+}
+
+/// A distributed load that runs a network as full AARNN
+/// (`load_runs_full_aarnn`: it names no model, or `aarnn`) runs it with
+/// growth, AARNN delays and routed morphology, whatever its configuration
+/// says: what the worker sets on the configuration it builds (its depth
+/// aside, which the command gives). Shared by the worker and the
+/// estimates of what it builds ([`LegacyBuild::FullAarnn`]), so the two
+/// cannot drift apart.
+pub fn run_as_full_aarnn(net: &mut crate::config::NetworkConfig) {
+    net.growth_enabled = true;
+    net.use_morphology = true;
+    net.use_aarnn_delays = true;
+    net.morpho_growth_enabled = true;
+    if net.aarnn_velocity <= 0.0 {
+        net.aarnn_velocity = 10.0;
+    }
+}
+
+/// What a worker on the legacy load path (one that predates the import
+/// shell) builds before it imports a snapshot that loads dense:
+/// `Runner::new` of the snapshot's configuration, as the load runs it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LegacyBuild {
+    /// A full AARNN network ([`run_as_full_aarnn`]), as a load that names no
+    /// model (or `aarnn`) runs it: its build zeroes the weights it draws
+    /// (AARNN grows its synapses), so no morphology is routed on them. The
+    /// estimates' default: a load of a snapshot whose model is not known
+    /// (a catalog import) is charged this.
+    #[default]
+    FullAarnn,
+    /// The model a load names otherwise, on the configuration as it is:
+    /// its build routes its morphology on the weights it draws
+    /// ([`configured_morphology_synapses`]).
+    AsConfigured(NeuronModel),
+}
+
+impl LegacyBuild {
+    /// The configuration and model `Runner::new` is given for a snapshot
+    /// configured `net`.
+    fn given(
+        self,
+        net: &crate::config::NetworkConfig,
+    ) -> (crate::config::NetworkConfig, NeuronModel) {
+        match self {
+            Self::FullAarnn => {
+                let mut net = net.clone();
+                run_as_full_aarnn(&mut net);
+                (net, NeuronModel::Aarnn)
+            }
+            Self::AsConfigured(model) => (net.clone(), model),
         }
     }
-    0
+
+    /// What its configured runner holds while the import replaces it: the
+    /// dense weights of the network `Runner::new` builds
+    /// ([`runner_network_config`], [`configured_hidden_weight_bytes`]) and,
+    /// for a model other than full AARNN, the morphology routed on them
+    /// with its build's working space.
+    fn configured_runner_bytes(self, net: &crate::config::NetworkConfig) -> u64 {
+        let (given, model) = self.given(net);
+        configured_hidden_weight_bytes(&runner_network_config(&given, model)).saturating_add(
+            configured_morphology_synapses(&given, model).saturating_mul(
+                ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
+                    .saturating_add(ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE),
+            ),
+        )
+    }
 }
 
 /// Memory `Runner::new(net)` holds once built: its dense weights
 /// ([`configured_hidden_weight_bytes`], plus `w_in` and `w_out`), their
 /// presence counters and ledger, the per-cell state, the morphology routed
 /// on its weights ([`configured_morphology_synapses`], at
-/// [`ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`]) and the runner's base.
-/// Admits the configured builds that are not snapshot imports (a Reset, a
-/// preload's fallback), which have no snapshot to estimate from.
+/// [`ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`]) and the runner's base, all
+/// of the configuration `Runner::new` builds ([`runner_network_config`]:
+/// a clumping design may add layers). Admits the configured builds that
+/// are not snapshot imports (a Reset, a preload's fallback), which have no
+/// snapshot to estimate from.
 pub fn estimate_configured_runner_bytes(
     net: &crate::config::NetworkConfig,
     neuron_model: NeuronModel,
 ) -> u64 {
-    let n = net.num_hidden_per_layer_initial as u64;
-    let layers = net.num_hidden_layers.max(1) as u64;
+    let built = runner_network_config(net, neuron_model);
+    let n = built.num_hidden_per_layer_initial as u64;
+    let layers = built.num_hidden_layers.max(1) as u64;
     let io_cells = n
-        .saturating_mul(net.num_sensory_neurons as u64)
-        .saturating_add((net.num_output_neurons as u64).saturating_mul(n));
-    let weights = configured_hidden_weight_bytes(net).saturating_add(io_cells.saturating_mul(8));
+        .saturating_mul(built.num_sensory_neurons as u64)
+        .saturating_add((built.num_output_neurons as u64).saturating_mul(n));
+    let weights = configured_hidden_weight_bytes(&built).saturating_add(io_cells.saturating_mul(8));
     let cells = weights / 8;
     // Presence counters (a counter a slot) and the ledger (a bit a slot,
     // rounded up to words), as the estimate charges a dense matrix.
@@ -2600,11 +2772,22 @@ pub fn estimate_configured_runner_bytes(
 
 /// [`estimate_runner_memory`] item by item, for a worker whose load path
 /// has the bits `model` (`LOAD_MEMORY_MODEL_*`; a bit this build does not
-/// know is ignored).
+/// know is ignored), of a load run as full AARNN ([`LegacyBuild::FullAarnn`]).
 pub fn estimate_runner_memory_breakdown_for(
     meta: &SnapshotMetadata,
     payload_bytes: u64,
     model: u32,
+) -> RunnerMemoryBreakdown {
+    estimate_runner_memory_breakdown_for_build(meta, payload_bytes, model, LegacyBuild::FullAarnn)
+}
+
+/// [`estimate_runner_memory_breakdown_for`] of a load whose legacy path
+/// builds `build` before a dense import (no other path builds it).
+pub fn estimate_runner_memory_breakdown_for_build(
+    meta: &SnapshotMetadata,
+    payload_bytes: u64,
+    model: u32,
+    build: LegacyBuild,
 ) -> RunnerMemoryBreakdown {
     let import_shell = model & LOAD_MEMORY_MODEL_IMPORT_SHELL != 0;
     let density = model & LOAD_MEMORY_MODEL_DENSITY_SPARSE != 0;
@@ -2673,14 +2856,14 @@ pub fn estimate_runner_memory_breakdown_for(
     let morphology = import_morphology(meta, &morph_per_matrix);
     let morph_synapses = morphology.synapses();
     // The morphology and routing caches the loaded runner holds. A restored
-    // one: its synapse records at the larger (dense) rate, at least what
-    // its decode gives it (a morphology of few synapses on many cells is
-    // its arbors). A built one: at the rate measured for the way each
-    // matrix loads.
+    // one: what its decode gives the morphology itself (a morphology of few
+    // synapses on many cells is its arbors), and the routing caches built
+    // on top of it, at the larger (dense) rate a synapse record. A built
+    // one: at the rate measured for the way each matrix loads.
     let morph_held = match morphology {
         ImportMorphology::Restored { synapses } => synapses
             .saturating_mul(ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE)
-            .max(meta.decoded_morph_bytes),
+            .saturating_add(meta.decoded_morph_bytes),
         ImportMorphology::None | ImportMorphology::Built { .. } => morph_per_matrix
             .iter()
             .zip(&loads)
@@ -2692,6 +2875,16 @@ pub fn estimate_runner_memory_breakdown_for(
             })
             .fold(0, u64::saturating_add),
     };
+    // The point-only reconstruction the import routes (derived anatomy,
+    // kept for display and export).
+    let reconstructed = point_reconstruction_connections(meta, &shapes);
+    #[cfg(feature = "growth3d")]
+    let (reconstruction_held, reconstruction_text) = (
+        reconstructed.saturating_mul(ESTIMATE_POINT_RECONSTRUCTION_BYTES_PER_CONNECTION),
+        reconstructed.saturating_mul(ESTIMATE_PRETTY_BYTES_PER_RECONSTRUCTED_CONNECTION),
+    );
+    #[cfg(not(feature = "growth3d"))]
+    let (reconstruction_held, reconstruction_text) = (reconstructed, reconstructed);
     let steady = vec![
         (BREAKDOWN_DENSE_WEIGHTS, dense_weights),
         ("sparse weight rows", sparse_weights),
@@ -2703,6 +2896,7 @@ pub fn estimate_runner_memory_breakdown_for(
             sparse_entries.saturating_mul(ESTIMATE_BYTES_PER_SPARSE_SYNAPSE_RUNNING),
         ),
         ("morphology and routing caches", morph_held),
+        (BREAKDOWN_POINT_RECONSTRUCTION, reconstruction_held),
         (BREAKDOWN_RUNNER_BASE, ESTIMATE_BASE_BYTES),
     ];
 
@@ -2743,10 +2937,9 @@ pub fn estimate_runner_memory_breakdown_for(
     // counted as one cell per layer. On the legacy path, `Runner::new` of
     // the configuration for a snapshot that loads dense: dense weights at
     // the configured initial layer size (BANC v888: six layers of 18,189
-    // cells, 39.4 GiB), only for the import to replace them. No morphology
-    // is routed on them: a distributed load runs the AARNN model through
-    // its morphology unless it names another (`load_runs_full_aarnn`), and
-    // that build zeroes the weights ([`configured_morphology_synapses`]).
+    // cells, 39.4 GiB), only for the import to replace them. A load run as
+    // full AARNN routes no morphology on them (its build zeroes them); one
+    // of another model does ([`LegacyBuild::configured_runner_bytes`]).
     let (initial_item, initial) = match import_shell || loads_sparse {
         true => (
             BREAKDOWN_IMPORT_SHELL,
@@ -2754,7 +2947,7 @@ pub fn estimate_runner_memory_breakdown_for(
         ),
         false => (
             BREAKDOWN_CONFIGURED_RUNNER,
-            configured_hidden_weight_bytes(&meta.net),
+            build.configured_runner_bytes(&meta.net),
         ),
     };
     // The import moves the decoded dense weight buffers into the runner
@@ -2858,7 +3051,8 @@ pub fn estimate_runner_memory_breakdown_for(
             .saturating_mul(20)
             .saturating_add(sparse_text)
             .saturating_add(cell_text)
-            .saturating_add(morph_text),
+            .saturating_add(morph_text)
+            .saturating_add(reconstruction_text),
     );
     let export = vec![
         ("steady heap", breakdown_sum(&steady)),
@@ -2866,6 +3060,7 @@ pub fn estimate_runner_memory_breakdown_for(
         ("copy of the sparse matrices", sparse_copy),
         ("copy of the cells' runtime state", cell_copy),
         ("copy of the morphology", morph_copy),
+        ("copy of the point-only reconstruction", reconstruction_held),
         (
             "copy of the dense presence counters",
             cells.saturating_sub(gap_cells).saturating_mul(4),
@@ -2980,7 +3175,9 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         raw.topo,
         raw.procedural_reconstruction,
         raw.procedural_reconstruction_error,
-        raw.procedural_reconstruction_budget,
+        raw.procedural_reconstruction_budget
+            .as_ref()
+            .map(DecodedFootprint::of_value),
         raw.skull_membrane,
         raw.w_gap_sparse,
         raw.connectome_labels
@@ -3142,16 +3339,44 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         decoded_rest_bytes,
         stores_morphology: stored_morphology.is_some(),
         stored_morphology_synapses: stored_morphology.map_or(0, |morph| morph.synapses),
+        stores_point_reconstruction: raw.procedural_reconstruction.is_some(),
+        recorded_point_reconstruction_connections: recorded_point_reconstruction_connections(
+            raw.procedural_reconstruction_budget.as_ref(),
+        ),
         has_runtime_state: raw.runtime_state.is_some(),
     };
     let uncounted = uncounted_synapse_matrices(&metadata);
-    if !uncounted.is_empty() {
+    if !uncounted.is_empty()
+        && let Some(suppressed) = uncounted_warning_due()
+    {
         nm_log!(
-            "[warn] snapshot metadata: no synapse count for {}; the load estimate charges no morphology for them, and only the payload floor covers it",
-            uncounted.join(", ")
+            "[warn] snapshot metadata: no synapse count for {}; the load estimate charges no morphology for them, and only the payload floor covers it ({} more such snapshot(s) since the last warning; said at most once a minute)",
+            uncounted.join(", "),
+            suppressed
         );
     }
     Ok(metadata)
+}
+
+/// Whether the metadata pass may warn of matrices without a synapse count
+/// now: at most once a minute (the same payload is decoded for every
+/// placement and catalog pass), with how many warnings were held back
+/// since the last.
+fn uncounted_warning_due() -> Option<u64> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    if let Some((at, held)) = last.as_mut()
+        && now.duration_since(*at) < std::time::Duration::from_secs(60)
+    {
+        *held = held.saturating_add(1);
+        return None;
+    }
+    let held = last.map_or(0, |(_, held)| held);
+    *last = Some((now, 0));
+    Some(held)
 }
 
 /// Where one released synapse sits: its presynaptic axon segment and its

@@ -904,17 +904,18 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
 
     let breakdown = aarnn_rust::runner::estimate_runner_memory_breakdown(&meta, payload_bytes);
     let estimate = breakdown.estimate();
-    // The morphology at the rate for the way the matrix loads: 336 B a
-    // synapse sparse (`ESTIMATE_MORPH_BYTES_PER_SYNAPSE`), the dense rate
+    // The morphology at the rate for the way the matrix loads
+    // (`ESTIMATE_MORPH_BYTES_PER_SYNAPSE` a synapse sparse), the dense rate
     // otherwise.
     let morph_bytes = |m: &aarnn_rust::runner::MatrixMemoryCharge| {
         m.morph_synapses.saturating_mul(match m.loads_sparse {
-            true => 336,
+            true => aarnn_rust::runner::ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
             false => aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
         })
     };
     println!(
-        "\nestimate per matrix (synapses charged vs present: non-zero values as stored; morphology at 336 B a synapse sparse, {} B dense; sparse*: charged dense, loads sparse by its density):",
+        "\nestimate per matrix (synapses charged vs present: non-zero values as stored; morphology at {} B a synapse sparse, {} B dense; sparse*: charged dense, loads sparse by its density):",
+        aarnn_rust::runner::ESTIMATE_MORPH_BYTES_PER_SYNAPSE,
         aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
     );
     for m in &breakdown.matrices {
@@ -962,9 +963,9 @@ fn counts_only(path: &str, json_out: Option<&str>) -> anyhow::Result<()> {
             .find(|(name, _)| name.starts_with("morphology"))
             .map_or(0, |&(_, bytes)| bytes);
         println!(
-            "  morphology: restored as stored, charged its {synapses} synapse records ({} B each, at least its {:.1} MiB decoded): {:.1} MiB; {present} present weights not routed by it{}",
-            aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+            "  morphology: restored as stored, charged its {:.1} MiB decoded and the routing caches of its {synapses} synapse records ({} B each): {:.1} MiB; {present} present weights not routed by it{}",
             mib_u(meta.decoded_morph_bytes),
+            aarnn_rust::runner::ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
             mib_u(charged),
             match stored_morph_synapses {
                 Some(census) if census != synapses => {

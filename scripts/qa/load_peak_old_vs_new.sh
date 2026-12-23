@@ -22,6 +22,13 @@
 # release #194's API in a detached worktree of OLD_REV. Each reads a
 # checkpoint in one streaming pass, holding only its metadata.
 #
+# Cost: two full release builds of the crate with --all-features (tens of
+# minutes each, several GB of target dir apiece), unless NEW_BIN/OLD_BIN
+# are given. --all-features links the optional system libraries (OpenCL,
+# among others): build where the images are built, or on a host with their
+# development packages installed. An existing $WORK/old must be a worktree
+# at OLD_REV: the script refuses to build any other revision as the old one.
+#
 # Environment:
 #   OLD_REV         the release to compare with (default a6ed6788, #194)
 #   WORK            work directory (default ${TMPDIR:-/tmp}/load-peak-compare):
@@ -34,7 +41,7 @@
 set -euo pipefail
 
 if (($# == 0)) || [[ "$1" == "-h" || "$1" == "--help" ]]; then
-  sed -n '7,33p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '7,40p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 fi
 
@@ -51,6 +58,15 @@ fi
 if [[ -z "${OLD_BIN:-}" ]]; then
   if [[ ! -d "$work/old" ]]; then
     git -C "$repo_root" worktree add --detach "$work/old" "$old_rev"
+  fi
+  # A worktree left by a run against another OLD_REV (or moved since) is
+  # not the release asked for: refuse rather than compare with it.
+  want="$(git -C "$repo_root" rev-parse --verify "${old_rev}^{commit}")"
+  have="$(git -C "$work/old" rev-parse --verify HEAD 2>/dev/null || true)"
+  if [[ "$have" != "$want" ]]; then
+    echo "error: $work/old is at ${have:-no commit}, not OLD_REV $old_rev ($want)." >&2
+    echo "Remove it (git worktree remove \"$work/old\") or set WORK elsewhere." >&2
+    exit 1
   fi
   cat >"$work/old/examples/load_peak_old.rs" <<'RUST'
 //! What release #194 declared for each checkpoint: path, payload bytes,

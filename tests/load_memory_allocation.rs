@@ -32,10 +32,12 @@
 
 use aarnn_rust::config::{LIFParams, NetworkConfig, STDPParams};
 use aarnn_rust::runner::{
-    BREAKDOWN_RUNNER_BASE, ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE, LOAD_MEMORY_MODEL_CURRENT,
-    LOAD_MEMORY_MODEL_LEGACY, Runner, RunnerMemoryBreakdown, RunnerMemoryEstimate,
-    decode_snapshot_metadata_from_slice, decode_snapshot_with_profile_backfill,
-    estimate_configured_runner_bytes, estimate_runner_memory_breakdown_for, worker_load_peak_for,
+    BREAKDOWN_POINT_RECONSTRUCTION, BREAKDOWN_RUNNER_BASE, ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE,
+    LOAD_MEMORY_MODEL_CURRENT, LOAD_MEMORY_MODEL_LEGACY, LegacyBuild, Runner,
+    RunnerMemoryBreakdown, RunnerMemoryEstimate, decode_snapshot_metadata_from_slice,
+    decode_snapshot_with_profile_backfill, estimate_configured_runner_bytes,
+    estimate_runner_memory_breakdown_for, estimate_runner_memory_breakdown_for_build,
+    run_as_full_aarnn, worker_load_peak_for_build,
 };
 use aarnn_rust::sim::{Learning, NeuronModel};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -142,16 +144,65 @@ fn configured(net: &NetworkConfig) -> Runner {
     )
 }
 
+/// A load path: this build's (an import shell), or a worker's that
+/// predates it, which builds `Runner::new` of the snapshot's configuration
+/// first, as the load runs it.
+#[derive(Clone, Copy, Debug)]
+enum Path {
+    Current,
+    Legacy(LegacyBuild),
+}
+
+impl Path {
+    /// The load-model bits of the path.
+    fn model(self) -> u32 {
+        match self {
+            Self::Current => LOAD_MEMORY_MODEL_CURRENT,
+            Self::Legacy(_) => LOAD_MEMORY_MODEL_LEGACY,
+        }
+    }
+
+    /// What its legacy path builds (the estimate's default on this one).
+    fn build(self) -> LegacyBuild {
+        match self {
+            Self::Current => LegacyBuild::FullAarnn,
+            Self::Legacy(build) => build,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Current => format!("model {LOAD_MEMORY_MODEL_CURRENT}"),
+            Self::Legacy(LegacyBuild::FullAarnn) => {
+                format!("model {LOAD_MEMORY_MODEL_LEGACY}, full AARNN")
+            }
+            Self::Legacy(LegacyBuild::AsConfigured(model)) => {
+                format!("model {LOAD_MEMORY_MODEL_LEGACY}, {}", model.to_str())
+            }
+        }
+    }
+}
+
 /// The worker's load of `text`: the payload received, decoded, freed, and
 /// imported into an import shell (this build's path) or, as a worker that
-/// predates it, into `Runner::new` of the snapshot's configuration.
-fn load(text: &str, legacy: bool) -> Runner {
+/// predates it, into `Runner::new` of the snapshot's configuration, as the
+/// worker gives it: run as full AARNN (`run_as_full_aarnn`, which zeroes
+/// the weights it draws), or as it is for another model.
+fn load(text: &str, path: Path) -> Runner {
     let payload = text.to_owned();
     let snapshot = decode_snapshot_with_profile_backfill(&payload).expect("decode");
     drop(payload);
-    let mut runner = match legacy {
-        true => configured(&snapshot.net),
-        false => Runner::try_for_snapshot_import(
+    let new = |net: NetworkConfig, model: NeuronModel, learning: Learning| {
+        Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            model,
+            learning,
+        )
+    };
+    let mut runner = match path {
+        Path::Current => Runner::try_for_snapshot_import(
             LIFParams::default(),
             STDPParams::default(),
             snapshot.net.clone(),
@@ -160,15 +211,26 @@ fn load(text: &str, legacy: bool) -> Runner {
             snapshot.loads_sparse(),
         )
         .expect("import shell"),
+        Path::Legacy(LegacyBuild::FullAarnn) => {
+            let mut net = snapshot.net.clone();
+            run_as_full_aarnn(&mut net);
+            new(net, NeuronModel::Aarnn, Learning::Aarnn)
+        }
+        Path::Legacy(LegacyBuild::AsConfigured(model)) => {
+            new(snapshot.net.clone(), model, Learning::Stdp)
+        }
     };
     runner.import_snapshot(snapshot).expect("import");
     runner
 }
 
-/// The load paths: this build's (an import shell) and the legacy one.
-const PATHS: [(bool, u32); 2] = [
-    (false, LOAD_MEMORY_MODEL_CURRENT),
-    (true, LOAD_MEMORY_MODEL_LEGACY),
+/// The load paths: this build's (an import shell), and the legacy one of
+/// a load run as full AARNN and of one that names another model (whose
+/// configured runner routes its morphology on the weights it draws).
+const PATHS: [Path; 3] = [
+    Path::Current,
+    Path::Legacy(LegacyBuild::FullAarnn),
+    Path::Legacy(LegacyBuild::AsConfigured(NeuronModel::Lif)),
 ];
 
 /// A figure measured, and modelled with and without the base term.
@@ -209,8 +271,8 @@ fn without_base(breakdown: &RunnerMemoryBreakdown) -> RunnerMemoryEstimate {
 fn base_term() -> u64 {
     let net = network(1, false);
     let text = serde_json::to_string(&configured(&net).snapshot()).expect("snapshot json");
-    for (legacy, _) in PATHS {
-        drop(load(&text, legacy));
+    for path in PATHS {
+        drop(load(&text, path));
     }
     let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
     estimate_runner_memory_breakdown_for(&meta, text.len() as u64, LOAD_MEMORY_MODEL_CURRENT)
@@ -257,14 +319,16 @@ fn load_figures(text: &str, figures: &mut Figures) {
             modelled_without_base: without_base(&current).decoded,
         },
     ));
-    for (legacy, model) in PATHS {
-        let (loaded, steady, peak) = measured(|| load(text, legacy));
+    for path in PATHS {
+        let (loaded, steady, peak) = measured(|| load(text, path));
         drop(loaded);
-        let breakdown = estimate_runner_memory_breakdown_for(&meta, payload, model);
+        let breakdown =
+            estimate_runner_memory_breakdown_for_build(&meta, payload, path.model(), path.build());
         let modelled = breakdown.estimate();
         let bare = without_base(&breakdown);
+        let label = path.label();
         figures.figures.push((
-            format!("load peak, model {model}"),
+            format!("load peak, {label}"),
             Figure {
                 measured: peak,
                 // The model alone, without the payload floor.
@@ -273,7 +337,7 @@ fn load_figures(text: &str, figures: &mut Figures) {
             },
         ));
         figures.figures.push((
-            format!("loaded runner, model {model}"),
+            format!("loaded runner, {label}"),
             Figure {
                 measured: steady,
                 modelled: modelled.steady,
@@ -281,9 +345,9 @@ fn load_figures(text: &str, figures: &mut Figures) {
             },
         ));
         figures.declared.push((
-            format!("declared peak, model {model}"),
+            format!("declared peak, {label}"),
             peak,
-            worker_load_peak_for(&meta, payload, model),
+            worker_load_peak_for_build(&meta, payload, path.model(), path.build()),
         ));
     }
 }
@@ -347,6 +411,9 @@ fn recorded_synapses(text: &str) -> u64 {
 /// loaded runner's heap (from snapshots that store the morphology, which
 /// the import restores as it is), less the growth of the model's other
 /// steady items (the presence counters), per stored synapse record added.
+/// Neither load routes a point-only reconstruction (`no_reconstruction`):
+/// the default budget would build one at the lower density only, and its
+/// drop would land in the slope.
 #[derive(Debug)]
 struct PerSynapse {
     build: f64,
@@ -361,7 +428,8 @@ fn dense_morphology_per_synapse() -> PerSynapse {
         let mut net = network(CELLS, false);
         net.p_hidden = p_hidden;
         let (runner, built, _) = measured(|| configured(&net));
-        let text = serde_json::to_string(&runner.snapshot()).expect("snapshot json");
+        let text =
+            no_reconstruction(&serde_json::to_string(&runner.snapshot()).expect("snapshot json"));
         drop(runner);
         let synapses = recorded_synapses(&text);
         let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
@@ -373,10 +441,12 @@ fn dense_morphology_per_synapse() -> PerSynapse {
         )
         .steady
         .iter()
-        .filter(|(name, _)| !name.starts_with("morphology"))
+        .filter(|(name, _)| {
+            !name.starts_with("morphology") && *name != BREAKDOWN_POINT_RECONSTRUCTION
+        })
         .map(|&(_, bytes)| bytes)
         .sum();
-        let (loaded, steady, _) = measured(|| load(&text, false));
+        let (loaded, steady, _) = measured(|| load(&text, Path::Current));
         drop(loaded);
         points.push((
             synapses,
@@ -401,6 +471,17 @@ fn dense_morphology_per_synapse() -> PerSynapse {
         synapses: (low, high),
         records: (records_low, records_high),
     }
+}
+
+/// `text` with a point-only reconstruction budget of one connection
+/// recorded and none stored: the import counts the connections and builds
+/// no reconstruction.
+fn no_reconstruction(text: &str) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(text).expect("snapshot json");
+    value["procedural_reconstruction"] = serde_json::Value::Null;
+    value["procedural_reconstruction_budget"] =
+        serde_json::json!({ "tier": "resources", "max_connections": 1 });
+    value.to_string()
 }
 
 /// The measured basis of `ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`, the

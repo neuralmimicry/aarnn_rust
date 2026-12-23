@@ -128,12 +128,20 @@ pub struct SnapshotLoadPeaks {
 }
 
 impl SnapshotLoadPeaks {
-    pub fn of(metadata: &crate::runner::SnapshotMetadata, bytes: u64) -> Self {
+    /// The peaks of loading the file as a load whose legacy path builds
+    /// `build` before a dense import (its network's model,
+    /// [`crate::runner::LegacyBuild`]).
+    pub fn of(
+        metadata: &crate::runner::SnapshotMetadata,
+        bytes: u64,
+        build: crate::runner::LegacyBuild,
+    ) -> Self {
         Self {
-            legacy: snapshot_load_memory_bytes_for(
+            legacy: crate::runner::worker_load_peak_for_build(
                 metadata,
                 bytes,
                 crate::runner::LOAD_MEMORY_MODEL_LEGACY,
+                build,
             ),
             current: snapshot_load_memory_bytes(metadata, bytes),
         }
@@ -1161,7 +1169,13 @@ impl CopiedSnapshot {
             sha256,
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
-            load_peaks: SnapshotLoadPeaks::of(&metadata, bytes),
+            // An operator's file: its network's model is not known here,
+            // so a full AARNN load (the default) is charged.
+            load_peaks: SnapshotLoadPeaks::of(
+                &metadata,
+                bytes,
+                crate::runner::LegacyBuild::FullAarnn,
+            ),
         })
     }
 
@@ -1197,7 +1211,13 @@ impl CopiedSnapshot {
             sha256,
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
-            load_peaks: SnapshotLoadPeaks::of(&metadata, bytes),
+            // An operator's file: its network's model is not known here,
+            // so a full AARNN load (the default) is charged.
+            load_peaks: SnapshotLoadPeaks::of(
+                &metadata,
+                bytes,
+                crate::runner::LegacyBuild::FullAarnn,
+            ),
         })
     }
 

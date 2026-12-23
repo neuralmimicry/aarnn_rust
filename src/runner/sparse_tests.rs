@@ -1838,6 +1838,43 @@ fn the_legacy_load_path_is_charged_the_configured_runner() {
         peak(LOAD_MEMORY_MODEL_CURRENT | 1 << 31),
         peak(LOAD_MEMORY_MODEL_CURRENT)
     );
+    // Round 3, 2: a load of another model builds the configuration as it
+    // is, and routes its morphology on the weights it draws (a full AARNN
+    // load zeroes them): charged with its build's working space, on the
+    // legacy path only.
+    let as_lif = |model: u32| {
+        estimate_runner_memory_breakdown_for_build(
+            &configured,
+            payload,
+            model,
+            LegacyBuild::AsConfigured(NeuronModel::Lif),
+        )
+    };
+    let routed = configured_morphology_synapses(&configured.net, NeuronModel::Lif);
+    let lif_item = as_lif(LOAD_MEMORY_MODEL_LEGACY)
+        .import_built
+        .iter()
+        .find(|&&(item, _)| item == BREAKDOWN_CONFIGURED_RUNNER)
+        .map(|&(_, bytes)| bytes);
+    assert_eq!(
+        lif_item,
+        Some(
+            configured_bytes
+                + routed
+                    * (ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE
+                        + ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE)
+        ),
+        "{name}"
+    );
+    match cfg!(all(feature = "morpho", feature = "growth3d")) {
+        true => assert!(routed > 0, "{name}"),
+        false => assert_eq!(routed, 0, "{name}"),
+    }
+    assert_eq!(
+        as_lif(LOAD_MEMORY_MODEL_CURRENT).estimate(),
+        estimate_runner_memory_for(&configured, payload, LOAD_MEMORY_MODEL_CURRENT),
+        "{name}: the current path builds no configured runner"
+    );
     for (name, meta, payload) in estimate_fixtures() {
         let legacy = estimate_runner_memory_for(&meta, payload, LOAD_MEMORY_MODEL_LEGACY);
         let current = estimate_runner_memory(&meta, payload);
@@ -1956,16 +1993,16 @@ fn the_memory_breakdown_sums_exactly_to_the_estimate() {
             "{name}"
         );
         match breakdown.morphology {
-            // A restored morphology: its records at the dense rate, at
-            // least its decoded census; the build routes nothing.
+            // A restored morphology: its decoded census, and the routing
+            // caches of its records at the dense rate on top; the build
+            // routes nothing.
             ImportMorphology::Restored { synapses } => {
                 assert!(meta.stores_morphology, "{name}");
                 assert_eq!(synapses, meta.stored_morphology_synapses, "{name}");
                 assert_eq!(morph, 0, "{name}");
                 assert_eq!(
                     item("morphology"),
-                    (synapses * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE)
-                        .max(meta.decoded_morph_bytes),
+                    synapses * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE + meta.decoded_morph_bytes,
                     "{name}"
                 );
             }
@@ -2053,10 +2090,12 @@ fn connectome_scale_csr_snapshot_is_not_estimated_dense() {
 }
 
 /// The estimate charges the morphology a network that loads sparse ends up
-/// holding: built at import unless the realtime policy skips the build,
-/// restored when the snapshot stores one (the policy aside), by its synapse
-/// records. A dense load is charged too (follow-up 6): the records of the
-/// morphology it stores, which the import restores as they are.
+/// holding: built at import, restored when the snapshot stores one, by its
+/// synapse records. The realtime policy that may skip the build is the
+/// importing worker's, not the estimating process's: the bound assumes the
+/// build runs whatever this process's policy says (round 3, 4). A dense
+/// load is charged too (follow-up 6): the records of the morphology it
+/// stores, which the import restores as they are.
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 #[test]
 fn estimate_charges_the_morphology_a_sparse_import_holds() {
@@ -2073,29 +2112,41 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     assert!(stored.stores_morphology && !unstored.stores_morphology);
     assert!(stored.loads_sparse() && unstored.loads_sparse());
 
-    // Built at import: the estimate grows by the morphology term.
+    // Built at import: the estimate's morphology items, a synapse each at
+    // the sparse rate, with the build's working space and the export's
+    // copy.
     assert_eq!(estimate_morphology_synapses(&unstored), synapses);
     let with = estimate_runner_memory(&unstored, 0);
+    let breakdown = estimate_runner_memory_breakdown(&unstored, 0);
+    let item = |items: &[(&'static str, u64)], name: &str| {
+        items
+            .iter()
+            .find(|&&(item, _)| item == name)
+            .map(|&(_, bytes)| bytes)
+            .unwrap_or_else(|| panic!("no item {name}"))
+    };
+    assert_eq!(
+        item(&breakdown.steady, "morphology and routing caches"),
+        synapses * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
+    );
+    assert_eq!(
+        item(&breakdown.import_built, "morphology build working space"),
+        synapses * ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE
+    );
+    assert!(
+        item(&breakdown.export, "copy of the morphology")
+            >= synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
+    );
+    // This process's policy skipping the build changes nothing.
     skip(true);
-    assert_eq!(estimate_morphology_synapses(&unstored), 0);
-    let without = estimate_runner_memory(&unstored, 0);
+    assert_eq!(estimate_morphology_synapses(&unstored), synapses);
+    assert_eq!(estimate_runner_memory(&unstored, 0), with);
     // Restored whatever the policy says: its records, counted by the
     // metadata pass.
     let records = built.morph.synapses.len() as u64;
     assert_eq!(stored.stored_morphology_synapses, records);
     assert_eq!(estimate_morphology_synapses(&stored), records);
     skip(false);
-    assert_eq!(
-        with.steady - without.steady,
-        synapses * ESTIMATE_MORPH_BYTES_PER_SYNAPSE
-    );
-    assert_eq!(
-        with.import_peak - without.import_peak,
-        synapses * (ESTIMATE_MORPH_BYTES_PER_SYNAPSE + ESTIMATE_MORPH_BUILD_BYTES_PER_SYNAPSE)
-    );
-    assert!(
-        with.export_peak >= without.export_peak + synapses * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
-    );
     assert!(
         estimate_runner_memory(&stored, 0).import_peak
             >= with.import_peak + records * ESTIMATE_MORPH_COPY_BYTES_PER_SYNAPSE
@@ -2103,8 +2154,8 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     );
 
     // A dense load that stores its morphology is charged that morphology's
-    // records at the dense rate (at least its decoded census): the ones the
-    // import restores, not its weights' present synapses.
+    // decoded census and its records' routing caches at the dense rate: the
+    // ones the import restores, not its weights' present synapses.
     let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
     let snapshot = dense.snapshot();
     let present = snapshot.present_synapses.clone().expect("counted");
@@ -2124,7 +2175,7 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     assert_eq!(estimate_morphology_synapses(&dense_meta), records);
     assert_eq!(
         morphology_charge(&dense_meta, text.len() as u64),
-        (records * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE).max(dense_meta.decoded_morph_bytes)
+        records * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE + dense_meta.decoded_morph_bytes
     );
     let mut r = Runner::for_snapshot_import(
         LIFParams::default(),
@@ -2166,7 +2217,7 @@ fn estimate_charges_the_morphology_a_sparse_import_holds() {
     let few_charge = morphology_charge(&few_meta, few_text.len() as u64);
     assert_eq!(
         few_charge,
-        (3 * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE).max(few_meta.decoded_morph_bytes)
+        3 * ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE + few_meta.decoded_morph_bytes
     );
     assert!(few_charge < morphology_charge(&dense_meta, text.len() as u64));
     let mut r = Runner::for_snapshot_import(
@@ -2596,4 +2647,66 @@ fn snapshot_synapse_counts_are_recorded_or_counted_never_every_cell() {
     }
     #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
     let _ = built_text;
+}
+
+/// Round 3, 13: the point-only reconstruction an import routes for a
+/// snapshot that stores none is charged a connection each (its present
+/// synapses), within its budget: the recorded request, else the default.
+/// Above a budget, with every matrix counted, none: the import counts the
+/// connections and builds nothing. One the snapshot stores is kept, not
+/// routed.
+#[cfg(feature = "growth3d")]
+#[test]
+fn the_point_only_reconstruction_is_charged_within_its_budget() {
+    if std::env::var_os("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS").is_some() {
+        eprintln!("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS is set: skipped");
+        return;
+    }
+    let dense = twin(&small_network(1, true, true, false), WeightStorage::Dense);
+    let snapshot = dense.snapshot();
+    let present = snapshot.present_synapses.clone().expect("counted");
+    let connections = present.w_in
+        + present.w_out
+        + [&present.w_hh_fwd, &present.w_hh_bwd, &present.w_hh_rec]
+            .into_iter()
+            .flatten()
+            .sum::<u64>();
+    assert!(connections > 1 && connections < 50_000, "{connections}");
+    let value = serde_json::to_value(&snapshot).expect("json");
+    let charged = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = value.clone();
+        edit(&mut value);
+        let text = value.to_string();
+        let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+        let breakdown = estimate_runner_memory_breakdown(&meta, text.len() as u64);
+        breakdown
+            .steady
+            .iter()
+            .find(|&&(item, _)| item == BREAKDOWN_POINT_RECONSTRUCTION)
+            .map(|&(_, bytes)| bytes)
+            .expect("a reconstruction item")
+    };
+    let per = ESTIMATE_POINT_RECONSTRUCTION_BYTES_PER_CONNECTION;
+    let none_stored = |value: &mut serde_json::Value| {
+        value["procedural_reconstruction"] = serde_json::Value::Null;
+    };
+    assert_eq!(
+        charged(&none_stored),
+        connections * per,
+        "the default budget"
+    );
+    let recorded = |max_connections: u64| {
+        move |value: &mut serde_json::Value| {
+            none_stored(value);
+            value["procedural_reconstruction_budget"] =
+                serde_json::json!({ "tier": "resources", "max_connections": max_connections });
+        }
+    };
+    assert_eq!(charged(&recorded(0)), connections * per, "no limit");
+    assert_eq!(charged(&recorded(connections)), connections * per);
+    assert_eq!(charged(&recorded(connections - 1)), 0, "above its budget");
+    let stored = |value: &mut serde_json::Value| {
+        value["procedural_reconstruction"] = serde_json::json!({});
+    };
+    assert_eq!(charged(&stored), 0, "a stored one is kept");
 }
