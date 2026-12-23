@@ -633,14 +633,14 @@ GateStats gate_run(Rig &rig, const std::vector<Train> &trains, double brain_ms,
 void test_gate(bool male) {
   const char *who = male ? "MALE" : "FEMALE";
   const double on = FlyWingMuscles::power_on(), off = FlyWingMuscles::power_off();
-  const double hover_hz = 5.0;  // brain Hz: the hover excitation 0.25 (fly_wings.hpp)
+  const double hover_hz = kHoverPowerRealHz / time_stretch();  // brain Hz of the 5 Hz real hover
   std::printf("\n%s: thorax drive ON at A >= %.4f (%.1f Hz real), OFF below %.4f (%.1f Hz real)\n",
               who, on, FlyWingMuscles::kPowerOnRealHz, off, FlyWingMuscles::kPowerOffRealHz);
   // 1. folded wings on a beating thorax (flight-level A): no stroke, no lift
   Rig rig(male);
   const GateStats a = gate_run(rig, {rig.power(hover_hz)}, 6000.0);
   std::printf(
-      "  1. power MNs %.0f Hz brain, wings folded: A %.3f, thorax beat %ld / %ld frames, "
+      "  1. power MNs %.2f Hz brain, wings folded: A %.3f, thorax beat %ld / %ld frames, "
       "stroking L %ld R %ld, lift frames L %ld R %ld, E max L %.3f R %.3f\n",
       hover_hz, rig.wings.power(), a.beat, a.frames, a.stroking[0], a.stroking[1], a.lift[0],
       a.lift[1], a.max_ext[0], a.max_ext[1]);

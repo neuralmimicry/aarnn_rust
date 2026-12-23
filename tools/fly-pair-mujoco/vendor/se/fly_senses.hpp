@@ -839,11 +839,58 @@ inline AntennaGeometry antenna_geometry(int side) {
 // C and E static deflection, D both (Matsuo et al. 2014 Front Physiol 5:179). Bands
 // (log-Gaussian in octaves): A broad, maximal over 100-1,200 Hz (Ishikawa et al. 2017 Front
 // Neural Circuits 11:46); B low, centred on the sine-song carrier (~150 Hz); D low (its
-// tuning is unknown). The amplitude scale puts the A/B low-threshold member at 0.5 mm/s and
-// the high-threshold member at 1.5 mm/s at the best frequency (constants not measured
-// here: low confidence; the receiver compresses loud song, Göpfert & Robert 2002, and song
-// at the female's antenna is loud, Morley et al. 2018 J Acoust Soc Am 144:734).
+// tuning is unknown).
+// A/B sensitivity (r17), particle velocity at the best frequency, two members per zone (the
+// JON types split the dynamic range: Patella & Wilson 2018 Curr Biol 28:1189, PMID 29657118,
+// doi:10.1016/j.cub.2018.02.074):
+//   - the population reaches half its maximum at 1 mm/s [M: the A/B generator current is
+//     half-maximal at 1e-3 m/s at 100 Hz, Lehnert et al. 2013 Neuron 77:115, PMID 23312520,
+//     doi:10.1016/j.neuron.2012.11.030, as given by Azevedo & Wilson 2017 Neuron 96:446,
+//     PMID 28943231, doi:10.1016/j.neuron.2017.09.004];
+//   - and 90 % at 3 mm/s [E: A/B calcium responses saturate within the 0.25-2 mm/s tested,
+//     Clemens et al. 2018 Nat Commun 9:134, PMID 29317624, doi:10.1038/s41467-017-02453-9];
+//   - the low member responds (5 % of its maximum) at 0.06 mm/s [M: the lowest intensity that
+//     elicited a response, 5.7e-5 m/s at 300 Hz, Lehnert 2013; 5 % as "a response" is E], on a
+//     shallow curve (Hill n 1.2 [E]: Patella & Wilson's most sensitive type gave a 2-fold
+//     response to an 8-fold amplitude), the high member on the n = 3 of the other organs [E].
+//   Fitted to those three points: half-maximum 0.698 and 1.155 mm/s.
+//   Yorozu et al. 2009's 11 mm/s (Nature 458:201, PMID 19279637, doi:10.1038/nature07843) is
+//   the level that "maximally activated" A/B in a frequency-tuning figure, not a measured
+//   saturation; it is the high end of the sensitivity range (NM_FLY_JO_SAT_MM_S, default 3:
+//   every half-maximum scales by SAT / 3).
+inline constexpr double kJoAbHalfMmS[2] = {0.698, 1.155};  // low, high member, at SAT 3 mm/s
+inline constexpr double kJoAbHill[2] = {1.2, 3.0};
+inline constexpr double kJoAbFittedSatMmS = 3.0;
+// Zone D keeps the r16 scale (x = 0.4 per mm/s; its sensitivity is unknown).
 inline constexpr double kJoSoundPerMmS = 0.4;
+// The own wingbeat's vibration of the antenna while the own wings stroke (jo_rate: in.beating
+// follows FlyWings::flying(), r16 [M: in flight JO follows the wingbeat, Mamiya & Dickinson 2015
+// J Neurosci 35:7977, PMID 25995481, doi:10.1523/JNEUROSCI.0034-15.2015]), in the same
+// particle-velocity units: 2.5 mm/s at full power, the r16 drive (1 / 0.4) [E].
+inline constexpr double kJoOwnBeatMmS = 2.5;
+// Phasic A/B (r17): an adaptation state follows each member's response with tau 20 ms
+// [E from M: CAP intensity adaptation "on the order of 5-20 ms", recovery within ~30 ms, neural,
+// not mechanical, Clemens 2018; the transducer regains sensitivity "within 27 ms", Lehnert
+// 2013] and takes kJoAbAdaptFraction = 0.5 of it away, so a sustained tone settles at half
+// its onset response [E from M: the antennal-nerve sound-evoked potential falls from onset to
+// steady state to 0.51-0.56 of it at 200 Hz, 90-98 dB, 0.27-0.70 over 100-400 Hz, Pézier &
+// Blagburn 2013 PLoS One 8:e71419 Tables 1-2, PMID 23940751, doi:10.1371/journal.pone.0071419;
+// range 0.3-0.75]. Clemens 2018's adaptation is divisive (the steady state is nearly
+// intensity-invariant); the subtractive form on the saturating drive is the simpler
+// approximation [E], exact at one operating level. NM_FLY_JO_ADAPT_TAU_MS (default 20) for
+// the sensitivity runs (5 and 50). The earlier 50-200 ms window matched calcium-indicator
+// kinetics (Yorozu 2009 imaged at 6.1 frames/s), not JON adaptation.
+inline constexpr double kJoAbAdaptTauMs = 20.0;
+inline constexpr double kJoAbAdaptFraction = 0.5;
+inline double jo_env(const char *name, double fallback) {
+  const char *v = std::getenv(name);
+  if (!v || !*v)
+    return fallback;
+  const double x = std::atof(v);
+  return x > 0.0 ? x : fallback;
+}
+inline double jo_ab_saturation_mm_s() { return jo_env("NM_FLY_JO_SAT_MM_S", kJoAbFittedSatMmS); }
+inline double jo_ab_adapt_tau_s() { return 1e-3 * jo_env("NM_FLY_JO_ADAPT_TAU_MS", kJoAbAdaptTauMs); }
 inline double jo_band_gain(char zone, double hz) {
   if (!(hz > 0.0))
     return 0.0;
@@ -872,6 +919,12 @@ inline double jo_band_gain(char zone, double hz) {
 class FlySenses {
  public:
   FlySenses() = default;
+
+  // The head-frame unit gravity of the upright rest posture (JO zero, r17): the world gives
+  // the direction of the thorax's own down axis in the head frame of the neutral pose, so
+  // it does not depend on where the fly is placed (floor, wall or ceiling).
+  void set_upright_gravity(const std::array<double, 3> &g) { gravity_upright_ = g; }
+  const std::array<double, 3> &upright_gravity() const { return gravity_upright_; }
 
   // Resolves the network's sensory labels against the organ table. `male`: the body is the
   // male variant (male-only organs exist).
@@ -1390,8 +1443,8 @@ class FlySenses {
       ch.r_max = 200.0;
       switch (t[2][0]) {
         case 'a':
-        case 'b':
-          ch.lo = ch.k == 0 ? 0.2 : 0.6;
+        case 'b':  // mm/s at the best frequency (kJoAbHalfMmS, scaled to the saturation)
+          ch.lo = kJoAbHalfMmS[ch.k == 0 ? 0 : 1] * jo_ab_saturation_mm_s() / kJoAbFittedSatMmS;
           break;
         case 'c':
         case 'e':
@@ -1612,7 +1665,7 @@ class FlySenses {
         return ch.r_max * above(std::sqrt(w2), ch.lo);
       }
       case Organ::jo:
-        return jo_rate(ch, in);
+        return jo_rate(ch, in, dt);
       case Organ::oral_touch: {
         const int lobe = ch.side;
         const bool open = lobe_open(in, lobe) > 0.3;
@@ -1832,34 +1885,50 @@ class FlySenses {
   // the head (zones C/E opposite directions, F large), vibration from the own wingbeat
   // airflow (A high band, B and D low band), and near-field sound from another animal's
   // wings (sound_mm_s, sound_hz) weighted by the zone's frequency band (jo_band_gain).
-  double jo_rate(const SenseChannel &ch, const FlySenseInput &in) const {
+  // Gravity counts from the upright rest posture (r17, set_upright_gravity): a level,
+  // upright fly reads 0 and only a tilt, a wall or a ceiling deflects the arista [E from M:
+  // C/E respond to static deflection, Kamikouchi 2009 PMID 19279630, Yorozu 2009]. Before
+  // r17 the zero was gravity-free, so an upright fly sat at -0.73 deg, above zone E's 0.3 deg
+  // threshold, and E fired tonically at rest. The C/E thresholds stay 0.3 / 1.5 deg [E,
+  // supported by aPN3 responses to ~0.2 deg steps, Chang et al. 2016 Neuron 92:888,
+  // PMID 27974164, doi:10.1016/j.neuron.2016.09.059]; gravity across the lever is about
+  // 1 deg, so the ceiling and a wall head-down or side-on are above threshold; head-up on a
+  // wall changes gravity almost across the push axis (-0.16 deg, a weak E response,
+  // tests/jo_tests.cpp). Rejected alternative: Yorozu's "weak
+  // below 0.04 mm" of arista displacement, 13 deg (7-15) over the 170 um lever [M: 165-175 um,
+  // Azevedo & Wilson 2017], a calcium readout with an unknown contact point.
+  // No spontaneous JO term: no source gives per-neuron spontaneous rates (documented gap).
+  double jo_rate(SenseChannel &ch, const FlySenseInput &in, double dt) const {
     const auto &geo = antenna_[static_cast<std::size_t>(ch.side)];
     double air[3] = {in.air_head[0], in.air_head[1], in.air_head[2]};
     if (in.beating)  // induced flow of the own wings sweeps back over the head
       air[0] -= 0.8 * std::clamp(in.wing_power, 0.0, 1.0);
     double g = 0.0, a = 0.0;
     for (int i = 0; i < 3; ++i) {
-      g += in.gravity_head[static_cast<std::size_t>(i)] * geo.push[static_cast<std::size_t>(i)];
-      a += air[i] * geo.push[static_cast<std::size_t>(i)];
+      const auto k = static_cast<std::size_t>(i);
+      g += (in.gravity_head[k] - gravity_upright_[k]) * geo.push[k];
+      a += air[i] * geo.push[k];
     }
     // deflection (deg): about 1 deg for gravity across the lever, 4 deg per m/s of air
     const double theta = 1.0 * g + 4.0 * a;
     const double vib = in.beating ? std::clamp(in.wing_power, 0.0, 1.0) : 0.0;
     const auto side = static_cast<std::size_t>(ch.side);
-    const auto heard = [&](char zone) {
+    const auto heard_mm_s = [&](char zone) {
       double x = 0.0;
       for (std::size_t k = 0; k < static_cast<std::size_t>(kSoundCarriers); ++k)
         x += jo_band_gain(zone, in.sound_hz[side][k]) * std::max(0.0, in.sound_mm_s[side][k]);
-      return kJoSoundPerMmS * x;
+      return x;
     };
     double x = 0.0;
     switch (ch.axis) {
       case 'a':
-        x = vib + heard('a');
-        break;
-      case 'b':
-        x = 0.3 * vib + heard('b');
-        break;
+      case 'b': {
+        const double v = (ch.axis == 'a' ? 1.0 : 0.3) * kJoOwnBeatMmS * vib + heard_mm_s(ch.axis);
+        const std::size_t m = ch.k == 0 ? 0 : 1;
+        const double drive = above(v, ch.lo, kJoAbHill[m]);
+        ch.a = relax(ch.a, drive, dt, jo_adapt_tau_s_);
+        return ch.r_max * std::max(0.0, drive - kJoAbAdaptFraction * ch.a);
+      }
       case 'c':
         x = theta;
         break;
@@ -1867,7 +1936,7 @@ class FlySenses {
         x = -theta;
         break;
       case 'd':
-        x = 0.3 * vib + 0.2 * std::abs(theta) + heard('d');
+        x = 0.3 * vib + 0.2 * std::abs(theta) + kJoSoundPerMmS * heard_mm_s('d');
         break;
       default:
         x = std::abs(theta);
@@ -1918,6 +1987,10 @@ class FlySenses {
   std::array<std::vector<char>, 2> eye_pale_;
   bool eye_custom_ = false;
   std::array<AntennaGeometry, 2> antenna_{antenna_geometry(0), antenna_geometry(1)};
+  // head-frame gravity of the upright rest posture (set_upright_gravity); zero until set,
+  // which is the pre-r17 gravity-free reference
+  std::array<double, 3> gravity_upright_{};
+  double jo_adapt_tau_s_ = jo_ab_adapt_tau_s();
 };
 
 }  // namespace nm_webots::fly

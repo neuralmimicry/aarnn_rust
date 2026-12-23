@@ -19,8 +19,11 @@
 // from 3 to 9 Hz gives 1.7x power [M] (ibid.), power is linear in the IFM Ca2+ level [M]
 // (Lehmann, Skandalis & Berthe 2013 J R Soc Interface 10:20121050, PMID 23486171,
 // doi:10.1098/rsif.2012.1050), and aerodynamic power goes as (n * Phi)^3. Excitation u = 1 is
-// 20 Hz and hover 5 Hz (u = 0.25) on the spike drive's scale, which runs in brain (model)
-// time (fly_mn_rate_drive.hpp): 57 and 14 Hz real (an open scale question, LOCAL_CHANGES.md).
+// 20 Hz on the spike drive's scale, which runs in brain (model) time (fly_mn_rate_drive.hpp),
+// i.e. 57 Hz real. Hover is 5 Hz REAL (r17; it was 5 Hz brain = 14 Hz real before): u = 5 /
+// (20 x sqrt 8) = 0.088 [M: Gordon & Dickinson's relation is in real MN rates, 3 -> 9 Hz =
+// 1.7x power; DLMs fire 4.25 +- 0.9 Hz in sustained tethered flight, Iyengar & Wu 2014], and
+// power_ratio() applies G&D's relation to the real rate.
 // The rate is a causal estimate: the mean of the power MNs' spike traces through a first-order
 // low-pass of tau kPowerRateTauMs = 200 ms real [D]. Fed the spike traces directly, A (whose
 // rise is faster than its fall) rectified their ripple and settled up to 30 % above the mean,
@@ -141,6 +144,8 @@ namespace nm_webots::fly {
 inline constexpr double kPi = 3.14159265358979323846;
 inline double deg(double d) { return d * kPi / 180.0; }
 
+inline constexpr double kHoverPowerRealHz = 5.0;  // the power MNs' mean rate at hover, real
+
 struct HoverKinematics {
   double frequency_hz = 218.0;
   double amplitude_deg = 140.0;
@@ -152,7 +157,8 @@ struct HoverKinematics {
   // from the body's own geometry (tests.cpp checks it).
   double mean_stroke_deg = 2.0;
   double rotation_sharpness = 2.5;  // tanh shape of wing rotation at the reversals
-  double power_excitation = 0.25;   // 5 Hz of the 20 Hz range
+  // A at hover: 5 Hz real of the spike drive's 20 Hz-brain range (r17, header)
+  double power_excitation = kHoverPowerRealHz / (20.0 * time_stretch());
 };
 
 // Hover kinematics of one sex: the male's beat is the Froude-similar one (D30, D58).
@@ -612,9 +618,11 @@ class FlyWingMuscles {
 
   // Mechanical power relative to hover (Gordon & Dickinson 2006: linear in MN rate,
   // 3 -> 9 Hz = 1.7x).
+  // G&D's relation is in real Hz: the mean power-MN rate is 20 u x time_stretch() real (r17).
   double power_ratio() const {
-    const auto rel = [](double hz) { return 0.65 + 0.1167 * hz; };
-    return rel(20.0 * power_) / rel(20.0 * hover_.power_excitation);
+    const auto rel = [](double real_hz) { return 0.65 + 0.1167 * real_hz; };
+    const double full_real_hz = kPowerFullModelHz * time_stretch();
+    return rel(full_real_hz * power_) / rel(full_real_hz * hover_.power_excitation);
   }
 
   // The flight envelope of an engaged wing; any other wing the song mechanics' envelope

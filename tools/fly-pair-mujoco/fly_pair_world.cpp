@@ -1037,6 +1037,15 @@ class World {
     for (int i = 0; i < 3; ++i)
       vel[i] = f.started ? (ph[i] - f.head_prev[i]) / (dt_ms * 1e-3) : 0.0;
     to_local(rh, vel, a);
+    if (!f.started) {
+      // JO zero (r17): the thorax's own down axis (-z of the root) in the head frame of the
+      // neutral start pose, i.e. gravity as an upright fly at rest feels it, wherever placed
+      const mjtNum *rr = d->xmat + 9 * f.root;
+      const double body_down[3] = {-rr[2], -rr[5], -rr[8]};
+      double gu[3];
+      to_local(rh, body_down, gu);
+      f.senses.set_upright_gravity({gu[0], gu[1], gu[2]});
+    }
     for (int i = 0; i < 3; ++i) {
       in.gravity_head[static_cast<std::size_t>(i)] = g[i];
       in.air_head[static_cast<std::size_t>(i)] = -a[i] / stretch;  // still air
