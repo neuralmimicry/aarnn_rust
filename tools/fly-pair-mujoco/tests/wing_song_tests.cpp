@@ -477,27 +477,47 @@ void test_sine(bool male) {
       snd.hz[0], snd.moment_mm4_s[0], snd.hz[1], snd.moment_mm4_s[1], snd.axis[0][0],
       snd.axis[0][1], snd.axis[0][2]);
   print_jo("sine", frames, 3000.0, !male, true);
-  // flight overrides song on the open wing: raise the power MNs to a flight rate. The
-  // clutch decides per wing: the open right wing strokes, the folded left one stays folded.
-  std::printf("  then the power MNs at 5 Hz (flight):\n");
-  const auto flight = run(rig, {rig.tonic("hg1", 1, 0.9), rig.power(5.0, rig.now_ms)}, 4000.0);
+  // a lone open wing on a beating thorax sings, it does not fly (fly_wings.hpp, r18b: flight
+  // engagement is bilateral): the power MNs at a flight rate, the left wing still folded
+  std::printf("  then the power MNs at 5 Hz brain (flight level), the left wing folded:\n");
+  const double t_lone = rig.now_ms;
+  const auto lone = run(rig, {rig.tonic("hg1", 1, 0.9), rig.power(5.0, t_lone)}, 4000.0);
+  const bool lone_beat = rig.wings.thorax_beat();
+  bool lone_ok = true;
+  for (std::size_t k = lone.size() / 2; k < lone.size(); ++k) {
+    const Frame &f = lone[k];
+    lone_ok = lone_ok && !f.flying && !f.wing[1].powered && !f.wing[0].powered &&
+              f.wing[1].extension > 0.9 && folded_exactly(f.wing[0], false);
+  }
+  const Summary ls = summarise(lone, t_lone + 2000.0);
+  std::printf(
+      "    thorax beat %d, flying %d; right wing powered %d, sine %.2f deg at %.1f Hz; left "
+      "folded %d\n",
+      lone_beat, lone.back().flying, lone.back().wing[1].powered, degrees(ls.sine[1]), ls.f0,
+      ls.left_folded);
+  check(lone_beat && lone_ok,
+        "flight-level power, one wing open: no flight stroke (the song envelope; flying(), "
+        "which the haltere and wing senses follow, stays off)");
+  check(degrees(ls.sine[1]) > 3.0, "the lone open wing keeps singing (sine) on the beating thorax");
+  // flight overrides song once both wings are open: a left b2 burst opens the left wing too
+  std::printf("  then a left b2 burst (both wings open):\n");
+  const auto flight = run(
+      rig, {rig.tonic("hg1", 1, 0.9), rig.power(5.0), rig.burst("b2", 0, rig.now_ms)}, 4000.0);
   bool override_ok = true, flew = false;
   for (const auto &f : flight)
     if (f.flying) {
       flew = true;
-      const auto &r = f.wing[1], &l = f.wing[0];
-      override_ok = override_ok && !r.vibration && r.sine == 0.0 && r.ring == 0.0 && r.powered &&
-                    !l.powered && folded_exactly(l, false);
+      for (const auto &w : f.wing)
+        override_ok = override_ok && !w.vibration && w.sine == 0.0 && w.ring == 0.0 && w.powered;
     }
   const Frame &last = flight.back();
   std::printf(
-      "    flying %d; the right wing beats at %.0f Hz, the left powered %d; sine %.2f / %.2f "
-      "deg\n",
-      last.flying, last.wing[1].f0, last.wing[0].powered, degrees(last.wing[0].sine),
-              degrees(last.wing[1].sine));
+      "    flying %d; the wings beat at %.0f / %.0f Hz, powered %d / %d; sine %.2f / %.2f deg\n",
+      last.flying, last.wing[0].f0, last.wing[1].f0, last.wing[0].powered, last.wing[1].powered,
+      degrees(last.wing[0].sine), degrees(last.wing[1].sine));
   check(flew && override_ok,
-        "flight power: the open right wing takes the flight envelope, the folded left stays "
-        "folded");
+        "both wings open on a beating thorax: both take the flight envelope (flight overrides "
+        "song)");
 }
 
 // Pulses: extension + bursts of i1 (test stimulus) every burst_period_ms, each about half
@@ -649,21 +669,38 @@ void test_gate(bool male) {
         "gate 1: folded wings on a beating thorax do not stroke");
   check(a.max_force[0] == 0.0 && a.max_force[1] == 0.0, "gate 1: folded wings make no lift");
   check(a.max_ext[0] == 0.0 && a.max_ext[1] == 0.0, "gate 1: the power MNs do not open a wing");
-  // 2. a right b2 burst with that A: the right wing alone strokes
+  // 2. a right b2 burst with that A: the right wing opens but, alone, does not stroke
+  //    (fly_wings.hpp, r18b: flight engagement is bilateral)
   const double t_burst = rig.now_ms;
   const GateStats b =
       gate_run(rig, {rig.power(hover_hz), rig.burst("b2", 1, t_burst)}, 2000.0);
-  const double open_real_ms = b.first_stroke_ms[1] < 0.0
-                                  ? -1.0
-                                  : real_ms(b.first_stroke_ms[1] - t_burst);
   std::printf(
-      "  2. + right b2 burst: stroking L %ld R %ld frames (engaged %.1f ms real after the "
+      "  2. + right b2 burst: E max L %.3f R %.3f; stroking L %ld R %ld frames, flying %ld, max "
+      "force L %.3g R %.3g N (model)\n",
+      b.max_ext[0], b.max_ext[1], b.stroking[0], b.stroking[1], b.flying, b.max_force[0],
+      b.max_force[1]);
+  check(b.max_ext[1] > 0.9 && b.max_ext[0] == 0.0, "gate 2: b2 opens the right wing only");
+  check(b.flying == 0 && b.stroking[0] == 0 && b.stroking[1] == 0,
+        "gate 2: a lone open wing on a beating thorax does not stroke (bilateral engagement)");
+  check(b.max_force[0] == 0.0 && b.max_force[1] == 0.0, "gate 2: no lift from a lone open wing");
+  // 2b. a left b2 burst: both wings open, both stroke, together
+  const double t_burst2 = rig.now_ms;
+  const GateStats b2 =
+      gate_run(rig, {rig.power(hover_hz), rig.burst("b2", 0, t_burst2)}, 2000.0);
+  const double open_real_ms = b2.first_stroke_ms[0] < 0.0
+                                  ? -1.0
+                                  : real_ms(b2.first_stroke_ms[0] - t_burst2);
+  std::printf(
+      "  2b. + left b2 burst: stroking L %ld R %ld frames (engaged %.1f ms real after the "
       "burst starts), max force L %.3g R %.3g N (model)\n",
-      b.stroking[0], b.stroking[1], open_real_ms, b.max_force[0], b.max_force[1]);
-  check(b.stroking[1] > 0 && b.stroking[0] == 0, "gate 2: b2 + A strokes the right wing only");
-  check(b.max_force[1] > 0.0 && b.max_force[0] == 0.0, "gate 2: lift on the right side only");
+      b2.stroking[0], b2.stroking[1], open_real_ms, b2.max_force[0], b2.max_force[1]);
+  check(b2.stroking[0] > 0 && b2.stroking[1] == b2.stroking[0] &&
+            b2.first_stroke_ms[0] == b2.first_stroke_ms[1],
+        "gate 2b: with both wings open both stroke, from the same frame");
+  check(b2.max_force[0] > 0.0 && b2.max_force[1] > 0.0, "gate 2b: lift on both sides");
   check(open_real_ms > 0.0 && open_real_ms <= 20.0,
-        "gate 2: the wing engages within 20 ms real (voluntary take-off opens in 10.75-11.5 ms)");
+        "gate 2b: the wings engage within 20 ms real of the second opener burst (voluntary "
+        "take-off opens in 10.75-11.5 ms)");
   // 3. the power MNs stop: the beat stops once A falls below OFF, not before (hysteresis)
   long frames = 0, stop_frame = -1;
   double a_at_stop = -1.0, a_before = -1.0;

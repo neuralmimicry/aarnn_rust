@@ -808,3 +808,42 @@ against r17 central (`r18_summary.py`):
 - campaniform afferent rates per field;
 - roll drift rate over 6 s.
 Nothing here forces depressor tone. The question is whether it appears.
+
+## r18b: bilateral flight engagement; a lone open wing takes the song envelope (`fly_wings.hpp`, R1, 23 Dec 2026)
+
+r18b = r18 + this section. Only the world binary changes (`fly_pair_world_r18b`); the import
+(`nets_v10_r18`) and the brains are r18's.
+
+Why: prod60 tipped at 8.47 s. The female's thorax had been beating since 1.69 s (power-MN
+activation 0.10, about 5.8 Hz real, from the brain's own power MNs). At 7.85 s two left b2 spikes
+(frames 3920 and 3924) and one left b1 spike opened the left wing alone (latch open at frame
+3927). From frame 3942 the left wing stroked at near-hover amplitude by itself, which rolled the
+fly from -25.6 deg through 0 to +88 deg in 0.7 s while the legs and pads resisted. Before r18b a
+wing stroked when the thorax beat and ITS OWN unfold state was engaged (a per-wing clutch, r16),
+so one open wing on a beating thorax produced a full flight stroke on one side.
+
+| Item | Change | Label and source |
+|---|---|---|
+| Flight engagement | `stroking(side)` = thorax beating AND both wings' unfold state >= `kEngagedExtension` (0.9). Both or neither wing strokes. `flying()` follows, and with it the haltere, wing, tegula and Johnston's organ senses and the aerodynamics | [D from M]. At flight onset the CNS "synchronously engage[s] hinges of the left and right wings", and the circuit needed for that bilateral engagement does not control the unilateral wing extension of courtship (Sadaf et al. 2015 Curr Biol 25:80-86, PMID 25496964, doi:10.1016/j.cub.2014.10.069). Song and flight are exclusive and the flight command overrides the song command (O'Sullivan et al. 2018 Curr Biol 28:2705-2717, PMID 30146152, doi:10.1016/j.cub.2018.06.038). The IFMs fire tonically during song (Coen et al. 2016 Neuron 89:629-644, PMID 26844835, doi:10.1016/j.neuron.2015.12.035) |
+| Lone open wing | an open wing outside the bilateral engagement (other wing folded, or thorax below the flight drive) takes `song_envelope()`, not `flight_envelope()`. It makes no lift | same sources. The song envelope's amplitude and resonances are r16's, unchanged |
+| Tests | `wing_song_tests`: test_sine gains a lone-wing phase (flight-level power with only the right wing open: thorax beats, `flying()` stays off, neither wing takes the flight stroke, the open wing keeps the sine song) and a both-wings phase (a left b2 burst opens the left wing: both take the flight envelope from the same frame). test_gate step 2 becomes gate 2 (right b2 only: no stroke, no lift) and gate 2b (left b2 burst: both stroke from the same frame, lift on both sides, engaged within 20 ms real of the second burst). test_flight_unchanged already opens both wings and is unchanged | `tests/wing_song_tests.cpp` |
+
+Flagged, not used: Chakravorty et al. 2014 (PLoS One 9:e90077, PMID 24587213,
+doi:10.1371/journal.pone.0090077) states that males "beat only one wing at a time during singing
+... at an amplitude that is 1/4th of that during normal flight", citing its reference [18]. That
+reference was not resolved, so the 1/4 ratio is UNRESOLVED and is not used. R1 does not depend on
+it. R1' (scaling a lone wing's stroke to 1/4 of flight) was REJECTED by the coordinator.
+
+Also decided with R1 (coordinator, 23 Dec):
+- R2: no change.
+- R4, for r19: the opener burst that switches the latch is modelled on the real b2 doublet of
+  about 10 ms real (Lehmann and Gotz 1996 J Comp Physiol A 179:311-322, PMID 8785006, doi:10.1007/BF00194985:
+  b2 spikes within a burst at about 100 Hz, one per two wingbeats). The rule that a wing can open at rest is [D]. It goes in with the steering time-base
+  change and the re-derived `kLatchMargin` (one spike, about 0.15, must never switch the latch;
+  two spikes in successive frames, about 0.25-0.28, must).
+- R3, later brain-side work, read-only first: the GABAergic synapses onto the DLM and DVM MNs and
+  the flight CPG in both imports, with their sign and strength in the runner, and whether the
+  octopamine and tyramine state is represented. Nothing is suppressed. Picrotoxin raises DLM
+  firing to 10-20 Hz with the wings up (Lee, Iyengar and Wu 2019, PMID 30982417,
+  doi:10.1080/01677063.2019.1581188), against sparse firing at rest (Iyengar and Wu 2021,
+  PMID 34278939, doi:10.1080/01677063.2021.1950714).

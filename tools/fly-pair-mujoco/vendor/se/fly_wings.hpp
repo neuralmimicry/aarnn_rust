@@ -48,14 +48,25 @@
 // phasic in flight, so a held-open wing cannot need it) until the folder exceeds the opener
 // by the same margin. E relaxes towards open with tau 4.8 ms [D from M: voluntary take-off
 // opens a wing in 10.75-11.5 ms (Card & Dickinson 2008 Table 1), about 2.3 tau] and towards
-// folded with tau 50 ms [E]. A wing is engaged with the thorax (strokes, makes lift, sounds)
-// only while the thorax drive runs AND its own E >= 0.9 [D]; a folded wing is disengaged by
-// the wing-hinge clutch [M qualitative: Deora, Singh & Sane 2015 PNAS 112:1481, PMID
-// 25605915, doi:10.1073/pnas.1412279112]. The clutch decides per wing: an open wing on a
-// beating thorax strokes, the other may stay folded. No power MN activity, no wingbeat; no
-// opener activity, no wingbeat either. Nothing here decides to fly. The world's wingbeat
-// senses (haltere, wing and tegula CS, notum) follow flying(), i.e. an engaged wing: a
-// thorax beat with both wings disengaged is not sensed [D; no source measures it].
+// folded with tau 50 ms [E]. A folded wing is disengaged by the wing-hinge clutch [M
+// qualitative: Deora, Singh & Sane 2015 PNAS 112:1481, PMID 25605915,
+// doi:10.1073/pnas.1412279112]. Flight engagement is bilateral (r18b) [D from M]: the wings
+// stroke at flight kinematics (stroke, make lift, sound) only while the thorax drive runs AND
+// BOTH wings are open (E >= 0.9). At flight onset the CNS "synchronously engage[s] hinges of
+// the left and right wings", through neurons that "do not control unilateral wing extension
+// during courtship" (Sadaf et al. 2015 Curr Biol 25:80, PMID 25496964,
+// doi:10.1016/j.cub.2014.10.069); song and flight are distinct, exclusive configurations
+// (O'Sullivan et al. 2018, below); a standing fly with one wing extended and its indirect
+// flight muscles firing sings, it does not fly (IFM units fire tonically during song at an
+// inter-spike interval about twice the ~35 ms pulse interval: Coen et al. 2016 Neuron 89:629,
+// PMID 26844835, doi:10.1016/j.neuron.2015.12.035; one wing at a time, at a quarter of the
+// flight amplitude: Chakravorty et al. 2014 PLoS One 9:e90077, PMID 24587213, citing a
+// reference not resolved here, so that ratio is not used). A lone open wing on a beating
+// thorax therefore takes the song envelope (below), not the flight stroke. No power MN
+// activity, no wingbeat; no opener activity on both sides, no wingbeat either. Nothing here
+// decides to fly. The world's wingbeat senses (haltere, wing and tegula CS, notum) follow
+// flying(), i.e. the bilateral flight engagement: a thorax beat without it is not sensed [D;
+// no source measures it].
 //
 // Tension muscles (ps, tp) stiffen the thorax and raise the frequency; at constant power
 // the amplitude falls in proportion (n * Phi held). Steering muscles move that side's
@@ -86,11 +97,13 @@
 // Song mechanics (set_song(true); off by default, so the fleet keeps the flight-only wing).
 // Song and flight use most of the same wing muscles in distinct configurations, are
 // exclusive, and the flight command overrides song (O'Sullivan et al. 2018 Curr Biol
-// 28:2705): an engaged wing (open on a beating thorax) takes the flight envelope above,
-// unchanged. Any other wing is its own side's: nothing here decides to sing, every quantity
-// follows that side's muscle activations.
+// 28:2705, PMID 30146152, doi:10.1016/j.cub.2018.06.038): engaged wings (both open on a
+// beating thorax) take the flight envelope above, unchanged. Any other wing is its own
+// side's: nothing here decides to sing, every quantity follows that side's muscle
+// activations.
 //   - Extension: the unfold state E above (opener b2, folder iii1, bistable). Song and
-//     flight share it: a song wing is an open wing on a thorax below the flight drive.
+//     flight share it: a song wing is an open wing outside the bilateral flight engagement,
+//     on a thorax below the flight drive or with the other wing folded (r18b).
 //   - The extended wing on its hinge is a damped resonator (second order, exact for a
 //     forcing held over each step): its resonance is 240 Hz for the male, the median
 //     intrapulse frequency of D. melanogaster (range 150-350 Hz), which, unlike the sine
@@ -539,13 +552,16 @@ class FlyWingMuscles {
 
   std::size_t channels() const { return channels_.size(); }
   const HoverKinematics &hover() const { return hover_; }
-  // The fly's own wingbeat: at least one wing engaged (open on a beating thorax).
+  // The fly's own wingbeat: the wings engaged (both open on a beating thorax).
   bool flying() const { return stroking(false) || stroking(true); }
   // The thorax drive (IFM activation above the beat threshold, with hysteresis).
   bool thorax_beat() const { return beat_; }
-  // One wing engaged with the beating thorax: strokes, makes lift and sound.
+  // A wing engaged with the beating thorax: strokes, makes lift and sound. Engagement is
+  // bilateral (top of this file, r18b): both wings open, so both or neither stroke; a lone
+  // open wing takes the song envelope.
   bool stroking(bool right) const {
-    return beat_ && extension_[right ? 1 : 0] >= kEngagedExtension;
+    (void)right;
+    return beat_ && extension_[0] >= kEngagedExtension && extension_[1] >= kEngagedExtension;
   }
   // The IFM activation A (0..1 of the 20 Hz range).
   double power() const { return power_; }
@@ -636,7 +652,7 @@ class FlyWingMuscles {
     w.downstroke_fraction = hover_.downstroke_fraction;
     w.rotation_sharpness = hover_.rotation_sharpness;
     w.powered = stroking(right);
-    if (!w.powered) {  // disengaged by the clutch: no stroke, no lift
+    if (!w.powered) {  // not engaged (clutch, or one wing alone): no stroke, no lift
       w.extension = extension_[right ? 1 : 0];
       return w;
     }
