@@ -1600,6 +1600,49 @@ fn unload_network_command(network_id: &str) -> NetworkCommand {
     }
 }
 
+/// Marks an `UpdateNetwork` request made in-process by a caller that has
+/// already authorised it (the management API): it is not audited. A remote
+/// caller cannot set a request extension, and a retire is never exempt.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuthorisedInProcess;
+
+/// The audit label of an `UpdateNetwork` request's update.
+fn control_update_action(request: &NetworkUpdateRequest) -> &'static str {
+    use proto::control_update::Action;
+    use proto::network_update_request::Update;
+    match request.update.as_ref() {
+        Some(Update::Control(control)) => match Action::try_from(control.action) {
+            Ok(Action::Start) => "start",
+            Ok(Action::Stop) => "stop",
+            Ok(Action::Reset) => "reset",
+            Ok(Action::Repeat) => "repeat",
+            Ok(Action::New) => "new",
+            Ok(Action::Retire) => "retire",
+            Err(_) => "unknown_control",
+        },
+        Some(Update::Growth(_)) => "growth",
+        Some(Update::Weights(_)) => "weights",
+        Some(Update::Config(_)) => "config",
+        None => "empty",
+    }
+}
+
+/// Why a retire without a valid control bearer is refused.
+fn retire_refusal(verdict: crate::control_auth::Verdict) -> Status {
+    use crate::control_auth::Verdict;
+    Status::unauthenticated(match verdict {
+        Verdict::Unconfigured => {
+            "retire refused: this orchestrator has no control bearer configured (NM_ORCHESTRATOR_BEARER_TOKEN or NM_MANAGEMENT_BEARER_TOKEN), and a retire always needs one, trusted-network mode included; nothing changed"
+        }
+        Verdict::Missing => {
+            "retire refused: it needs `authorization: Bearer <token>` (the CLI sends NM_ORCHESTRATOR_BEARER_TOKEN); nothing changed"
+        }
+        Verdict::Invalid | Verdict::Valid => {
+            "retire refused: invalid control bearer; nothing changed"
+        }
+    })
+}
+
 /// What [`NodeState::forget_network`] removed that may be large (a runner,
 /// a multi-GB held payload, queued loads): dropped off the cluster lock.
 /// Its fields are held only to be freed there, never read.
@@ -14632,6 +14675,10 @@ pub struct DistributedNode {
     /// and a retire's final backups), so no node exports twice at once for
     /// the backups. Never held with the cluster state lock.
     owner_backup_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The control bearer `UpdateNetwork` callers present: required for a
+    /// RETIRE, audited for every other mutating update
+    /// ([`crate::control_auth`]).
+    pub(crate) control_auth: Arc<crate::control_auth::ControlAuth>,
     /// Admits one full network snapshot export at a time per process. An
     /// export holds a complete copy of the network plus its JSON text (GBs
     /// for a connectome-scale network), and the blocking task keeps running
@@ -15231,6 +15278,7 @@ impl DistributedNode {
             network_resource_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rebalance_gate: Arc::new(tokio::sync::Mutex::new(())),
             owner_backup_gate: Arc::new(tokio::sync::Mutex::new(())),
+            control_auth: Arc::new(crate::control_auth::ControlAuth::from_env()),
             snapshot_export_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -16140,7 +16188,9 @@ impl DistributedNode {
                     .map_err(|status| status.to_string());
             }
         };
-        self.update_network(Request::new(NetworkUpdateRequest {
+        // Authorised by the management API's own credentials and policy:
+        // not audited as a bearer-less control update.
+        let mut request = Request::new(NetworkUpdateRequest {
             network_id: network_id.to_owned(),
             update: Some(proto::network_update_request::Update::Control(
                 proto::ControlUpdate {
@@ -16148,10 +16198,55 @@ impl DistributedNode {
                     reason: String::new(),
                 },
             )),
-        }))
-        .await
-        .map(|_| ())
-        .map_err(|status| status.to_string())
+        });
+        request.extensions_mut().insert(AuthorisedInProcess);
+        self.update_network(request)
+            .await
+            .map(|_| ())
+            .map_err(|status| status.to_string())
+    }
+
+    /// Count a control update without a valid bearer and log it, at most
+    /// once per peer and action every 10 minutes.
+    fn audit_control_update(
+        &self,
+        request: &Request<NetworkUpdateRequest>,
+        action: &'static str,
+        verdict: crate::control_auth::Verdict,
+    ) {
+        let peer = request.remote_addr();
+        let node_id = crate::node_auth::node_id_hint(request.metadata());
+        if !self.control_auth.record(
+            action,
+            verdict,
+            peer,
+            node_id.as_deref(),
+            std::time::Instant::now(),
+            now_ms(),
+        ) {
+            return;
+        }
+        let outcome = if action == "retire" {
+            "refused".to_owned()
+        } else {
+            format!(
+                "accepted (audit only, not enforced yet{})",
+                if self.control_auth.credentials().trusted_network() {
+                    "; trusted-network mode"
+                } else {
+                    ""
+                }
+            )
+        };
+        nm_err!(
+            "[security] UpdateNetwork {} of network {:?} from {} (node id header {:?}) without a valid control bearer ({}): {}; more lines for this peer and action are suppressed for 10 min",
+            action,
+            request.get_ref().network_id,
+            peer.map_or_else(|| "an unknown peer".to_owned(), |peer| peer.to_string()),
+            node_id.unwrap_or_default(),
+            verdict.label(),
+            outcome
+        );
     }
 
     /// Return whether the selected cluster sensory I/O bridge is ready.
@@ -21482,6 +21577,7 @@ impl DistributedNode {
                     // and sorted after the cluster guard is released.
                     body.push_str(&network_step_watch_prometheus(&runtime_metrics));
                     body.push_str(&startup_pending_prometheus(&startup_pending));
+                    body.push_str(&node.control_auth.prometheus_text());
                     body.push_str(&crate::cluster_lock::prometheus_text());
                     body.push_str(&crate::tokio_watch::prometheus_text());
                     (
@@ -27485,6 +27581,24 @@ impl DistributedNeuromorphic for DistributedNode {
         &self,
         request: Request<NetworkUpdateRequest>,
     ) -> Result<Response<NetworkUpdateResponse>, Status> {
+        // The control bearer, before anything else: required for a retire
+        // (also with live mTLS when it is on), audited for every other
+        // update. Only an in-process caller that authorised the update
+        // itself skips the audit, and never for a retire.
+        let action = control_update_action(request.get_ref());
+        let retiring = action == "retire";
+        if retiring && live_causal_transport_enabled() {
+            validate_live_request(&request)?;
+        }
+        if retiring || request.extensions().get::<AuthorisedInProcess>().is_none() {
+            let verdict = self.control_auth.check(request.metadata());
+            if verdict != crate::control_auth::Verdict::Valid {
+                self.audit_control_update(&request, action, verdict);
+                if retiring {
+                    return Err(retire_refusal(verdict));
+                }
+            }
+        }
         let mut req = request.into_inner();
         let network_id = req.network_id.clone();
         let retire = match req.update.as_ref() {
@@ -27858,6 +27972,20 @@ impl DistributedNeuromorphic for DistributedNode {
             networks,
             autoscale,
             startup_pending: state.startup_pending_status(),
+            control_auth_audit: self
+                .control_auth
+                .audit_counts()
+                .into_iter()
+                .map(|(action, verdict, count)| proto::ControlAuthAudit {
+                    action: action.to_owned(),
+                    verdict: verdict.label().to_owned(),
+                    count: count.count,
+                    last_peer: count.last_peer,
+                    last_node_id: count.last_node_id,
+                    last_seen_ms: count.last_seen_ms,
+                })
+                .collect(),
+            control_bearer_configured: self.control_auth.credentials().configured(),
         }))
     }
 

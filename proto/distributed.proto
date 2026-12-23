@@ -838,6 +838,27 @@ message StatusResponse {
   AutoscaleStatus autoscale = 3;
   // Orchestrator: startup networks not registered yet, and why.
   repeated StartupPendingNetwork startup_pending = 4;
+  // Control updates (UpdateNetwork) received without a valid bearer, by
+  // action and verdict. Audit only: RETIRE alone is refused without one.
+  repeated ControlAuthAudit control_auth_audit = 5;
+  // Whether this node has a control bearer configured
+  // (NM_ORCHESTRATOR_BEARER_TOKEN or NM_MANAGEMENT_BEARER_TOKEN).
+  bool control_bearer_configured = 6;
+}
+
+// Control updates of one action that lacked a valid bearer.
+message ControlAuthAudit {
+  // start, stop, reset, repeat, new, retire, unknown_control, growth,
+  // weights, config or empty.
+  string action = 1;
+  // missing (no authorization metadata), invalid (not a configured bearer)
+  // or unconfigured (this node has no bearer configured).
+  string verdict = 2;
+  uint64 count = 3;
+  // The last such caller: its address and its node id header, if any.
+  string last_peer = 4;
+  string last_node_id = 5;
+  uint64 last_seen_ms = 6;
 }
 
 // A startup network the orchestrator has not registered yet: still being

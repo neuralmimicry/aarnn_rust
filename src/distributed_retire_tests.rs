@@ -20,17 +20,50 @@ use std::path::Path;
 
 const OLD_SOURCE: &str = "770f3b162872295ec2bf92460225bf433ce7b9b7a16f1b9725998ce3b4c3ad3b";
 const NEW_SOURCE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// The control bearer the test orchestrators are configured with.
+const BEARER: &str = "retire-test-bearer";
 
-fn retire_request(network_id: &str, reason: &str) -> Request<NetworkUpdateRequest> {
-    Request::new(NetworkUpdateRequest {
+/// Configure `node`'s control bearer (as NM_ORCHESTRATOR_BEARER_TOKEN
+/// does), whatever this process's environment holds.
+fn with_bearer(node: &DistributedNode) {
+    node.control_auth
+        .set_credentials(crate::control_auth::ControlCredentials::new(
+            [BEARER],
+            false,
+        ));
+}
+
+fn control_request(
+    network_id: &str,
+    action: proto::control_update::Action,
+    reason: &str,
+    authorization: Option<&str>,
+) -> Request<NetworkUpdateRequest> {
+    let mut request = Request::new(NetworkUpdateRequest {
         network_id: network_id.to_owned(),
         update: Some(proto::network_update_request::Update::Control(
             proto::ControlUpdate {
-                action: proto::control_update::Action::Retire as i32,
+                action: action as i32,
                 reason: reason.to_owned(),
             },
         )),
-    })
+    });
+    if let Some(authorization) = authorization {
+        request
+            .metadata_mut()
+            .insert("authorization", authorization.parse().expect("metadata"));
+    }
+    request
+}
+
+/// A retire carrying the test bearer, as the CLI sends it.
+fn retire_request(network_id: &str, reason: &str) -> Request<NetworkUpdateRequest> {
+    control_request(
+        network_id,
+        proto::control_update::Action::Retire,
+        reason,
+        Some(&format!("Bearer {BEARER}")),
+    )
 }
 
 fn unload_type() -> i32 {
@@ -42,6 +75,7 @@ fn unload_type() -> i32 {
 /// copy qc04 reports. Returns the orchestrator, the owner and the backup.
 async fn running_network(root: &Path) -> (DistributedNode, DistributedNode, BackupEntry) {
     let orchestrator = orchestrator_with_backups(root).await;
+    with_bearer(&orchestrator);
     let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
         .expect("fresh snapshot");
     register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
@@ -362,6 +396,7 @@ async fn a_retired_network_stays_retired_across_a_restart_and_worker_reports() {
 async fn a_retire_without_a_confirmed_backup_is_refused_and_changes_nothing() {
     let root = temp_root("retire-refused");
     let orchestrator = orchestrator_with_backups(&root).await;
+    with_bearer(&orchestrator);
     let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
         .expect("fresh snapshot");
     register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
@@ -414,6 +449,7 @@ async fn a_retire_without_a_confirmed_backup_is_refused_and_changes_nothing() {
 
     // Without the owner backups there is nothing to confirm it with.
     let plain = DistributedNode::new("orch".to_owned(), true);
+    with_bearer(&plain);
     plain.state.write().await.network_registry.insert(
         "net".to_owned(),
         NetworkStatus {
@@ -708,4 +744,178 @@ async fn a_retire_never_holds_the_cluster_lock_while_its_final_backup_waits() {
     assert!(orchestrator.owner_backup_gate.try_lock().is_ok());
     drop(silent);
     let _ = std::fs::remove_dir_all(root);
+}
+
+async fn is_playing(node: &DistributedNode) -> bool {
+    node.state.read().await.network_registry["net"].playing
+}
+
+fn audit_count(node: &DistributedNode, action: &str, verdict: crate::control_auth::Verdict) -> u64 {
+    node.control_auth
+        .audit_counts()
+        .into_iter()
+        .find(|(audited, audited_verdict, _)| *audited == action && *audited_verdict == verdict)
+        .map_or(0, |(_, _, count)| count.count)
+}
+
+/// The orchestrator's plain-HTTP port is reachable from the whole network:
+/// a retire needs the control bearer, compared in constant time.
+#[tokio::test]
+async fn a_retire_needs_a_valid_control_bearer() {
+    use crate::control_auth::Verdict;
+    use proto::control_update::Action;
+    let root = temp_root("retire-bearer");
+    let (orchestrator, _owner, _) = running_network(&root).await;
+    unreachable(&orchestrator, "qc02").await;
+    let unchanged = |state: &NodeState| {
+        assert!(state.network_registry.contains_key("net"));
+        assert!(!state.network_retired("net"));
+        assert!(!queued_for(state, "qc02", "net").contains(&unload_type()));
+        assert!(!crate::central_backup::tombstone_path(&root, "net").exists());
+    };
+    for authorization in [
+        None,
+        Some("Bearer wrong-bearer"),
+        Some(&*format!("Bearer {BEARER}-and-more")),
+        Some(&*format!("Basic {BEARER}")),
+    ] {
+        let refused = orchestrator
+            .update_network(control_request("net", Action::Retire, "", authorization))
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            refused.code(),
+            tonic::Code::Unauthenticated,
+            "{authorization:?}"
+        );
+        assert!(refused.message().contains("nothing changed"));
+        unchanged(&*orchestrator.state.read().await);
+    }
+    assert_eq!(audit_count(&orchestrator, "retire", Verdict::Missing), 1);
+    assert_eq!(audit_count(&orchestrator, "retire", Verdict::Invalid), 3);
+
+    // The right bearer retires it.
+    let retirement = orchestrator
+        .update_network(retire_request("net", "with the bearer"))
+        .await
+        .expect("retired")
+        .into_inner()
+        .retirement
+        .expect("a retirement");
+    assert!(!retirement.already_retired);
+    assert!(orchestrator.state.read().await.network_retired("net"));
+    assert_eq!(audit_count(&orchestrator, "retire", Verdict::Valid), 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// No bearer configured: a retire is refused whatever it carries (fail
+/// closed), trusted-network mode (NM_INSECURE_TRUSTED_NETWORK) included.
+#[tokio::test]
+async fn without_a_configured_bearer_a_retire_is_refused_even_on_a_trusted_network() {
+    use crate::control_auth::{ControlCredentials, Verdict};
+    use proto::control_update::Action;
+    let root = temp_root("retire-unconfigured");
+    let (orchestrator, _owner, _) = running_network(&root).await;
+    orchestrator
+        .control_auth
+        .set_credentials(ControlCredentials::new(Vec::<String>::new(), true));
+    for authorization in [None, Some(&*format!("Bearer {BEARER}"))] {
+        let refused = orchestrator
+            .update_network(control_request("net", Action::Retire, "", authorization))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        assert!(
+            refused.message().contains("no control bearer configured"),
+            "{}",
+            refused.message()
+        );
+    }
+    assert_eq!(
+        audit_count(&orchestrator, "retire", Verdict::Unconfigured),
+        2
+    );
+    let state = orchestrator.state.read().await;
+    assert!(state.network_registry.contains_key("net") && !state.network_retired("net"));
+    assert!(!crate::central_backup::tombstone_path(&root, "net").exists());
+    drop(state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Audit mode: every other mutating update without a valid bearer is still
+/// applied, counted by action and verdict, and shown in the status.
+#[tokio::test]
+async fn other_control_updates_without_a_bearer_are_audited_not_refused() {
+    use crate::control_auth::Verdict;
+    use proto::control_update::Action;
+    let orchestrator = DistributedNode::new("orch".to_owned(), true);
+    with_bearer(&orchestrator);
+    orchestrator.state.write().await.network_registry.insert(
+        "net".to_owned(),
+        NetworkStatus {
+            network_id: "net".to_owned(),
+            playing: true,
+            ..Default::default()
+        },
+    );
+
+    orchestrator
+        .update_network(control_request("net", Action::Stop, "", None))
+        .await
+        .expect("applied (audit only)");
+    assert!(!is_playing(&orchestrator).await);
+    orchestrator
+        .update_network(control_request(
+            "net",
+            Action::Start,
+            "",
+            Some("Bearer wrong-bearer"),
+        ))
+        .await
+        .expect("applied (audit only)");
+    assert!(is_playing(&orchestrator).await);
+    orchestrator
+        .update_network(control_request(
+            "net",
+            Action::Stop,
+            "",
+            Some(&format!("Bearer {BEARER}")),
+        ))
+        .await
+        .expect("applied");
+    // The management API authorised its own call: not audited.
+    orchestrator
+        .execute_management_operation("net", crate::management::OperationKind::Start)
+        .await
+        .expect("applied");
+    assert!(is_playing(&orchestrator).await);
+
+    assert_eq!(audit_count(&orchestrator, "stop", Verdict::Missing), 1);
+    assert_eq!(audit_count(&orchestrator, "start", Verdict::Invalid), 1);
+    assert_eq!(orchestrator.control_auth.audit_counts().len(), 2);
+    let status = orchestrator
+        .get_system_status(Request::new(StatusRequest {}))
+        .await
+        .expect("status")
+        .into_inner();
+    assert!(status.control_bearer_configured);
+    let mut audited = status
+        .control_auth_audit
+        .iter()
+        .map(|entry| (entry.action.as_str(), entry.verdict.as_str(), entry.count))
+        .collect::<Vec<_>>();
+    audited.sort();
+    assert_eq!(
+        audited,
+        vec![("start", "invalid", 1), ("stop", "missing", 1)]
+    );
+    assert_eq!(
+        control_update_action(&NetworkUpdateRequest {
+            network_id: "net".to_owned(),
+            update: Some(proto::network_update_request::Update::Growth(
+                Default::default()
+            )),
+        }),
+        "growth"
+    );
 }

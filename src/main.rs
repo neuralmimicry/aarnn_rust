@@ -37,6 +37,7 @@ mod cluster_lock;
 mod cluster_snapshot;
 mod config;
 mod consistent_cut;
+mod control_auth;
 mod data_plane;
 mod deployment;
 mod deterministic;
@@ -3113,6 +3114,13 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
     if action != control_update::Action::Retire && !reason.is_empty() {
         anyhow::bail!("--cluster-control-reason applies to --cluster-control-action retire only");
     }
+    let node_id = args
+        .node_id
+        .clone()
+        .or_else(|| std::env::var("NM_NODE_ID").ok())
+        .or_else(|| std::env::var("AARNN_NODE_ID").ok())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
 
     let detected_addr = autodetected_orchestrator_addr(args);
     let addr = args
@@ -3142,6 +3150,12 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
                 .unwrap_or(&value)
                 .to_owned()
         });
+    if action == control_update::Action::Retire && bearer_token.is_none() {
+        // The orchestrator refuses a retire without one: say so here.
+        anyhow::bail!(
+            "--cluster-control-action retire needs the control bearer in NM_ORCHESTRATOR_BEARER_TOKEN"
+        );
+    }
     rt.block_on(async move {
         let endpoint = crate::management::grpc_client_endpoint(&addr)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -3209,6 +3223,14 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
                     .parse()
                     .map_err(|error| anyhow::anyhow!("invalid orchestrator bearer token: {error}"))?,
             );
+        }
+        if action == control_update::Action::Retire
+            && crate::node_auth::live_causal_transport_enabled()
+        {
+            // With live mTLS the orchestrator also requires this node's
+            // session identity for a retire.
+            crate::node_auth::attach_node_metadata(&mut request, &node_id)
+                .map_err(|error| anyhow::anyhow!("live node transport: {error}"))?;
         }
         let response = client
             .update_network(request)

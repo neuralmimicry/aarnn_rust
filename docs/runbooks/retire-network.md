@@ -11,7 +11,17 @@ Retiring is not a pause. To pause a network, use
 
 ## Command
 
-Run it from any host that can reach the orchestrator's gRPC port:
+Run it from any host that can reach the orchestrator's gRPC port. The
+control bearer must be in `NM_ORCHESTRATOR_BEARER_TOKEN` in your
+environment:
+
+- In an AARNN pod, it is already set from the cluster bearer Secret.
+- Anywhere else, read it into the environment without echoing it, for
+  example with `read -rs NM_ORCHESTRATOR_BEARER_TOKEN && export
+  NM_ORCHESTRATOR_BEARER_TOKEN`.
+
+Never pass it with `--orchestrator-bearer-token`. Arguments are visible in
+the process list and in shell history.
 
 ```bash
 aarnn_rust \
@@ -23,10 +33,24 @@ aarnn_rust \
 
 - `--cluster-control-network` is required. A retire never picks a network
   for you.
-- `--orchestrator-bearer-token`, or `NM_ORCHESTRATOR_BEARER_TOKEN`, is sent
-  as with the other control actions.
 - The reason is optional. Without one, the tombstone says
   `retired by an operator`.
+
+The orchestrator accepts the retire only when the request carries
+`authorization: Bearer <token>` matching its own
+`NM_ORCHESTRATOR_BEARER_TOKEN` or `NM_MANAGEMENT_BEARER_TOKEN`. The
+comparison is constant-time. Otherwise it answers `UNAUTHENTICATED`, and
+nothing changes:
+
+- **No bearer sent.** The CLI checks first and stops before sending.
+- **Wrong bearer.** The retire is refused.
+- **Orchestrator has no bearer configured.** It fails closed, and
+  trusted-network mode (`NM_INSECURE_TRUSTED_NETWORK=1`) does not bypass
+  this.
+
+With live mTLS on (`NM_CAUSAL_TRANSPORT_LIVE`), the retire must also carry
+this node's session identity. The CLI attaches it from `NM_NODE_ID` and
+`NM_CAUSAL_NODE_TOKEN`.
 
 The orchestrator replies with which backup confirmed the network and where
 the tombstone was written:
@@ -117,6 +141,8 @@ A malformed digest in a spec stops the orchestrator at start.
 
 ## Retiring `drosophila_banc_0` (the placeholder)
 
+With `NM_ORCHESTRATOR_BEARER_TOKEN` in the environment, as above:
+
 ```bash
 aarnn_rust \
   --orchestrator-addr http://<orchestrator>:50051 \
@@ -128,6 +154,50 @@ aarnn_rust \
 The placeholder's spec does not declare the BANC source hashes. When the
 real connectome ships under the same id, its fleet spec must carry
 `source_sha256` and `prepared_sha256`. Without them it stays retired.
+
+## Other control actions: audit now, enforcement next
+
+The orchestrator's gRPC port is plain HTTP on the cluster network. Today
+any host that reaches it can send START, STOP, REPEAT, RESET or NEW to any
+network, as well as growth, weight and config updates. Only RETIRE is
+refused without a valid bearer.
+
+The other updates run in audit mode. They are still applied. Each one
+without a valid bearer is counted by action and verdict:
+
+- `missing`: no bearer sent.
+- `invalid`: not a configured bearer.
+- `unconfigured`: the orchestrator has none configured.
+
+The orchestrator logs one line per peer and action every 10 minutes:
+
+```text
+[security] UpdateNetwork stop of network "net" from 192.168.1.30:40000 (node id header "qc02") without a valid control bearer (missing): accepted (audit only, not enforced yet); ...
+```
+
+The counts appear in two places:
+
+- In `GetSystemStatus`: `control_auth_audit`, with the last peer and node
+  id header of each action and verdict, and `control_bearer_configured`.
+- On the Prometheus endpoint, when it is served
+  (`NM_AUTOSCALE_METRICS_ADDR`): `aarnn_control_unauthenticated_total{action,verdict}`
+  and `aarnn_control_bearer_configured`.
+
+Management API calls are authorised by the management credentials, so they
+are not counted.
+
+**Planned enforcement** (a later release):
+
+1. Run with the audit for at least a week. Give every caller in the
+   counts the cluster bearer, using the `[security]` lines to find them.
+   Expected callers are the native workers, the web UI, the control API,
+   and Gail's mirror path.
+2. Once the counts stay at zero, a release refuses every mutating update
+   without a valid bearer, as RETIRE already is. It ships behind a switch,
+   so it can be turned on first and turned off if a missed caller
+   appears.
+3. Remove trusted-network mode for control updates (swarmhpc phase 2,
+   `continuum_tenant_aarnn_cluster_auth_enforce`).
 
 ## Limits
 
