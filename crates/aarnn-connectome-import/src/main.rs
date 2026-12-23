@@ -131,6 +131,10 @@ enum Cmd {
         /// per matrix, CSR above; a complete fly is CSR).
         #[arg(long, default_value = "auto")]
         matrix_format: String,
+        /// Afferent-binding table (CSV, `cell_id` and `group` columns):
+        /// sensory cells bound by data to the pool of a contract group.
+        #[arg(long)]
+        afferent_bindings: Option<PathBuf>,
     },
     /// One individual's eye lattice (aarnn-ommatidia-lattice-v2) from its
     /// complete import's medulla columns: one ommatidium per cartridge
@@ -401,6 +405,7 @@ fn main() -> Result<()> {
             report,
             tables,
             matrix_format,
+            afferent_bindings,
         } => {
             let fmt = csr::MatrixFormat::parse(&matrix_format)?;
             let cfg = bio::BioConfig::parse(
@@ -421,6 +426,7 @@ fn main() -> Result<()> {
                     nts: nts.as_deref(),
                     edges: &edges,
                     xref_banc: xref_banc.as_deref(),
+                    afferent_bindings: afferent_bindings.as_deref(),
                 },
                 &out,
                 fmt,
@@ -598,6 +604,7 @@ fn main() -> Result<()> {
                 nts: nts.as_deref(),
                 edges: &edges,
                 xref_banc: None,
+                afferent_bindings: None,
             })?;
             let generic_path = generic.to_str().context("--generic path")?;
             let generic_eye = vision::load_lattice(&generic)?;

@@ -1,0 +1,111 @@
+cell_id,group,cell_type,cell_function,nerve,centroid_pick,cosine,second_cosine,decision
+720575941351652400,,SNta29,proprioception,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.1692,0.1501,unbound: centroid pick brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti is not a proprioception pool of lm
+720575941353553712,,SNta21,proprioception,right_metathoracic_leg_nerve,co_rh_tita_ext|co_rh_tita_flex,0.0646,0.0520,unbound: cosine 0.065 below the threshold None
+720575941401812771,,SNta21,proprioception,left_mesothoracic_leg_nerve,co_lm_tita_ext|co_lm_tita_flex,0.1297,0.0642,unbound: cosine 0.130 below the threshold None
+720575941408487471,,SNta21,proprioception,right_mesothoracic_leg_nerve,hp_rm_cx_pro|hp_rm_cx_rem|hp_rm_tr_flex,0.1922,0.0659,unbound: cosine 0.192 below the threshold None
+720575941408541999,,SNta21,proprioception,right_metathoracic_leg_nerve,grn_rh_ta1_sugar_gr64f|grn_rh_ta25_sugar_gr64f,0.1602,0.0983,unbound: centroid pick grn_rh_ta1_sugar_gr64f|grn_rh_ta25_sugar_gr64f is not a proprioception pool of rh
+720575941409598891,,SNta21,proprioception,left_mesothoracic_leg_nerve,feco_lm_hook_ext|feco_lm_hook_flex,0.0276,0.0217,unbound: cosine 0.028 below the threshold None
+720575941427534420,,SNta43,tactile,right_metathoracic_leg_nerve,hp_rh_cx_pro|hp_rh_cx_rem|hp_rh_tr_flex,0.2378,0.1551,unbound: centroid pick hp_rh_cx_pro|hp_rh_cx_rem|hp_rh_tr_flex is not a tactile pool of rh
+720575941431100847,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.5691,0.0687,bound
+720575941434830112,,SNta21,tactile,left_mesothoracic_leg_nerve,feco_lm_claw_ext|feco_lm_claw_flex,0.0856,0.0823,unbound: centroid pick feco_lm_claw_ext|feco_lm_claw_flex is not a tactile pool of lm
+720575941437939029,brs_rm_cx,SNta20,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.4210,0.1903,bound
+720575941439757330,,SNta21,proprioception,right_mesothoracic_leg_nerve,hp_rm_cx_pro|hp_rm_cx_rem|hp_rm_tr_flex,0.2235,0.1014,unbound: cosine 0.224 below the threshold None
+720575941444058026,,SNta21,tactile,left_metathoracic_leg_nerve,grn_lh_ta1_sugar_gr64f|grn_lh_ta25_sugar_gr64f,0.3106,0.2044,unbound: centroid pick grn_lh_ta1_sugar_gr64f|grn_lh_ta25_sugar_gr64f is not a tactile pool of lh
+720575941451533946,brs_lh_cx,SNta28,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.5716,0.1114,bound
+720575941451935303,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.5042,0.0658,bound
+720575941452424873,brs_lh_cx,SNta28,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.5524,0.0824,bound
+720575941457550320,,SNta37,tactile,left_mesothoracic_leg_nerve,co_lm_tita_ext|co_lm_tita_flex,0.0712,0.0429,unbound: centroid pick co_lm_tita_ext|co_lm_tita_flex is not a tactile pool of lm
+720575941459983248,brs_rm_cx,SNta28,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.3678,0.0807,bound
+720575941460659782,,SNta21,proprioception,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.0442,0.0415,unbound: centroid pick brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti is not a proprioception pool of lm
+720575941461085197,brs_lm_cx,SNta44,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.7112,0.1521,bound
+720575941462357188,,SNta20,tactile,right_metathoracic_leg_nerve,grn_rh_ta1_sugar_gr64f|grn_rh_ta25_sugar_gr64f,0.2342,0.2278,unbound: centroid pick grn_rh_ta1_sugar_gr64f|grn_rh_ta25_sugar_gr64f is not a tactile pool of rh
+720575941462828301,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.4030,0.0995,bound
+720575941466629654,brs_rf_cx,SNta21,tactile,right_prothoracic_leg_nerve,brs_rf_cx|brs_rf_fe|brs_rf_ta|brs_rf_ti,0.6191,0.1093,bound
+720575941470320861,,SNta21,proprioception,right_mesothoracic_leg_nerve,grn_rm_ta1_sugar_gr64f|grn_rm_ta25_sugar_gr64f,0.0949,0.0896,unbound: centroid pick grn_rm_ta1_sugar_gr64f|grn_rm_ta25_sugar_gr64f is not a proprioception pool of rm
+720575941470596875,,SNta21,proprioception,right_metathoracic_leg_nerve,feco_rh_claw_ext|feco_rh_claw_flex,0.1076,0.0970,unbound: cosine 0.108 below the threshold None
+720575941476971057,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.3638,0.2004,bound
+720575941481114819,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.3962,0.1914,bound
+720575941481119930,,SNta21,tactile,right_mesothoracic_leg_nerve,feco_rm_hook_ext|feco_rm_hook_flex,0.0301,0.0242,unbound: centroid pick feco_rm_hook_ext|feco_rm_hook_flex is not a tactile pool of rm
+720575941481639363,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.4730,0.1155,bound
+720575941482054086,brs_rh_cx,SNta20,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.5045,0.1381,bound
+720575941483610563,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.5807,0.1467,bound
+720575941489041205,,SNta21,proprioception,right_metathoracic_leg_nerve,feco_rh_hook_ext|feco_rh_hook_flex,0.0286,0.0200,unbound: cosine 0.029 below the threshold None
+720575941489844681,brs_rh_cx,SNta20,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.6476,0.1293,bound
+720575941492611710,brs_rm_cx,SNta20,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.4500,0.0516,bound
+720575941497519483,,SNta43,tactile,left_metathoracic_leg_nerve,brs_labd,0.5322,0.1691,unbound: centroid pick brs_labd is not a tactile pool of lh
+720575941499979745,,SNta21,proprioception,left_metathoracic_leg_nerve,feco_lh_hook_ext|feco_lh_hook_flex,0.1234,0.0869,unbound: cosine 0.123 below the threshold None
+720575941500887383,brs_rf_cx,SNta21,tactile,right_prothoracic_leg_nerve,brs_rf_cx|brs_rf_fe|brs_rf_ta|brs_rf_ti,0.2463,0.0826,bound
+720575941506305093,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.2568,0.1715,bound
+720575941507430178,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.4808,0.1272,bound
+720575941512836561,brs_rf_cx,SNta29,tactile,right_prothoracic_leg_nerve,brs_rf_cx|brs_rf_fe|brs_rf_ta|brs_rf_ti,0.5323,0.4971,bound
+720575941514504441,,SNta21,tactile,left_metathoracic_leg_nerve,feco_lh_claw_ext|feco_lh_claw_flex,0.1140,0.0923,unbound: centroid pick feco_lh_claw_ext|feco_lh_claw_flex is not a tactile pool of lh
+720575941515591011,,SNta21,tactile,left_mesothoracic_leg_nerve,grn_lm_ta1_sugar_gr64f|grn_lm_ta25_sugar_gr64f,0.2122,0.1036,unbound: centroid pick grn_lm_ta1_sugar_gr64f|grn_lm_ta25_sugar_gr64f is not a tactile pool of lm
+720575941515789123,,SNta21,proprioception,left_mesothoracic_leg_nerve,co_lm_tita_ext|co_lm_tita_flex,0.0766,0.0640,unbound: cosine 0.077 below the threshold None
+720575941515882051,,SNta21,proprioception,left_metathoracic_leg_nerve,feco_lh_hook_ext|feco_lh_hook_flex,0.1127,0.1022,unbound: cosine 0.113 below the threshold None
+720575941518751404,,SNta21,proprioception,right_metathoracic_leg_nerve,cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv,0.2003,0.1765,unbound: centroid pick cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv is not a proprioception pool of rh
+720575941519167086,brs_lh_cx,SNta28,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.5770,0.1145,bound
+720575941522296055,brs_rh_cx,SNta27,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.4964,0.1870,bound
+720575941525931341,brs_rh_cx,SNta32,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.4186,0.2413,bound
+720575941527112870,,SNta21,proprioception,left_metathoracic_leg_nerve,co_lh_tita_ext|co_lh_tita_flex,0.0278,0.0275,unbound: cosine 0.028 below the threshold None
+720575941527285176,brs_rm_cx,SNta37,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.5800,0.1013,bound
+720575941527360868,,SNta21,proprioception,left_mesothoracic_leg_nerve,feco_lm_hook_ext|feco_lm_hook_flex,0.0178,0.0171,unbound: cosine 0.018 below the threshold None
+720575941527390052,,SNta32,proprioception,left_metathoracic_leg_nerve,feco_lh_claw_ext|feco_lh_claw_flex,0.6029,0.1728,unbound: cosine 0.603 below the threshold None
+720575941527708260,,SNta21,proprioception,left_metathoracic_leg_nerve,cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv,0.1108,0.1076,unbound: cosine 0.111 below the threshold None
+720575941536000234,brs_rh_cx,SNta20,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.5021,0.1845,bound
+720575941536485402,,SNta40,tactile,right_prothoracic_leg_nerve,tbt_rf_ta,0.7317,0.1816,unbound: centroid pick tbt_rf_ta is not a tactile pool of rf
+720575941541966365,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.4838,0.0884,bound
+720575941544255005,,SNta21,proprioception,left_metathoracic_leg_nerve,cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv,0.1047,0.0810,unbound: cosine 0.105 below the threshold None
+720575941547740604,,SNta21,proprioception,right_mesothoracic_leg_nerve,feco_rm_hook_ext|feco_rm_hook_flex,0.0281,0.0187,unbound: cosine 0.028 below the threshold None
+720575941555212186,,SNta21,proprioception,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.2231,0.1617,unbound: centroid pick brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti is not a proprioception pool of rm
+720575941557296292,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.4741,0.0635,bound
+720575941558489508,,SNta21,proprioception,right_metathoracic_leg_nerve,co_rh_tita_ext|co_rh_tita_flex,0.0917,0.0814,unbound: cosine 0.092 below the threshold None
+720575941558514221,brs_rm_cx,SNta37,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.4354,0.0991,bound
+720575941559116815,brs_lh_cx,SNta21,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.6237,0.1045,bound
+720575941559507315,brs_lh_cx,SNta21,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.5138,0.1968,bound
+720575941560267053,brs_lh_cx,SNta27,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.5543,0.0703,bound
+720575941561136143,,SNta32,proprioception,right_metathoracic_leg_nerve,hp_rh_cx_pro|hp_rh_cx_rem|hp_rh_tr_flex,0.4090,0.0919,unbound: cosine 0.409 below the threshold None
+720575941566476647,brs_lh_cx,SNta21,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.2714,0.1887,bound
+720575941569337850,brs_lh_cx,SNta20,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.6141,0.1629,bound
+720575941572467016,brs_lm_cx,SNta22,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.3998,0.0647,bound
+720575941573754377,brs_lh_cx,SNta38,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.2488,0.1483,bound
+720575941574247675,,SNta21,proprioception,left_metathoracic_leg_nerve,grn_lh_ta1_sugar_gr64f|grn_lh_ta25_sugar_gr64f,0.2081,0.1015,unbound: centroid pick grn_lh_ta1_sugar_gr64f|grn_lh_ta25_sugar_gr64f is not a proprioception pool of lh
+720575941575229288,brs_lh_cx,SNta27,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.6239,0.0955,bound
+720575941577213529,brs_rf_cx,SNta21,tactile,right_prothoracic_leg_nerve,brs_rf_cx|brs_rf_fe|brs_rf_ta|brs_rf_ti,0.4129,0.1515,bound
+720575941578801233,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.3416,0.1812,bound
+720575941581236981,,SNta21,proprioception,right_prothoracic_leg_nerve,brs_rf_cx|brs_rf_fe|brs_rf_ta|brs_rf_ti,0.3629,0.0530,unbound: centroid pick brs_rf_cx|brs_rf_fe|brs_rf_ta|brs_rf_ti is not a proprioception pool of rf
+720575941584082783,brs_lh_cx,SNta21,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.4886,0.0851,bound
+720575941589134889,brs_rm_cx,SNta37,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.5657,0.1027,bound
+720575941589624402,,SNta32,tactile,left_metathoracic_leg_nerve,brs_labd,0.3523,0.1923,unbound: centroid pick brs_labd is not a tactile pool of lh
+720575941591267724,,SNta21,proprioception,right_mesothoracic_leg_nerve,grn_rm_ta1_sugar_gr64f|grn_rm_ta25_sugar_gr64f,0.1412,0.1246,unbound: centroid pick grn_rm_ta1_sugar_gr64f|grn_rm_ta25_sugar_gr64f is not a proprioception pool of rm
+720575941591987240,brs_lh_cx,SNta21,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.5453,0.0968,bound
+720575941593396849,brs_rm_cx,SNta20,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.3562,0.0976,bound
+720575941593924310,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.4649,0.1187,bound
+720575941597997097,brs_rm_cx,SNta37,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.5128,0.1889,bound
+720575941598496448,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.6143,0.1599,bound
+720575941598639296,brs_rh_cx,SNta19,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.4383,0.2132,bound
+720575941600542505,,SNta21,tactile,left_metathoracic_leg_nerve,cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv,0.2071,0.1216,unbound: centroid pick cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv is not a tactile pool of lh
+720575941603608822,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.2788,0.1596,bound
+720575941603759289,,SNta21,proprioception,right_metathoracic_leg_nerve,grn_rh_ta1_sugar_gr64f|grn_rh_ta25_sugar_gr64f,0.0334,0.0295,unbound: centroid pick grn_rh_ta1_sugar_gr64f|grn_rh_ta25_sugar_gr64f is not a proprioception pool of rh
+720575941604703678,,SNta32,tactile,left_metathoracic_leg_nerve,brs_labd,0.3750,0.3049,unbound: centroid pick brs_labd is not a tactile pool of lh
+720575941611741542,brs_lh_cx,SNta27,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.4555,0.0948,bound
+720575941612519388,brs_lh_cx,SNta42,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.2465,0.1053,bound
+720575941614888601,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.4572,0.1432,bound
+720575941616855669,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.3572,0.0398,bound
+720575941617174133,brs_lh_cx,SNta28,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.6321,0.0875,bound
+720575941624211708,,SNta40,tactile,left_prothoracic_leg_nerve,tbt_lf_ta,0.7070,0.2637,unbound: centroid pick tbt_lf_ta is not a tactile pool of lf
+720575941624830716,,SNta21,proprioception,right_metathoracic_leg_nerve,cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv,0.2335,0.2042,unbound: centroid pick cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv is not a proprioception pool of rh
+720575941625088155,brs_rh_cx,SNta19,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.5323,0.1889,bound
+720575941626065004,,SNta21,tactile,left_metathoracic_leg_nerve,cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv,0.1660,0.0972,unbound: centroid pick cs_lh_fe|cs_lh_ta|cs_lh_ti|cs_lh_trd|cs_lh_trv is not a tactile pool of lh
+720575941628727778,brs_rm_cx,SNta37,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.6240,0.1091,bound
+720575941630198242,brs_lh_cx,SNta21,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.1968,0.1172,bound
+720575941630695138,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.3707,0.1674,bound
+720575941632699835,brs_lm_cx,SNta37,tactile,left_mesothoracic_leg_nerve,brs_lm_cx|brs_lm_fe|brs_lm_ta|brs_lm_ti,0.2660,0.0805,bound
+720575941643686738,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.2902,0.2480,bound
+720575941651725809,brs_rh_cx,SNta19,tactile,right_metathoracic_leg_nerve,brs_rh_cx|brs_rh_fe|brs_rh_ta|brs_rh_ti,0.5610,0.2050,bound
+720575941654326228,,SNta21,proprioception,left_mesothoracic_leg_nerve,feco_lm_hook_ext|feco_lm_hook_flex,0.0489,0.0417,unbound: cosine 0.049 below the threshold None
+720575941661445944,brs_rf_cx,SNta30,tactile,right_prothoracic_leg_nerve,brs_rf_cx|brs_rf_fe|brs_rf_ta|brs_rf_ti,0.5831,0.1208,bound
+720575941671402407,,SNta21,proprioception,left_mesothoracic_leg_nerve,co_lm_tita_ext|co_lm_tita_flex,0.0547,0.0530,unbound: cosine 0.055 below the threshold None
+720575941687071727,brs_lh_cx,SNta32,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.3507,0.1767,bound
+720575941687769462,brs_lh_cx,SNta27,tactile,left_metathoracic_leg_nerve,brs_lh_cx|brs_lh_fe|brs_lh_ta|brs_lh_ti,0.4514,0.0718,bound
+720575941730101803,brs_rm_cx,SNta37,tactile,right_mesothoracic_leg_nerve,brs_rm_cx|brs_rm_fe|brs_rm_ta|brs_rm_ti,0.4929,0.1783,bound
+720575941732410155,,SNta43,tactile,left_metathoracic_leg_nerve,hp_lh_cx_pro|hp_lh_cx_rem|hp_lh_tr_flex,0.2379,0.1495,unbound: centroid pick hp_lh_cx_pro|hp_lh_cx_rem|hp_lh_tr_flex is not a tactile pool of lh

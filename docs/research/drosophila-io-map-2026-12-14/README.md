@@ -35,3 +35,23 @@ data doi:10.7910/DVN/7WTH1N), CC BY 4.0. Derived tables, research use.
 - `<k>`: the member of a range-fractionated group (0 = lowest threshold).
 - Photoreceptors are the exception to this order: `dros_s_eye_<side>_<ommatidium>_<class>` (for example `dros_s_eye_l_119_r16`), with the ommatidium id (`000`–`720`, `ommatidia_types.csv`) before the class (`r16`, `r7`, `r8`).
 - No label starts `dros_s_<two digits>_`, so the legacy fly's device regex never matches one.
+
+## Orphan leg afferents bound by connectivity (23 December 2026, r16)
+
+BANC v888 leaves 110 leg-nerve SNta afferents on type channels (`dros_s_type_<type>_<side>`) that the body never drives, because their `cell_sub_class` is a leg orphan class or empty. Among them are the inputs of IN06B070 (SNta37, SNta29, SNta20) and of Moonlander, AN06B002 (SNta21). `scripts/bind_orphan_afferents.py` binds them to a contract pool by data, and the import takes the table with `aarnn-connectome-import bio --afferent-bindings` (the male CNS needs no table: its SNta are all selected by entry nerve).
+
+- Leg and side come from the annotated nerve of entry, and modality from `cell_function`. A tactile cell goes to its leg's bristle pool. A cell annotated proprioception, which conflicts with its SNta name, could only go to that leg's proprioceptive pools, and only if the connectivity said which.
+- Validation: each cell's output vector (synapse counts onto its postsynaptic partners, L2-normalised) is compared by cosine with each pool's centroid. Leave-one-out over the 4,733 already-bound leg-nerve afferents gives these accuracies: pool 0.867, leg and side 0.977, modality 0.937. Per leg, leg-and-side accuracy is 0.968 to 0.987.
+- Confidence floor, set per kind of pick: the lowest cosine bin (0.05 wide, at least 20 LOO picks) from which every populated bin's picks are right in at least 95 % of cases.
+  - Bristle-pool picks: the floor is 0.15, with precision 0.95 to 0.99 in every bin from there up and recall 0.94.
+  - Proprioceptive-pool picks: they never reach 95 % (at most about 0.87), so no proprioception-annotated orphan is bound.
+- An orphan is bound only if the centroid pick is its annotated pool (same leg, side and modality) at or above the floor. Results:
+  - 63 of 110 are bound, all to bristle pools: lh 29, lm 11, rm 10, rh 8, rf 5, lf 0. The bound cosines run from 0.197 to 0.711.
+  - Of the four named types (SNta20, SNta21, SNta29, SNta37), 32 of 70 are bound.
+  - 27 are unbound because the pick is a different modality or leg. 20 are unbound because they fall below the floor, which covers every proprioception-annotated cell.
+- No data basis for the segment: inside a leg's bristle pool, LOO picks the right segment (cx, fe, ti or ta) in only 0.15 to 0.31 of cases, below the majority-class chance of about 0.40. The import therefore appends the bound cells to the pool after its own members, and they are dealt round-robin to its channels like the rest. The `group` column of the table names the pool by its first group (`brs_<leg>_cx`). It does not name a segment.
+- Not bound and out of scope (not on a leg nerve): 290 wing-margin and 34 haltere bristle neurons.
+- Files:
+  - `afferent_bindings_banc.csv`: the import table (`cell_id`, `group`, `cosine`).
+  - `afferent_bindings_banc_review.csv`: every candidate with its pick, cosines and decision.
+  - `afferent_bindings_banc_report.json`: the LOO curves and counts.

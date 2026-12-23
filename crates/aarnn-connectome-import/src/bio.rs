@@ -816,6 +816,9 @@ pub struct Layout {
     pub mn_without_unit: BTreeMap<String, u64>,
     /// Sensory neurons without an input channel, by reason (still neurons).
     pub sensory_without_channel: BTreeMap<String, u64>,
+    /// Afferents added to a contract pool by an afferent-binding table
+    /// (`Sources::afferent_bindings`), by contract group named in the table.
+    pub bound_by_table: BTreeMap<String, u64>,
     /// Topology type name for cells with their own neuron type (graded and
     /// spiking classes).
     pub type_override: HashMap<u32, String>,
@@ -841,6 +844,88 @@ pub struct Sources<'a> {
     pub edges: &'a Path,
     /// Optional BANC meta for cross-references (male CNS MN classes).
     pub xref_banc: Option<&'a Path>,
+    /// Optional afferent-binding table (CSV with `cell_id` and `group`
+    /// columns): sensory cells the contract's selectors leave out, bound by
+    /// data to the pool of a contract group (`pool_members`).
+    pub afferent_bindings: Option<&'a Path>,
+}
+
+/// Read an afferent-binding table: dataset index -> contract group. Every
+/// row must name a cell of the dataset and a group of the contract.
+fn read_afferent_bindings(
+    path: &Path,
+    ds: &Dataset,
+    groups: &[ChannelGroup],
+) -> Result<HashMap<u32, String>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let col = |name: &str| {
+        head.iter()
+            .position(|h| *h == name)
+            .with_context(|| format!("{}: no {name:?} column", path.display()))
+    };
+    let (ci, gi) = (col("cell_id")?, col("group")?);
+    let known: HashSet<&str> = groups.iter().map(|g| g.group.as_str()).collect();
+    let mut out = HashMap::new();
+    for (k, line) in lines.enumerate() {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        let (Some(id), Some(group)) = (f.get(ci), f.get(gi)) else {
+            bail!("{}: row {} is short", path.display(), k + 2);
+        };
+        if group.is_empty() {
+            continue; // an unbound row of the review table
+        }
+        let id: u64 = id
+            .parse()
+            .with_context(|| format!("{}: row {}: cell id {id:?}", path.display(), k + 2))?;
+        let &i = ds
+            .index
+            .get(&id)
+            .with_context(|| format!("{}: cell {id} is not in the dataset", path.display()))?;
+        if !known.contains(group) {
+            bail!("{}: group {group:?} is not in the contract", path.display());
+        }
+        if out.insert(i, group.to_string()).is_some() {
+            bail!("{}: cell {id} is bound twice", path.display());
+        }
+    }
+    Ok(out)
+}
+
+/// A contract pool's afferents: the sensory cells its selector matches, then
+/// the cells an afferent-binding table gives to one of its groups. Each part
+/// is sorted by id and the table's cells come last, so the selector's own
+/// cells keep the channels the round-robin deal gives them without a table.
+fn pool_members(
+    sensory: &[u32],
+    taken: &HashSet<u32>,
+    ds: &Dataset,
+    matches: impl Fn(&Neuron) -> bool,
+    bound: &HashSet<u32>,
+) -> (Vec<u32>, usize) {
+    let mut members: Vec<u32> = sensory
+        .iter()
+        .copied()
+        .filter(|i| !taken.contains(i))
+        .filter(|&i| matches(&ds.neurons[i as usize]))
+        .collect();
+    members.sort_by_key(|&i| ds.neurons[i as usize].id);
+    let own: HashSet<u32> = members.iter().copied().collect();
+    let mut extra: Vec<u32> = sensory
+        .iter()
+        .copied()
+        .filter(|i| bound.contains(i) && !taken.contains(i) && !own.contains(i))
+        .collect();
+    extra.sort_by_key(|&i| ds.neurons[i as usize].id);
+    let n = extra.len();
+    members.extend(extra);
+    (members, n)
 }
 
 /// Cross-references from BANC for the male CNS: male CNS type -> (BANC
@@ -1049,6 +1134,7 @@ fn layout(
     es: &EdgeStore,
     bref: &BancRef,
     groups: Vec<ChannelGroup>,
+    bindings: &HashMap<u32, String>,
 ) -> Result<Layout> {
     let xref = &bref.xref;
     let mut lay = Layout {
@@ -1060,6 +1146,7 @@ fn layout(
         output_map: Vec::new(),
         mn_without_unit: BTreeMap::new(),
         sensory_without_channel: BTreeMap::new(),
+        bound_by_table: BTreeMap::new(),
         type_override: HashMap::new(),
         r16: Vec::new(),
         vision: None,
@@ -1327,14 +1414,24 @@ fn layout(
             }
         }
     }
+    let mut bound_used: HashSet<u32> = HashSet::new();
     for (p, (_, chans)) in pools.iter().enumerate() {
-        let mut members: Vec<u32> = sensory
+        let pool_groups: HashSet<String> = chans
             .iter()
-            .copied()
-            .filter(|i| !taken.contains(i))
-            .filter(|&i| pool_sel[p].matches(&ds.neurons[i as usize]))
+            .filter_map(|&c| lay.channels[c as usize].group)
+            .map(|g| lay.groups[g].group.clone())
             .collect();
-        members.sort_by_key(|&i| ds.neurons[i as usize].id);
+        let bound: HashSet<u32> = bindings
+            .iter()
+            .filter(|(_, g)| pool_groups.contains(g.as_str()))
+            .map(|(&i, _)| i)
+            .collect();
+        let (members, n_bound) =
+            pool_members(&sensory, &taken, ds, |n| pool_sel[p].matches(n), &bound);
+        for &i in &members[members.len() - n_bound..] {
+            bound_used.insert(i);
+            *lay.bound_by_table.entry(bindings[&i].clone()).or_default() += 1;
+        }
         if members.is_empty() {
             continue;
         }
@@ -1355,6 +1452,19 @@ fn layout(
                 lay.feeds.push((i, c, share));
             }
         }
+    }
+
+    let mut unused: Vec<u64> = bindings
+        .keys()
+        .filter(|i| !bound_used.contains(i))
+        .map(|&i| ds.neurons[i as usize].id)
+        .collect();
+    if !unused.is_empty() {
+        unused.sort_unstable();
+        bail!(
+            "afferent bindings not applied (not sensory, already in a pool, or a group without \
+             afferents in this dataset): {unused:?}"
+        );
     }
 
     // 4. Type channels: every other sensory neuron, by cell type and side
@@ -2384,7 +2494,17 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
         t0.elapsed().as_secs_f64()
     );
     let groups = channels::load(src.channels)?;
-    let mut lay = layout(cfg, &ds, &es, &bref, groups)?;
+    let bindings = match src.afferent_bindings {
+        Some(p) => read_afferent_bindings(p, &ds, &groups)?,
+        None => HashMap::new(),
+    };
+    let mut lay = layout(cfg, &ds, &es, &bref, groups, &bindings)?;
+    if !lay.bound_by_table.is_empty() {
+        eprintln!(
+            "[bio] afferent bindings: {} cells added to contract pools",
+            lay.bound_by_table.values().sum::<u64>()
+        );
+    }
     if cfg.io.afferent_inputs {
         lay = split_afferent_inputs(lay, &ds);
         if let Some([split, nodes]) = lay.afferent_split {
@@ -3210,6 +3330,7 @@ fn reports(
                 "label": "<channel label>@<cell id>",
                 "note": "one input node per afferent of each spiking channel; eye channels and channels without an afferent stay one node"})),
             "sensory_neurons_without_a_channel": lay.sensory_without_channel,
+            "afferents_bound_by_table": lay.bound_by_table,
             "effector_units": o, "effector_units_by_effector": by_eff,
             "effector_units_unresolved": unresolved,
             "motor_neurons_without_an_effector_unit": lay.mn_without_unit,
@@ -3748,6 +3869,7 @@ mod tests {
             output_map: Vec::new(),
             mn_without_unit: BTreeMap::new(),
             sensory_without_channel: BTreeMap::new(),
+            bound_by_table: BTreeMap::new(),
             type_override: HashMap::new(),
             r16: vec![(0, 7, 3.0)],
             vision: None,
@@ -3784,5 +3906,49 @@ mod tests {
         assert_eq!(lay.r16, vec![(0, 7, 3.0)]);
         assert_eq!(lay.afferent_split, Some([2, 5]));
         assert!(lay.channels[2..5].iter().all(|c| c.group == Some(2)));
+    }
+
+    #[test]
+    fn bound_cells_join_a_pool_after_its_own_members() {
+        // cells 0..5 with ids 50, 30, 10, 40, 20, 60; cells 0, 2, 4 match the selector
+        let neurons: Vec<Neuron> = [50u64, 30, 10, 40, 20, 60]
+            .iter()
+            .map(|&id| Neuron {
+                id,
+                super_class: "sensory".into(),
+                cell_class: Some(if [50, 10, 20].contains(&id) { "a" } else { "b" }.into()),
+                ..Neuron::default()
+            })
+            .collect();
+        let index = neurons
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i as u32))
+            .collect();
+        let ds = Dataset {
+            kind: Kind::Banc,
+            neurons,
+            index,
+            sources: Vec::new(),
+        };
+        let sensory: Vec<u32> = (0..6).collect();
+        let matches = |n: &Neuron| n.cell_class.as_deref() == Some("a");
+        let none = HashSet::new();
+        let (alone, n0) = pool_members(&sensory, &none, &ds, matches, &none);
+        // the selector's own cells (ids 10, 20, 50: indices 2, 4, 0) by id
+        assert_eq!((alone.clone(), n0), (vec![2, 4, 0], 0));
+        // bound cells 5 (id 60) and 1 (id 30) come after them, by id; a taken
+        // cell (3) is never added, and a bound cell that already matches (2)
+        // is not added twice
+        let bound: HashSet<u32> = [5, 1, 3, 2].into_iter().collect();
+        let taken: HashSet<u32> = [3].into_iter().collect();
+        let (with, n) = pool_members(&sensory, &taken, &ds, matches, &bound);
+        assert_eq!(with, vec![2, 4, 0, 1, 5]);
+        assert_eq!(n, 2);
+        assert_eq!(
+            &with[..alone.len()],
+            &alone[..],
+            "own members keep their order"
+        );
     }
 }

@@ -268,6 +268,12 @@ fn config() -> BioConfig {
     // The weight per synapse as configured; the calibrated one has its own
     // test.
     c.dynamics.unitary_orn_pn_weight = None;
+    // Likewise the per-class PN input (the shipped KC class calibrates on
+    // uniglomerular PN -> KC edges, which the fixture does not have); it has
+    // its own test.
+    for s in &mut c.spiking {
+        s.unitary_pn_input = None;
+    }
     c
 }
 
@@ -291,6 +297,7 @@ fn run(
             nts: None,
             edges: &edges,
             xref_banc: None,
+            afferent_bindings: None,
         },
         &out,
         MatrixFormat::Csr,
