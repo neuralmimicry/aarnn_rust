@@ -10,10 +10,14 @@
 //   [18-23]   6 foot contact sensors (one per leg)
 //   [24-26]   3 accelerometer channels (XYZ)
 //   [27-29]   3 gyro channels (XYZ)
-//   [30]      1 ultrasonic front (normalised distance)
-//   [31]      1 ultrasonic rear  (normalised distance)
-//   [32 .. 32+2×W×H-1]  Camera event channels: ON then OFF (default 1×1 = 2 total)
-//     Base total without camera = 32; default total = 34
+//   [30-31]   2 camera event channels: ON then OFF
+//   [32]      1 ultrasonic left  (normalised nearness)
+//   [33]      1 ultrasonic right (normalised nearness)
+//     The left/right pair is the head's single HC-SR04: transmitter and
+//     receiver 13 mm either side of centre, both facing forward, as the
+//     generated twin (hex_s_27/28) and the Webots proto. There is no rear
+//     sonar. On the real robot both channels read the one transducer.
+//     Default total = 34
 //
 // Actuator channels (18 total):
 //   [00-17]  6 legs × 3 joints (coxa, femur, tibia) = 18 joint drives
@@ -53,27 +57,41 @@ namespace NeuralMimicry
         // ------------------------------------------------------------------ //
 
         [Header("Body Geometry")]
+        // Freenove Big Hexapod (FNK0052), the same constants as every other
+        // engine's twin (scripts/embodiment_legacy.py HEX_CHASSIS, HEX_LINKS,
+        // HEX_MOUNTS, HEX_LINK_MASS; pinned by scripts/qa/test_simulator_content.py).
         [SerializeField, Tooltip("Body box half-extents (x=half-width, y=half-height, z=half-length).")]
-        private Vector3 _bodyHalfExtents = new Vector3(0.15f, 0.05f, 0.10f);
+        private Vector3 _bodyHalfExtents = new Vector3(0.070f, 0.028f, 0.085f);
 
         [SerializeField, Tooltip("Leg segment lengths: [0]=coxa, [1]=femur, [2]=tibia (metres).")]
-        private float[] _legLengths = { 0.055f, 0.075f, 0.085f };
+        private float[] _legLengths = { 0.033f, 0.090f, 0.110f };
+
+        [SerializeField, Tooltip("Leg segment masses: [0]=coxa (femur servo), [1]=femur (tibia servo), [2]=tibia (kg).")]
+        private float[] _legMasses = { 0.070f, 0.075f, 0.025f };
+
+        // Leg mounts per row (front, mid, rear) on the left side, in the twin's
+        // body frame (x forward, y left, metres) and the leg's outward heading
+        // from forward (degrees); the right side mirrors them.
+        private static readonly Vector2[] MountXY      = { new Vector2(0.076f, 0.055f), new Vector2(0f, 0.085f), new Vector2(-0.076f, 0.055f) };
+        private static readonly float[]   MountYawDeg  = { 36f, 90f, 144f };
 
         [SerializeField, Tooltip("Leg segment radius for capsule colliders (metres).")]
         private float _legRadius = 0.008f;
 
         [Header("Joint Limits (degrees)")]
-        [SerializeField, Range(10f, 90f)] private float _coxaLimit  = 60f;
-        [SerializeField, Range(10f, 90f)] private float _femurLimit = 80f;
-        [SerializeField, Range(10f, 90f)] private float _tibiaLimit = 100f;
+        // The servos' 0..180 deg span about the calibration pose, as the
+        // twin's +-pi/2 control range.
+        [SerializeField, Range(10f, 90f)] private float _coxaLimit  = 90f;
+        [SerializeField, Range(10f, 90f)] private float _femurLimit = 90f;
+        [SerializeField, Range(10f, 90f)] private float _tibiaLimit = 90f;
 
         [Header("Drive Parameters")]
         [SerializeField] private float _driveStiffness = 600f;
         [SerializeField] private float _driveDamping   = 50f;
 
         [Header("Sensors")]
-        [SerializeField, Tooltip("Maximum ultrasonic range (metres).")]
-        private float _ultrasonicMaxDist = 1.5f;
+        [SerializeField, Tooltip("Maximum ultrasonic range (metres): the twin's 3 m HC-SR04 table.")]
+        private float _ultrasonicMaxDist = 3.0f;
 
         [SerializeField, Tooltip("Accelerometer normalisation divisor (m/s²).")]
         private float _accelMax = 20f;
@@ -116,8 +134,8 @@ namespace NeuralMimicry
         private Vector3          _prevBodyPos;
 
         // Ultrasonic origins (set during body build).
-        private Transform _ultraFrontOrigin;
-        private Transform _ultraRearOrigin;
+        private Transform _ultraLeftOrigin;
+        private Transform _ultraRightOrigin;
 
         private bool _bodyBuilt;
 
@@ -188,48 +206,63 @@ namespace NeuralMimicry
 
             // Root body.
             _body = GetComponent<ArticulationBody>();
-            _body.mass = 0.85f; // kg
+            _body.mass = 1.1f; // kg, chassis (legs add their own)
             if (GetComponent<BoxCollider>() == null)
             {
                 var bc = gameObject.AddComponent<BoxCollider>();
                 bc.size = _bodyHalfExtents * 2f;
             }
 
-            // Leg attachment offsets for 3L / 3R arrangement.
-            float xSign(int l) => l < 3 ? -1f : 1f;
-            float zOff(int l)
-            {
-                int row = l % 3;
-                return row == 0 ? _bodyHalfExtents.z * 0.7f :
-                       row == 1 ? 0f :
-                                  -_bodyHalfExtents.z * 0.7f;
-            }
-
+            // Legs 0-2 left (front, mid, rear), 3-5 right, as the twin's
+            // output order. Unity: x right, y up, z forward; the twin's body
+            // frame: x forward, y left.
             float[] jntLimits = { _coxaLimit, _femurLimit, _tibiaLimit };
 
             for (int l = 0; l < NumLegs; l++)
             {
+                int   row  = l % 3;
+                float side = l < 3 ? 1f : -1f; // +1 left
+                float yaw  = MountYawDeg[row] * Mathf.Deg2Rad;
+                Vector3 mount   = new Vector3(-side * MountXY[row].y, 0f, MountXY[row].x);
+                Vector3 outward = new Vector3(-side * Mathf.Sin(yaw), 0f, Mathf.Cos(yaw));
+
                 Transform parent = transform;
                 for (int j = 0; j < JointsPerLeg; j++)
                 {
                     float len = _legLengths[Mathf.Min(j, _legLengths.Length - 1)];
                     var go = new GameObject($"Leg{l}_Jnt{j}");
                     go.transform.SetParent(parent);
+                    // Built in the servos' calibration pose, as the twin: coxa
+                    // radial, femur horizontal (both along the leg frame's
+                    // +z, outward), tibia vertical (down).
                     if (j == 0)
-                        go.transform.localPosition =
-                            new Vector3(xSign(l) * _bodyHalfExtents.x, 0f, zOff(l));
+                    {
+                        go.transform.localPosition = mount;
+                        go.transform.localRotation = Quaternion.LookRotation(outward, Vector3.up);
+                    }
                     else
-                        go.transform.localPosition = new Vector3(0f, -len, 0f);
-                    go.transform.localRotation = Quaternion.identity;
+                    {
+                        go.transform.localPosition = new Vector3(0f, 0f, _legLengths[j - 1]);
+                        go.transform.localRotation = Quaternion.identity;
+                    }
 
                     var col = go.AddComponent<CapsuleCollider>();
                     col.radius    = _legRadius;
                     col.height    = len;
-                    col.direction = 1; // Y-axis
+                    col.direction = j < 2 ? 2 : 1; // coxa, femur outward (Z); tibia down (Y)
+                    col.center    = j < 2 ? new Vector3(0f, 0f, 0.5f * len) : new Vector3(0f, -0.5f * len, 0f);
 
                     var ab = go.AddComponent<ArticulationBody>();
-                    ab.mass      = 0.02f;
+                    ab.mass      = _legMasses[j];
                     ab.jointType = ArticulationJointType.RevoluteJoint;
+                    // Twin sign conventions: coxa + = counter-clockwise seen
+                    // from above (Unity's +Y turns clockwise, so about -Y);
+                    // femur + lifts on the left, drops on the right; tibia +
+                    // swings the foot outward on the left, inward on the
+                    // right (Unity's +X turns +Z down: the left side uses -X).
+                    ab.anchorRotation = j == 0 ? Quaternion.Euler(0f, 0f, -90f)
+                                      : side > 0f ? Quaternion.Euler(0f, 180f, 0f)
+                                      : Quaternion.identity;
                     ab.xDrive    = MakeDrive(jntLimits[j]);
                     ab.linearLockX = ArticulationDofLock.LockedMotion;
                     ab.linearLockY = ArticulationDofLock.LockedMotion;
@@ -240,11 +273,13 @@ namespace NeuralMimicry
                 }
             }
 
-            // Ultrasonic sensor mount points.
-            _ultraFrontOrigin = CreateMount("UltraFront",
-                new Vector3(0f, 0f, _bodyHalfExtents.z + 0.01f));
-            _ultraRearOrigin  = CreateMount("UltraRear",
-                new Vector3(0f, 0f, -(_bodyHalfExtents.z + 0.01f)));
+            // HC-SR04 on the Freenove head (embodiment_legacy HEX_HEAD sonar:
+            // 0.105 m forward, 0.013 m either side, 0.06 m up), both
+            // transducers facing forward. Unity: x right, y up, z forward.
+            _ultraLeftOrigin  = CreateMount("UltraLeft",
+                new Vector3(-0.013f, 0.06f, 0.105f));
+            _ultraRightOrigin = CreateMount("UltraRight",
+                new Vector3(0.013f, 0.06f, 0.105f));
 
             // Head camera.
             SetupCamera();
@@ -280,8 +315,9 @@ namespace NeuralMimicry
         {
             var go = new GameObject("HeadCam");
             go.transform.SetParent(transform);
-            go.transform.localPosition = new Vector3(0f, _bodyHalfExtents.y,
-                                                      _bodyHalfExtents.z * 0.9f);
+            // Pi camera on the Freenove head (HEX_HEAD camera: 0.10 m
+            // forward, 0.085 m up).
+            go.transform.localPosition = new Vector3(0f, 0.085f, 0.10f);
             go.transform.localRotation = Quaternion.identity;
 
             _camRT = new RenderTexture(_retinaWidth, _retinaHeight, 16,
@@ -341,20 +377,30 @@ namespace NeuralMimicry
 
             // Canonical camera ON/OFF at 30/31, then left/right sonar at 32/33.
             FillCameraEvents(sensors, 30, 31, 1);
-            sensors[32] = UltrasonicReading(_ultraFrontOrigin, transform.forward - transform.right * .25f);
-            sensors[33] = UltrasonicReading(_ultraFrontOrigin, transform.forward + transform.right * .25f);
+            sensors[32] = UltrasonicReading(_ultraLeftOrigin);
+            sensors[33] = UltrasonicReading(_ultraRightOrigin);
 
             return sensors;
         }
 
-        private float UltrasonicReading(Transform origin, Vector3 dir)
+        // The HC-SR04 beam: the centre ray and a ring of six at the twin's
+        // 7.5 degree half-angle (the Webots sensor's 15 degree aperture); the
+        // nearest echo wins.
+        private const float UltrasonicHalfAngleDeg = 7.5f;
+
+        private float UltrasonicReading(Transform origin)
         {
             if (origin == null) return 0f;
             float d = _ultrasonicMaxDist;
-            if (Physics.Raycast(origin.position, dir.normalized, out RaycastHit hit,
-                                _ultrasonicMaxDist, _ultrasonicLayerMask,
-                                QueryTriggerInteraction.Ignore))
-                d = hit.distance;
+            Vector3 tilted = Quaternion.AngleAxis(UltrasonicHalfAngleDeg, origin.up) * origin.forward;
+            for (int r = 0; r < 7; r++)
+            {
+                Vector3 dir = r == 0 ? origin.forward
+                                     : Quaternion.AngleAxis(60f * (r - 1), origin.forward) * tilted;
+                if (Physics.Raycast(origin.position, dir.normalized, out RaycastHit hit,
+                                    d, _ultrasonicLayerMask, QueryTriggerInteraction.Ignore))
+                    d = Mathf.Min(d, hit.distance);
+            }
             return 1f - Mathf.Clamp01(d / _ultrasonicMaxDist);
         }
 

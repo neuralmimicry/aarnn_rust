@@ -47,6 +47,7 @@ pub struct BioConfig {
     pub channels: BioChannels,
     pub edges: BioEdges,
     pub signs: BTreeMap<String, f64>,
+    pub transmitters: BioTransmitters,
     pub dynamics: BioDynamics,
     pub growth: BioGrowth,
     #[serde(default)]
@@ -176,6 +177,18 @@ pub struct BioEdges {
     pub min_count: u32,
 }
 
+/// Which transmitter a cell takes, decided for the whole dataset before any
+/// selection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BioTransmitters {
+    /// Smallest score at which a body-level monoamine prediction is taken
+    /// ([`Dataset::apply_monoamine_min_score`]). Below it the cell's
+    /// transmitter is unknown (`signs.unknown`), so its type is not
+    /// `Neuromodulatory:<nt>` and it is no volume-transmission source.
+    pub monoamine_min_score: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BioDynamics {
@@ -243,6 +256,9 @@ impl BioConfig {
         }
         if c.dynamics.scale <= 0.0 {
             bail!("dynamics.scale must be positive");
+        }
+        if !(0.0..=1.0).contains(&c.transmitters.monoamine_min_score) {
+            bail!("transmitters.monoamine_min_score must be in [0, 1]");
         }
         for t in &c.selection.fill {
             if !matches!(t.couple_to.as_str(), "any" | "outputs") {
@@ -976,6 +992,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
             dataset::load_malecns(src.meta, src.nts.context("the male CNS needs --nts")?)?
         }
     };
+    let monoamines = ds.apply_monoamine_min_score(cfg.transmitters.monoamine_min_score);
     let es = match src.kind {
         Kind::Banc => dataset::load_banc_edges(&mut ds, src.edges)?,
         Kind::MaleCns => dataset::load_malecns_edges(&mut ds, src.edges)?,
@@ -1191,10 +1208,14 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         })
         .collect();
 
+    let dataset = format!("{} {}", cfg.dataset.name, cfg.dataset.version);
     let labels = json!({
         "schema": LABEL_SCHEMA,
+        // Marks an imported connectome: the runtime never rewires it at import.
+        "provenance": {"kind": "connectome", "importer": "aarnn-connectome-import bio",
+                       "dataset": dataset},
         "species": "drosophila_melanogaster",
-        "dataset": format!("{} {}", cfg.dataset.name, cfg.dataset.version),
+        "dataset": dataset,
         "specimen": cfg.dataset.specimen,
         "licence": cfg.dataset.licence,
         "citation": cfg.dataset.citation,
@@ -1238,13 +1259,80 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
     drop(w);
 
     // ------------------------------------------------------------ reports
-    let report = reports(cfg, &ds, &es, &sel, &mats, &input_out, max_total)?;
+    let mut report = reports(cfg, &ds, &es, &sel, &mats, &input_out, max_total)?;
+    report["transmitters"] = transmitter_summary(cfg, &ds, Some(&es), &monoamines);
     let tables = tables(&ds, &sel, &mats, &output_labels, &input_out);
     eprintln!("[bio] done in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(BioOutput {
         report,
         labels,
         tables,
+    })
+}
+
+/// The sign class of a cell under the bio rules: `modulatory` (a monoamine:
+/// type `Neuromodulatory:<nt>`, a volume-transmission source when hidden;
+/// its wired synapses still take `signs.<nt>`), else the sign of its
+/// transmitter, `*-provisional` when the transmitter is unknown or has no
+/// sign of its own (`signs.unknown`).
+pub fn sign_class(cfg: &BioConfig, n: &Neuron) -> &'static str {
+    match n.nt.as_deref() {
+        Some(nt) if dataset::MONOAMINES.contains(&nt) => "modulatory",
+        Some(nt) if nt != "unknown" && cfg.signs.contains_key(nt) => {
+            if cfg.sign(Some(nt)) < 0.0 {
+                "inhibitory"
+            } else {
+                "excitatory"
+            }
+        }
+        _ => {
+            if cfg.sign(None) < 0.0 {
+                "inhibitory-provisional"
+            } else {
+                "excitatory-provisional"
+            }
+        }
+    }
+}
+
+/// Sign classes of the whole dataset, every cell and edge before any
+/// selection: cells, edges and synapses per class (an edge takes its
+/// presynaptic cell's class), the transmitter sources, and the monoamine
+/// predictions left below `transmitters.monoamine_min_score`.
+pub fn transmitter_summary(
+    cfg: &BioConfig,
+    ds: &Dataset,
+    es: Option<&EdgeStore>,
+    cut: &dataset::MonoamineCut,
+) -> Value {
+    let class: Vec<&str> = ds.neurons.iter().map(|n| sign_class(cfg, n)).collect();
+    let mut classes: BTreeMap<&str, [u64; 3]> = BTreeMap::new();
+    for c in &class {
+        classes.entry(c).or_default()[0] += 1;
+    }
+    if let Some(es) = es {
+        for i in 0..es.len() {
+            let t = classes.entry(class[es.pre[i] as usize]).or_default();
+            t[1] += 1;
+            t[2] += u64::from(es.count[i]);
+        }
+    }
+    let mut by_source: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for n in &ds.neurons {
+        *by_source
+            .entry(n.nt_source.to_string())
+            .or_default()
+            .entry(n.nt.clone().unwrap_or_else(|| "unknown".into()))
+            .or_default() += 1;
+    }
+    json!({
+        "definition": "every cell and edge of the dataset, before selection; an edge takes its presynaptic cell's class. modulatory: a monoamine (type Neuromodulatory:<nt>, a volume-transmission source when hidden; its wired synapses take signs.<nt>). *-provisional: transmitter unknown, signs.unknown",
+        "monoamine_min_score": cut.min_score,
+        "monoamines_kept": cut.kept,
+        "monoamine_predictions_below_score": cut.dropped,
+        "classes": classes.iter().map(|(k, [c, e, y])| ((*k).to_string(), json!({"cells": c, "edges": e, "synapses": y}))).collect::<serde_json::Map<_, _>>(),
+        "edges_loaded": es.is_some(),
+        "by_source": by_source,
     })
 }
 
@@ -1752,4 +1840,47 @@ fn tables(
         ("sensory_inputs.csv".into(), sn),
         ("dn_paths.csv".into(), dn),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(name: &str) -> BioConfig {
+        let path = format!(
+            "{}/../../configs/connectome/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        BioConfig::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Both fly configs take a monoamine prediction only at 0.8, and a
+    /// monoamine cell is modulatory while an unknown one is provisional.
+    #[test]
+    fn bio_configs_threshold_monoamine_predictions() {
+        for name in ["drosophila_banc_bio.toml", "drosophila_malecns_bio.toml"] {
+            let cfg = config(name);
+            assert_eq!(cfg.transmitters.monoamine_min_score, 0.8, "{name}");
+            let cell = |nt: Option<&str>| Neuron {
+                nt: nt.map(String::from),
+                ..Neuron::default()
+            };
+            assert_eq!(sign_class(&cfg, &cell(Some("dopamine"))), "modulatory");
+            assert_eq!(sign_class(&cfg, &cell(Some("gaba"))), "inhibitory");
+            assert_eq!(sign_class(&cfg, &cell(Some("acetylcholine"))), "excitatory");
+            assert_eq!(sign_class(&cfg, &cell(None)), "excitatory-provisional");
+            assert_eq!(
+                sign_class(&cfg, &cell(Some("nitric_oxide"))),
+                "excitatory-provisional"
+            );
+        }
+        let mut text = std::fs::read_to_string(format!(
+            "{}/../../configs/connectome/drosophila_banc_bio.toml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        text = text.replace("monoamine_min_score = 0.8", "monoamine_min_score = 1.5");
+        let err = BioConfig::parse(&text).unwrap_err().to_string();
+        assert!(err.contains("transmitters.monoamine_min_score"), "{err}");
+    }
 }

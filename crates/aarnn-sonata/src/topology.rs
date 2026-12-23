@@ -186,8 +186,8 @@ impl<'a> Tree<'a> {
         let mut stack = vec![i];
         while let Some(k) = stack.pop() {
             for p in &self.m.sections[k].points {
-                let d =
-                    ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt();
+                let d = (crate::sq(p[0] - c[0]) + crate::sq(p[1] - c[1]) + crate::sq(p[2] - c[2]))
+                    .sqrt();
                 best = best.max(d);
             }
             stack.extend(self.children[k].iter().copied());
@@ -227,7 +227,7 @@ fn soma_radius(m: &Morphology, c: [f64; 3]) -> f64 {
     let spread = m
         .soma
         .iter()
-        .map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt())
+        .map(|p| (crate::sq(p[0] - c[0]) + crate::sq(p[1] - c[1]) + crate::sq(p[2] - c[2])).sqrt())
         .fold(0.0f64, f64::max);
     mean_r.max(spread)
 }

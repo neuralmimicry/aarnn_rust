@@ -741,8 +741,9 @@ fn import_impl(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore>
             for p in &mut pops {
                 if let Some(pos) = &p.positions {
                     for (m, x) in p.mask.iter_mut().zip(pos) {
-                        let d2 =
-                            (x[0] - c[0]).powi(2) + (x[1] - c[1]).powi(2) + (x[2] - c[2]).powi(2);
+                        let d2 = crate::sq(x[0] - c[0])
+                            + crate::sq(x[1] - c[1])
+                            + crate::sq(x[2] - c[2]);
                         *m &= d2 <= r * r;
                     }
                 }
@@ -768,8 +769,8 @@ fn import_impl(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore>
                     let n = finite.len() as f64;
                     let c = [0, 1, 2].map(|k| finite.iter().map(|x| x[k]).sum::<f64>() / n);
                     cand.sort_by(|a, b| {
-                        let da = (0..3).map(|k| (a.2[k] - c[k]).powi(2)).sum::<f64>();
-                        let db = (0..3).map(|k| (b.2[k] - c[k]).powi(2)).sum::<f64>();
+                        let da = (0..3).map(|k| crate::sq(a.2[k] - c[k])).sum::<f64>();
+                        let db = (0..3).map(|k| crate::sq(b.2[k] - c[k])).sum::<f64>();
                         da.total_cmp(&db).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1))
                     });
                 }

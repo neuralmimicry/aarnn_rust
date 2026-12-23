@@ -58,6 +58,7 @@ struct Args {
     out: Option<PathBuf>,
     export: Option<PathBuf>,
     node_defaults: bool,
+    dump_delays: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -73,6 +74,7 @@ fn parse_args() -> Result<Args, String> {
         out: None,
         export: None,
         node_defaults: true,
+        dump_delays: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -94,6 +96,7 @@ fn parse_args() -> Result<Args, String> {
             "--out" => args.out = Some(PathBuf::from(value("--out")?)),
             "--export" => args.export = Some(PathBuf::from(value("--export")?)),
             "--no-node-defaults" => args.node_defaults = false,
+            "--dump-delays" => args.dump_delays = Some(PathBuf::from(value("--dump-delays")?)),
             "--set" => {
                 let kv = value("--set")?;
                 let (k, v) = kv.split_once('=').ok_or("--set expects key=json")?;
@@ -106,7 +109,8 @@ fn parse_args() -> Result<Args, String> {
                     "usage: (--snapshot <path> | --config <net.json> | --default-config) \
                      [--steps N] \
                      [--rate-hz R] [--seed S] [--set key=json]... [--trace-every N] \
-                     [--out summary.json] [--export snapshot.json] [--no-node-defaults]"
+                     [--out summary.json] [--export snapshot.json] [--no-node-defaults] \
+                     [--dump-delays delays.tsv]"
                         .to_string(),
                 );
             }
@@ -301,6 +305,100 @@ fn morph_synapses(_: &Runner) -> usize {
     0
 }
 
+/// Heap bytes of the runner's large containers (`heap_bytes_breakdown`)
+/// plus the morphology's segment lists, in total and per morphology
+/// synapse, with the record sizes behind them.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn memory_summary(r: &Runner) -> serde_json::Value {
+    use aarnn_rust::morphology::{AxonSeg, DendSeg, Synapse};
+    use std::mem::size_of;
+    let m = &r.morph;
+    let axons = m
+        .axons
+        .iter()
+        .flatten()
+        .chain(&m.sensory_axons)
+        .chain(&m.output_axons);
+    let (axon_segments, axon_capacity) = axons.fold((0, 0), |(n, c), a| {
+        (n + a.segments.len(), c + a.segments.capacity())
+    });
+    let dendrites = m
+        .dendrites
+        .iter()
+        .flatten()
+        .chain(&m.sensory_dendrites)
+        .chain(&m.output_dendrites);
+    let (dendrite_segments, dendrite_capacity) = dendrites.fold((0, 0), |(n, c), d| {
+        (n + d.tree.branches.len(), c + d.tree.branches.capacity())
+    });
+    let n = m.synapses.len();
+    let mut heap: Vec<(String, usize)> = r
+        .heap_bytes_breakdown()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    heap.push((
+        "axon segments".to_string(),
+        axon_capacity * size_of::<AxonSeg>(),
+    ));
+    heap.push((
+        "dendrite segments".to_string(),
+        dendrite_capacity * size_of::<DendSeg>(),
+    ));
+    let per_synapse: serde_json::Map<String, serde_json::Value> = heap
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::json!(*v as f64 / n.max(1) as f64)))
+        .collect();
+    serde_json::json!({
+        "synapses": n,
+        "synapse_capacity": m.synapses.capacity(),
+        "axon_segments": axon_segments,
+        "dendrite_segments": dendrite_segments,
+        "size_of": {
+            "Synapse": size_of::<Synapse>(),
+            "AxonSeg": size_of::<AxonSeg>(),
+            "DendSeg": size_of::<DendSeg>(),
+        },
+        "heap_bytes": heap
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(*v)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
+        "heap_bytes_per_synapse": per_synapse,
+        "site_census": m.site_census(r.net.num_hidden_layers),
+    })
+}
+
+#[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+fn memory_summary(_: &Runner) -> serde_json::Value {
+    serde_json::Value::Null
+}
+
+/// Every morphology synapse's route delay (steps) and attenuation as the
+/// runtime computes them now, one `index steps attenuation` line each, and
+/// their digest.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn delays(r: &Runner, out: Option<&std::path::Path>) -> String {
+    let mut f = Fnv::new();
+    let mut lines = String::new();
+    for si in 0..r.morph.synapses.len() {
+        let (steps, atten) = r.syn_delay_and_atten(si);
+        f.feed(&(steps as u64).to_le_bytes());
+        f.feed(&atten.to_bits().to_le_bytes());
+        if out.is_some() {
+            lines.push_str(&format!("{si}\t{steps}\t{atten:.17e}\n"));
+        }
+    }
+    if let Some(path) = out {
+        std::fs::write(path, lines).expect("write delays");
+    }
+    f.hex()
+}
+
+#[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+fn delays(_: &Runner, _: Option<&std::path::Path>) -> String {
+    String::new()
+}
+
 fn main() {
     if std::env::var_os("NM_METRICS_REPORT_INTERVAL_MS").is_none() {
         // The periodic metrics report drains the `structure_changed/*`
@@ -395,6 +493,7 @@ fn main() {
         }
     }
     let state = state_digest(&r);
+    let delay_digest = delays(&r, args.dump_delays.as_deref());
     let mut snap_fnv = Fnv::new();
     let t_snap = Instant::now();
     serde_json::to_writer(&mut snap_fnv, &r.snapshot()).expect("serialise snapshot");
@@ -419,7 +518,9 @@ fn main() {
             "spikes": spikes.hex(),
             "state": state,
             "snapshot": snap_fnv.hex(),
+            "delays": delay_digest,
         },
+        "memory": memory_summary(&r),
         "snapshot_json_bytes": snap_fnv.bytes,
         "hidden_spikes": spike_count,
         "layers_start": layers0,

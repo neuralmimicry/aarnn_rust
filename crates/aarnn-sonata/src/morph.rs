@@ -194,22 +194,22 @@ impl Morphology {
             t.max_branch_order = t.max_branch_order.max(order[i]);
             for w in s.points.windows(2) {
                 let (a, b) = (w[0], w[1]);
-                let h =
-                    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+                let h = (crate::sq(b[0] - a[0]) + crate::sq(b[1] - a[1]) + crate::sq(b[2] - a[2]))
+                    .sqrt();
                 let (r1, r2) = (a[3] / 2.0, b[3] / 2.0);
                 // Frustum: lateral area and volume.
-                let slant = (h * h + (r1 - r2).powi(2)).sqrt();
+                let slant = (h * h + crate::sq(r1 - r2)).sqrt();
                 t.length_um += h;
                 t.area_um2 += std::f64::consts::PI * (r1 + r2) * slant;
                 t.volume_um3 += std::f64::consts::PI * h * (r1 * r1 + r1 * r2 + r2 * r2) / 3.0;
                 // Sholl crossings of 10 um shells.
-                let ra = ((a[0] - centre[0]).powi(2)
-                    + (a[1] - centre[1]).powi(2)
-                    + (a[2] - centre[2]).powi(2))
+                let ra = (crate::sq(a[0] - centre[0])
+                    + crate::sq(a[1] - centre[1])
+                    + crate::sq(a[2] - centre[2]))
                 .sqrt();
-                let rb = ((b[0] - centre[0]).powi(2)
-                    + (b[1] - centre[1]).powi(2)
-                    + (b[2] - centre[2]).powi(2))
+                let rb = (crate::sq(b[0] - centre[0])
+                    + crate::sq(b[1] - centre[1])
+                    + crate::sq(b[2] - centre[2]))
                 .sqrt();
                 let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
                 let mut k = (lo / step).floor() as u64 + 1;
@@ -232,9 +232,9 @@ impl Morphology {
                 .soma
                 .iter()
                 .map(|p| {
-                    ((p[0] - centre[0]).powi(2)
-                        + (p[1] - centre[1]).powi(2)
-                        + (p[2] - centre[2]).powi(2))
+                    (crate::sq(p[0] - centre[0])
+                        + crate::sq(p[1] - centre[1])
+                        + crate::sq(p[2] - centre[2]))
                     .sqrt()
                 })
                 .fold(0.0f64, f64::max);

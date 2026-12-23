@@ -302,30 +302,64 @@ pub fn verdict_of(d: &Disposition) -> Result<(SuiteVerdict, lesion::Cost, Value)
 pub fn import(ctx: &Ctx, format: &str, input: &Path, name: &str) -> Result<Value> {
     let meta = std::fs::metadata(input)
         .map_err(|e| ExplorerError::InvalidInput(format!("{}: {e}", input.display())))?;
-    if meta.len() > crate::store::MAX_OBJECT_BYTES {
-        return Err(ExplorerError::Budget(format!(
-            "{} is {} bytes (limit {})",
+    let too_big = |limit: u64, why: &str| {
+        ExplorerError::Budget(format!(
+            "{} is {} bytes (limit {limit}: {why})",
             input.display(),
-            meta.len(),
-            crate::store::MAX_OBJECT_BYTES
-        )));
-    }
-    let raw = std::fs::read_to_string(input)?;
-    let input_sha = sha256_hex(raw.as_bytes());
-    let (topo, snapshot) = match format {
+            meta.len()
+        ))
+    };
+    let (input_sha, raw_h, topo, snap_h) = match format {
         "aarnn-snapshot" => {
+            // A native snapshot is parsed whole into a JSON value tree.
+            if meta.len() > crate::store::MAX_OBJECT_BYTES {
+                return Err(too_big(
+                    crate::store::MAX_OBJECT_BYTES,
+                    "native snapshots are read whole",
+                ));
+            }
+            let raw = std::fs::read_to_string(input)?;
             let (t, v) = model::from_native(&raw)?;
-            (t, Some(v))
+            let raw_h = ctx.project.put(raw.as_bytes())?;
+            let snap_h = ctx.project.put(v.to_string().as_bytes())?;
+            (raw_h.clone(), raw_h, t, Some(snap_h))
         }
-        "sparse" => model::from_sparse(&raw, 200_000, 100_000_000)?,
+        "sparse" => {
+            // Streamed: the document is parsed as it is read (budgets checked
+            // per neuron and edge, sized for complete connectomes such as the
+            // male CNS's 211,577 neurons: an import keeps every neuron or
+            // fails, never samples), hashed on the way, and stored by a
+            // streamed copy checked against that hash.
+            if meta.len() > crate::store::MAX_STREAMED_OBJECT_BYTES {
+                return Err(too_big(
+                    crate::store::MAX_STREAMED_OBJECT_BYTES,
+                    "streamed import inputs",
+                ));
+            }
+            let f = std::fs::File::open(input)
+                .map_err(|e| ExplorerError::InvalidInput(format!("{}: {e}", input.display())))?;
+            let mut r =
+                std::io::BufReader::with_capacity(1 << 22, crate::store::HashingReader::new(f));
+            let imp =
+                model::read_sparse(&mut r, model::IMPORT_MAX_NEURONS, model::IMPORT_MAX_EDGES)?;
+            std::io::copy(&mut r, &mut std::io::sink())?;
+            let (input_sha, _) = r.into_inner().finish();
+            let snap_h = match &imp.snapshot {
+                Some(s) => Some(ctx.project.put_with(|w| s.write_json(w))?),
+                None => None,
+            };
+            let raw_h = ctx.project.put_file(input)?;
+            if raw_h != input_sha {
+                return Err(ExplorerError::Conflict(format!(
+                    "{} changed while it was imported (read {input_sha}, stored {raw_h})",
+                    input.display()
+                )));
+            }
+            (input_sha, raw_h, imp.topology, snap_h)
+        }
         f => return invalid(format!("--format {f:?}: aarnn-snapshot or sparse")),
     };
-    let raw_h = ctx.project.put(raw.as_bytes())?;
     let topo_h = ctx.project.put_json(&topo)?;
-    let snap_h = match &snapshot {
-        Some(s) => Some(ctx.project.put(s.to_string().as_bytes())?),
-        None => None,
-    };
     let rec = json!({
         "schema": "aarnn-explorer-source-v1",
         "name": name, "format": format,

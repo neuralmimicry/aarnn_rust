@@ -168,8 +168,18 @@ pub fn precalculate_decays(dt_ms: f64, bio: &AarnnBioParams) -> AarnnDecays {
         } else {
             1.0
         },
-        izh_params: IzhikevichParams::from_preset(&bio.izh_preset, dt_ms),
+        izh_params: izh_params_for(bio, dt_ms),
     }
+}
+
+/// The Izhikevich parameters of a cell type: its preset with its synaptic
+/// reversal potentials (None for both by default: the legacy current-based
+/// integration, unchanged).
+pub fn izh_params_for(bio: &AarnnBioParams, dt_ms: f64) -> IzhikevichParams {
+    let mut p = IzhikevichParams::from_preset(&bio.izh_preset, dt_ms);
+    p.inh_reversal_mv = bio.inhibitory_reversal_mv;
+    p.exc_reversal_mv = bio.excitatory_reversal_mv;
+    p
 }
 
 /// Dissociation constant of the NMDA Mg2+ block at 0 mV (mM), Jahr & Stevens (1990).
@@ -562,6 +572,252 @@ where
     out
 }
 
+/// Default reversal potential of the excitatory channel under separate
+/// integration (mV): AMPA / kainate and nicotinic ACh receptors are
+/// non-selective cation channels that reverse near 0 mV (Jonas & Sakmann
+/// 1992, hippocampal AMPA receptors at about 0 mV).
+pub const DEFAULT_EXCITATORY_REVERSAL_MV: f64 = 0.0;
+
+/// Default reversal potential of the inhibitory channel under separate
+/// integration (mV): the Cl- reversal of GABA-A / glycine (and invertebrate
+/// GluCl) receptors, about -70 to -80 mV in mature neurons (Kaila 1994).
+pub const DEFAULT_INHIBITORY_REVERSAL_MV: f64 = -75.0;
+
+/// Smallest driving force (mV) a channel's reversal must have at the cell
+/// type's synaptic reference potential (its intrinsic rest, see
+/// `neuron_kernels::izh_synaptic_reference_mv`). A weight is the current
+/// its synapse carries there, so a reversal at (or beyond) the reference
+/// cannot carry it: such a configuration is refused when the network is
+/// built or loaded (`runner::synaptic_reversal_refusal`), never moved. (A
+/// depolarising Cl- reversal, as in immature neurons, or purely shunting
+/// inhibition with the reversal at rest, needs a conductance-valued weight
+/// the current-at-rest weights cannot express.)
+pub const MIN_DRIVING_FORCE_MV: f64 = 1.0;
+
+/// One cell's chemical synaptic input of one step, accumulated over its
+/// presynaptic events (`acc += w * atten * stp`).
+///
+/// `split = false` (net integration, the default): every term is added to
+/// `exc` in order, so `exc` is bit-identical to the legacy `let mut acc =
+/// 0.0; acc += x` sum and `inh` stays 0. `split = true` (separate
+/// integration): the term of a negative-weight (inhibitory) synapse is added
+/// to `inh` instead, which is therefore a negative sum (`exc + inh` is the
+/// net sum up to rounding). Attenuation and STP scales are >= 0, so the sign
+/// of a term is the sign of its weight.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EiSum {
+    /// Excitatory sum (the net sum when `split` is false).
+    pub exc: f64,
+    /// Inhibitory sum (<= 0; always 0 when `split` is false).
+    pub inh: f64,
+    /// Keep inhibitory terms apart.
+    pub split: bool,
+}
+
+impl EiSum {
+    /// An empty sum.
+    #[inline(always)]
+    pub fn new(split: bool) -> Self {
+        Self {
+            exc: 0.0,
+            inh: 0.0,
+            split,
+        }
+    }
+
+    /// Add the sum into cell `j` of the excitatory (net) vector and, when
+    /// `inh` holds a cell `j` (separate integration), of the inhibitory one.
+    #[inline(always)]
+    pub fn add_into(self, exc: &mut Array1<f64>, inh: &mut Array1<f64>, j: usize) {
+        exc[j] += self.exc;
+        if let Some(x) = inh.get_mut(j) {
+            *x += self.inh;
+        }
+    }
+}
+
+impl std::ops::AddAssign<f64> for EiSum {
+    #[inline(always)]
+    fn add_assign(&mut self, x: f64) {
+        if self.split && x < 0.0 {
+            self.inh += x;
+        } else {
+            self.exc += x;
+        }
+    }
+}
+
+/// A sparse row walk adds each synapse's term exactly as the dense loop's
+/// `acc += x` does, so a sparse layer splits its drive like a dense one.
+impl crate::aarnn::sparse::DriveAccumulator for EiSum {
+    #[inline(always)]
+    fn add_synapse(&mut self, _w: f64, x: f64) {
+        *self += x;
+    }
+}
+
+/// Add `x` to cell `j` of an inhibitory sum vector that is empty under the
+/// net integration (no-op then).
+#[inline(always)]
+pub fn add_inh(inh: &mut Array1<f64>, j: usize, x: f64) {
+    if let Some(v) = inh.get_mut(j) {
+        *v += x;
+    }
+}
+
+/// Synaptic drive of one cell for one step under separate integration: one
+/// value per receptor channel, after the receptor kinetics.
+///
+/// The excitatory and inhibitory channels are given as the current (mV/ms,
+/// the Izhikevich current unit) they carry at the cell type's synaptic
+/// reference potential, its intrinsic resting potential, so a weight means
+/// the same at rest under either integration. The membrane model turns
+/// them into conductances with that reference and its reversals
+/// (`neuron_kernels`): `g = drive / |E - V_ref|`, current `g (E - V)`. The
+/// conductance belongs to the synapse: it does not depend on the cell's
+/// tonic input or any other state of the cell. The NMDA channel under the
+/// Mg2+ block is a conductance already, `B(V0)` at the step's starting
+/// potential, with its own reversal.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SynapticChannels {
+    /// AMPA / nicotinic drive (and the NMDA state under the legacy input
+    /// sigmoid, which has no driving force of its own), >= 0.
+    pub exc: f64,
+    /// NMDA conductance under the Mg2+ block (per ms), >= 0.
+    pub g_nmda: f64,
+    /// NMDA reversal potential (mV).
+    pub e_nmda: f64,
+    /// GABA-A / GluCl drive, as the magnitude of its current at rest, >= 0.
+    pub inh: f64,
+}
+
+impl SynapticChannels {
+    /// Scale every channel (a postsynaptic efficacy factor such as
+    /// neuromodulated transmission or volume transmission).
+    #[inline]
+    pub fn scale(&mut self, f: f64) {
+        self.exc *= f;
+        self.g_nmda *= f;
+        self.inh *= f;
+    }
+
+    /// The legacy scalar view: the current the channels carry with every
+    /// excitatory channel at its resting-potential drive, the NMDA channel
+    /// at `v_mv` and inhibition subtracted (what the net filter would have
+    /// returned from these channel states).
+    #[inline]
+    pub fn rest_equivalent_net(&self, v_mv: f64) -> f64 {
+        self.exc + self.g_nmda * (self.e_nmda - v_mv).max(0.0) - self.inh
+    }
+
+    /// Non-finite channels become 0 and every channel is held inside the
+    /// envelope of [`sanitize_current_value`] (the NMDA conductance so that
+    /// its reference peak drive stays inside it).
+    #[inline]
+    pub fn sanitize(&mut self) {
+        let lim = |x: f64, hi: f64| if x.is_finite() { x.clamp(0.0, hi) } else { 0.0 };
+        self.exc = lim(self.exc, I_ABS_LIMIT);
+        self.inh = lim(self.inh, I_ABS_LIMIT);
+        self.g_nmda = lim(self.g_nmda, I_ABS_LIMIT / NMDA_MG_PEAK_DRIVE_MV);
+        if !self.e_nmda.is_finite() {
+            self.e_nmda = MgBlock::JAHR_STEVENS.e_rev_mv;
+        }
+    }
+
+    /// Synaptic conductance and conductance-weighted reversal `(G, GE)` of
+    /// the channels for a cell with synaptic reference potential `ref_mv`
+    /// (where each channel's drive is its current) and excitatory and
+    /// inhibitory reversals `e_exc` / `e_inh` (mV): the synaptic current is
+    /// `GE - G V`. The reversals are used as given. A configuration with a
+    /// driving force below [`MIN_DRIVING_FORCE_MV`] at the reference is
+    /// refused before any step runs; the floor here only keeps a channel
+    /// finite should one reach the kernel anyway (it bounds the
+    /// conductance, it never moves the reversal).
+    #[inline]
+    pub fn conductance(&self, ref_mv: f64, e_exc: f64, e_inh: f64) -> (f64, f64) {
+        let g_e = self.exc / (e_exc - ref_mv).max(MIN_DRIVING_FORCE_MV);
+        let g_i = self.inh / (ref_mv - e_inh).max(MIN_DRIVING_FORCE_MV);
+        (
+            g_e + self.g_nmda + g_i,
+            g_e * e_exc + self.g_nmda * self.e_nmda + g_i * e_inh,
+        )
+    }
+}
+
+/// Split a cell's excitatory and inhibitory step input into channel inputs
+/// `(exc >= 0, inh >= 0)`. `inh` is the negative sum of [`EiSum`]; a
+/// negative remainder in `exc` (a net source that was not split) is
+/// inhibition too and is not lost.
+#[inline]
+fn channel_inputs(exc: f64, inh: f64) -> (f64, f64) {
+    let e = if exc.is_finite() { exc } else { 0.0 };
+    let i = if inh.is_finite() { inh } else { 0.0 };
+    (e.max(0.0), (-i).max(0.0) + (-e).max(0.0))
+}
+
+/// [`apply_synaptic_filter`] with separate channels: the excitatory input
+/// `exc` feeds the AMPA and NMDA states and the inhibitory input `inh` (a
+/// negative sum, see [`EiSum`]) the GABA state, each on its own, so
+/// simultaneous excitation and inhibition no longer cancel before the
+/// receptor kinetics. Each state follows its own kernel exactly as in the
+/// net filter; the channels are returned for conductance-based integration
+/// (see [`SynapticChannels`]) instead of being combined into one current.
+///
+/// With the Mg2+ block the NMDA channel is the conductance `state B(V0) /
+/// NMDA_MG_PEAK_DRIVE_MV`: at `V0` its current `g (E - V0)` is the net
+/// filter's NMDA current, and the membrane integrates the driving force
+/// implicitly, so it needs no outward-current cut above the reversal.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_synaptic_filter_channels<F>(
+    exc: &Array1<f64>,
+    inh: &Array1<f64>,
+    ampa: &mut Array1<f64>,
+    nmda: &mut Array1<f64>,
+    gaba: &mut Array1<f64>,
+    vmem: Option<&Array1<f64>>,
+    nmda_gate: NmdaGate,
+    mut params_for_index: F,
+) -> Vec<SynapticChannels>
+where
+    F: FnMut(usize) -> SynapticDriveParams,
+{
+    (0..exc.len())
+        .map(|i| {
+            let params = params_for_index(i);
+            let (e_in, i_in) = channel_inputs(exc[i], inh.get(i).copied().unwrap_or(0.0));
+            let vm = vmem.and_then(|v| v.get(i)).copied();
+            ampa[i] = ampa[i] * params.decay_ampa + e_in * (1.0 - params.nmda_ratio);
+            let (exc_drive, g_nmda, e_nmda) = match nmda_gate {
+                NmdaGate::InputSigmoid { sensitivity } => {
+                    let gate = legacy_nmda_input_gate(sensitivity, vm.unwrap_or(0.0));
+                    nmda[i] = nmda[i] * params.decay_nmda + e_in * params.nmda_ratio * gate;
+                    (ampa[i] + nmda[i], 0.0, MgBlock::JAHR_STEVENS.e_rev_mv)
+                }
+                NmdaGate::MgBlock { block, v_rest_mv } => {
+                    nmda[i] = nmda[i] * params.decay_nmda + e_in * params.nmda_ratio;
+                    let b = block.unblocked_fraction(
+                        finite_or(vm, v_rest_mv)
+                            .clamp(NMDA_V_EVAL_BOUNDS_MV.0, NMDA_V_EVAL_BOUNDS_MV.1),
+                    );
+                    (ampa[i], nmda[i] * b / NMDA_MG_PEAK_DRIVE_MV, block.e_rev_mv)
+                }
+            };
+            gaba[i] = gaba[i] * params.decay_gaba + i_in;
+            let gain = params.synaptic_gain * params.neuromod_excitability_gain;
+            SynapticChannels {
+                exc: exc_drive * gain,
+                g_nmda: g_nmda * gain,
+                e_nmda,
+                inh: gaba[i] * gain,
+            }
+        })
+        .collect()
+}
+
+/// Largest magnitude of one current sample (mV/ms); see
+/// [`sanitize_current_value`].
+pub const I_ABS_LIMIT: f64 = 250.0;
+
 /// Clamp one current sample into a numerically stable range.
 ///
 /// In the software model this avoids runaway states and NaNs. In hardware the same
@@ -569,7 +825,6 @@ where
 /// cells, so this function defines the numerical envelope the digital model expects.
 #[inline]
 pub fn sanitize_current_value(i: f64) -> f64 {
-    const I_ABS_LIMIT: f64 = 250.0;
     if !i.is_finite() {
         0.0
     } else {
@@ -823,8 +1078,37 @@ pub fn apply_active_dendritic_compartment(
     spec: ActiveDendriteSpec,
     structure: DendriteStructureSignal,
 ) {
+    if let Some(gain) = update_active_dendritic_compartment(
+        *curr,
+        calcium_state,
+        plateau_state,
+        dt_ms,
+        spec,
+        structure,
+    ) {
+        if *curr >= 0.0 {
+            *curr *= gain;
+        } else {
+            *curr *= 1.0 + 0.25 * (gain - 1.0);
+        }
+    }
+}
+
+/// The state update of [`apply_active_dendritic_compartment`] driven by
+/// `drive` (the net synaptic current): advances the calcium and plateau
+/// states and returns the plateau gain for depolarising input (`None` when
+/// the compartment is off; hyperpolarising input gets
+/// `1 + 0.25 (gain - 1)`).
+pub fn update_active_dendritic_compartment(
+    drive_current: f64,
+    calcium_state: &mut f64,
+    plateau_state: &mut f64,
+    dt_ms: f64,
+    spec: ActiveDendriteSpec,
+    structure: DendriteStructureSignal,
+) -> Option<f64> {
     if !spec.enabled {
-        return;
+        return None;
     }
     let tau_ca = spec.calcium_tau_ms.max(1.0);
     let tau_plateau = spec.plateau_tau_ms.max(1.0);
@@ -834,11 +1118,11 @@ pub fn apply_active_dendritic_compartment(
     let plateau_threshold = spec.plateau_threshold.max(0.0);
     let plateau_gain = spec.plateau_gain.max(0.0);
     if ca_influx <= 0.0 || plateau_gain <= 0.0 {
-        return;
+        return None;
     }
 
     let branch_factor = structure.branching_gain.clamp(1.0, 3.0);
-    let exc = (*curr).max(0.0);
+    let exc = drive_current.max(0.0);
     let drive = 0.75 * exc + 0.25 * structure.local_stimulus.max(0.0) * branch_factor;
     let ca = (*calcium_state * ca_decay + ca_influx * drive).clamp(0.0, 1.0e6);
     *calcium_state = ca;
@@ -849,17 +1133,13 @@ pub fn apply_active_dendritic_compartment(
         (*plateau_state * plateau_decay + trigger * (1.0 - plateau_decay)).clamp(0.0, 1.0);
     *plateau_state = plateau;
 
-    let gain = (1.0 + plateau_gain * plateau * branch_factor).clamp(1.0, 3.0);
-    if *curr >= 0.0 {
-        *curr *= gain;
-    } else {
-        *curr *= 1.0 + 0.25 * (gain - 1.0);
-    }
+    Some((1.0 + plateau_gain * plateau * branch_factor).clamp(1.0, 3.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::arr1;
 
     fn nmda_only(d_nmda: f64) -> SynapticDriveParams {
         SynapticDriveParams {
@@ -1311,5 +1591,207 @@ mod tests {
         );
         assert!(curr >= 1.0);
         assert!(ca > 0.0);
+    }
+
+    /// Filter parameters with distinct AMPA / NMDA / GABA kernels.
+    fn ei_params() -> SynapticDriveParams {
+        SynapticDriveParams {
+            nmda_ratio: 0.25,
+            synaptic_gain: 1.5,
+            decay_ampa: (-1.0f64 / 5.0).exp(),
+            decay_nmda: (-1.0f64 / 80.0).exp(),
+            decay_gaba: (-1.0f64 / 10.0).exp(),
+            neuromod_excitability_gain: 1.0,
+        }
+    }
+
+    /// `EiSum` in net mode is the legacy sequential `f64` sum bit for bit;
+    /// in separate mode it keeps the two signs apart.
+    #[test]
+    fn ei_sum_net_mode_is_the_legacy_sum() {
+        let mut rng = fastrand::Rng::with_seed(7);
+        for _ in 0..200 {
+            let terms: Vec<f64> = (0..rng.usize(1..40))
+                .map(|_| (rng.f64() - 0.45) * 10f64.powi(rng.i32(-3..3)))
+                .collect();
+            let mut legacy = 0.0f64;
+            let mut net = EiSum::new(false);
+            let mut split = EiSum::new(true);
+            for &x in &terms {
+                legacy += x;
+                net += x;
+                split += x;
+            }
+            assert_eq!(net.exc.to_bits(), legacy.to_bits());
+            assert_eq!(net.inh, 0.0);
+            // in-order folds from +0.0, as the accumulator (`Sum` for f64
+            // starts from -0.0, a different bit pattern when a sign is absent)
+            let pos = terms.iter().filter(|x| **x >= 0.0).fold(0.0, |a, x| a + x);
+            let neg = terms.iter().filter(|x| **x < 0.0).fold(0.0, |a, x| a + x);
+            assert_eq!(split.exc.to_bits(), pos.to_bits());
+            assert_eq!(split.inh.to_bits(), neg.to_bits());
+        }
+        let (mut exc, mut inh) = (Array1::zeros(2), Array1::zeros(0));
+        let mut s = EiSum::new(false);
+        s += 2.0;
+        s += -0.5;
+        s.add_into(&mut exc, &mut inh, 1);
+        assert_eq!(exc[1], 1.5);
+    }
+
+    /// Excitation and inhibition arriving in the same step no longer cancel
+    /// before the receptor kinetics: the net filter sees 0 and leaves every
+    /// state empty, the separate filter puts each into its own receptor
+    /// state exactly as if it had arrived alone.
+    #[test]
+    fn simultaneous_excitation_and_inhibition_do_not_cancel() {
+        let p = ei_params();
+        for gate in [NmdaGate::legacy(0.04), NmdaGate::default()] {
+            let vm = arr1(&[-62.0]);
+            let z = || Array1::<f64>::zeros(1);
+            // net: +1 and -1 in one step cancel to 0
+            let (mut a, mut n, mut g) = (z(), z(), z());
+            let out = apply_synaptic_filter(
+                &arr1(&[0.0]),
+                &mut a,
+                &mut n,
+                &mut g,
+                Some(&vm),
+                gate,
+                |_| p,
+            );
+            assert_eq!((out[0], a[0], n[0], g[0]), (0.0, 0.0, 0.0, 0.0));
+            // separate: both act
+            let (mut a, mut n, mut g) = (z(), z(), z());
+            let both = apply_synaptic_filter_channels(
+                &arr1(&[1.0]),
+                &arr1(&[-1.0]),
+                &mut a,
+                &mut n,
+                &mut g,
+                Some(&vm),
+                gate,
+                |_| p,
+            )[0];
+            let (mut a1, mut n1, mut g1) = (z(), z(), z());
+            let exc_only = apply_synaptic_filter_channels(
+                &arr1(&[1.0]),
+                &arr1(&[0.0]),
+                &mut a1,
+                &mut n1,
+                &mut g1,
+                Some(&vm),
+                gate,
+                |_| p,
+            )[0];
+            let (mut a2, mut n2, mut g2) = (z(), z(), z());
+            let inh_only = apply_synaptic_filter_channels(
+                &arr1(&[0.0]),
+                &arr1(&[-1.0]),
+                &mut a2,
+                &mut n2,
+                &mut g2,
+                Some(&vm),
+                gate,
+                |_| p,
+            )[0];
+            assert!(both.exc > 0.0 && both.inh > 0.0, "{both:?}");
+            assert_eq!((a[0], n[0]), (a1[0], n1[0]));
+            assert_eq!(g[0], g2[0]);
+            assert_eq!(both.exc, exc_only.exc);
+            assert_eq!(both.g_nmda, exc_only.g_nmda);
+            assert_eq!(both.inh, inh_only.inh);
+            // the net depth-0 charge cancels too
+            let net0 = instantaneous_synaptic_charge(&arr1(&[0.0]), Some(&vm), gate, |_| p);
+            assert_eq!(net0[0], 0.0);
+        }
+    }
+
+    /// Each channel's charge per event follows its own kernel: after one
+    /// excitatory and one simultaneous inhibitory event, the summed AMPA
+    /// drive is `(1 - r) g / (1 - d_ampa)`, the NMDA current at a held
+    /// potential `r B(V)(E - V) / peak g / (1 - d_nmda)` and the GABA drive
+    /// `g / (1 - d_gaba)`, and each equals the net form's depth-0 charge of
+    /// its sign alone.
+    #[test]
+    fn each_channel_charge_follows_its_own_kernel() {
+        let p = ei_params();
+        let v = -58.0;
+        let vm = arr1(&[v]);
+        let block = MgBlock::JAHR_STEVENS;
+        let gate = NmdaGate::MgBlock {
+            block,
+            v_rest_mv: -70.0,
+        };
+        let z = || Array1::<f64>::zeros(1);
+        let (mut a, mut n, mut g) = (z(), z(), z());
+        let (mut q_ampa, mut q_nmda, mut q_gaba) = (0.0, 0.0, 0.0);
+        let steps = 4000;
+        for step in 0..steps {
+            let (e, i) = if step == 0 { (1.0, -1.0) } else { (0.0, 0.0) };
+            let c = apply_synaptic_filter_channels(
+                &arr1(&[e]),
+                &arr1(&[i]),
+                &mut a,
+                &mut n,
+                &mut g,
+                Some(&vm),
+                gate,
+                |_| p,
+            )[0];
+            q_ampa += c.exc;
+            q_nmda += c.g_nmda * (c.e_nmda - v);
+            q_gaba += c.inh;
+        }
+        let gain = p.synaptic_gain;
+        let want_ampa = (1.0 - p.nmda_ratio) * gain / (1.0 - p.decay_ampa);
+        let want_nmda =
+            p.nmda_ratio * block.drive_mv(v) / NMDA_MG_PEAK_DRIVE_MV * gain / (1.0 - p.decay_nmda);
+        let want_gaba = gain / (1.0 - p.decay_gaba);
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        assert!(close(q_ampa, want_ampa), "{q_ampa} {want_ampa}");
+        assert!(close(q_nmda, want_nmda), "{q_nmda} {want_nmda}");
+        assert!(close(q_gaba, want_gaba), "{q_gaba} {want_gaba}");
+        // the charges per event equal the net form's depth-0 charge of each
+        // sign alone (the kernel step sums), so a weight means the same
+        let net_e = instantaneous_synaptic_charge(&arr1(&[1.0]), Some(&vm), gate, |_| p)[0];
+        let net_i = instantaneous_synaptic_charge(&arr1(&[-1.0]), Some(&vm), gate, |_| p)[0];
+        assert!(close(q_ampa + q_nmda, net_e), "{} {net_e}", q_ampa + q_nmda);
+        assert!(close(-q_gaba, net_i), "{q_gaba} {net_i}");
+    }
+
+    /// The conductance form: rest-equivalent drive carries its current at
+    /// the reference potential, and every reversal is used as configured.
+    #[test]
+    fn channel_conductance_is_normalised_at_rest() {
+        let c = SynapticChannels {
+            exc: 7.0,
+            inh: 3.0,
+            ..Default::default()
+        };
+        let rest = -70.0;
+        let (g, ge) = c.conductance(rest, 0.0, -75.0);
+        // current at rest = exc - inh
+        assert!(((ge - g * rest) - 4.0).abs() < 1e-12);
+        // each channel relaxes towards its own configured reversal
+        for (e_inh, inh) in [(-75.0, 3.0), (-90.0, 3.0), (-71.0, 0.5)] {
+            let (g2, ge2) = SynapticChannels {
+                inh,
+                ..Default::default()
+            }
+            .conductance(rest, 0.0, e_inh);
+            assert!(((ge2 - g2 * rest) + inh).abs() < 1e-12);
+            assert!((ge2 / g2 - e_inh).abs() < 1e-12, "{} != {e_inh}", ge2 / g2);
+        }
+        let mut bad = SynapticChannels {
+            exc: f64::NAN,
+            g_nmda: 1e9,
+            e_nmda: f64::NAN,
+            inh: -1.0,
+        };
+        bad.sanitize();
+        assert_eq!(bad.exc, 0.0);
+        assert_eq!(bad.inh, 0.0);
+        assert!(bad.g_nmda.is_finite() && bad.e_nmda == 0.0);
     }
 }

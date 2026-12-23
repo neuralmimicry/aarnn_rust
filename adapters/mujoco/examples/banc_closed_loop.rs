@@ -80,6 +80,15 @@ fn shuffle(doc: &mut Value, seed: u64) {
             )
         })
         .collect();
+    let transmitter: HashMap<String, Value> = neurons
+        .iter()
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or("").to_string(),
+                n["transmitter"].clone(),
+            )
+        })
+        .collect();
     let edges = doc["edges"].as_array().cloned().unwrap_or_default();
     let (mut keep, mut by_role): (Vec<Value>, BTreeMap<String, Vec<Value>>) =
         (Vec::new(), BTreeMap::new());
@@ -101,9 +110,16 @@ fn shuffle(doc: &mut Value, seed: u64) {
         for (e, p) in list.iter_mut().zip(pres) {
             let post = e["post"].as_str().unwrap_or("").to_string();
             let count = e["count"].as_u64().unwrap_or(0);
-            let entry = merged.entry((p.clone(), post.clone())).or_insert_with(
-                || json!({"pre": p, "post": post, "count": 0, "sign": sign[&p], "class": "chemical"}),
-            );
+            // A modulatory presynaptic cell (no sign) keeps a modulatory edge.
+            let entry = merged.entry((p.clone(), post.clone())).or_insert_with(|| {
+                match &sign[&p] {
+                    Value::Null => json!({"pre": p, "post": post, "count": 0,
+                        "class": "modulatory", "transmitter": transmitter[&p]}),
+                    s => {
+                        json!({"pre": p, "post": post, "count": 0, "sign": s, "class": "chemical"})
+                    }
+                }
+            });
             entry["count"] = (entry["count"].as_u64().unwrap_or(0) + count).into();
         }
     }

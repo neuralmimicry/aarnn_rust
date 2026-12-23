@@ -42,3 +42,11 @@ pub use error::{ErrorKind, SonataError, SonataResult};
 pub use import::{Hooks, ImportOptions, Progress, import};
 pub use inspect::{CircuitSummary, inspect};
 pub use store::CircuitStore;
+
+/// `x * x`. The importer computes model values (positions, lengths, radii),
+/// so it uses no std transcendentals or `powi`: their last bit is left to the
+/// platform (see `libm_model_path_tests` in the aarnn_rust crate).
+#[inline]
+pub(crate) fn sq(x: f64) -> f64 {
+    x * x
+}
