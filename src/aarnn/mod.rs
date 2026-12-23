@@ -21,13 +21,20 @@
 //! vector-matrix multipliers, OTA-C filters, capacitor state, diffusor meshes, or a
 //! hybrid analog-plus-supervisory control loop.
 
+/// Conduction length along a presynaptic axon tree (soma to bouton).
+#[cfg(feature = "morpho")]
+pub mod axon_path;
 /// Current-domain and state-update primitives for AARNN signal propagation.
 pub mod dynamics;
 /// Row-parallel dense passes and the amortised slow homeostatic maintenance.
 pub mod maintenance;
 /// Dopamine / serotonin / noradrenaline / acetylcholine modulation of synaptic transmission.
 pub mod neuromodulation;
+/// Retuning of NMDA synapses tuned under the legacy gate for the Mg2+ block.
+pub mod nmda_retune;
 /// Synaptic resource updates, release modeling, and long-timescale plasticity constraints.
 pub mod plasticity;
+/// Row-sparse weight storage (complete connectomes) and its row views.
+pub mod sparse;
 /// Morphology-aware conduction delay and attenuation utilities.
 pub mod transmission;

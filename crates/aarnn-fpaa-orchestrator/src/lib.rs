@@ -34,6 +34,8 @@
 //!   round trip, discovered through the hub.
 //! - [`demand`]: the node's FPAA demand, reported to the hub.
 //! - [`mock_pika`]: a stand-in for `pika serve` (tests, simulated gateways).
+//! - [`working`]: what "working" means for each use of an AMES circuit or
+//!   kernel design; the hub publishes and nodes accept only working ones.
 
 pub mod access;
 pub mod board;
@@ -55,6 +57,7 @@ pub mod simulate;
 pub mod summary;
 pub mod synthetic;
 pub mod telemetry;
+pub mod working;
 
 pub use board::{FpaaBoard, FpaaSlot, PikaServeBoard, SimulatedBoard, SimulatedBoardConfig};
 pub use catalogue::{Catalogue, KernelId, MigrationStage};

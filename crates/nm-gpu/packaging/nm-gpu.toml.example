@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# /etc/neuralmimicry/nm-gpu.toml: policy for `nm-gpu decide` and every
+# program that asks nm-gpu whether a GPU is spare (AARNN nodes, Webots and
+# dphys launchers, simulators). The file must be readable by those programs'
+# users: a file that exists but cannot be read or parsed makes nothing spare.
+# A missing file means the defaults shown here.
+
+# Extra VRAM kept free for Gail beyond what its llama-server processes hold
+# now (Gail's resident VRAM is never handed out), for example the growth of
+# a planned model rotation.
+gail_reserve_mib = 0
+
+# REQUIRED on every host with a GPU (unset, or no file, means no GPU is
+# spare): VRAM that is Gail's whether or not its servers run now: after a
+# reboot (a simulator may start before llama-server), during a model
+# rotation, while the GPU-failover watchdog has Gail on the CPU, and while a
+# server is still loading. max(floor - Gail resident, 0) is reserved. Set it
+# to the VRAM Gail's largest model needs on hosts that run Gail, and to 0
+# explicitly on hosts without Gail. 0 on a GPU where Gail runs (or ran in the
+# last gail_memory_secs) makes it not spare.
+# gail_floor_mib = 9000
+#
+# Or per GPU, keyed by UUID or index. The table replaces gail_floor_mib, must
+# name every GPU, and a key that matches no GPU (a typo) makes nothing spare:
+#   [gail_floor_mib_by_gpu]
+#   "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e" = 9000
+
+# Headroom left free on top of every reservation.
+margin_mib = 1024
+
+# A GPU whose mean utilisation over the samples is above this is not spare.
+max_util_pct = 80
+
+# Purposes, GPU UUIDs or indices that are never spare; "*" denies everything.
+deny = []
+
+# A llama-server started with --fit (or with -ngl/--ctx-size unset, so
+# llama.cpp's default fit applies) sizes itself to the VRAM free at its next
+# start; taking VRAM would shrink Gail's model, so such a GPU is never spare.
+# Set true only when Gail's fit target already accounts for the other users.
+allow_with_fit = false
+
+# A compute process is Gail's when its name or command line contains one of
+# these (llama.cpp servers, ollama and Gail's training jobs). Any program
+# named llama-server* or ollama* is Gail's regardless. ollama sizes its
+# layers to the VRAM free when it reloads a model, so like a --fit server it
+# makes its GPU not spare unless allow_with_fit = true.
+gail_process_match = ["llama-server", "ollama", "gail-qlora", "gail-train"]
+
+# Utilisation samples per decision and the gap between them.
+util_samples = 3
+util_interval_ms = 200
+
+# How long Gail's last-seen VRAM stays reserved after its servers disappear
+# (a model rotation restarts them). Only the peak of the last 900 s (the
+# default) is remembered, in /run (lost at reboot): gail_floor_mib is what
+# survives a reboot or a long rotation.
+gail_memory_secs = 900
+
+# Used VRAM that the listed compute processes do not account for, above which
+# a GPU is not spare (its owner is invisible, for example from a container).
+max_unaccounted_mib = 1024
+
+# A release request blocks new grants on its GPU for this many seconds (at
+# most 600) unless Gail is resident again first, so VRAM freed for Gail is
+# not handed to the next lease.
+release_hold_secs = 600

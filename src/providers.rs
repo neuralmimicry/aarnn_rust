@@ -309,7 +309,7 @@ impl SensoryProvider for ThetaProvider {
         let mut out = vec![0i8; self.num_sensory_neurons];
         for i in 0..self.num_sensory_neurons {
             let phase = self.phase + self.phase_offsets[i];
-            let gate = (phase.sin() * 0.5) + 0.5;
+            let gate = (libm::sinf(phase) * 0.5) + 0.5;
             if gate >= thresh {
                 out[i] = 1;
             }
@@ -582,8 +582,8 @@ impl AudioFileProvider {
             self.buf[i] = Complex32::new(0.0, 0.0);
         }
         for i in 0..n {
-            let w =
-                0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (self.win as f32 - 1.0)).cos();
+            let w = 0.5
+                - 0.5 * libm::cosf(2.0 * std::f32::consts::PI * i as f32 / (self.win as f32 - 1.0));
             self.buf[i].re = win[i] * w;
         }
         // SAFETY: rustfft requires scratch len query; we preallocated `scratch`
@@ -600,8 +600,8 @@ impl AudioFileProvider {
         for (bi, val) in bands.iter_mut().enumerate() {
             let f0 = (bi as f32) / (self.bands as f32);
             let f1 = ((bi + 1) as f32) / (self.bands as f32);
-            let k0 = (f0.powf(2.0) * ny as f32).floor() as usize; // bias to low freqs
-            let k1 = (f1.powf(2.0) * ny as f32).ceil() as usize;
+            let k0 = (libm::powf(f0, 2.0) * ny as f32).floor() as usize; // bias to low freqs
+            let k1 = (libm::powf(f1, 2.0) * ny as f32).ceil() as usize;
             let k1 = k1.max(k0 + 1).min(ny);
             let mut acc = 0.0f32;
             let mut cnt = 0usize;
@@ -1051,8 +1051,8 @@ impl MicrophoneProvider {
             self.cbuf[i] = Complex32::new(0.0, 0.0);
         }
         for i in 0..n {
-            let w =
-                0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (self.win as f32 - 1.0)).cos();
+            let w = 0.5
+                - 0.5 * libm::cosf(2.0 * std::f32::consts::PI * i as f32 / (self.win as f32 - 1.0));
             self.cbuf[i].re = win[i] * w;
         }
         self.fft
@@ -1067,8 +1067,8 @@ impl MicrophoneProvider {
         for bi in 0..self.bands {
             let f0 = (bi as f32) / (self.bands as f32);
             let f1 = ((bi + 1) as f32) / (self.bands as f32);
-            let k0 = (f0.powf(2.0) * ny as f32).floor() as usize;
-            let k1 = (f1.powf(2.0) * ny as f32).ceil() as usize;
+            let k0 = (libm::powf(f0, 2.0) * ny as f32).floor() as usize;
+            let k1 = (libm::powf(f1, 2.0) * ny as f32).ceil() as usize;
             let k1 = k1.max(k0 + 1).min(ny);
             let mut acc = 0.0f32;
             let mut cnt = 0usize;

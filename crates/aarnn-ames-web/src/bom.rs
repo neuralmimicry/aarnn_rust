@@ -45,9 +45,28 @@ pub const PRICE_TABLE: [(&str, f64, &str); 9] = [
     ),
 ];
 
+/// A single op-amp in SOIC-8 (the low-pass equivalent's). Listed in a BOM's
+/// price table only when the board has one, so other BOMs are unchanged.
+pub const SINGLE_OPAMP_PRICE: (&str, f64, &str) = (
+    "opamp_single_soic8",
+    0.40,
+    "single op-amp in SOIC-8, TL071/OPA171 class",
+);
+
+/// The 2xN header of an AMES combined board, priced per pin. Listed in a
+/// BOM's price table only for combined boards, so every other BOM stays as
+/// it was.
+pub const HEADER_2XN_PRICE: (&str, f64, &str) = (
+    "header_2xn",
+    0.05,
+    "2xN pin header, 2.54 mm, per pin (combined boards)",
+);
+
 fn price(item: &str) -> f64 {
     PRICE_TABLE
         .iter()
+        .chain(std::iter::once(&SINGLE_OPAMP_PRICE))
+        .chain(std::iter::once(&HEADER_2XN_PRICE))
         .find(|(k, _, _)| *k == item)
         .map(|(_, p, _)| *p)
         .unwrap_or(0.0)
@@ -64,7 +83,13 @@ fn price_item(pkg: &Package) -> &'static str {
             _ => "capacitor_c0g_large",
         },
         "diode" => "diode_sod123",
+        "op-amp" if pkg.footprint.name == "SOIC-8" => "opamp_single_soic8",
         "op-amp" => "opamp_quad_soic14",
+        _ if pkg.footprint.name.starts_with("PinHeader_2x")
+            && pkg.footprint.name != "PinHeader_2x03" =>
+        {
+            "header_2xn"
+        }
         _ => "header_2x3",
     }
 }
@@ -108,8 +133,10 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
-    let (pkgs, _) = packages(spice)?;
+/// The BOM of a record's board. `combined` marks an AMES combined board
+/// (the record has an `interwoven` section), as for [`packages`].
+pub fn bom(circuit: &str, spice: &SpiceCircuit, combined: bool) -> Result<Bom, String> {
+    let (pkgs, _) = packages(spice, combined)?;
     let mut groups: BTreeMap<(String, String, String), Vec<&Package>> = BTreeMap::new();
     for p in &pkgs {
         groups
@@ -127,7 +154,11 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
             let mut refs: Vec<String> = ps.iter().map(|p| p.reference.clone()).collect();
             refs.sort();
             let item = price_item(ps[0]);
-            let unit = price(item);
+            let unit = if item == "header_2xn" {
+                round2(price(item) * ps[0].footprint.pads.len() as f64)
+            } else {
+                price(item)
+            };
             BomLine {
                 reference: refs.join(", "),
                 references: refs,
@@ -145,12 +176,71 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
     lines.sort_by(|a, b| a.reference.cmp(&b.reference));
     let parts: f64 = lines.iter().map(|l| l.line_gbp).sum();
     let board = price("pcb_two_layer");
-    let mut notes = vec![
-        "U1 is one quad op-amp implementing the record's op-amp sections; the spare section is \
-         wired as a grounded follower."
-            .to_string(),
-        "J1 carries VCC, VEE, GND and the outputs.".into(),
-    ];
+    let singles: Vec<&str> = pkgs
+        .iter()
+        .filter(|p| p.kind == "op-amp" && p.footprint.name == "SOIC-8")
+        .map(|p| p.reference.as_str())
+        .collect();
+    let quads = pkgs
+        .iter()
+        .any(|p| p.kind == "op-amp" && p.footprint.name != "SOIC-8");
+    let inputs: Vec<&str> = pkgs
+        .iter()
+        .filter(|p| p.reference == "J1")
+        .flat_map(|p| {
+            p.functions
+                .iter()
+                .filter(|(_, f)| f.ends_with("(filter input)"))
+                .filter_map(|(pad, _)| p.nets.get(pad).map(String::as_str))
+        })
+        .collect();
+    let mut notes = Vec::new();
+    if combined {
+        let quad_count = pkgs
+            .iter()
+            .filter(|p| p.kind == "op-amp" && p.footprint.name != "SOIC-8")
+            .count();
+        notes.push(format!(
+            "{quad_count} quad op-amp(s) implement the members' op-amp sections, packed back to \
+             back across members; spare sections are wired as grounded followers."
+        ));
+    } else if quads || singles.is_empty() {
+        notes.push(
+            "U1 is one quad op-amp implementing the record's op-amp sections; the spare section is \
+             wired as a grounded follower."
+                .to_string(),
+        );
+    }
+    if !singles.is_empty() {
+        notes.push(format!(
+            "{} {} a single op-amp in SOIC-8 (TL071/OPA171 pinout: IN- pin 2, IN+ pin 3, V- pin 4, \
+             OUT pin 6, V+ pin 7; pins 1, 5 and 8 left open).",
+            singles.join(", "),
+            if singles.len() == 1 { "is" } else { "are each" }
+        ));
+    }
+    notes.push(if combined {
+        "J1 carries VCC, VEE, GND, the shared stimulus input IN and every member's outputs.".into()
+    } else if inputs.is_empty() {
+        "J1 carries VCC, VEE, GND and the outputs.".into()
+    } else {
+        format!(
+            "J1 carries VCC, VEE, GND, the filter input {} and the outputs.",
+            inputs.join(", ")
+        )
+    });
+    let decoupled = pkgs.iter().any(|p| {
+        p.kind.eq_ignore_ascii_case("capacitor")
+            && p.nets.values().any(|n| n == "VCC" || n == "VEE")
+            && p.nets.values().any(|n| n == crate::pcb::GND)
+    });
+    if !combined && pkgs.iter().any(|p| p.kind == "op-amp") && !decoupled {
+        notes.push(
+            "The record lists no supply decoupling: fit 100 nF X7R from VCC and from VEE to GND \
+             at the op-amp, as its part notes say (not in this BOM)."
+                .into(),
+        );
+    }
     if lines.iter().any(|l| l.price_item == "capacitor_c0g_large") {
         notes.push(
             "C0G capacitors above 100 nF are large and costly; the contract's 0805 footprint is \
@@ -168,6 +258,8 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
         price_basis: PRICE_BASIS,
         price_table: PRICE_TABLE
             .iter()
+            .chain((!singles.is_empty()).then_some(&SINGLE_OPAMP_PRICE))
+            .chain(combined.then_some(&HEADER_2XN_PRICE))
             .map(|(item, unit_gbp, covers)| PriceRow {
                 item,
                 unit_gbp: *unit_gbp,

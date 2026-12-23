@@ -135,7 +135,7 @@ impl LayerRhythm {
             return 0.0;
         }
         let phase = std::f64::consts::TAU * self.freq_hz * (t_ms / 1000.0) + self.phase_rad;
-        self.amplitude * phase.sin() * dt_ms
+        self.amplitude * libm::sin(phase) * dt_ms
     }
 
     /// Apply one validated layer-rhythm field value.  Other kinds are ignored.

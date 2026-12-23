@@ -896,6 +896,7 @@ async fn distributed_activation_gate_waits_for_command_and_registration_evidence
                 layer_neuron_counts: BTreeMap::from([(0, 4)]).into_iter().collect(),
                 avg_step_time_ms: 1.0,
                 load_fingerprint: 0,
+                ..Default::default()
             },
         )])
         .into_iter()
@@ -940,6 +941,7 @@ async fn distributed_activation_gate_waits_for_command_and_registration_evidence
     }
     let heartbeat = |stable_executors, command_results| HeartbeatRequest {
         node_id: "target".to_owned(),
+        known_view_generation: 0,
         resources: Some(Resources::default()),
         network_resources: BTreeMap::from([(
             "migration-network".to_owned(),
@@ -948,6 +950,7 @@ async fn distributed_activation_gate_waits_for_command_and_registration_evidence
                 layer_neuron_counts: BTreeMap::from([(0, 4)]).into_iter().collect(),
                 avg_step_time_ms: 1.0,
                 load_fingerprint: 0,
+                ..Default::default()
             },
         )])
         .into_iter()
@@ -964,6 +967,7 @@ async fn distributed_activation_gate_waits_for_command_and_registration_evidence
         ],
         command_results,
         load_payload_fetch: false,
+        load_memory_model: aarnn_rust::runner::LOAD_MEMORY_MODEL_CURRENT,
     };
 
     let gate = node.stable_migration_activation_gate(
@@ -1115,6 +1119,7 @@ async fn distributed_activation_gate_waits_for_all_target_workers() {
                     layer_neuron_counts: BTreeMap::from([(0, 4)]).into_iter().collect(),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )])
             .into_iter()
@@ -1164,6 +1169,7 @@ async fn distributed_activation_gate_waits_for_all_target_workers() {
 
     let heartbeat = |node_id: &str, stable_executors, command_results| HeartbeatRequest {
         node_id: node_id.to_owned(),
+        known_view_generation: 0,
         resources: Some(Resources::default()),
         network_resources: BTreeMap::from([(
             "migration-network".to_owned(),
@@ -1172,6 +1178,7 @@ async fn distributed_activation_gate_waits_for_all_target_workers() {
                 layer_neuron_counts: BTreeMap::from([(0, 4)]).into_iter().collect(),
                 avg_step_time_ms: 1.0,
                 load_fingerprint: 0,
+                ..Default::default()
             },
         )])
         .into_iter()
@@ -1188,6 +1195,7 @@ async fn distributed_activation_gate_waits_for_all_target_workers() {
         ],
         command_results,
         load_payload_fetch: false,
+        load_memory_model: aarnn_rust::runner::LOAD_MEMORY_MODEL_CURRENT,
     };
 
     let gate = node.stable_migration_activation_gate(
@@ -1404,6 +1412,7 @@ async fn remote_migration_activates_real_target_worker_and_reports_durable_regis
                     layer_neuron_counts: HashMap::from([(0, 4)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: Vec::new(),
@@ -1494,6 +1503,7 @@ async fn remote_migration_activates_real_target_worker_and_reports_durable_regis
             }
             let request = HeartbeatRequest {
                 node_id: "target".to_owned(),
+                known_view_generation: 0,
                 resources: Some(Resources::default()),
                 network_resources: HashMap::from([(
                     "migration-network".to_owned(),
@@ -1502,6 +1512,7 @@ async fn remote_migration_activates_real_target_worker_and_reports_durable_regis
                         layer_neuron_counts: HashMap::from([(0, 4)]),
                         avg_step_time_ms: 1.0,
                         load_fingerprint: 0,
+                        ..Default::default()
                     },
                 )]),
                 stable_executors: target_for_driver.get_stable_executor_registrations().await,
@@ -1510,6 +1521,7 @@ async fn remote_migration_activates_real_target_worker_and_reports_durable_regis
                     .await,
                 command_results: std::mem::take(&mut command_results),
                 load_payload_fetch: false,
+                load_memory_model: aarnn_rust::runner::LOAD_MEMORY_MODEL_CURRENT,
             };
             let response = source_for_driver
                 .heartbeat(Request::new(request))

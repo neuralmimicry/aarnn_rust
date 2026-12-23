@@ -246,6 +246,13 @@ pub fn validate_record(r: &CircuitRecord) -> Result<(), String> {
         finite("spice.ideal_hz", s.ideal_hz)?;
         finite("spice.predicted_hz", s.predicted_hz)?;
     }
+    match &r.interwoven {
+        Some(section) => crate::discovery::interweave::validate_section(section)?,
+        None if r.aarnn.kernel == crate::discovery::interweave::KIND => {
+            return Err("an interwoven record needs its interwoven section".into());
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -311,6 +318,11 @@ impl Store {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Drops a record whose file storage pruning deleted.
+    pub fn forget(&self, id: &str) -> Option<Arc<CircuitEntry>> {
+        self.circuits.write().expect("store lock").remove(id)
     }
 
     pub fn len(&self) -> usize {

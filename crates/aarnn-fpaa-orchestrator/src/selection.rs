@@ -445,6 +445,9 @@ pub struct SelectionInput<'a> {
     pub prior_sd: f64,
     pub noise_floor: f64,
     pub switch_margin: f64,
+    /// The board is (or includes) a physical FPAA: an FPAA kernel must
+    /// then be hardware-validated (status measured) to be chosen.
+    pub hardware_board: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -476,6 +479,18 @@ pub fn select(input: &SelectionInput, rng: &mut Rng) -> Selection {
         }
         if spec.kind == KernelKind::Analogue {
             candidates.push(reject("no per-layer use for an analogue kernel yet".into()));
+            continue;
+        }
+        // Defence in depth: only hardware-validated kernels go onto
+        // physical FPAAs, whatever else says they are available.
+        if input.hardware_board
+            && spec.substrate == Substrate::Fpaa
+            && !matches!(spec.status, crate::catalogue::KernelStatus::Measured { .. })
+        {
+            candidates.push(reject(
+                "not hardware-validated: physical FPAAs take only kernels measured on a chip"
+                    .into(),
+            ));
             continue;
         }
         let max_err = spec.fidelity.as_ref().map(|f| f.max_err_pct);
@@ -624,6 +639,7 @@ mod tests {
             prior_sd: 0.5,
             noise_floor: 0.02,
             switch_margin: 0.02,
+            hardware_board: true,
         }
     }
 
@@ -711,6 +727,46 @@ mod tests {
             .filter(|c| matches!(c.verdict, Verdict::Rejected { .. }))
             .count();
         assert_eq!(rejected, 7, "the seven undecoded analogue kernels");
+    }
+
+    #[test]
+    fn physical_fpaas_take_only_hardware_validated_kernels() {
+        let mut cat = Catalogue::builtin(1.0, (2.0, 100.0));
+        // A stale or hand-edited catalogue marks the FPAA rhythm only
+        // simulated: never on a physical board, still on a simulated one.
+        for k in cat.kernels.iter_mut() {
+            if k.id == KernelId::FpaaRhythm {
+                k.status = crate::catalogue::KernelStatus::Simulated;
+            }
+        }
+        let bandit = Bandit::default();
+        let slots = default_slots();
+        let demand = Demand {
+            kind: DemandKind::Entrain,
+            base_hz: 10.0,
+        };
+        let fpaa_verdict = |hardware_board: bool| {
+            let mut i = input(&cat, &bandit, &slots, demand, None);
+            i.hardware_board = hardware_board;
+            let s = select(&i, &mut Rng::new(3));
+            s.candidates
+                .into_iter()
+                .find(|c| c.kernel == KernelId::FpaaRhythm)
+                .unwrap()
+                .verdict
+        };
+        match fpaa_verdict(true) {
+            Verdict::Rejected { reason } => assert!(reason.contains("hardware-validated")),
+            v => panic!("admitted on hardware: {v:?}"),
+        }
+        assert!(!matches!(fpaa_verdict(false), Verdict::Rejected { .. }));
+        for seed in 0..40 {
+            let s = select(
+                &input(&cat, &bandit, &slots, demand, None),
+                &mut Rng::new(seed),
+            );
+            assert_ne!(s.chosen, KernelId::FpaaRhythm);
+        }
     }
 
     #[test]

@@ -36,7 +36,12 @@ pub struct EngineSpec {
     pub lif: LIFParams,
     #[serde(default)]
     pub stdp: STDPParams,
-    #[serde(default)]
+    /// Converted from a legacy NMDA tuning on read, like every other
+    /// configuration the engine loads (workspace manifests persist this).
+    #[serde(
+        default,
+        deserialize_with = "crate::aarnn::nmda_retune::deserialize_network_config"
+    )]
     pub net: NetworkConfig,
     #[serde(default = "default_model_name")]
     pub neuron_model: String,
@@ -152,6 +157,9 @@ pub enum EnginePayloadKind {
     Auto,
     Config,
     Snapshot,
+    /// A SONATA import request (`crate::sonata::request_from_json`): the
+    /// runtime converts the circuit to a snapshot before the engine sees it.
+    Sonata,
 }
 
 /// A network is larger than the neuron cap a hosted plan allows.
@@ -208,6 +216,16 @@ impl EngineSnapshot {
     pub fn to_json(&self) -> anyhow::Result<String> {
         Ok(serde_json::to_string_pretty(&self.0)?)
     }
+
+    /// [`EngineSnapshot::to_json`]'s bytes (or compact ones), written into
+    /// `out` as they are serialised, never held as one string.
+    pub fn write_json<W: std::io::Write>(
+        &self,
+        out: W,
+        style: crate::runner::SnapshotJsonStyle,
+    ) -> anyhow::Result<()> {
+        Ok(crate::runner::write_snapshot_json(out, &self.0, style)?)
+    }
 }
 
 pub struct RunnerEngine {
@@ -220,19 +238,29 @@ pub struct RunnerEngine {
 }
 
 impl RunnerEngine {
+    /// See [`Runner::release_stale_device`].
+    pub fn release_stale_device(&mut self) {
+        self.runner.release_stale_device();
+    }
+
     pub fn new(spec: EngineSpec) -> anyhow::Result<Self> {
-        let mut runner = Runner::new(
+        // A network this model cannot run is refused as an error.
+        let runner = Runner::try_new(
             spec.lif.clone(),
             spec.stdp.clone(),
             spec.net.clone(),
             spec.neuron_model()?,
             spec.learning()?,
-        );
+        )?;
+        Ok(Self::from_runner(spec, runner))
+    }
+
+    fn from_runner(spec: EngineSpec, mut runner: Runner) -> Self {
         if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
             eprintln!("{note}");
         }
         let status = Self::status_from_runner(&runner, &spec);
-        Ok(Self {
+        Self {
             spec,
             runner,
             last_activity: EngineActivity {
@@ -243,7 +271,7 @@ impl RunnerEngine {
             last_step_error: None,
             #[cfg(feature = "superdense_executor")]
             superdense: crate::superdense::SuperdenseController::new(),
-        })
+        }
     }
 
     pub fn spec(&self) -> &EngineSpec {
@@ -813,8 +841,21 @@ impl RunnerEngine {
         self.last_step_error.as_deref()
     }
 
+    /// The snapshot as pretty JSON text, serialised from the runner's
+    /// state without copying it ([`Runner::export_network_json`]).
     pub fn export_snapshot_json(&self) -> anyhow::Result<String> {
-        self.capture_snapshot().to_json()
+        self.runner.export_network_json()
+    }
+
+    /// [`RunnerEngine::export_snapshot_json`]'s bytes (or compact ones),
+    /// written into `out` as they are serialised: no copy of the state and
+    /// no text in memory ([`Runner::write_network_json`]).
+    pub fn write_snapshot_json<W: std::io::Write>(
+        &self,
+        out: W,
+        style: crate::runner::SnapshotJsonStyle,
+    ) -> anyhow::Result<()> {
+        self.runner.write_network_json(out, style)
     }
 
     /// The engine's state as an owned snapshot. Capturing copies the state;
@@ -835,14 +876,24 @@ impl RunnerEngine {
         kind: EnginePayloadKind,
     ) -> anyhow::Result<EnginePayloadKind> {
         match kind {
-            EnginePayloadKind::Auto => {
-                if self.import_snapshot_json(payload_json).is_ok() {
-                    Ok(EnginePayloadKind::Snapshot)
-                } else {
+            EnginePayloadKind::Auto => match self.import_snapshot_json(payload_json) {
+                Ok(()) => Ok(EnginePayloadKind::Snapshot),
+                // A checkpoint (a top-level `net`) that does not import is
+                // refused, never read as a configuration: its defaults would
+                // replace the network with a fresh default one.
+                Err(e)
+                    if crate::distributed::json_slice_names_member(
+                        payload_json.as_bytes(),
+                        "net",
+                    ) =>
+                {
+                    Err(e)
+                }
+                Err(_) => {
                     self.import_config_json(payload_json)?;
                     Ok(EnginePayloadKind::Config)
                 }
-            }
+            },
             EnginePayloadKind::Config => {
                 self.import_config_json(payload_json)?;
                 Ok(EnginePayloadKind::Config)
@@ -851,11 +902,14 @@ impl RunnerEngine {
                 self.import_snapshot_json(payload_json)?;
                 Ok(EnginePayloadKind::Snapshot)
             }
+            EnginePayloadKind::Sonata => anyhow::bail!(
+                "a SONATA request is converted to a snapshot before it reaches the engine"
+            ),
         }
     }
 
     pub fn import_config_json(&mut self, config_json: &str) -> anyhow::Result<()> {
-        let mut cfg: crate::config::NetworkConfig = serde_json::from_str(config_json)?;
+        let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(config_json)?;
         cfg.deployment.migrate_legacy_import();
         // A config import may change the physical network shape. The old
         // path only replaced Runner::net, leaving hidden-layer matrices and
@@ -875,16 +929,19 @@ impl RunnerEngine {
         } else {
             let mut spec = self.spec.clone();
             spec.net = cfg;
-            // An attached field source (e.g. the FPAA orchestrator) outlives
-            // the rebuilt runner rather than being restarted.
-            let source = self.runner.detach_layer_field_source();
-            self.runner = Runner::new(
+            // A network this model cannot run is refused as an error before
+            // anything changes: the running network stays as it is.
+            let runner = Runner::try_new(
                 spec.lif.clone(),
                 spec.stdp.clone(),
                 spec.net.clone(),
                 spec.neuron_model()?,
                 spec.learning()?,
-            );
+            )?;
+            // An attached field source (e.g. the FPAA orchestrator) outlives
+            // the rebuilt runner rather than being restarted.
+            let source = self.runner.detach_layer_field_source();
+            self.runner = runner;
             if let Some(source) = source {
                 self.runner.attach_layer_field_source(source);
             }
@@ -922,6 +979,63 @@ impl RunnerEngine {
         Ok(())
     }
 
+    /// A new engine for `spec` with a snapshot imported: the same network as
+    /// [`RunnerEngine::new`] followed by [`RunnerEngine::import_snapshot_json`].
+    ///
+    /// Build it without holding any lock on a live engine, then swap it in
+    /// with [`RunnerEngine::install`]. A slow import (a large point-only
+    /// network rebuilds its procedural anatomy) then never pauses the network
+    /// it replaces, and a failed or cancelled import leaves that network
+    /// untouched.
+    pub fn prepare_snapshot_json(
+        spec: EngineSpec,
+        snapshot_json: &str,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Self> {
+        let mut engine = Self::import_shell(spec)?;
+        let manifest_deployment = engine.spec.net.deployment.clone();
+        engine
+            .runner
+            .import_network_json_with(snapshot_json, control)?;
+        engine.finish_snapshot_import(manifest_deployment);
+        Ok(engine)
+    }
+
+    /// [`RunnerEngine::prepare_snapshot_json`] from a reader.
+    pub fn prepare_snapshot_reader<R>(
+        spec: EngineSpec,
+        reader: &mut R,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Self>
+    where
+        R: std::io::Read + std::io::Seek,
+    {
+        let mut engine = Self::import_shell(spec)?;
+        let manifest_deployment = engine.spec.net.deployment.clone();
+        engine.runner.import_network_reader_with(reader, control)?;
+        engine.finish_snapshot_import(manifest_deployment);
+        Ok(engine)
+    }
+
+    /// The engine a prepared import starts from: `spec`, with a
+    /// [`Runner::import_shell`] (built for the default network) instead of
+    /// `spec`'s own network, which the import would throw away. The import
+    /// gives what an import into a runner built for the snapshot's network
+    /// gives (morphology, network-file I/O defaults): see
+    /// `Runner::import_shell`.
+    fn import_shell(spec: EngineSpec) -> anyhow::Result<Self> {
+        let runner =
+            Runner::import_shell(spec.lif, spec.stdp, spec.neuron_model()?, spec.learning()?);
+        Ok(Self::from_runner(spec, runner))
+    }
+
+    /// Replace this engine with a prepared one. Returns the old engine so the
+    /// caller can drop it after releasing the lock it holds.
+    #[must_use = "drop the replaced engine after releasing the engine lock"]
+    pub fn install(&mut self, prepared: Self) -> Self {
+        std::mem::replace(self, prepared)
+    }
+
     fn finish_snapshot_import(&mut self, manifest_deployment: crate::deployment::DeploymentConfig) {
         if manifest_deployment != crate::deployment::DeploymentConfig::default() {
             self.runner.net.deployment = manifest_deployment;
@@ -936,7 +1050,11 @@ impl RunnerEngine {
     pub fn set_neuron_model_name(&mut self, model_name: &str) -> anyhow::Result<()> {
         let model = NeuronModel::from_str(model_name)
             .ok_or_else(|| anyhow::anyhow!("unsupported neuron model '{}'", model_name))?;
-        self.runner.set_model(model);
+        if !self.runner.set_model(model) {
+            let reason =
+                crate::runner::synaptic_refusal(&self.runner.net, model).unwrap_or_default();
+            anyhow::bail!("[synaptic] neuron model '{model_name}' refused: {reason}");
+        }
         self.spec.neuron_model = model.to_str().to_string();
         self.clear_activity();
         Ok(())
@@ -1395,37 +1513,37 @@ fn live_morphology_display_snapshot(
         };
         let (source, target, axon_segments, dendrite_segments) = match synapse.kind {
             crate::morphology::SynKind::In => (
-                node_for(DisplayRole::Sensory, 0, synapse.pre_id),
+                node_for(DisplayRole::Sensory, 0, synapse.pre_id()),
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.post_layer.max(0) as usize + 1,
-                    synapse.post_id,
+                    synapse.post_layer().max(0) as usize + 1,
+                    synapse.post_id(),
                 ),
                 morphology
                     .sensory_axons
-                    .get(synapse.pre_id)
+                    .get(synapse.pre_id())
                     .map(|axon| axon.segments.as_slice()),
                 morphology
                     .dendrites
-                    .get(synapse.post_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.post_id))
+                    .get(synapse.post_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.post_id()))
                     .map(|dendrite| dendrite.tree.branches.as_slice()),
             ),
             crate::morphology::SynKind::Out => (
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.pre_layer.max(0) as usize + 1,
-                    synapse.pre_id,
+                    synapse.pre_layer().max(0) as usize + 1,
+                    synapse.pre_id(),
                 ),
-                node_for(DisplayRole::Output, hidden_layers + 1, synapse.post_id),
+                node_for(DisplayRole::Output, hidden_layers + 1, synapse.post_id()),
                 morphology
                     .axons
-                    .get(synapse.pre_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.pre_id))
+                    .get(synapse.pre_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.pre_id()))
                     .map(|axon| axon.segments.as_slice()),
                 morphology
                     .output_dendrites
-                    .get(synapse.post_id)
+                    .get(synapse.post_id())
                     .map(|dendrite| dendrite.tree.branches.as_slice()),
             ),
             crate::morphology::SynKind::HiddenFwd
@@ -1433,23 +1551,23 @@ fn live_morphology_display_snapshot(
             | crate::morphology::SynKind::HiddenRec => (
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.pre_layer.max(0) as usize + 1,
-                    synapse.pre_id,
+                    synapse.pre_layer().max(0) as usize + 1,
+                    synapse.pre_id(),
                 ),
                 node_for(
                     DisplayRole::Hidden,
-                    synapse.post_layer.max(0) as usize + 1,
-                    synapse.post_id,
+                    synapse.post_layer().max(0) as usize + 1,
+                    synapse.post_id(),
                 ),
                 morphology
                     .axons
-                    .get(synapse.pre_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.pre_id))
+                    .get(synapse.pre_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.pre_id()))
                     .map(|axon| axon.segments.as_slice()),
                 morphology
                     .dendrites
-                    .get(synapse.post_layer.max(0) as usize)
-                    .and_then(|items| items.get(synapse.post_id))
+                    .get(synapse.post_layer().max(0) as usize)
+                    .and_then(|items| items.get(synapse.post_id()))
                     .map(|dendrite| dendrite.tree.branches.as_slice()),
             ),
         };
@@ -1499,10 +1617,10 @@ fn live_morphology_display_snapshot(
             });
         }
         let mut route = axon_segments
-            .map(|segments| axon_branch_points(segments, synapse.axon_seg_idx))
+            .map(|segments| axon_branch_points(segments, synapse.axon_seg_idx()))
             .unwrap_or_default();
         let dendrite = dendrite_segments
-            .map(|segments| dendrite_branch_points(segments, synapse.dend_seg_idx))
+            .map(|segments| dendrite_branch_points(segments, synapse.dend_seg_idx()))
             .unwrap_or_default();
         let mut points = route.drain(..).map(point).collect::<Vec<_>>();
         if points.is_empty() {
@@ -2023,6 +2141,54 @@ fn add_topology_matrix_edges(
 
 #[cfg(test)]
 mod tests {
+    /// A snapshot prepared into a new engine equals the same snapshot
+    /// imported in place; a cancelled preparation reports itself and the
+    /// engine it was meant to replace is untouched.
+    #[test]
+    fn prepared_snapshot_import_matches_in_place_import() {
+        use crate::runner::{ImportCancelled, ImportControl, ImportPhase};
+        // A network unlike the default one, so the prepared import (built
+        // from a default-network shell) and the in-place import (into an
+        // engine built for this network) start from different runners.
+        let mut spec = EngineSpec::default();
+        spec.net.num_sensory_neurons = 7;
+        spec.net.num_output_neurons = 5;
+        spec.net.num_hidden_per_layer_initial = 37;
+        assert_ne!(spec.net, NetworkConfig::default());
+        let mut source = RunnerEngine::new(spec.clone()).unwrap();
+        for _ in 0..5 {
+            source.step(None);
+        }
+        let json = source.export_snapshot_json().unwrap();
+
+        let mut in_place = RunnerEngine::new(spec.clone()).unwrap();
+        in_place.import_snapshot_json(&json).unwrap();
+        let control = ImportControl::new();
+        let prepared = RunnerEngine::prepare_snapshot_json(spec.clone(), &json, &control).unwrap();
+        assert_eq!(control.progress().phase, ImportPhase::Done);
+        assert_eq!(
+            prepared.export_snapshot_json().unwrap(),
+            in_place.export_snapshot_json().unwrap()
+        );
+
+        let mut live = RunnerEngine::new(spec.clone()).unwrap();
+        let live_before = live.export_snapshot_json().unwrap();
+        let cancelled = ImportControl::new();
+        cancelled.cancel();
+        let Err(error) = RunnerEngine::prepare_snapshot_json(spec, &json, &cancelled) else {
+            panic!("a cancelled import must not prepare an engine");
+        };
+        assert!(error.is::<ImportCancelled>(), "{error}");
+        assert_eq!(live.export_snapshot_json().unwrap(), live_before);
+
+        let replaced = live.install(prepared);
+        assert_eq!(replaced.export_snapshot_json().unwrap(), live_before);
+        assert_eq!(
+            live.export_snapshot_json().unwrap(),
+            in_place.export_snapshot_json().unwrap()
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2053,6 +2219,34 @@ mod tests {
         assert_eq!(samples[0].last(), Some(&199));
     }
 
+    /// `Auto` reads a checkpoint that does not import as an error, not as a
+    /// configuration (its defaults would replace the network); a bare
+    /// configuration still imports.
+    #[test]
+    fn auto_import_refuses_a_checkpoint_that_does_not_import() {
+        let mut engine = RunnerEngine::new(EngineSpec::default()).expect("engine");
+        let before = serde_json::to_value(engine.spec().net.clone()).expect("net");
+        let mut snap = serde_json::to_value(engine.runner.snapshot()).expect("snapshot");
+        // A format newer than this binary reads.
+        snap["format_version"] = 999u32.into();
+        let err = engine
+            .import_payload_json(&snap.to_string(), EnginePayloadKind::Auto)
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("newer"), "{err:#}");
+        assert_eq!(
+            serde_json::to_value(engine.spec().net.clone()).expect("net"),
+            before
+        );
+        let cfg = serde_json::to_string(&engine.spec().net).expect("config json");
+        assert_eq!(
+            engine
+                .import_payload_json(&cfg, EnginePayloadKind::Auto)
+                .expect("config"),
+            EnginePayloadKind::Config
+        );
+    }
+
     #[test]
     fn config_import_rebuilds_changed_hidden_topology() {
         let mut engine = RunnerEngine::new(EngineSpec::default()).expect("engine");
@@ -2070,6 +2264,40 @@ mod tests {
             status.total_neurons,
             cfg.num_sensory_neurons + 6 + cfg.num_output_neurons
         );
+    }
+
+    /// A configuration the engine's AARNN model cannot run (an inhibitory
+    /// reversal above the RS rest) is refused as an error, not a panic, also
+    /// when it changes the network's shape and would rebuild the runner;
+    /// the running network stays. A LIF engine builds such a network (it
+    /// does not use the reversal) but refuses to switch it to AARNN.
+    #[test]
+    fn config_import_refuses_a_network_the_model_cannot_run() {
+        let mut engine = RunnerEngine::new(EngineSpec::default()).expect("engine");
+        let layers = engine.status().num_hidden_layers;
+        let mut cfg = engine.spec().net.clone();
+        cfg.num_hidden_layers = layers + 1;
+        cfg.aarnn_bio.izh_preset = "RS".into();
+        cfg.aarnn_bio.inhibitory_reversal_mv = Some(-60.0);
+        let error = engine
+            .import_config_json(&serde_json::to_string(&cfg).expect("config json"))
+            .expect_err("refused");
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert_eq!(engine.status().num_hidden_layers, layers);
+        let aarnn = EngineSpec {
+            net: cfg.clone(),
+            ..EngineSpec::default()
+        };
+        assert!(RunnerEngine::new(aarnn).is_err());
+        let lif = EngineSpec {
+            net: cfg,
+            neuron_model: "lif".into(),
+            learning_rule: "stdp".into(),
+            ..EngineSpec::default()
+        };
+        let mut lif = RunnerEngine::new(lif).expect("a LIF engine builds it");
+        assert!(lif.set_neuron_model_name("aarnn").is_err());
+        assert!(matches!(lif.runner.neuron_model, NeuronModel::Lif));
     }
 
     #[test]
@@ -2358,6 +2586,9 @@ mod tests {
             integral_err: Default::default(),
             region_name: None,
             type_name: None,
+            topology: Default::default(),
+            neurite_root: None,
+            initiation_site: None,
         }]];
         engine.runner.morph.axons = vec![vec![crate::morphology::Axon::default()]];
         engine.runner.morph.axons[0][0]
@@ -2521,6 +2752,9 @@ mod tests {
             integral_err: Default::default(),
             region_name: None,
             type_name: None,
+            topology: Default::default(),
+            neurite_root: None,
+            initiation_site: None,
         };
         engine.runner.morph.somas = vec![vec![soma(0, -0.25)], vec![soma(1, 0.25)]];
         engine.runner.morph.synapses.clear();

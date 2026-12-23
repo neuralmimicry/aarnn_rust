@@ -9,7 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use aarnn_connectome_import::config::{ExtractConfig, SignRule};
-use aarnn_connectome_import::{body, closed_loop, extract, feather, suite};
+use aarnn_connectome_import::{
+    bio, body, closed_loop, dataset, extract, feather, inspect, photoreceptors, suite,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
@@ -25,7 +27,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Select a circuit from BANC metadata + edge list and write the sparse file and report.
+    /// SONATA circuits (Open Brain Institute / Blue Brain / Allen): inspect,
+    /// import as an AARNN network, export back, round-trip, stream stats and
+    /// infer neuron topology (crate `aarnn-sonata`).
+    Sonata {
+        #[command(subcommand)]
+        cmd: aarnn_sonata::cli::SonataCmd,
+    },
+    /// Import the complete BANC release (every neuron and synapse) with a
+    /// regional view, and write the sparse file and report.
     Extract {
         #[arg(long)]
         config: PathBuf,
@@ -45,10 +55,6 @@ enum Cmd {
         /// Ensemble override of the count -> weight scale.
         #[arg(long)]
         scale: Option<f64>,
-        /// Ensemble override of the minimum synapse count (raises the
-        /// selection thresholds that are below it).
-        #[arg(long)]
-        min_count: Option<u32>,
     },
     /// Resolve a contract spec against an extract and write the explorer task suite.
     Suite {
@@ -88,6 +94,101 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Whole-body fly import: connectome -> runner network snapshot with MN
+    /// outputs, sensory inputs and the DN/VNC/brain circuit (biomimetic
+    /// Drosophila plan, M4).
+    Bio {
+        #[arg(long)]
+        config: PathBuf,
+        /// banc or male-cns
+        #[arg(long)]
+        kind: String,
+        /// BANC meta feather, or male CNS body annotations.
+        #[arg(long)]
+        meta: PathBuf,
+        /// Male CNS body neurotransmitters.
+        #[arg(long)]
+        nts: Option<PathBuf>,
+        /// BANC edge list, or male CNS connectome weights.
+        #[arg(long)]
+        edges: PathBuf,
+        /// BANC meta for cross-references (male CNS proboscis MN classes).
+        #[arg(long)]
+        xref_banc: Option<PathBuf>,
+        /// The sensory channel contract (sensory_channels.csv, M3).
+        #[arg(long)]
+        channels: PathBuf,
+        /// Network snapshot to write.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+        /// Directory for the CSV tables and the channel-label file.
+        #[arg(long)]
+        tables: PathBuf,
+    },
+    /// Sign classes and transmitter sources of a whole dataset under a bio
+    /// config's transmitter rules: every cell (and, with --edges, every
+    /// edge), no selection.
+    Transmitters {
+        #[arg(long)]
+        config: PathBuf,
+        /// banc or male-cns
+        #[arg(long)]
+        kind: String,
+        /// BANC meta feather, or male CNS body annotations.
+        #[arg(long)]
+        meta: PathBuf,
+        /// Male CNS body neurotransmitters.
+        #[arg(long)]
+        nts: Option<PathBuf>,
+        /// BANC edge list, or male CNS connectome weights (edge and synapse
+        /// counts per class).
+        #[arg(long)]
+        edges: Option<PathBuf>,
+        /// Replace transmitters.monoamine_min_score (0 takes every
+        /// prediction).
+        #[arg(long)]
+        monoamine_min_score: Option<f64>,
+        /// Summary JSON to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// Per-cell CSV: id, super_class, nt, nt_source, nt_score,
+        /// nt_predicted, class.
+        #[arg(long)]
+        cells_csv: Option<PathBuf>,
+    },
+    /// Male CNS R1-R6 completion by lamina cartridge (reconstruction, not
+    /// connectome; M4).
+    MalecnsR1r6 {
+        #[arg(long)]
+        annotations: PathBuf,
+        #[arg(long)]
+        weights: PathBuf,
+        /// Traced terminals with fewer lamina synapses are left out of the
+        /// template.
+        #[arg(long, default_value_t = 20)]
+        min_out: u32,
+        /// Output directory (report JSON and two CSV tables).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print a feather table's schema and the most frequent values of some columns.
+    Inspect {
+        #[arg(long)]
+        file: PathBuf,
+        /// Columns to count (repeatable).
+        #[arg(long = "column")]
+        columns: Vec<String>,
+        /// Only rows whose column equals a value: COLUMN=VALUE.
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+        /// Count the columns jointly (one key per row) instead of one by one.
+        #[arg(long)]
+        joint: bool,
+    },
     /// Score closed-loop traces (*.trace.json in a directory) against the intact network.
     Score {
         #[arg(long)]
@@ -120,6 +221,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Sonata { cmd } => aarnn_sonata::cli::run(cmd)?,
         Cmd::Extract {
             config,
             meta,
@@ -128,7 +230,6 @@ fn main() -> Result<()> {
             report,
             glutamate,
             scale,
-            min_count,
         } => {
             let text = std::fs::read_to_string(&config)
                 .with_context(|| format!("read {}", config.display()))?;
@@ -139,17 +240,6 @@ fn main() -> Result<()> {
             if let Some(s) = scale {
                 cfg.dynamics.scale = s;
             }
-            if let Some(m) = min_count {
-                cfg.edges.min_count = m;
-                let s = &mut cfg.selection;
-                for v in [
-                    &mut s.hidden.premotor_min_synapses,
-                    &mut s.inputs.descending_min_synapses,
-                    &mut s.inputs.sensory_min_synapses,
-                ] {
-                    *v = (*v).max(m);
-                }
-            }
             cfg.validate()?;
             let x = extract::run(
                 &cfg,
@@ -158,8 +248,18 @@ fn main() -> Result<()> {
                     edges: &edges,
                 },
             )?;
-            let doc = serde_json::to_vec(&x.doc)?;
-            write_atomic(&out, &doc)?;
+            let tmp = out.with_extension("tmp");
+            {
+                let f = std::fs::File::create(&tmp)
+                    .with_context(|| format!("create {}", tmp.display()))?;
+                let mut w = std::io::BufWriter::with_capacity(1 << 22, f);
+                x.write_doc(&mut w)?;
+                w.flush()?;
+                w.into_inner()
+                    .map_err(|e| anyhow::anyhow!("flush {}: {e}", tmp.display()))?
+                    .sync_all()?;
+            }
+            std::fs::rename(&tmp, &out)?;
             let mut rep = x.report;
             rep["sparse_sha256"] = feather::sha256_file(&out)?.into();
             rep["sparse_path"] = out.display().to_string().into();
@@ -168,9 +268,10 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "assumption_version": rep["assumption_version"],
-                    "counts": rep["counts"],
+                    "retention": rep["retention"],
+                    "counts": rep["counts"]["view"],
+                    "nodes": rep["counts"]["nodes"],
                     "edges": rep["edges"],
-                    "excluded_neurons": rep["excluded_neurons"],
                     "sparse": out.display().to_string(),
                     "sparse_sha256": rep["sparse_sha256"],
                 }))?
@@ -244,6 +345,184 @@ fn main() -> Result<()> {
                     &serde_json::json!({"profile": out.display().to_string(), "counts": p["counts"], "conditions": p["conditions"].as_array().map(|c| c.len())})
                 )?
             );
+        }
+        Cmd::Bio {
+            config,
+            kind,
+            meta,
+            nts,
+            edges,
+            xref_banc,
+            channels,
+            out,
+            report,
+            tables,
+        } => {
+            let cfg = bio::BioConfig::parse(
+                &std::fs::read_to_string(&config)
+                    .with_context(|| format!("read {}", config.display()))?,
+            )?;
+            let kind = match kind.as_str() {
+                "banc" => dataset::Kind::Banc,
+                "male-cns" => dataset::Kind::MaleCns,
+                k => anyhow::bail!("--kind {k:?}: banc or male-cns"),
+            };
+            let x = bio::run(
+                &cfg,
+                &bio::Sources {
+                    kind,
+                    channels: &channels,
+                    meta: &meta,
+                    nts: nts.as_deref(),
+                    edges: &edges,
+                    xref_banc: xref_banc.as_deref(),
+                },
+                &out,
+            )?;
+            let mut rep = x.report;
+            rep["network_file"] = out
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .into();
+            rep["network_sha256"] = feather::sha256_file(&out)?.into();
+            rep["network_bytes"] = std::fs::metadata(&out)?.len().into();
+            write_atomic(&report, &serde_json::to_vec_pretty(&rep)?)?;
+            std::fs::create_dir_all(&tables)?;
+            for (name, text) in &x.tables {
+                write_atomic(&tables.join(name), text.as_bytes())?;
+            }
+            write_atomic(
+                &tables.join("channel_labels.json"),
+                &serde_json::to_vec_pretty(&serde_json::json!({
+                    "connectome_labels": {
+                        "schema": x.labels["schema"],
+                        "dataset": x.labels["dataset"],
+                        "motor_contract": x.labels["motor_contract"],
+                        "sensory_nodes": x.labels["sensory_nodes"],
+                        "output_nodes": x.labels["output_nodes"],
+                    }
+                }))?,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "network": out.display().to_string(),
+                    "network_sha256": rep["network_sha256"],
+                    "network_bytes": rep["network_bytes"],
+                    "counts": rep["counts"],
+                    "edges": rep["edges"],
+                    "checks": {
+                        "devices_pass": rep["checks"]["devices_pass"],
+                        "mn_premotor_input_retention": rep["checks"]["mn_premotor_input_retention"],
+                        "dn_total": rep["checks"]["dn_total"],
+                        "dn_with_path_to_mn": rep["checks"]["dn_with_path_to_mn"],
+                        "devices_failing": rep["checks"]["devices_failing"],
+                    },
+                }))?
+            );
+        }
+        Cmd::MalecnsR1r6 {
+            annotations,
+            weights,
+            min_out,
+            out,
+        } => {
+            let x = photoreceptors::reconstruct(&annotations, &weights, min_out)?;
+            std::fs::create_dir_all(&out)?;
+            write_atomic(
+                &out.join("malecns_r1r6_reconstruction.json"),
+                &serde_json::to_vec_pretty(&x.report)?,
+            )?;
+            write_atomic(
+                &out.join("malecns_r1r6_cartridges.csv"),
+                x.cartridges_csv.as_bytes(),
+            )?;
+            write_atomic(
+                &out.join("malecns_r1r6_template.csv"),
+                x.template_csv.as_bytes(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&x.report)?);
+        }
+        Cmd::Transmitters {
+            config,
+            kind,
+            meta,
+            nts,
+            edges,
+            monoamine_min_score,
+            out,
+            cells_csv,
+        } => {
+            let mut cfg = bio::BioConfig::parse(
+                &std::fs::read_to_string(&config)
+                    .with_context(|| format!("read {}", config.display()))?,
+            )?;
+            if let Some(m) = monoamine_min_score {
+                anyhow::ensure!(
+                    (0.0..=1.0).contains(&m),
+                    "--monoamine-min-score must be in [0, 1]"
+                );
+                cfg.transmitters.monoamine_min_score = m;
+            }
+            let mut ds = match kind.as_str() {
+                "banc" => dataset::load_banc(&meta)?,
+                "male-cns" => dataset::load_malecns(
+                    &meta,
+                    nts.as_deref().context("the male CNS needs --nts")?,
+                )?,
+                k => anyhow::bail!("--kind {k:?}: banc or male-cns"),
+            };
+            let cut = ds.apply_monoamine_min_score(cfg.transmitters.monoamine_min_score);
+            let es = match edges.as_deref() {
+                None => None,
+                Some(e) if ds.kind == dataset::Kind::Banc => {
+                    Some(dataset::load_banc_edges(&mut ds, e)?)
+                }
+                Some(e) => Some(dataset::load_malecns_edges(&mut ds, e)?),
+            };
+            let mut summary = bio::transmitter_summary(&cfg, &ds, es.as_ref(), &cut);
+            summary["config"] = config.display().to_string().into();
+            summary["sources"] = serde_json::to_value(&ds.sources)?;
+            write_atomic(&out, &serde_json::to_vec_pretty(&summary)?)?;
+            if let Some(path) = cells_csv {
+                let mut t =
+                    String::from("id,super_class,nt,nt_source,nt_score,nt_predicted,class\n");
+                for n in &ds.neurons {
+                    t.push_str(&format!(
+                        "{},{},{},{},{},{},{}\n",
+                        n.id,
+                        n.super_class,
+                        n.nt.as_deref().unwrap_or(""),
+                        n.nt_source,
+                        n.nt_score.map(|x| x.to_string()).unwrap_or_default(),
+                        n.nt_predicted.as_deref().unwrap_or(""),
+                        bio::sign_class(&cfg, n)
+                    ));
+                }
+                write_atomic(&path, t.as_bytes())?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "out": out.display().to_string(),
+                    "classes": summary["classes"],
+                    "monoamine_min_score": summary["monoamine_min_score"],
+                    "monoamine_predictions_below_score": summary["monoamine_predictions_below_score"],
+                }))?
+            );
+        }
+        Cmd::Inspect {
+            file,
+            columns,
+            filter,
+            top,
+            joint,
+        } => {
+            let f = filter
+                .as_deref()
+                .map(|f| f.split_once('=').unwrap_or((f, "")));
+            print!("{}", inspect::inspect(&file, &columns, f, top, joint)?);
         }
         Cmd::Score {
             profile,

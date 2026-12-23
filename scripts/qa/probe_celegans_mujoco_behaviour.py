@@ -84,8 +84,11 @@ def run(command, log, timeout, env):
         raise AssertionError(f'exit {process.returncode}; see {log}')
 
 
-def simulate(output, steps, every, nodes, startup, pacing, timeout, network=None, config=None):
+def simulate(output, steps, every, nodes, startup, pacing, timeout, network=None, config=None, seed=None):
     env = dict(os.environ, NM_DISABLE_OPENCL='1', RAYON_NUM_THREADS=os.environ.get('RAYON_NUM_THREADS', '2'))
+    if seed is not None:
+        # The runner's step RNG (src/runner.rs STEP_SEED_ENV); unset keeps the snapshot seed.
+        env['NM_RUNNER_STEP_SEED'] = str(seed)
     sdk = Path(env.get('AARNN_MUJOCO_DIR', str(Path.home() / 'Developer/mujoco-3.17.0')))
     env.update(AARNN_MUJOCO_DIR=str(sdk),
                LD_LIBRARY_PATH=str(sdk / 'lib') + (':' + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else ''))
@@ -112,6 +115,7 @@ def simulate(output, steps, every, nodes, startup, pacing, timeout, network=None
     runs['neural'] = dict(command=neural, runtime=str(runtime), pacing=pacing,
                           worker_consumed_sensory_frames=worker.count('consumed AER sensory frame network=celegans_0'),
                           worker_cpu_reference='transition=CPU_reference' in worker,
+                          step_seed=seed, step_seed_applied=f'[rng] NM_RUNNER_STEP_SEED={seed}:' in worker,
                           start_reached_workers=f'Start reached all {nodes} distributed worker(s)' in text)
     # Same native binary, same model and step budget; no brain and no NPC drive.
     silent = ['bash', 'scripts/run_sim.sh', '--sim', 'mujoco', '--robots', 'celegans=1', '--no-build',
@@ -319,6 +323,7 @@ def main():
     parser.add_argument('--network', type=Path, help='candidate snapshot for celegans_0 (default: preserved)')
     parser.add_argument('--config', type=Path, help='candidate configuration for celegans_0')
     parser.add_argument('--analyse-only', action='store_true', help='re-analyse traces already in --output')
+    parser.add_argument('--seed', type=int, help='step RNG seed for the brain (NM_RUNNER_STEP_SEED); default: the snapshot seed')
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -328,7 +333,10 @@ def main():
         if any(output.iterdir()):
             raise SystemExit(f'{output} must be new or empty')
         runs = simulate(output, args.steps, args.trace_every, args.nodes, args.startup_timeout, args.pacing, args.timeout,
-                        args.network and args.network.resolve(), args.config and args.config.resolve())
+                        args.network and args.network.resolve(), args.config and args.config.resolve(), args.seed)
+        if args.seed is not None:
+            assert runs['neural']['step_seed_applied'], 'the worker did not apply --seed'
+
         if args.network:
             runs['neural']['network'] = dict(path=str(args.network.resolve()), sha256=digest(args.network.resolve()))
         world = json.loads((output / 'neural.json').read_text())['worlds'][0]

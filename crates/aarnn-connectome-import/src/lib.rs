@@ -23,9 +23,16 @@
 //! - [`closed_loop`]: closed-loop body profile and trace scoring.
 
 pub mod banc;
+pub mod bio;
 pub mod body;
+pub mod channels;
 pub mod closed_loop;
 pub mod config;
+pub mod dataset;
 pub mod extract;
 pub mod feather;
+pub mod fly_motor;
+pub mod inspect;
+pub mod photoreceptors;
+pub mod retention;
 pub mod suite;

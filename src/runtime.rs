@@ -3,17 +3,20 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 use crate::distributed::proto::{
-    StatusRequest, distributed_neuromorphic_client::DistributedNeuromorphicClient,
+    StatusRequest, StatusResponse, distributed_neuromorphic_client::DistributedNeuromorphicClient,
 };
 use crate::engine::{EnginePayloadKind, EngineSpec, RunnerEngine};
 use crate::morphology_contract::{AxisAlignedBox, DisplayMode, DisplaySnapshot};
 use crate::runtime_api::{
     AutoscalerReport, RuntimeStatusResponse, WorkspaceActivityResponse, WorkspaceAerInjectResponse,
     WorkspaceAerOutputResponse, WorkspaceControlAction, WorkspaceCreateRequest,
-    WorkspaceDetailResponse, WorkspaceImportRequest, WorkspacePeripheralGrantsResponse,
-    WorkspaceSnapshotResponse, WorkspaceSummary, WorkspaceTopologyResponse,
+    WorkspaceDetailResponse, WorkspaceImportKind, WorkspaceImportOutcome, WorkspaceImportRequest,
+    WorkspaceImportStatus, WorkspacePeripheralGrantsResponse, WorkspaceSnapshotResponse,
+    WorkspaceSummary, WorkspaceTopologyResponse,
 };
-use crate::shared_fs::{FileLease, acquire_lease_with_timeout, try_acquire_lease};
+use crate::shared_fs::{
+    FileLease, acquire_lease_with_timeout, try_acquire_existing_lease, try_acquire_lease,
+};
 use anyhow::{Context, anyhow};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -205,15 +208,41 @@ fn generate_workspace_id(name: Option<&str>) -> String {
 /// temporary file's descriptor: a rename keeps the inode, size and mtime, so
 /// no later stat by path (which could see another writer's file) is needed.
 fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<FileIdentity> {
+    atomic_write_streamed(path, |out| {
+        std::io::Write::write_all(out, bytes)?;
+        Ok(())
+    })
+}
+
+/// [`atomic_write`] of what `write` writes into the (buffered) temporary
+/// file: a snapshot serialised as it is written, never held in memory. A
+/// failed write removes the temporary file.
+fn atomic_write_streamed<F>(path: &Path, write: F) -> anyhow::Result<FileIdentity>
+where
+    F: FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()>,
+{
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create parent dir '{}'", parent.display()))?;
     }
     let tmp_path = path.with_extension(format!("tmp-{}", fastrand::u32(..)));
-    let mut file = std::fs::File::create(&tmp_path)
-        .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
-    std::io::Write::write_all(&mut file, bytes)
-        .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
+    let written = (|| {
+        let file = std::fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        write(&mut out)
+            .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
+        out.into_inner()
+            .map_err(|error| error.into_error())
+            .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))
+    })();
+    let file = match written {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
     file.sync_all()
         .with_context(|| format!("failed to flush temp file '{}'", tmp_path.display()))?;
     let identity = FileIdentity::of(
@@ -1168,6 +1197,17 @@ struct StepPause {
 }
 
 impl StepPause {
+    /// Pause stepping if no step is running right now.
+    fn try_claim(handle: &Arc<WorkspaceHandle>) -> Option<Self> {
+        handle
+            .stepping
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self {
+                handle: handle.clone(),
+            })
+    }
+
     async fn claim(
         handle: &Arc<WorkspaceHandle>,
         timeout: Duration,
@@ -1223,9 +1263,183 @@ struct WorkspaceHandle {
     activity_cache: RwLock<crate::engine::EngineActivity>,
     /// AER input frames waiting for the scheduler, applied one per step.
     pending_sensory: Mutex<VecDeque<Vec<i8>>>,
+    /// The orchestrator runs this workspace's network (D7): the cluster's
+    /// owners hold its state and the central owner backups save it, so this
+    /// process neither steps its own copy nor writes `latest.snapshot.json`
+    /// from it (see [`RuntimeManager::refresh_cluster_networks`]).
+    cluster_run: AtomicBool,
+    /// The cluster-run note has been logged since the flag last changed.
+    cluster_run_logged: AtomicBool,
+    /// The cluster's networks, checked before every snapshot write (see
+    /// [`WorkspaceHandle::write_refusal`]).
+    cluster: Arc<ClusterGate>,
+    /// Imports being prepared for this workspace, oldest first, with what
+    /// they are for (see [`ImportRegistration`]).
+    imports: Mutex<Vec<(WorkspaceImportKind, crate::runner::ImportControl)>>,
+    /// How the last finished user import ended.
+    last_import: Mutex<Option<WorkspaceImportOutcome>>,
+    /// Changes whenever the live engine is replaced or reconfigured. An
+    /// import records it before it builds and refuses to install over a
+    /// newer engine ([`WorkspaceImportConflict`]).
+    engine_generation: AtomicU64,
+    /// Tests: hold an import between its build and its install.
+    #[cfg(test)]
+    import_gate: Mutex<Option<Arc<ImportGate>>>,
+}
+
+/// Tests: an import notifies `prepared` once built, then waits for `release`.
+#[cfg(test)]
+#[derive(Default)]
+struct ImportGate {
+    prepared: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+/// An import registered with its workspace, so its progress shows in the
+/// workspace detail and a user import can be cancelled. Dropping it (also on
+/// panic or a dropped task) removes the registration.
+struct ImportRegistration {
+    handle: Arc<WorkspaceHandle>,
+    control: crate::runner::ImportControl,
+}
+
+impl ImportRegistration {
+    /// Register an import of `kind`. A user import cancels older user
+    /// imports still being prepared (the newer one replaces the network
+    /// anyway); Repeat/Reset baselines and disk refreshes never cancel
+    /// anything and are never cancelled by the cancel route.
+    fn begin(handle: &Arc<WorkspaceHandle>, kind: WorkspaceImportKind) -> Self {
+        let control = crate::runner::ImportControl::new();
+        let mut imports = lock_ignoring_poison(&handle.imports);
+        if kind == WorkspaceImportKind::User {
+            for (other, previous) in imports.iter() {
+                if *other == WorkspaceImportKind::User {
+                    previous.cancel();
+                }
+            }
+        }
+        imports.push((kind, control.clone()));
+        Self {
+            handle: handle.clone(),
+            control,
+        }
+    }
+
+    fn control(&self) -> &crate::runner::ImportControl {
+        &self.control
+    }
+}
+
+impl Drop for ImportRegistration {
+    fn drop(&mut self) {
+        lock_ignoring_poison(&self.handle.imports)
+            .retain(|(_, control)| !control.ptr_eq(&self.control));
+    }
 }
 
 impl WorkspaceHandle {
+    /// The imports being prepared, newest first.
+    fn import_statuses(&self) -> Vec<WorkspaceImportStatus> {
+        lock_ignoring_poison(&self.imports)
+            .iter()
+            .rev()
+            .map(|(kind, control)| WorkspaceImportStatus {
+                kind: *kind,
+                progress: control.progress(),
+            })
+            .collect()
+    }
+
+    /// Cancel the user imports being prepared. Returns whether one was
+    /// cancelled before it committed: then the running network is never
+    /// replaced by it. Repeat/Reset and disk refreshes are not affected.
+    fn cancel_user_imports(&self) -> bool {
+        let mut cancelled = false;
+        for (kind, control) in lock_ignoring_poison(&self.imports).iter() {
+            if *kind == WorkspaceImportKind::User && control.cancel() {
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+
+    fn engine_generation(&self) -> u64 {
+        self.engine_generation.load(Ordering::SeqCst)
+    }
+
+    /// Note that the live engine was replaced or reconfigured; call it with
+    /// the engine lock held.
+    fn note_engine_changed(&self) {
+        self.engine_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Tests: wait at the import gate, if one is set.
+    #[cfg(test)]
+    async fn pass_import_gate(&self) {
+        let gate = lock_ignoring_poison(&self.import_gate).clone();
+        if let Some(gate) = gate {
+            gate.prepared.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    fn runs_in_cluster(&self) -> bool {
+        self.cluster_run.load(Ordering::SeqCst)
+    }
+
+    /// Why this process must not write this workspace's snapshot files, if
+    /// it must not (checked by every write: creation, controls, imports,
+    /// autosaves and migrations).
+    fn write_refusal(&self) -> Option<&'static str> {
+        if self.runs_in_cluster() {
+            return Some("its network runs in the cluster");
+        }
+        self.cluster.write_refusal(&self.key.workspace_id)
+    }
+
+    /// [`Self::write_refusal`] as an error.
+    fn ensure_writable(&self) -> anyhow::Result<()> {
+        match self.write_refusal() {
+            Some(reason) => Err(anyhow!(
+                "workspace '{}' is not written here: {reason}",
+                self.key.workspace_id
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// A workspace that is not stepped here (paused, or run by the cluster)
+    /// drops a given-back GPU manager now instead of at its next step, which
+    /// may be hours away: the GPU lease is given back only once every
+    /// holder has dropped it.
+    fn release_stale_device(&self) {
+        if let Ok(mut engine) = self.engine.try_lock() {
+            engine.release_stale_device();
+        }
+    }
+
+    /// Log once per change why this copy's snapshot is not written.
+    fn note_not_written(&self, reason: &str) {
+        if !self.cluster_run_logged.swap(true, Ordering::SeqCst) {
+            nm_log!(
+                "[info] runtime workspace '{}' is not written to latest.snapshot.json: {}",
+                self.key.workspace_id,
+                reason
+            );
+        }
+    }
+
+    /// Log once per change why this copy is not stepped or saved.
+    fn note_cluster_run(&self, what: &str) {
+        if !self.cluster_run_logged.swap(true, Ordering::SeqCst) {
+            nm_log!(
+                "[info] runtime workspace '{}' runs in the cluster: its local copy is {} (the cluster's owner backups save it)",
+                self.key.workspace_id,
+                what
+            );
+        }
+    }
+
     fn take_pending_sensory(&self) -> Option<Vec<i8>> {
         self.pending_sensory
             .lock()
@@ -1277,6 +1491,8 @@ impl WorkspaceHandle {
         WorkspaceDetailResponse {
             summary: manifest.summary(&status, self.running.load(Ordering::SeqCst)),
             status,
+            imports: self.import_statuses(),
+            last_import: lock_ignoring_poison(&self.last_import).clone(),
         }
     }
 }
@@ -1293,8 +1509,10 @@ impl Drop for AutoscalerInFlight {
 
 pub struct RuntimeManager {
     config: RuntimeConfig,
-    workspaces: RwLock<HashMap<WorkspaceKey, Arc<WorkspaceHandle>>>,
+    workspaces: Arc<RwLock<HashMap<WorkspaceKey, Arc<WorkspaceHandle>>>>,
     semaphore: Arc<Semaphore>,
+    /// Memory admission and the one-large-import-at-a-time slot.
+    import_admission: Arc<ImportAdmission>,
     autoscaler: Arc<dyn RuntimeAutoscaler>,
     /// Written by the autoscaler task, read by status endpoints.
     autoscaler_report: Arc<RwLock<AutoscalerReport>>,
@@ -1310,9 +1528,394 @@ pub struct RuntimeManager {
     #[cfg(feature = "sysinfo")]
     system: tokio::sync::Mutex<sysinfo::System>,
     stop_tx: watch::Sender<bool>,
+    /// Networks the orchestrator runs (D7, see
+    /// [`Self::refresh_cluster_networks`]).
+    cluster_networks: Arc<Mutex<ClusterNetworkSet>>,
+    /// The same set, as every workspace handle checks it before a write.
+    cluster_gate: Arc<ClusterGate>,
+}
+
+/// What a workspace needs of the cluster's networks to know whether this
+/// process may write its snapshot files (shared by every handle).
+#[derive(Debug)]
+struct ClusterGate {
+    /// An orchestrator is configured: its networks are left to it.
+    orchestrator_configured: bool,
+    set: Arc<Mutex<ClusterNetworkSet>>,
+}
+
+impl ClusterGate {
+    /// Whether this runtime leaves the orchestrator's networks to it.
+    fn enabled(&self) -> bool {
+        self.orchestrator_configured && !step_cluster_networks_locally()
+    }
+
+    /// Whether the orchestrator owns `workspace_id`'s network (as far as
+    /// is known yet).
+    fn owns(&self, workspace_id: &str) -> bool {
+        self.enabled()
+            && lock_ignoring_poison(&self.set).owns(workspace_id, &released_local_networks())
+    }
+
+    /// Why this process must not write `workspace_id`'s snapshot files, if
+    /// it must not: the cluster runs its network, or the cluster's networks
+    /// are not known yet (any copy may be one of them).
+    fn write_refusal(&self, workspace_id: &str) -> Option<&'static str> {
+        if !self.enabled() {
+            return None;
+        }
+        let set = lock_ignoring_poison(&self.set);
+        if set.owns(workspace_id, &released_local_networks()) {
+            Some("its network runs in the cluster")
+        } else if !set.decided() {
+            Some("the orchestrator has not said yet which networks it runs")
+        } else {
+            None
+        }
+    }
+}
+
+/// File (under the coordination directory) remembering the networks the
+/// orchestrator runs, so a restarted web UI that cannot reach the
+/// orchestrator yet still leaves them alone.
+const CLUSTER_NETWORKS_FILE: &str = "cluster-networks.json";
+/// How often the runtime asks the orchestrator which networks it runs.
+const CLUSTER_NETWORKS_REFRESH_MS: u64 = 30_000;
+
+/// From an orchestrator that does not say whether its startup networks are
+/// known yet (a release before `startup_networks_known`), an answer that
+/// runs no network decides the set only once it has kept giving it this
+/// long: a restarting orchestrator answers with an empty registry at first.
+const CLUSTER_NETWORKS_EMPTY_CONFIRM_MS: u64 = 120_000;
+/// [`ClusterNetworkSet::format`] this release writes. A file without it
+/// was written by a release that replaced the ids on every answer (an
+/// orchestrator restarting gave it an empty or partial set): its ids are
+/// kept, but it decides nothing.
+const CLUSTER_NETWORKS_FORMAT: u32 = 2;
+/// `NM_RUNTIME_LOCAL_NETWORKS`: comma-separated network ids the operator
+/// releases to local stepping, even though the orchestrator ran (or
+/// retired) them. The only way a cluster network becomes local again.
+const LOCAL_NETWORKS_ENV: &str = "NM_RUNTIME_LOCAL_NETWORKS";
+
+/// What one orchestrator status says about its networks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClusterView {
+    /// Registered, still being built at its start (startup pending), or
+    /// backed up (it registers when a worker reports it).
+    running: std::collections::BTreeSet<String>,
+    retired: std::collections::BTreeSet<String>,
+    /// Whether every startup network is registered or pending, so that
+    /// `running` names them all (`None`: an orchestrator that predates it).
+    startup_networks_known: Option<bool>,
+}
+
+/// The networks the orchestrator owns, as this runtime has learnt them,
+/// remembered on disk ([`CLUSTER_NETWORKS_FILE`]). Ids only ever join: an
+/// orchestrator that restarts reports an empty or partial registry and one
+/// that cannot be reached reports nothing, and neither makes a cluster
+/// network (the shared brain's included) a local one. Only the operator
+/// releases an id ([`LOCAL_NETWORKS_ENV`]).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ClusterNetworkSet {
+    /// [`CLUSTER_NETWORKS_FORMAT`]; absent (0) in an older release's file.
+    #[serde(default)]
+    format: u32,
+    ids: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    retired: std::collections::BTreeSet<String>,
+    /// When the set was decided (0: not yet).
+    refreshed_at_ms: u64,
+    #[serde(skip)]
+    refresh_in_flight: bool,
+    #[serde(skip)]
+    last_attempt_ms: u64,
+    /// A refresh failed while nothing is known: logged once.
+    #[serde(skip)]
+    failed_once: bool,
+    /// When an older orchestrator first answered running nothing, while
+    /// the set is not decided (see [`CLUSTER_NETWORKS_EMPTY_CONFIRM_MS`]).
+    #[serde(skip)]
+    empty_since_ms: Option<u64>,
+}
+
+impl ClusterNetworkSet {
+    /// The set remembered in `bytes` (the file's contents). An older
+    /// release's file seeds the ids but leaves the set undecided.
+    fn remembered(bytes: &[u8]) -> Self {
+        let Ok(mut set) = serde_json::from_slice::<Self>(bytes) else {
+            return Self::default();
+        };
+        if set.format != CLUSTER_NETWORKS_FORMAT {
+            if set.refreshed_at_ms > 0 {
+                nm_log!(
+                    "[info] runtime: {} is from an older release: its {} networks stay the cluster's, and no workspace is stepped until the orchestrator answers",
+                    CLUSTER_NETWORKS_FILE,
+                    set.ids.len() + set.retired.len()
+                );
+            }
+            set.refreshed_at_ms = 0;
+        }
+        set.format = CLUSTER_NETWORKS_FORMAT;
+        set
+    }
+
+    /// Whether this runtime knows which networks the orchestrator owns: it
+    /// has answered (now, or before a restart, remembered on disk). Until
+    /// then nothing is stepped, so a web UI that starts while the
+    /// orchestrator is unreachable or restarting never steps or writes a
+    /// cluster network's copy.
+    fn decided(&self) -> bool {
+        self.refreshed_at_ms > 0
+    }
+
+    /// Whether `network_id` is the orchestrator's (never stepped or saved
+    /// here), unless the operator released it.
+    fn owns(&self, network_id: &str, released: &std::collections::BTreeSet<String>) -> bool {
+        (self.ids.contains(network_id) || self.retired.contains(network_id))
+            && !released.contains(network_id)
+    }
+
+    /// Take in one answer: its ids always join. It decides the set only
+    /// when the orchestrator says its startup networks are known, or, from
+    /// an older orchestrator, when it runs a network or has run none for
+    /// [`CLUSTER_NETWORKS_EMPTY_CONFIRM_MS`]. Returns whether the
+    /// remembered set changed.
+    fn merge(&mut self, view: ClusterView, now_ms: u64) -> bool {
+        // Written from here on in this release's format.
+        self.format = CLUSTER_NETWORKS_FORMAT;
+        let before = (self.ids.len(), self.retired.len(), self.decided());
+        let decides = match view.startup_networks_known {
+            Some(known) => {
+                self.empty_since_ms = None;
+                known
+            }
+            None if view.running.is_empty() => {
+                let since = *self.empty_since_ms.get_or_insert(now_ms);
+                now_ms.saturating_sub(since) >= CLUSTER_NETWORKS_EMPTY_CONFIRM_MS
+            }
+            None => {
+                self.empty_since_ms = None;
+                true
+            }
+        };
+        self.ids.extend(view.running);
+        self.retired.extend(view.retired);
+        if decides || self.decided() {
+            self.refreshed_at_ms = now_ms.max(1);
+        }
+        before != (self.ids.len(), self.retired.len(), self.decided())
+    }
+
+    /// A refresh failed: an empty run of answers starts again.
+    fn refresh_failed(&mut self) {
+        self.empty_since_ms = None;
+        self.failed_once = true;
+    }
+}
+
+/// The ids released by the operator ([`LOCAL_NETWORKS_ENV`]).
+fn released_local_networks() -> std::collections::BTreeSet<String> {
+    std::env::var(LOCAL_NETWORKS_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1`: step and save the local copy of
+/// cluster networks as before D7 (rollback only).
+fn step_cluster_networks_locally() -> bool {
+    std::env::var("NM_RUNTIME_STEP_CLUSTER_NETWORKS").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// The networks the orchestrator at `addr` runs, is building and retired.
+async fn orchestrator_network_ids(addr: &str) -> anyhow::Result<ClusterView> {
+    let endpoint = crate::management::grpc_client_endpoint(&normalize_grpc_addr(addr))
+        .map_err(|error| anyhow!(error))
+        .context("invalid orchestrator endpoint")?
+        .connect_timeout(AUTOSCALER_CONNECT_TIMEOUT)
+        .timeout(AUTOSCALER_TELEMETRY_TIMEOUT);
+    let mut client = DistributedNeuromorphicClient::connect(endpoint)
+        .await
+        .context("failed to connect to the orchestrator")?;
+    let mut request = Request::new(StatusRequest {});
+    // The same token the web UI's own orchestrator calls use.
+    if let Some(token) = std::env::var("NM_ORCHESTRATOR_BEARER_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("NM_MANAGEMENT_BEARER_TOKEN").ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        let token = token
+            .strip_prefix("Bearer ")
+            .or_else(|| token.strip_prefix("bearer "))
+            .unwrap_or(&token)
+            .to_owned();
+        let metadata = format!("Bearer {token}")
+            .parse()
+            .map_err(|error| anyhow!("invalid orchestrator bearer token: {error}"))?;
+        request.metadata_mut().insert("authorization", metadata);
+    }
+    let status = client
+        .get_system_status(request)
+        .await
+        .context("failed to query orchestrator status")?
+        .into_inner();
+    Ok(cluster_network_ids(status))
+}
+
+/// The networks a web UI leaves to the orchestrator: those it runs, those
+/// it is still building at its start, those it holds owner backups of (a
+/// worker reporting one registers it later), and those it retired. A network
+/// that only ever registers from a worker's report and has no backup yet is
+/// not known until it registers. A retired
+/// network's local copy is never stepped or saved either, so it cannot come
+/// back from the web UI's workspace file.
+fn cluster_network_ids(status: StatusResponse) -> ClusterView {
+    let named = |ids: Vec<String>| {
+        ids.into_iter()
+            .filter(|network_id| !network_id.trim().is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    ClusterView {
+        running: named(
+            status
+                .networks
+                .into_iter()
+                .map(|network| network.network_id)
+                .chain(
+                    status
+                        .startup_pending
+                        .into_iter()
+                        .map(|pending| pending.network_id),
+                )
+                .chain(status.backed_up_networks)
+                .collect(),
+        ),
+        retired: named(status.retired_networks),
+        startup_networks_known: status.startup_networks_known,
+    }
 }
 
 impl RuntimeManager {
+    /// Ask the orchestrator which networks it runs, at most every
+    /// [`CLUSTER_NETWORKS_REFRESH_MS`], off the scheduler tick. Failures
+    /// keep the last known set (also remembered on disk).
+    fn refresh_cluster_networks(&self, now: u64) {
+        if step_cluster_networks_locally() {
+            return;
+        }
+        let Some(addr) = self
+            .config
+            .orchestrator_addr
+            .as_ref()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        else {
+            return;
+        };
+        {
+            let mut set = lock_ignoring_poison(&self.cluster_networks);
+            if set.refresh_in_flight
+                || now.saturating_sub(set.last_attempt_ms) < CLUSTER_NETWORKS_REFRESH_MS
+            {
+                return;
+            }
+            set.refresh_in_flight = true;
+            set.last_attempt_ms = now;
+        }
+        let shared = self.cluster_networks.clone();
+        let path = self
+            .config
+            .root_dir
+            .join(COORDINATION_DIR)
+            .join(CLUSTER_NETWORKS_FILE);
+        tokio::spawn(async move {
+            let fetched = orchestrator_network_ids(&addr).await;
+            let changed = {
+                let mut set = lock_ignoring_poison(&shared);
+                set.refresh_in_flight = false;
+                match fetched {
+                    Ok(view) => set
+                        .merge(view, now_ms())
+                        .then(|| serde_json::to_vec_pretty(&*set)),
+                    Err(error) => {
+                        if !set.decided() && !set.failed_once {
+                            nm_err!(
+                                "[warn] runtime: the orchestrator cannot be reached and no cluster networks are remembered: no workspace is stepped until it answers ({}=1 steps every copy locally)",
+                                "NM_RUNTIME_STEP_CLUSTER_NETWORKS"
+                            );
+                        }
+                        set.refresh_failed();
+                        nm_err!(
+                            "[warn] runtime: orchestrator networks not refreshed (keeping {} known): {:#}",
+                            set.ids.len() + set.retired.len(),
+                            error
+                        );
+                        None
+                    }
+                }
+            };
+            if let Some(Ok(bytes)) = changed {
+                let _ = tokio::task::spawn_blocking(move || atomic_write(&path, &bytes)).await;
+            }
+        });
+    }
+
+    /// Mark the workspaces whose network the orchestrator runs. Returns
+    /// whether the set is known (see [`ClusterNetworkSet::decided`]).
+    fn apply_cluster_networks(&self, handles: &[Arc<WorkspaceHandle>]) -> bool {
+        let enabled = self.cluster_set_enabled();
+        let released = released_local_networks();
+        let set = lock_ignoring_poison(&self.cluster_networks);
+        for handle in handles {
+            let cluster_run = enabled && set.owns(&handle.key.workspace_id, &released);
+            if handle.cluster_run.swap(cluster_run, Ordering::SeqCst) != cluster_run {
+                handle.cluster_run_logged.store(false, Ordering::SeqCst);
+                if !cluster_run {
+                    nm_log!(
+                        "[info] runtime workspace '{}' is stepped and saved locally ({} or the cluster's own rollback switch)",
+                        handle.key.workspace_id,
+                        LOCAL_NETWORKS_ENV
+                    );
+                }
+            }
+        }
+        !enabled || set.decided()
+    }
+
+    /// Whether this runtime leaves the orchestrator's networks to it.
+    fn cluster_set_enabled(&self) -> bool {
+        self.cluster_gate.enabled()
+    }
+
+    /// Refuse to step or write a copy while the cluster's networks are not
+    /// known yet: any copy may be one of the orchestrator's (the shutdown
+    /// flush included).
+    fn ensure_cluster_networks_known(&self, workspace_id: &str) -> anyhow::Result<()> {
+        if self.cluster_set_enabled() && !lock_ignoring_poison(&self.cluster_networks).decided() {
+            return Err(anyhow!(
+                "workspace '{workspace_id}' is not stepped or written until the orchestrator says which networks it runs"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn set_cluster_networks_for_test(&self, ids: &[&str]) {
+        let mut set = lock_ignoring_poison(&self.cluster_networks);
+        set.ids = ids.iter().map(|id| (*id).to_owned()).collect();
+        set.refreshed_at_ms = now_ms();
+        set.last_attempt_ms = u64::MAX;
+    }
+
     pub async fn new(config: RuntimeConfig) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(config.root_dir.join("users")).with_context(|| {
             format!(
@@ -1341,6 +1944,16 @@ impl RuntimeManager {
                 })
             };
 
+        let cluster_networks = Arc::new(Mutex::new(
+            std::fs::read(
+                config
+                    .root_dir
+                    .join(COORDINATION_DIR)
+                    .join(CLUSTER_NETWORKS_FILE),
+            )
+            .map(|bytes| ClusterNetworkSet::remembered(&bytes))
+            .unwrap_or_default(),
+        ));
         let (stop_tx, stop_rx) = watch::channel(false);
         let manager = Arc::new(Self {
             autoscaler_report: Arc::new(RwLock::new(AutoscalerReport {
@@ -1367,7 +1980,8 @@ impl RuntimeManager {
             })),
             autoscaler_in_flight: Arc::new(AtomicBool::new(false)),
             semaphore: Arc::new(Semaphore::new(config.local_worker_limit.max(1))),
-            workspaces: RwLock::new(HashMap::new()),
+            workspaces: Arc::new(RwLock::new(HashMap::new())),
+            import_admission: Arc::new(ImportAdmission::from_env()),
             autoscaler,
             load_existing_lock: AsyncMutex::new(()),
             display_projection_slot: Arc::new(Semaphore::new(1)),
@@ -1376,6 +1990,14 @@ impl RuntimeManager {
             last_autoscaler_ms: AtomicU64::new(0),
             #[cfg(feature = "sysinfo")]
             system: tokio::sync::Mutex::new(sysinfo::System::new()),
+            cluster_networks: cluster_networks.clone(),
+            cluster_gate: Arc::new(ClusterGate {
+                orchestrator_configured: config
+                    .orchestrator_addr
+                    .as_deref()
+                    .is_some_and(|addr| !addr.trim().is_empty()),
+                set: cluster_networks,
+            }),
             config,
             stop_tx,
         });
@@ -1613,6 +2235,11 @@ impl RuntimeManager {
                 dir.display()
             ));
         }
+        if let Some(reason) = self.cluster_gate.write_refusal(&requested_id) {
+            return Err(anyhow!(
+                "workspace '{requested_id}' is not created here: {reason}"
+            ));
+        }
 
         // Refuse an oversized hosted brain before allocating it.
         if let Some(config_json) = req.config_json.as_deref() {
@@ -1667,6 +2294,14 @@ impl RuntimeManager {
             status_cache: RwLock::new(status),
             activity_cache: RwLock::new(activity),
             pending_sensory: Mutex::new(VecDeque::new()),
+            cluster_run: AtomicBool::new(self.cluster_gate.owns(&key.workspace_id)),
+            cluster_run_logged: AtomicBool::new(false),
+            cluster: self.cluster_gate.clone(),
+            imports: Mutex::new(Vec::new()),
+            last_import: Mutex::new(None),
+            engine_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            import_gate: Mutex::new(None),
         });
 
         self.persist_workspace_files(&handle, &snapshot_json, true)
@@ -1693,6 +2328,10 @@ impl RuntimeManager {
             .get(&key)
             .cloned()
             .ok_or_else(|| anyhow!("workspace '{}' was not found", workspace_id))?;
+        // A cluster network's workspace (the shared brain's, say), or any
+        // while the cluster's networks are not known yet, is not deleted
+        // here: nothing of it is changed.
+        handle.ensure_writable()?;
         {
             let mut manifest = handle.manifest.write().await;
             manifest.desired_running = false;
@@ -2212,6 +2851,13 @@ impl RuntimeManager {
 
     /// Import a config or snapshot, keeping the network within a hosted
     /// plan's neuron cap. A refused import restores the last persisted state.
+    ///
+    /// The import runs as a task of its own ([`WorkspaceImportJob`]): it
+    /// builds the new engine without the workspace lease or its engine lock,
+    /// then swaps it in and persists it under the lease. This future only
+    /// waits for that task, so a dropped request (a client or proxy timeout)
+    /// does not throw away a finished build; the workspace detail shows the
+    /// import's progress and, once it ends, its outcome (`last_import`).
     pub async fn import_workspace_json_with_limits(
         &self,
         user_id: &str,
@@ -2219,67 +2865,185 @@ impl RuntimeManager {
         req: WorkspaceImportRequest,
         limits: WorkspaceLimits,
     ) -> anyhow::Result<WorkspaceDetailResponse> {
+        self.import_workspace_json_charged(user_id, workspace_id, req, limits, None)
+            .await
+    }
+
+    /// [`Self::import_workspace_json_with_limits`], paid for by `charge`.
+    /// The import job charges once, when the import commits under the
+    /// lease ([`ImportCharge`]), whether or not this request is still
+    /// waiting. A cancelled, conflicting, memory-refused or deleted-workspace
+    /// import is not charged. A failed charge is [`ImportChargeFailed`] and
+    /// installs nothing.
+    pub async fn import_workspace_json_charged(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        mut req: WorkspaceImportRequest,
+        limits: WorkspaceLimits,
+        charge: Option<Arc<dyn ImportCharge>>,
+    ) -> anyhow::Result<WorkspaceDetailResponse> {
+        if req.kind == Some(EnginePayloadKind::Sonata) {
+            // Read and map the circuit on a blocking thread before taking the
+            // workspace lease: a large circuit never holds up a running
+            // network. Paths are confined to the operator's SONATA root.
+            let request = std::mem::take(&mut req.payload_json);
+            let converted = tokio::task::spawn_blocking(move || {
+                crate::sonata::convert_from_request_json(&request)
+            })
+            .await
+            .context("SONATA conversion task failed")??;
+            req.payload_json = converted.snapshot_json;
+            req.kind = Some(EnginePayloadKind::Snapshot);
+        }
         if req.kind != Some(EnginePayloadKind::Snapshot) {
             crate::engine::check_config_neuron_cap(&req.payload_json, limits.max_total_neurons)?;
         }
         let handle = self.workspace_handle(user_id, workspace_id).await?;
-        let _lease = self
-            .acquire_workspace_lease(&handle, Duration::from_secs(2))
-            .await?;
-        let handle_for_import = handle.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut engine = handle_for_import
-                .engine
-                .lock()
-                .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-            let previous_spec = engine.spec().clone();
-            if let Some(model) = req.neuron_model.as_deref() {
-                engine.set_neuron_model_name(model)?;
-            }
-            if let Some(learning_rule) = req.learning_rule.as_deref() {
-                engine.set_learning_rule_name(learning_rule)?;
-            }
-            engine.import_payload_json(
-                &req.payload_json,
-                req.kind.unwrap_or(EnginePayloadKind::Auto),
-            )?;
-            if let Err(err) = engine.apply_neuron_cap(limits.max_total_neurons) {
-                *engine = restore_persisted_engine(&handle_for_import, previous_spec)?;
-                return Err(err);
-            }
-
-            let snapshot_json = engine.export_snapshot_json()?;
-            {
-                let status = engine.status();
-                let activity = engine.activity();
-                *handle_for_import.status_cache.blocking_write() = status;
-                *handle_for_import.activity_cache.blocking_write() = activity;
-            }
-            {
-                let mut manifest = handle_for_import.manifest.blocking_write();
-                manifest.updated_at_ms = now_ms();
-                manifest.engine = engine.spec().clone();
-                if req.auto_start.unwrap_or(false) {
-                    manifest.desired_running = true;
-                } else {
-                    manifest.desired_running = false;
-                }
-                manifest.last_saved_at_ms = Some(now_ms());
-            }
-
-            handle_for_import
-                .running
-                .store(req.auto_start.unwrap_or(false), Ordering::SeqCst);
-            persist_handle_files(
-                &handle_for_import,
-                &snapshot_json,
-                req.replace_baseline.unwrap_or(false),
-            )
-        })
-        .await
-        .context("workspace import task failed")??;
-
+        // Nothing is built for a copy that would never be written.
+        handle.ensure_writable()?;
+        let job_id = new_import_job_id();
+        let job = WorkspaceImportJob {
+            handle: handle.clone(),
+            workspaces: self.workspaces.clone(),
+            admission: self.import_admission.clone(),
+            req: Arc::new(req),
+            limits,
+            retry: Duration::from_millis(self.config.tick_interval_ms.max(5)),
+            charge: charge.map(|hook| JobCharge::new(hook, job_id.clone())),
+            job_id,
+        };
+        tokio::spawn(job.run())
+            .await
+            .context("workspace import task failed")??;
         Ok(handle.detail().await)
+    }
+
+    /// Cancel the user imports being prepared for a workspace. Returns
+    /// whether one was cancelled; then the running network is never replaced
+    /// by it. Returns `false` when there is none or it already committed.
+    /// Repeat, Reset and disk refreshes are not cancelled.
+    pub async fn cancel_workspace_import(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+    ) -> anyhow::Result<bool> {
+        let handle = self.workspace_handle(user_id, workspace_id).await?;
+        Ok(handle.cancel_user_imports())
+    }
+
+    /// Repeat or Reset: the baseline snapshot imported into a new engine
+    /// without the workspace lease or its engine lock, then installed under
+    /// the lease. The baseline is checked again under the lease: if it was
+    /// replaced (an import with `replace_baseline`) or the engine changed
+    /// while it was built, it is built again from the current file, so the
+    /// installed engine is the baseline as it is under the lease.
+    async fn reset_to_baseline(
+        &self,
+        handle: &Arc<WorkspaceHandle>,
+        run_after: bool,
+    ) -> anyhow::Result<()> {
+        const ATTEMPTS: usize = 3;
+        let retry = Duration::from_millis(self.config.tick_interval_ms.max(5));
+        let registration = ImportRegistration::begin(handle, WorkspaceImportKind::Baseline);
+        let control = registration.control().clone();
+        for attempt in 1..=ATTEMPTS {
+            let generation = handle.engine_generation();
+            let baseline_path = handle.baseline_snapshot_path();
+            let estimate = {
+                let path = baseline_path.clone();
+                tokio::task::spawn_blocking(move || estimate_snapshot_file_import_bytes(&path))
+                    .await
+                    .context("workspace baseline estimate task failed")?
+            };
+            let permit = match estimate {
+                Some(bytes) => {
+                    self.import_admission
+                        .admit(
+                            &format!("baseline of workspace '{}'", handle.key.workspace_id),
+                            bytes,
+                            &control,
+                        )
+                        .await?
+                }
+                None => None,
+            };
+            let prepared = {
+                let handle = handle.clone();
+                let control = control.clone();
+                tokio::task::spawn_blocking(move || prepare_workspace_baseline(&handle, &control))
+                    .await
+                    .context("workspace baseline import task failed")??
+            };
+            let lease = acquire_import_lease(handle, &control, retry).await?;
+            let current = {
+                let path = baseline_path.clone();
+                tokio::task::spawn_blocking(move || FileIdentity::of_path(&path))
+                    .await
+                    .context("workspace baseline check task failed")??
+            };
+            let baseline_id = prepared.as_ref().and_then(|(_, id)| *id);
+            if current != baseline_id || handle.engine_generation() != generation {
+                drop(lease);
+                drop_off_lock(prepared.map(|(engine, _)| engine)).await;
+                drop(permit);
+                if attempt == ATTEMPTS {
+                    return Err(WorkspaceImportConflict(format!(
+                        "the baseline or the network of workspace '{}' kept changing during Reset/Repeat; try again",
+                        handle.key.workspace_id
+                    ))
+                    .into());
+                }
+                continue;
+            }
+            let handle_for_reset = handle.clone();
+            let control_for_reset = control.clone();
+            let replaced =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
+                    let mut engine = handle_for_reset
+                        .engine
+                        .lock()
+                        .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
+                    control_for_reset.commit()?;
+                    let replaced = match prepared {
+                        Some((prepared, _)) => Some(engine.install(prepared)),
+                        None => {
+                            engine.reset_from_spec()?;
+                            None
+                        }
+                    };
+                    handle_for_reset.note_engine_changed();
+                    *handle_for_reset.status_cache.blocking_write() = engine.status();
+                    *handle_for_reset.activity_cache.blocking_write() = engine.activity();
+                    {
+                        let mut manifest = handle_for_reset.manifest.blocking_write();
+                        manifest.desired_running = run_after;
+                        manifest.updated_at_ms = now_ms();
+                        manifest.last_saved_at_ms = Some(now_ms());
+                        manifest.engine = engine.spec().clone();
+                    }
+                    handle_for_reset
+                        .resume_suppressed
+                        .store(false, Ordering::SeqCst);
+                    handle_for_reset.running.store(run_after, Ordering::SeqCst);
+                    // Written from the engine, held here, as it is serialised.
+                    let persisted = persist_handle_files(
+                        &handle_for_reset,
+                        SnapshotSource::Engine(&engine),
+                        false,
+                    );
+                    drop(engine);
+                    persisted.map(|()| replaced)
+                })
+                .await
+                .context("workspace reset task failed")??;
+            // Stepping resumes before the replaced network is freed.
+            drop(lease);
+            drop_off_lock(replaced).await;
+            drop(permit);
+            return Ok(());
+        }
+        unreachable!("the last attempt returns")
     }
 
     pub async fn control_workspace(
@@ -2289,6 +3053,26 @@ impl RuntimeManager {
         action: WorkspaceControlAction,
     ) -> anyhow::Result<WorkspaceDetailResponse> {
         let handle = self.workspace_handle(user_id, workspace_id).await?;
+        if handle.runs_in_cluster()
+            && !matches!(
+                action,
+                WorkspaceControlAction::Start | WorkspaceControlAction::Stop
+            )
+        {
+            // Reset, New, Repeat, Save and Step would only change (and
+            // write) this process's unused copy of a cluster network.
+            return Err(anyhow!(
+                "workspace '{}' runs in the cluster: use the cluster controls ({:?} is refused for the local copy)",
+                handle.key.workspace_id,
+                action
+            ));
+        }
+        if !matches!(
+            action,
+            WorkspaceControlAction::Start | WorkspaceControlAction::Stop
+        ) {
+            self.ensure_cluster_networks_known(&handle.key.workspace_id)?;
+        }
         match action {
             WorkspaceControlAction::Start => {
                 {
@@ -2311,76 +3095,12 @@ impl RuntimeManager {
                 self.persist_manifest_only(&handle).await?;
             }
             WorkspaceControlAction::Repeat => {
-                let _lease = self
-                    .acquire_workspace_lease(&handle, Duration::from_secs(2))
-                    .await?;
-                let handle_for_reset = handle.clone();
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let baseline_path = handle_for_reset.baseline_snapshot_path();
-                    let mut engine = handle_for_reset
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-                    if let Some(baseline_file) = open_file_if_exists(&baseline_path)? {
-                        engine
-                            .import_snapshot_reader(&mut std::io::BufReader::new(baseline_file))?;
-                    } else {
-                        engine.reset_from_spec()?;
-                    }
-                    let snapshot_json = engine.export_snapshot_json()?;
-                    *handle_for_reset.status_cache.blocking_write() = engine.status();
-                    *handle_for_reset.activity_cache.blocking_write() = engine.activity();
-                    {
-                        let mut manifest = handle_for_reset.manifest.blocking_write();
-                        manifest.desired_running = true;
-                        manifest.updated_at_ms = now_ms();
-                        manifest.last_saved_at_ms = Some(now_ms());
-                        manifest.engine = engine.spec().clone();
-                    }
-                    handle_for_reset
-                        .resume_suppressed
-                        .store(false, Ordering::SeqCst);
-                    handle_for_reset.running.store(true, Ordering::SeqCst);
-                    persist_handle_files(&handle_for_reset, &snapshot_json, false)
-                })
-                .await
-                .context("workspace repeat task failed")??;
+                // The baseline is built into a new engine before the lease
+                // is taken, so the workspace keeps stepping meanwhile.
+                self.reset_to_baseline(&handle, true).await?;
             }
             WorkspaceControlAction::Reset => {
-                let _lease = self
-                    .acquire_workspace_lease(&handle, Duration::from_secs(2))
-                    .await?;
-                let handle_for_reset = handle.clone();
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let baseline_path = handle_for_reset.baseline_snapshot_path();
-                    let mut engine = handle_for_reset
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-                    if let Some(baseline_file) = open_file_if_exists(&baseline_path)? {
-                        engine
-                            .import_snapshot_reader(&mut std::io::BufReader::new(baseline_file))?;
-                    } else {
-                        engine.reset_from_spec()?;
-                    }
-                    let snapshot_json = engine.export_snapshot_json()?;
-                    *handle_for_reset.status_cache.blocking_write() = engine.status();
-                    *handle_for_reset.activity_cache.blocking_write() = engine.activity();
-                    {
-                        let mut manifest = handle_for_reset.manifest.blocking_write();
-                        manifest.desired_running = false;
-                        manifest.updated_at_ms = now_ms();
-                        manifest.last_saved_at_ms = Some(now_ms());
-                        manifest.engine = engine.spec().clone();
-                    }
-                    handle_for_reset
-                        .resume_suppressed
-                        .store(false, Ordering::SeqCst);
-                    handle_for_reset.running.store(false, Ordering::SeqCst);
-                    persist_handle_files(&handle_for_reset, &snapshot_json, false)
-                })
-                .await
-                .context("workspace reset task failed")??;
+                self.reset_to_baseline(&handle, false).await?;
             }
             WorkspaceControlAction::New => {
                 let _lease = self
@@ -2404,10 +3124,14 @@ impl RuntimeManager {
                         manifest.last_saved_at_ms = Some(now_ms());
                         manifest.engine = engine.spec().clone();
                     }
-                    *handle_for_new
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("workspace engine lock poisoned"))? = engine;
+                    {
+                        let mut live = handle_for_new
+                            .engine
+                            .lock()
+                            .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
+                        *live = engine;
+                        handle_for_new.note_engine_changed();
+                    }
                     *handle_for_new.status_cache.blocking_write() = status;
                     *handle_for_new.activity_cache.blocking_write() = activity;
                     handle_for_new
@@ -2512,6 +3236,8 @@ impl RuntimeManager {
             let guard = self.workspaces.read().await;
             guard.values().cloned().collect::<Vec<_>>()
         };
+        self.refresh_cluster_networks(now);
+        let cluster_networks_known = self.apply_cluster_networks(&handles);
 
         let total_users = handles
             .iter()
@@ -2605,7 +3331,18 @@ impl RuntimeManager {
         }
 
         for handle in handles {
+            // Every handle, every pass (paused, run by the cluster, waiting
+            // for the cluster view or a lease): a given-back GPU manager is
+            // dropped as soon as its engine is free (try-lock, never waits).
+            handle.release_stale_device();
             if !handle.running.load(Ordering::SeqCst) {
+                continue;
+            }
+            if !cluster_networks_known {
+                continue;
+            }
+            if handle.runs_in_cluster() {
+                handle.note_cluster_run("neither stepped nor written to latest.snapshot.json");
                 continue;
             }
             if handle
@@ -2707,6 +3444,13 @@ impl RuntimeManager {
     }
 
     async fn step_workspace_once(&self, handle: Arc<WorkspaceHandle>) -> anyhow::Result<()> {
+        if handle.runs_in_cluster() {
+            return Err(anyhow!(
+                "workspace '{}' runs in the cluster: step it through the cluster controls",
+                handle.key.workspace_id
+            ));
+        }
+        self.ensure_cluster_networks_known(&handle.key.workspace_id)?;
         let _lease = self
             .acquire_workspace_lease(&handle, Duration::from_secs(2))
             .await?;
@@ -2729,12 +3473,11 @@ impl RuntimeManager {
                 manifest.updated_at_ms = now_ms();
                 manifest.engine = engine.spec().clone();
             }
-            let snapshot_json = engine.export_snapshot_json()?;
             {
                 let mut manifest = handle_for_step.manifest.blocking_write();
                 manifest.last_saved_at_ms = Some(now_ms());
             }
-            persist_handle_files(&handle_for_step, &snapshot_json, false)
+            persist_handle_files(&handle_for_step, SnapshotSource::Engine(&engine), false)
         })
         .await
         .context("workspace step task failed")??;
@@ -2742,6 +3485,12 @@ impl RuntimeManager {
     }
 
     async fn save_workspace_handle(&self, handle: Arc<WorkspaceHandle>) -> anyhow::Result<()> {
+        if handle.runs_in_cluster() {
+            // Nothing of this process's to save (shutdown flush included).
+            handle.note_cluster_run("neither stepped nor written to latest.snapshot.json");
+            return Ok(());
+        }
+        self.ensure_cluster_networks_known(&handle.key.workspace_id)?;
         let _lease = self
             .acquire_workspace_lease(&handle, Duration::from_secs(2))
             .await?;
@@ -2751,14 +3500,13 @@ impl RuntimeManager {
                 .engine
                 .lock()
                 .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-            let snapshot_json = engine.export_snapshot_json()?;
             {
                 let mut manifest = handle_for_save.manifest.blocking_write();
                 manifest.updated_at_ms = now_ms();
                 manifest.last_saved_at_ms = Some(now_ms());
                 manifest.engine = engine.spec().clone();
             }
-            persist_handle_files(&handle_for_save, &snapshot_json, false)
+            persist_handle_files(&handle_for_save, SnapshotSource::Engine(&engine), false)
         })
         .await
         .context("workspace save task failed")??;
@@ -3000,6 +3748,9 @@ impl RuntimeManager {
             let resume_suppressed =
                 !self.config.resume_existing_workspaces && manifest.desired_running;
             let loaded_key = key.clone();
+            // Known from the first request on, not from the next scheduler
+            // tick: a control or import right after a restart is refused.
+            let cluster_run = self.cluster_gate.owns(&key.workspace_id);
             let handle = Arc::new(WorkspaceHandle {
                 key,
                 dir: workspace_dir.clone(),
@@ -3013,10 +3764,26 @@ impl RuntimeManager {
                 status_cache: RwLock::new(status),
                 activity_cache: RwLock::new(activity),
                 pending_sensory: Mutex::new(VecDeque::new()),
+                cluster_run: AtomicBool::new(cluster_run),
+                cluster_run_logged: AtomicBool::new(false),
+                cluster: self.cluster_gate.clone(),
+                imports: Mutex::new(Vec::new()),
+                last_import: Mutex::new(None),
+                engine_generation: AtomicU64::new(0),
+                #[cfg(test)]
+                import_gate: Mutex::new(None),
             });
             // The files as loaded are this process's own from now on.
             *lock_ignoring_poison(&handle.persist.own_snapshot) = snapshot_id;
             *lock_ignoring_poison(&handle.persist.own_manifest) = manifest_id;
+            let migrated_snapshot_json = match (migrated_snapshot_json, handle.write_refusal()) {
+                (Some(_), Some(reason)) => {
+                    // Migrated in memory only: the next load repeats it.
+                    handle.note_not_written(reason);
+                    None
+                }
+                (migrated, _) => migrated,
+            };
             if let Some(snapshot_json) = migrated_snapshot_json {
                 let handle_for_persist = handle.clone();
                 let workspace_id = manifest.workspace_id.clone();
@@ -3171,6 +3938,635 @@ fn normalize_principal(principal: &str) -> anyhow::Result<String> {
     Ok(principal.to_string())
 }
 
+/// Why a workspace snapshot import was not prepared.
+enum PrepareError {
+    /// The payload does not import as a snapshot; an `auto` import then
+    /// tries it as a config.
+    NotASnapshot(anyhow::Error),
+    /// The workspace refuses it (unknown model or rule, neuron cap), or the
+    /// import was cancelled.
+    Refused(anyhow::Error),
+}
+
+/// The workspace's network changed (another import, Reset, Repeat, New or a
+/// disk refresh) while an import was being built, so the import was not
+/// installed over it.
+#[derive(Debug)]
+pub struct WorkspaceImportConflict(pub String);
+
+impl std::fmt::Display for WorkspaceImportConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceImportConflict {}
+
+/// The workspace was deleted while an import was being built.
+#[derive(Debug)]
+pub struct WorkspaceDeleted(pub String);
+
+impl std::fmt::Display for WorkspaceDeleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "workspace '{}' was deleted during the import", self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceDeleted {}
+
+/// An import refused because the host has no memory for the new engine
+/// next to the running one.
+#[derive(Debug)]
+pub struct ImportMemoryRefused(pub String);
+
+impl std::fmt::Display for ImportMemoryRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ImportMemoryRefused {}
+
+/// An import that committed but could not be charged: nothing was
+/// installed.
+#[derive(Debug)]
+pub struct ImportChargeFailed(pub String);
+
+impl std::fmt::Display for ImportChargeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the import could not be charged: {}", self.0)
+    }
+}
+
+impl std::error::Error for ImportChargeFailed {}
+
+/// How a workspace import is paid for
+/// ([`RuntimeManager::import_workspace_json_charged`]).
+///
+/// The import job charges at most once, after the import commits under the
+/// workspace lease and before anything is installed. So a cancelled,
+/// conflicting, memory-refused or deleted-workspace import is never charged,
+/// and an import whose request was dropped is charged like any other.
+/// `job_id` is unique per import job: use it as the billing request id, so
+/// that a repeated call for the same job cannot charge twice.
+pub trait ImportCharge: Send + Sync {
+    /// Charge import job `job_id`.
+    fn charge(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
+
+    /// Give back the charge of job `job_id`: it committed and was charged,
+    /// but did not install (a config that failed to apply).
+    fn refund(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, ()>;
+}
+
+/// The state of one import job's charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChargeState {
+    Uncharged,
+    Charged,
+    Refunded,
+}
+
+/// One import job's charge: made at most once, refunded at most once.
+struct JobCharge {
+    hook: Arc<dyn ImportCharge>,
+    job_id: String,
+    state: tokio::sync::Mutex<ChargeState>,
+}
+
+impl JobCharge {
+    fn new(hook: Arc<dyn ImportCharge>, job_id: String) -> Self {
+        Self {
+            hook,
+            job_id,
+            state: tokio::sync::Mutex::new(ChargeState::Uncharged),
+        }
+    }
+
+    /// Charge the job unless it was charged already.
+    async fn charge(&self) -> anyhow::Result<()> {
+        let mut state = self.state.lock().await;
+        match *state {
+            ChargeState::Charged => Ok(()),
+            ChargeState::Refunded => Err(anyhow!(
+                "import job {} was refunded; it is not charged again",
+                self.job_id
+            )),
+            ChargeState::Uncharged => {
+                self.hook
+                    .charge(&self.job_id)
+                    .await
+                    .map_err(|err| ImportChargeFailed(format!("{err:#}")))?;
+                *state = ChargeState::Charged;
+                Ok(())
+            }
+        }
+    }
+
+    /// Refund the job if it was charged and not refunded yet.
+    async fn refund(&self) {
+        let mut state = self.state.lock().await;
+        if *state == ChargeState::Charged {
+            self.hook.refund(&self.job_id).await;
+            *state = ChargeState::Refunded;
+        }
+    }
+
+    async fn charged(&self) -> bool {
+        *self.state.lock().await == ChargeState::Charged
+    }
+}
+
+/// A new import job id, unique across the process and its restarts.
+fn new_import_job_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        now_ms(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// An import builds its engine next to the running one, so its memory peak
+/// adds to the host's. Imports are admitted against the host's memory
+/// headroom, and large ones (at least `NM_IMPORT_LARGE_MB`, default 256 MB
+/// estimated) run one at a time per process; the others queue.
+struct ImportAdmission {
+    large: Arc<Semaphore>,
+    large_bytes: u64,
+    /// Tests: the headroom to admit against instead of the host's.
+    #[cfg(test)]
+    headroom_override: Mutex<Option<u64>>,
+}
+
+impl ImportAdmission {
+    fn from_env() -> Self {
+        let large_mb = std::env::var("NM_IMPORT_LARGE_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(256);
+        Self {
+            large: Arc::new(Semaphore::new(1)),
+            large_bytes: large_mb.saturating_mul(1024 * 1024),
+            #[cfg(test)]
+            headroom_override: Mutex::new(None),
+        }
+    }
+
+    /// Admit an import whose build needs about `bytes`: wait (cancellably)
+    /// for the large-import slot if it is large, then check the memory
+    /// headroom. Keep the returned permit until the replaced engine is freed.
+    async fn admit(
+        &self,
+        what: &str,
+        bytes: u64,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let permit = if bytes >= self.large_bytes {
+            let acquire = self.large.clone().acquire_owned();
+            tokio::pin!(acquire);
+            loop {
+                control.check()?;
+                tokio::select! {
+                    permit = &mut acquire => break Some(permit.context("import slot closed")?),
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        } else {
+            None
+        };
+        self.check_memory(what, bytes)?;
+        Ok(permit)
+    }
+
+    fn check_memory(&self, what: &str, bytes: u64) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(headroom) = *lock_ignoring_poison(&self.headroom_override) {
+            if bytes > headroom {
+                return Err(ImportMemoryRefused(format!(
+                    "{what}: needs ~{} MB but only {} MB of memory headroom remain",
+                    bytes >> 20,
+                    headroom >> 20
+                ))
+                .into());
+            }
+            return Ok(());
+        }
+        crate::monitor::admit_allocation(what, bytes)
+            .map(drop)
+            .map_err(|message| ImportMemoryRefused(message).into())
+    }
+}
+
+/// Memory (bytes) importing a snapshot of `payload_bytes` adds: the decoded
+/// snapshot and the new engine at its peak, from the snapshot's metadata.
+/// `None` when the payload is not a snapshot (a config import).
+fn estimate_snapshot_import_bytes(payload: &[u8]) -> Option<u64> {
+    let meta = crate::runner::decode_snapshot_metadata_from_slice(payload).ok()?;
+    Some(crate::runner::estimate_runner_memory(&meta, payload.len() as u64).import_peak)
+}
+
+/// [`estimate_snapshot_import_bytes`] for a snapshot file (`None` without
+/// one), reading its metadata only.
+fn estimate_snapshot_file_import_bytes(path: &Path) -> Option<u64> {
+    let bytes = std::fs::metadata(path).ok()?.len();
+    let meta = crate::runner::decode_snapshot_metadata_from_path(path).ok()?;
+    Some(crate::runner::estimate_runner_memory(&meta, bytes).import_peak)
+}
+
+/// Free a replaced engine on a blocking thread, after every lock is released.
+async fn drop_off_lock(engine: Option<RunnerEngine>) {
+    if let Some(engine) = engine {
+        let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
+    }
+}
+
+/// The longest an import waits for the workspace lease after its build:
+/// a busy workspace delays the install but does not discard the build.
+const IMPORT_LEASE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest pause between attempts to take the lease for an import.
+const IMPORT_LEASE_MAX_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Take the workspace lease to install a built import: retries with backoff
+/// for up to [`IMPORT_LEASE_TIMEOUT`], stops when the import is cancelled,
+/// and never creates the workspace directory (a workspace deleted meanwhile
+/// stays deleted: [`WorkspaceDeleted`]).
+async fn acquire_import_lease(
+    handle: &Arc<WorkspaceHandle>,
+    control: &crate::runner::ImportControl,
+    retry: Duration,
+) -> anyhow::Result<WorkspaceLease> {
+    let started = tokio::time::Instant::now();
+    let mut wait = retry;
+    loop {
+        control.check()?;
+        if handle.persist.closed.load(Ordering::SeqCst) {
+            return Err(WorkspaceDeleted(handle.key.workspace_id.clone()).into());
+        }
+        if let Some(pause) = StepPause::try_claim(handle) {
+            let path = handle.lease_path();
+            let lease = tokio::task::spawn_blocking(move || try_acquire_existing_lease(&path))
+                .await
+                .context("lease acquisition task failed")?;
+            match lease {
+                Ok(Some(lease)) => {
+                    return Ok(WorkspaceLease {
+                        _lease: lease,
+                        _pause: pause,
+                    });
+                }
+                Ok(None) => drop(pause),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(WorkspaceDeleted(handle.key.workspace_id.clone()).into());
+                }
+                Err(err) => {
+                    return Err(anyhow!(
+                        "failed to acquire lease '{}': {}",
+                        handle.lease_path().display(),
+                        err
+                    ));
+                }
+            }
+        }
+        if started.elapsed() >= IMPORT_LEASE_TIMEOUT {
+            return Err(anyhow!(
+                "timed out after {} s waiting for workspace '{}' to pause for the import",
+                IMPORT_LEASE_TIMEOUT.as_secs(),
+                handle.key.workspace_id
+            ));
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(IMPORT_LEASE_MAX_BACKOFF);
+    }
+}
+
+/// A workspace import, owning everything it needs so it runs as a task of
+/// its own: dropping the request that started it does not stop it (see
+/// [`RuntimeManager::import_workspace_json_with_limits`]).
+struct WorkspaceImportJob {
+    handle: Arc<WorkspaceHandle>,
+    workspaces: Arc<RwLock<HashMap<WorkspaceKey, Arc<WorkspaceHandle>>>>,
+    admission: Arc<ImportAdmission>,
+    req: Arc<WorkspaceImportRequest>,
+    limits: WorkspaceLimits,
+    retry: Duration,
+    job_id: String,
+    /// Charged when the import commits ([`ImportCharge`]).
+    charge: Option<JobCharge>,
+}
+
+impl WorkspaceImportJob {
+    async fn run(self) -> anyhow::Result<()> {
+        let registration = ImportRegistration::begin(&self.handle, WorkspaceImportKind::User);
+        let control = registration.control().clone();
+        let result = self.import(&control).await;
+        let (outcome, error) = match &result {
+            Ok(()) => ("installed", None),
+            Err(err) if err.is::<crate::runner::ImportCancelled>() => ("cancelled", None),
+            Err(err) => ("failed", Some(format!("{err:#}"))),
+        };
+        let charged = match &self.charge {
+            Some(charge) => charge.charged().await,
+            None => false,
+        };
+        *lock_ignoring_poison(&self.handle.last_import) = Some(WorkspaceImportOutcome {
+            result: outcome.to_string(),
+            finished_at_ms: now_ms(),
+            error,
+            job_id: self.job_id.clone(),
+            charged,
+        });
+        drop(registration);
+        result
+    }
+
+    async fn import(&self, control: &crate::runner::ImportControl) -> anyhow::Result<()> {
+        let handle = &self.handle;
+        let req = &self.req;
+        let limits = self.limits;
+        let kind = req.kind.unwrap_or(EnginePayloadKind::Auto);
+        // The engine this import replaces: installing over a newer one would
+        // lose what changed it (see `WorkspaceImportConflict`).
+        let generation = handle.engine_generation();
+        let mut permit = None;
+        let prepared = if kind == EnginePayloadKind::Config {
+            None
+        } else {
+            let estimate = {
+                let req = req.clone();
+                tokio::task::spawn_blocking(move || {
+                    estimate_snapshot_import_bytes(req.payload_json.as_bytes())
+                })
+                .await
+                .context("workspace import estimate task failed")?
+            };
+            if let Some(bytes) = estimate {
+                permit = self
+                    .admission
+                    .admit(
+                        &format!("import into workspace '{}'", handle.key.workspace_id),
+                        bytes,
+                        control,
+                    )
+                    .await?;
+            }
+            // Built holding neither the workspace lease nor its engine lock:
+            // the workspace keeps stepping while a large network rebuilds
+            // its anatomy, and a refused, failed or cancelled import leaves
+            // the running network untouched. A payload that is not a
+            // snapshot (`auto`) imports as a config below, as before.
+            let handle = handle.clone();
+            let req = req.clone();
+            let control = control.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
+                match prepare_workspace_snapshot(&handle, &req, limits.max_total_neurons, &control)
+                {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(PrepareError::Refused(err)) => Err(err),
+                    Err(PrepareError::NotASnapshot(err)) => {
+                        if kind == EnginePayloadKind::Snapshot {
+                            Err(err)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            })
+            .await
+            .context("workspace import task failed")??
+        };
+        #[cfg(test)]
+        handle.pass_import_gate().await;
+
+        let lease = acquire_import_lease(handle, control, self.retry).await?;
+        let registered = self
+            .workspaces
+            .read()
+            .await
+            .get(&handle.key)
+            .is_some_and(|current| Arc::ptr_eq(current, handle));
+        if !registered || handle.persist.closed.load(Ordering::SeqCst) {
+            return Err(WorkspaceDeleted(handle.key.workspace_id.clone()).into());
+        }
+        // Commit: from here a cancel no longer stops the import, and before
+        // here nothing was charged or changed.
+        {
+            let handle = handle.clone();
+            let control = control.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let _engine = handle
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
+                ensure_engine_generation(&handle, generation)?;
+                control.commit()?;
+                Ok(())
+            })
+            .await
+            .context("workspace import task failed")??;
+        }
+        // Charged once, still under the lease and before anything is
+        // installed: a failed charge installs nothing.
+        if let Some(charge) = &self.charge {
+            charge.charge().await?;
+        }
+        let handle_for_import = handle.clone();
+        let req = req.clone();
+        let installed = tokio::task::spawn_blocking(move || {
+            install_workspace_import(&handle_for_import, &req, limits, generation, prepared)
+        })
+        .await
+        .context("workspace import task failed")?;
+        if !installed.installed
+            && let Some(charge) = &self.charge
+        {
+            charge.refund().await;
+        }
+        // Stepping resumes before the replaced network is freed.
+        drop(lease);
+        drop_off_lock(installed.replaced).await;
+        drop(permit);
+        installed.result
+    }
+}
+
+/// What installing a committed import did.
+struct ImportInstall {
+    /// Whether the workspace now runs the import (even if persisting it
+    /// failed): a charged import that did not install is refunded.
+    installed: bool,
+    /// The engine the import replaced, to free off the lock.
+    replaced: Option<RunnerEngine>,
+    result: anyhow::Result<()>,
+}
+
+/// The workspace's engine is still the one an import started from.
+fn ensure_engine_generation(handle: &WorkspaceHandle, generation: u64) -> anyhow::Result<()> {
+    if handle.engine_generation() == generation {
+        return Ok(());
+    }
+    Err(WorkspaceImportConflict(format!(
+        "workspace '{}' changed during the import (another import, Reset, Repeat, \
+         New or a newer snapshot on disk); the import was not installed",
+        handle.key.workspace_id
+    ))
+    .into())
+}
+
+/// Install a committed import under the workspace lease: the prepared
+/// engine, or the config applied to the running one, then persist it.
+fn install_workspace_import(
+    handle: &WorkspaceHandle,
+    req: &WorkspaceImportRequest,
+    limits: WorkspaceLimits,
+    generation: u64,
+    prepared: Option<RunnerEngine>,
+) -> ImportInstall {
+    let not_installed = |err: anyhow::Error| ImportInstall {
+        installed: false,
+        replaced: None,
+        result: Err(err),
+    };
+    let mut engine = match handle.engine.lock() {
+        Ok(engine) => engine,
+        Err(_) => return not_installed(anyhow!("workspace engine lock poisoned")),
+    };
+    // The lease kept other installs out since the commit; a change that
+    // did not take it still wins.
+    if let Err(err) = ensure_engine_generation(handle, generation) {
+        return not_installed(err);
+    }
+    // The cluster's networks may have changed while it was built.
+    if let Err(err) = handle.ensure_writable() {
+        return not_installed(err);
+    }
+    let mut replaced = None;
+    if let Some(prepared) = prepared {
+        replaced = Some(engine.install(prepared));
+    } else {
+        let previous_spec = engine.spec().clone();
+        let applied = (|| -> anyhow::Result<()> {
+            if let Some(model) = req.neuron_model.as_deref() {
+                engine.set_neuron_model_name(model)?;
+            }
+            if let Some(learning_rule) = req.learning_rule.as_deref() {
+                engine.set_learning_rule_name(learning_rule)?;
+            }
+            let imported = engine.import_payload_json(&req.payload_json, EnginePayloadKind::Config);
+            handle.note_engine_changed();
+            imported?;
+            if let Err(err) = engine.apply_neuron_cap(limits.max_total_neurons) {
+                *engine = restore_persisted_engine(handle, previous_spec)?;
+                return Err(err);
+            }
+            Ok(())
+        })();
+        if let Err(err) = applied {
+            return not_installed(err);
+        }
+    }
+    handle.note_engine_changed();
+
+    let result = (|| -> anyhow::Result<()> {
+        {
+            let status = engine.status();
+            let activity = engine.activity();
+            *handle.status_cache.blocking_write() = status;
+            *handle.activity_cache.blocking_write() = activity;
+        }
+        {
+            let mut manifest = handle.manifest.blocking_write();
+            manifest.updated_at_ms = now_ms();
+            manifest.engine = engine.spec().clone();
+            manifest.desired_running = req.auto_start.unwrap_or(false);
+            manifest.last_saved_at_ms = Some(now_ms());
+        }
+        handle
+            .running
+            .store(req.auto_start.unwrap_or(false), Ordering::SeqCst);
+        persist_handle_files(
+            handle,
+            SnapshotSource::Engine(&engine),
+            req.replace_baseline.unwrap_or(false),
+        )
+    })();
+    drop(engine);
+    ImportInstall {
+        installed: true,
+        replaced,
+        result,
+    }
+}
+
+/// Import a workspace snapshot into a new engine without holding the
+/// workspace lease or its engine lock (the engine settings are read in a
+/// moment's lock). The result replaces the running engine under the lease.
+fn prepare_workspace_snapshot(
+    handle: &WorkspaceHandle,
+    req: &WorkspaceImportRequest,
+    max_total_neurons: u64,
+    control: &crate::runner::ImportControl,
+) -> Result<RunnerEngine, PrepareError> {
+    let mut spec = handle
+        .engine
+        .lock()
+        .map_err(|_| PrepareError::Refused(anyhow!("workspace engine lock poisoned")))?
+        .spec()
+        .clone();
+    if let Some(model) = req.neuron_model.as_deref() {
+        let parsed = crate::sim::NeuronModel::from_str(model).ok_or_else(|| {
+            PrepareError::Refused(anyhow!("unsupported neuron model '{}'", model))
+        })?;
+        spec.neuron_model = parsed.to_str().to_string();
+    }
+    if let Some(learning_rule) = req.learning_rule.as_deref() {
+        let parsed = crate::sim::Learning::from_str(learning_rule).ok_or_else(|| {
+            PrepareError::Refused(anyhow!("unsupported learning rule '{}'", learning_rule))
+        })?;
+        spec.learning_rule = parsed.to_str().to_string();
+    }
+    let mut engine = RunnerEngine::prepare_snapshot_json(spec, &req.payload_json, control)
+        .map_err(|err| {
+            if err.is::<crate::runner::ImportCancelled>() {
+                PrepareError::Refused(err)
+            } else {
+                PrepareError::NotASnapshot(err)
+            }
+        })?;
+    engine
+        .apply_neuron_cap(max_total_neurons)
+        .map_err(PrepareError::Refused)?;
+    control
+        .check()
+        .map_err(|cancelled| PrepareError::Refused(cancelled.into()))?;
+    Ok(engine)
+}
+
+/// The workspace's baseline snapshot imported into a new engine (with the
+/// baseline file's identity) without the workspace lease or its engine lock;
+/// `None` without a baseline.
+fn prepare_workspace_baseline(
+    handle: &WorkspaceHandle,
+    control: &crate::runner::ImportControl,
+) -> anyhow::Result<Option<(RunnerEngine, Option<FileIdentity>)>> {
+    let Some(baseline_file) = open_file_if_exists(&handle.baseline_snapshot_path())? else {
+        return Ok(None);
+    };
+    let id = baseline_file.metadata().ok().map(|m| FileIdentity::of(&m));
+    let spec = handle
+        .engine
+        .lock()
+        .map_err(|_| anyhow!("workspace engine lock poisoned"))?
+        .spec()
+        .clone();
+    let prepared = RunnerEngine::prepare_snapshot_reader(
+        spec,
+        &mut std::io::BufReader::new(baseline_file),
+        control,
+    )?;
+    Ok(Some((prepared, id)))
+}
+
 /// Rebuild a workspace engine from its last persisted snapshot, used when an
 /// import has to be rolled back.
 fn restore_persisted_engine(
@@ -3323,18 +4719,63 @@ fn write_manifest_locked(handle: &WorkspaceHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a workspace snapshot file is written from.
+#[derive(Clone, Copy)]
+enum SnapshotSource<'a> {
+    /// Text already in memory.
+    Text(&'a str),
+    /// The live engine, whose lock the caller holds: serialised from its
+    /// state as the file is written (no copy, no text in memory).
+    Engine(&'a RunnerEngine),
+    /// A captured state (an autosave), serialised as the file is written.
+    Captured(&'a crate::engine::EngineSnapshot),
+}
+
+impl<'a> From<&'a str> for SnapshotSource<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl<'a> From<&'a String> for SnapshotSource<'a> {
+    fn from(text: &'a String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl SnapshotSource<'_> {
+    /// The snapshot file's bytes (pretty JSON, as every source wrote it).
+    fn write_to(self, out: &mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()> {
+        let style = crate::runner::SnapshotJsonStyle::Pretty;
+        match self {
+            Self::Text(text) => std::io::Write::write_all(out, text.as_bytes())?,
+            Self::Engine(engine) => engine.write_snapshot_json(&mut *out, style)?,
+            Self::Captured(snapshot) => snapshot.write_json(&mut *out, style)?,
+        }
+        Ok(())
+    }
+}
+
 /// Write the snapshot of `generation` unless a newer one is on disk; the
 /// caller holds `persist.writer`. Returns whether it wrote.
-fn write_snapshot_locked(
+fn write_snapshot_locked<'a>(
     handle: &WorkspaceHandle,
     generation: u64,
-    snapshot_json: &str,
+    snapshot: impl Into<SnapshotSource<'a>>,
     write_baseline: bool,
     create_dir: bool,
 ) -> anyhow::Result<bool> {
+    let snapshot = snapshot.into();
     if handle.persist.closed.load(Ordering::SeqCst)
         || generation <= handle.persist.written.load(Ordering::SeqCst)
     {
+        return Ok(false);
+    }
+    if let Some(reason) = handle.write_refusal() {
+        // The local copy may not be the network's state: never overwrite
+        // the canonical file (or the baseline) with it (D7). Every write
+        // passes here, so none of them is missed.
+        handle.note_not_written(reason);
         return Ok(false);
     }
     // Only creation makes the directory: a background autosave must never
@@ -3344,12 +4785,12 @@ fn write_snapshot_locked(
             .with_context(|| format!("failed to create '{}'", handle.dir.display()))?;
     }
     if write_baseline {
-        atomic_write(
-            handle.baseline_snapshot_path().as_path(),
-            snapshot_json.as_bytes(),
-        )?;
+        atomic_write_streamed(handle.baseline_snapshot_path().as_path(), |out| {
+            snapshot.write_to(out)
+        })?;
     }
-    let identity = atomic_write(&handle.latest_snapshot_path(), snapshot_json.as_bytes())?;
+    let identity =
+        atomic_write_streamed(&handle.latest_snapshot_path(), |out| snapshot.write_to(out))?;
     *lock_ignoring_poison(&handle.persist.own_snapshot) = Some(identity);
     handle.persist.written.store(generation, Ordering::SeqCst);
     #[cfg(test)]
@@ -3366,18 +4807,21 @@ fn persist_manifest(handle: &WorkspaceHandle) -> anyhow::Result<()> {
 }
 
 /// Write the snapshot and the manifest now (creation, lifecycle changes,
-/// explicit saves). The caller exported `snapshot_json` from the current
-/// state with stepping paused, so it is newer than any queued autosave,
-/// which is dropped.
-fn persist_handle_files(
+/// explicit saves). The caller exported the snapshot text from the current
+/// state, or holds the engine (`SnapshotSource::Engine`), with stepping
+/// paused, so it is newer than any queued autosave, which is dropped.
+fn persist_handle_files<'a>(
     handle: &WorkspaceHandle,
-    snapshot_json: &str,
+    snapshot: impl Into<SnapshotSource<'a>>,
     write_baseline: bool,
 ) -> anyhow::Result<()> {
+    // An explicit write that is refused is an error (an autosave is only
+    // skipped, in `write_snapshot_locked`).
+    handle.ensure_writable()?;
     let generation = handle.persist.next_generation();
     lock_ignoring_poison(&handle.persist.pending).take();
     let _writer = lock_ignoring_poison(&handle.persist.writer);
-    write_snapshot_locked(handle, generation, snapshot_json, write_baseline, true)?;
+    write_snapshot_locked(handle, generation, snapshot, write_baseline, true)?;
     write_manifest_locked(handle)
 }
 
@@ -3437,10 +4881,11 @@ fn drain_autosaves(handle: &WorkspaceHandle) {
         std::thread::sleep(Duration::from_millis(
             handle.persist.autosave_delay_ms.load(Ordering::SeqCst),
         ));
-        let written = snapshot.to_json().and_then(|json| {
-            drop(snapshot);
+        // Serialised straight into the file: no text beside the capture.
+        let written = (|| -> anyhow::Result<()> {
             let _writer = lock_ignoring_poison(&handle.persist.writer);
-            if write_snapshot_locked(handle, generation, &json, false, false)? {
+            let source = SnapshotSource::Captured(&snapshot);
+            if write_snapshot_locked(handle, generation, source, false, false)? {
                 // The snapshot of this time is on disk now.
                 {
                     let mut manifest = handle.manifest.blocking_write();
@@ -3450,7 +4895,8 @@ fn drain_autosaves(handle: &WorkspaceHandle) {
                 write_manifest_locked(handle)?;
             }
             Ok(())
-        });
+        })();
+        drop(snapshot);
         if let Err(error) = written {
             nm_err!(
                 "[warn] runtime workspace '{}' autosave failed: {}",
@@ -3472,7 +4918,7 @@ fn drain_autosaves(handle: &WorkspaceHandle) {
 /// manifest's `updated_at_ms` read before the check: if it changed since,
 /// the in-memory manifest is newer and the disk one is retried next pass.
 fn refresh_from_disk_blocking(
-    handle: &WorkspaceHandle,
+    handle: &Arc<WorkspaceHandle>,
     memory_updated_at_ms: u64,
 ) -> anyhow::Result<()> {
     if handle.persist.in_flight.load(Ordering::SeqCst)
@@ -3526,6 +4972,23 @@ fn refresh_from_disk_blocking(
                 .metadata()
                 .with_context(|| format!("failed to stat '{}'", snapshot_path.display()))?,
         );
+        // Import into a new engine without the engine lock (the scheduler
+        // keeps stepping), then swap it in under the lock.
+        let spec = match handle.engine.try_lock() {
+            Ok(engine) => engine.spec().clone(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(anyhow!("workspace engine lock poisoned"));
+            }
+        };
+        // Registered as a disk refresh: it shows in the workspace detail,
+        // never cancels a user import and the cancel route never cancels it.
+        let registration = ImportRegistration::begin(handle, WorkspaceImportKind::DiskRefresh);
+        let prepared = RunnerEngine::prepare_snapshot_reader(
+            spec,
+            &mut std::io::BufReader::new(file),
+            registration.control(),
+        )?;
         let mut engine = match handle.engine.try_lock() {
             Ok(engine) => engine,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
@@ -3533,7 +4996,10 @@ fn refresh_from_disk_blocking(
                 return Err(anyhow!("workspace engine lock poisoned"));
             }
         };
-        engine.import_snapshot_reader(&mut std::io::BufReader::new(file))?;
+        registration.control().commit()?;
+        let replaced = engine.install(prepared);
+        handle.note_engine_changed();
+        drop(registration);
         *handle.status_cache.blocking_write() = engine.status();
         *handle.activity_cache.blocking_write() = engine.activity();
         // Taken under the engine lock: an autosave captured before the
@@ -3542,6 +5008,9 @@ fn refresh_from_disk_blocking(
         handle.persist.written.store(generation, Ordering::SeqCst);
         lock_ignoring_poison(&handle.persist.pending).take();
         loaded = Some((id, engine.spec().clone()));
+        // Free the replaced network after releasing the lock.
+        drop(engine);
+        drop(replaced);
     }
 
     let mut manifest_applied = false;
@@ -4142,6 +5611,503 @@ mod persistence_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// D7: a network the orchestrator runs is neither stepped nor saved by
+    /// this process, so its copy never overwrites `latest.snapshot.json`;
+    /// a network that is genuinely local still steps and autosaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_web_ui_never_writes_a_cluster_networks_canonical_file() {
+        let root = temp_root("cluster-run");
+        let runtime = RuntimeManager::new(RuntimeConfig {
+            root_dir: root.clone(),
+            tick_interval_ms: 5,
+            reconcile_interval_ms: 100,
+            initial_reconcile_delay_ms: 0,
+            autosave_steps: 5,
+            autosave_min_interval_ms: 0,
+            continuum: None,
+            // Never contacted: the set is given below.
+            orchestrator_addr: Some("127.0.0.1:9".to_owned()),
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        // Created while the orchestrator ran neither; then it runs
+        // "shared-brain" and retired "retired": the retired one is left
+        // alone the same way (see
+        // `a_retired_network_is_left_to_the_orchestrator`).
+        runtime.set_cluster_networks_for_test(&["retired"]);
+        let cluster = workspace(&runtime, "shared-brain").await;
+        let local = workspace(&runtime, "local").await;
+        runtime.set_cluster_networks_for_test(&["shared-brain", "retired"]);
+        wait_for("the cluster flag", || cluster.runs_in_cluster()).await;
+        assert!(!local.runs_in_cluster());
+        let canonical = std::fs::read(cluster.latest_snapshot_path()).unwrap();
+        let manifest = std::fs::read(cluster.manifest_path()).unwrap();
+        let cluster_writes = cluster.persist.snapshot_writes.load(Ordering::SeqCst);
+        let cluster_step = engine_step(&cluster);
+        let local_writes = local.persist.snapshot_writes.load(Ordering::SeqCst);
+        for id in ["shared-brain", "local"] {
+            runtime
+                .control_workspace("alice", id, WorkspaceControlAction::Start)
+                .await
+                .unwrap();
+        }
+        let manifest = {
+            // Start only records the desired state.
+            let started = std::fs::read(cluster.manifest_path()).unwrap();
+            assert_ne!(started, manifest);
+            started
+        };
+        wait_for("the local network to step and autosave", || {
+            engine_step(&local) >= 20
+                && local.persist.snapshot_writes.load(Ordering::SeqCst) > local_writes
+        })
+        .await;
+        assert_eq!(engine_step(&cluster), cluster_step, "cluster copy stepped");
+        for action in [
+            WorkspaceControlAction::Step,
+            WorkspaceControlAction::Save,
+            WorkspaceControlAction::Reset,
+            WorkspaceControlAction::New,
+            WorkspaceControlAction::Repeat,
+        ] {
+            assert!(
+                runtime
+                    .control_workspace("alice", "shared-brain", action)
+                    .await
+                    .is_err(),
+                "{action:?} accepted for a cluster network"
+            );
+        }
+        // The shutdown flush saves every running workspace: not this one.
+        runtime
+            .save_workspace_handle(cluster.clone())
+            .await
+            .unwrap();
+        runtime.shutdown().await;
+        assert_eq!(engine_step(&cluster), cluster_step);
+        assert_eq!(
+            cluster.persist.snapshot_writes.load(Ordering::SeqCst),
+            cluster_writes
+        );
+        assert_eq!(
+            std::fs::read(cluster.latest_snapshot_path()).unwrap(),
+            canonical,
+            "latest.snapshot.json overwritten from the local copy"
+        );
+        assert_eq!(std::fs::read(cluster.manifest_path()).unwrap(), manifest);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A retired network is no longer in the orchestrator's `networks`: it
+    /// is still left to the orchestrator (never stepped, never saved), so
+    /// the web UI's copy cannot come back as `latest.snapshot.json`; so is
+    /// a network still being built at the orchestrator's start.
+    #[test]
+    fn a_retired_network_is_left_to_the_orchestrator() {
+        use crate::distributed::proto::{NetworkStatus, StartupPendingNetwork};
+        let view = cluster_network_ids(StatusResponse {
+            networks: vec![
+                NetworkStatus {
+                    network_id: "shared-brain".to_owned(),
+                    ..Default::default()
+                },
+                NetworkStatus::default(),
+            ],
+            startup_pending: vec![StartupPendingNetwork {
+                network_id: "fly".to_owned(),
+                ..Default::default()
+            }],
+            retired_networks: vec!["drosophila_banc_0".to_owned(), " ".to_owned()],
+            startup_networks_known: Some(true),
+            backed_up_networks: vec!["backed-up".to_owned()],
+            ..Default::default()
+        });
+        let ids = |list: &[&str]| -> std::collections::BTreeSet<String> {
+            list.iter().map(|id| (*id).to_owned()).collect()
+        };
+        assert_eq!(view.running, ids(&["backed-up", "fly", "shared-brain"]));
+        assert_eq!(view.retired, ids(&["drosophila_banc_0"]));
+        assert_eq!(view.startup_networks_known, Some(true));
+        let mut set = ClusterNetworkSet::default();
+        assert!(set.merge(view, 1_000));
+        let none = std::collections::BTreeSet::new();
+        assert!(set.owns("drosophila_banc_0", &none) && set.owns("fly", &none));
+        assert!(
+            set.owns("backed-up", &none),
+            "a backed-up network registers later"
+        );
+    }
+
+    /// The cluster set only ever grows: an orchestrator that restarts (an
+    /// empty or partial registry) or cannot be reached never turns a
+    /// cluster network, the shared brain's included, into a local one. An
+    /// empty answer decides nothing until it has held for two minutes; only
+    /// the operator releases an id; the set survives a restart on disk.
+    #[test]
+    fn cluster_networks_never_turn_local_by_themselves() {
+        let ids = |list: &[&str]| -> std::collections::BTreeSet<String> {
+            list.iter().map(|id| (*id).to_owned()).collect()
+        };
+        let none = std::collections::BTreeSet::new();
+        let answer = |running: &[&str], retired: &[&str], known: Option<bool>| ClusterView {
+            running: ids(running),
+            retired: ids(retired),
+            startup_networks_known: known,
+        };
+
+        // An orchestrator that says whether its startup networks are known:
+        // while it starts (its tombstones read early, nothing registered),
+        // nothing is decided however long it takes, yet its ids join.
+        let mut starting = ClusterNetworkSet::default();
+        starting.merge(answer(&[], &["drosophila_banc_0"], Some(false)), 1_000);
+        starting.merge(
+            answer(&[], &["drosophila_banc_0"], Some(false)),
+            1_000 + 10 * CLUSTER_NETWORKS_EMPTY_CONFIRM_MS,
+        );
+        assert!(!starting.decided(), "decided before the startup networks");
+        assert!(starting.owns("drosophila_banc_0", &none));
+        assert!(starting.merge(answer(&["shared-brain"], &[], Some(true)), 2_000_000));
+        assert!(starting.decided());
+        // One that truly runs nothing says so at once.
+        let mut idle = ClusterNetworkSet::default();
+        assert!(idle.merge(answer(&[], &[], Some(true)), 1_000));
+        assert!(idle.decided());
+
+        // An older orchestrator: an answer running nothing decides only once
+        // it has held for the confirm window, which a failed refresh starts
+        // again; one running a network decides at once.
+        let mut old = ClusterNetworkSet::default();
+        assert!(!old.merge(answer(&[], &[], None), 10_000));
+        assert!(!old.merge(answer(&[], &[], None), 10_000 + 60_000));
+        old.refresh_failed();
+        assert!(!old.merge(
+            answer(&[], &[], None),
+            10_000 + CLUSTER_NETWORKS_EMPTY_CONFIRM_MS
+        ));
+        assert!(!old.decided(), "the failure started the window again");
+        assert!(old.merge(
+            answer(&[], &[], None),
+            10_000 + 2 * CLUSTER_NETWORKS_EMPTY_CONFIRM_MS
+        ));
+        assert!(old.decided(), "an older orchestrator that runs nothing");
+        let mut old = ClusterNetworkSet::default();
+        assert!(old.merge(answer(&["shared-brain"], &[], None), 1_000));
+        assert!(old.decided());
+
+        // Once decided, ids only join.
+        let mut set = ClusterNetworkSet::default();
+        assert!(set.merge(
+            answer(&["shared-brain"], &["drosophila_banc_0"], Some(true)),
+            1_000
+        ));
+        for restart in [
+            // The orchestrator restarted: nothing registered yet.
+            answer(&[], &[], Some(false)),
+            answer(&[], &[], None),
+            // Part of its registry back.
+            answer(&["fly"], &[], Some(true)),
+        ] {
+            set.merge(restart, 2_000);
+            assert!(set.decided());
+            assert!(set.owns("shared-brain", &none), "never turned local");
+            assert!(set.owns("drosophila_banc_0", &none));
+        }
+        assert!(set.owns("fly", &none));
+        assert!(!set.owns("local", &none));
+        // Only the operator releases one.
+        assert!(!set.owns("shared-brain", &ids(&["shared-brain"])));
+
+        // Remembered across a restart in this release's format.
+        let restored = ClusterNetworkSet::remembered(&serde_json::to_vec(&set).unwrap());
+        assert!(restored.decided());
+        assert_eq!(restored.ids, ids(&["fly", "shared-brain"]));
+        assert_eq!(restored.retired, ids(&["drosophila_banc_0"]));
+        // An older release's file (it replaced the ids on every answer, so
+        // an orchestrator restart left it empty or partial): its ids stay
+        // the cluster's, but it decides nothing.
+        for file in [
+            r#"{"ids":["shared-brain"],"refreshed_at_ms":5}"#,
+            r#"{"ids":[],"refreshed_at_ms":5}"#,
+        ] {
+            let old = ClusterNetworkSet::remembered(file.as_bytes());
+            assert!(!old.decided(), "{file}");
+            assert_eq!(old.format, CLUSTER_NETWORKS_FORMAT);
+        }
+        let old = ClusterNetworkSet::remembered(br#"{"ids":["shared-brain"],"refreshed_at_ms":5}"#);
+        assert!(old.owns("shared-brain", &none));
+        assert!(!ClusterNetworkSet::remembered(b"not json").decided());
+    }
+
+    fn unreachable_orchestrator() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        address
+    }
+
+    /// A runtime with an orchestrator configured. `first_tick_ms`: when the
+    /// scheduler (and the maintenance pass) first runs.
+    async fn runtime_reaching(
+        root: &std::path::Path,
+        orchestrator: String,
+        first_tick_ms: u64,
+    ) -> Arc<RuntimeManager> {
+        RuntimeManager::new(RuntimeConfig {
+            root_dir: root.to_path_buf(),
+            tick_interval_ms: 5,
+            reconcile_interval_ms: 100,
+            initial_reconcile_delay_ms: first_tick_ms,
+            autosave_steps: 5,
+            autosave_min_interval_ms: 0,
+            continuum: None,
+            orchestrator_addr: Some(orchestrator),
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Workspaces `ids` of alice on disk under `root`, written by a runtime
+    /// without an orchestrator (as before a restart). Returns each one's
+    /// `latest.snapshot.json` and baseline.
+    async fn workspaces_on_disk(root: &Path, ids: &[&str]) -> BTreeMap<String, [Vec<u8>; 2]> {
+        let before = runtime(root, 1000, u64::MAX).await;
+        let mut files = BTreeMap::new();
+        for id in ids {
+            let handle = workspace(&before, id).await;
+            files.insert((*id).to_owned(), snapshot_files(&handle));
+        }
+        before.shutdown().await;
+        files
+    }
+
+    fn snapshot_files(handle: &WorkspaceHandle) -> [Vec<u8>; 2] {
+        [
+            std::fs::read(handle.latest_snapshot_path()).unwrap(),
+            std::fs::read(handle.baseline_snapshot_path()).unwrap(),
+        ]
+    }
+
+    fn remember_cluster_networks(root: &Path, file: &str) {
+        std::fs::create_dir_all(root.join(COORDINATION_DIR)).unwrap();
+        std::fs::write(
+            root.join(COORDINATION_DIR).join(CLUSTER_NETWORKS_FILE),
+            file,
+        )
+        .unwrap();
+    }
+
+    /// Every way a request writes a workspace's snapshot files, each refused.
+    async fn every_write_is_refused(runtime: &RuntimeManager, handle: &WorkspaceHandle) {
+        let id = handle.key.workspace_id.clone();
+        for action in [
+            WorkspaceControlAction::Step,
+            WorkspaceControlAction::Save,
+            WorkspaceControlAction::Reset,
+            WorkspaceControlAction::New,
+            WorkspaceControlAction::Repeat,
+        ] {
+            assert!(
+                runtime
+                    .control_workspace("alice", &id, action)
+                    .await
+                    .is_err(),
+                "{action:?} of {id} accepted"
+            );
+        }
+        let payload = handle
+            .engine
+            .lock()
+            .unwrap()
+            .export_snapshot_json()
+            .unwrap();
+        for replace_baseline in [false, true] {
+            let import = WorkspaceImportRequest {
+                payload_json: payload.clone(),
+                kind: Some(EnginePayloadKind::Snapshot),
+                replace_baseline: Some(replace_baseline),
+                auto_start: None,
+                neuron_model: None,
+                learning_rule: None,
+            };
+            assert!(
+                runtime
+                    .import_workspace_json("alice", &id, import)
+                    .await
+                    .is_err(),
+                "an import into {id} accepted (replace_baseline {replace_baseline})"
+            );
+        }
+        assert!(
+            runtime.delete_workspace("alice", &id).await.is_err(),
+            "{id} deleted"
+        );
+        assert!(
+            handle.dir.join(MANIFEST_FILE).exists(),
+            "{id} left in place"
+        );
+    }
+
+    /// A web UI that starts while the orchestrator is unreachable steps and
+    /// writes nothing until it knows the cluster's networks: with nothing
+    /// remembered, or only an older release's file, not even a local
+    /// network; with the set remembered by this release (a restart window),
+    /// the local network steps and the shared brain's copy is never stepped
+    /// or written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_orchestrator_never_makes_the_shared_brain_local() {
+        let orchestrator = unreachable_orchestrator();
+        for remembered in [
+            None,
+            // An older release replaced the ids on every answer: its file
+            // decides nothing.
+            Some(r#"{"ids":["shared-brain"],"refreshed_at_ms":1}"#),
+            Some(r#"{"ids":[],"refreshed_at_ms":1}"#),
+        ] {
+            let root = temp_root("unreachable");
+            let files = workspaces_on_disk(&root, &["shared-brain", "local"]).await;
+            if let Some(file) = remembered {
+                remember_cluster_networks(&root, file);
+            }
+            let runtime = runtime_reaching(&root, orchestrator.clone(), 0).await;
+            let mut handles = Vec::new();
+            for id in ["shared-brain", "local"] {
+                let handle = runtime.workspace_handle("alice", id).await.unwrap();
+                runtime
+                    .control_workspace("alice", id, WorkspaceControlAction::Start)
+                    .await
+                    .unwrap();
+                handles.push((handle.clone(), engine_step(&handle)));
+            }
+            wait_for("a refresh to fail", || {
+                lock_ignoring_poison(&runtime.cluster_networks).failed_once
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for (handle, step) in &handles {
+                assert_eq!(
+                    engine_step(handle),
+                    *step,
+                    "{} stepped before the cluster's networks were known ({remembered:?})",
+                    handle.key.workspace_id
+                );
+                every_write_is_refused(&runtime, handle).await;
+            }
+            assert!(
+                runtime
+                    .create_workspace(
+                        "alice",
+                        WorkspaceCreateRequest {
+                            workspace_id: Some("fresh".to_owned()),
+                            ..WorkspaceCreateRequest::default()
+                        },
+                    )
+                    .await
+                    .is_err(),
+                "a workspace created before the cluster's networks were known"
+            );
+            // The shutdown flush writes nothing either.
+            runtime.shutdown().await;
+            for (handle, step) in &handles {
+                assert_eq!(engine_step(handle), *step);
+                assert_eq!(
+                    snapshot_files(handle),
+                    files[&handle.key.workspace_id],
+                    "{} written before the cluster's networks were known ({remembered:?})",
+                    handle.key.workspace_id
+                );
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        // Remembered by this release: the shared brain stays the cluster's,
+        // the local network steps.
+        let root = temp_root("restart-window");
+        let files = workspaces_on_disk(&root, &["shared-brain", "local"]).await;
+        remember_cluster_networks(
+            &root,
+            r#"{"format":2,"ids":["shared-brain"],"refreshed_at_ms":1}"#,
+        );
+        let runtime = runtime_reaching(&root, orchestrator, 0).await;
+        let shared = runtime
+            .workspace_handle("alice", "shared-brain")
+            .await
+            .unwrap();
+        let local = runtime.workspace_handle("alice", "local").await.unwrap();
+        assert!(shared.runs_in_cluster() && !local.runs_in_cluster());
+        let shared_step = engine_step(&shared);
+        let local_step = engine_step(&local);
+        for id in ["shared-brain", "local"] {
+            runtime
+                .control_workspace("alice", id, WorkspaceControlAction::Start)
+                .await
+                .unwrap();
+        }
+        wait_for("the local network to step", || {
+            engine_step(&local) >= local_step + 20
+        })
+        .await;
+        wait_for("a refresh to fail", || {
+            lock_ignoring_poison(&runtime.cluster_networks).failed_once
+        })
+        .await;
+        assert_eq!(
+            engine_step(&shared),
+            shared_step,
+            "the shared brain stepped"
+        );
+        runtime.shutdown().await;
+        assert_eq!(engine_step(&shared), shared_step);
+        assert_eq!(
+            snapshot_files(&shared),
+            files["shared-brain"],
+            "the shared brain's files written from the local copy"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A request that loads a cluster network's workspace right after a
+    /// restart, before any scheduler tick, finds it the cluster's at once:
+    /// no control or import writes its `latest.snapshot.json` or baseline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_right_after_a_restart_never_writes_a_cluster_network() {
+        let root = temp_root("first-request");
+        let files = workspaces_on_disk(&root, &["shared-brain", "local"]).await;
+        remember_cluster_networks(
+            &root,
+            r#"{"format":2,"ids":["shared-brain"],"refreshed_at_ms":1}"#,
+        );
+        // No scheduler tick (nor maintenance pass) runs during the test.
+        let runtime = runtime_reaching(&root, unreachable_orchestrator(), 3_600_000).await;
+        let shared = runtime
+            .workspace_handle("alice", "shared-brain")
+            .await
+            .unwrap();
+        assert!(shared.runs_in_cluster(), "known when the handle is built");
+        let step = engine_step(&shared);
+        let manifest = std::fs::read(shared.manifest_path()).unwrap();
+        every_write_is_refused(&runtime, &shared).await;
+        assert!(
+            runtime.save_workspace_handle(shared.clone()).await.is_ok(),
+            "a flush of a cluster network saves nothing, without an error"
+        );
+        // The local network is written as before.
+        let local = runtime.workspace_handle("alice", "local").await.unwrap();
+        assert!(!local.runs_in_cluster());
+        runtime
+            .control_workspace("alice", "local", WorkspaceControlAction::Save)
+            .await
+            .unwrap();
+        runtime.delete_workspace("alice", "local").await.unwrap();
+        assert!(!local.dir.exists(), "a local network is deleted as before");
+        runtime.shutdown().await;
+        assert_eq!(snapshot_files(&shared), files["shared-brain"]);
+        assert_eq!(std::fs::read(shared.manifest_path()).unwrap(), manifest);
+        assert_eq!(engine_step(&shared), step);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_older_state_never_overwrites_a_newer_one() {
         let root = temp_root("order");
@@ -4309,6 +6275,447 @@ mod persistence_race_tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!dir.exists(), "directory recreated");
         assert!(runtime.workspace_handle("alice", "gone").await.is_err());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A snapshot of a network unlike the test workspace's (`hidden` cells).
+    fn other_network_snapshot(hidden: usize) -> (String, usize) {
+        let spec = EngineSpec {
+            net: crate::config::NetworkConfig {
+                num_sensory_neurons: 3,
+                num_hidden_layers: 1,
+                num_hidden_per_layer_initial: hidden,
+                num_output_neurons: 2,
+                growth_enabled: false,
+                use_morphology: false,
+                ..crate::config::NetworkConfig::default()
+            },
+            ..EngineSpec::default()
+        };
+        let engine = RunnerEngine::new(spec).unwrap();
+        (
+            engine.export_snapshot_json().unwrap(),
+            engine.status().total_neurons,
+        )
+    }
+
+    fn snapshot_request(payload_json: String) -> WorkspaceImportRequest {
+        WorkspaceImportRequest {
+            payload_json,
+            kind: Some(EnginePayloadKind::Snapshot),
+            replace_baseline: None,
+            auto_start: None,
+            neuron_model: None,
+            learning_rule: None,
+        }
+    }
+
+    fn total_neurons(handle: &WorkspaceHandle) -> usize {
+        handle.engine.lock().unwrap().status().total_neurons
+    }
+
+    fn live_export(handle: &WorkspaceHandle) -> String {
+        handle
+            .engine
+            .lock()
+            .unwrap()
+            .export_snapshot_json()
+            .unwrap()
+    }
+
+    fn last_import_result(handle: &WorkspaceHandle) -> Option<String> {
+        lock_ignoring_poison(&handle.last_import)
+            .as_ref()
+            .map(|outcome| outcome.result.clone())
+    }
+
+    /// Hold the next import of `handle` between its build and its install.
+    fn gate_imports(handle: &WorkspaceHandle) -> Arc<ImportGate> {
+        let gate = Arc::new(ImportGate::default());
+        *lock_ignoring_poison(&handle.import_gate) = Some(gate.clone());
+        gate
+    }
+
+    /// The charges and refunds import jobs made; `fail` refuses charges.
+    #[derive(Default)]
+    struct ChargeLog {
+        debits: Mutex<Vec<String>>,
+        refunds: Mutex<Vec<String>>,
+        fail: AtomicBool,
+    }
+
+    impl ImportCharge for ChargeLog {
+        fn charge(
+            &self,
+            job_id: &str,
+        ) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>> {
+            let fail = self.fail.load(Ordering::SeqCst);
+            if !fail {
+                lock_ignoring_poison(&self.debits).push(job_id.to_string());
+            }
+            Box::pin(async move {
+                if fail {
+                    Err(anyhow!("insufficient tokens"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn refund(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, ()> {
+            lock_ignoring_poison(&self.refunds).push(job_id.to_string());
+            Box::pin(async {})
+        }
+    }
+
+    impl ChargeLog {
+        fn debits(&self) -> Vec<String> {
+            lock_ignoring_poison(&self.debits).clone()
+        }
+
+        fn refunds(&self) -> Vec<String> {
+            lock_ignoring_poison(&self.refunds).clone()
+        }
+    }
+
+    /// Import `json` into alice's workspace `workspace`, charged to `log`.
+    async fn import_charged(
+        runtime: &RuntimeManager,
+        workspace: &str,
+        json: String,
+        log: &Arc<ChargeLog>,
+    ) -> anyhow::Result<WorkspaceDetailResponse> {
+        runtime
+            .import_workspace_json_charged(
+                "alice",
+                workspace,
+                snapshot_request(json),
+                WorkspaceLimits::default(),
+                Some(log.clone() as Arc<dyn ImportCharge>),
+            )
+            .await
+    }
+
+    fn last_import(handle: &WorkspaceHandle) -> Option<WorkspaceImportOutcome> {
+        lock_ignoring_poison(&handle.last_import).clone()
+    }
+
+    /// The request is dropped before the import commits (a client giving up
+    /// on purpose, say): the import still installs and is charged exactly
+    /// once, by the job, under its job id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_request_is_still_charged_exactly_once() {
+        let root = temp_root("import-charge-drop");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "pay").await;
+        let (json, imported_neurons) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "pay", json, &log).await })
+        };
+        gate.prepared.notified().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(log.debits().is_empty(), "charged before the commit");
+        gate.release.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while last_import_result(&handle).as_deref() != Some("installed") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the detached import did not install"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(total_neurons(&handle), imported_neurons);
+        let outcome = last_import(&handle).unwrap();
+        assert!(outcome.charged);
+        assert_eq!(log.debits(), [outcome.job_id]);
+        assert!(log.refunds().is_empty());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A charge that fails installs nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_that_cannot_be_charged_installs_nothing() {
+        let root = temp_root("import-charge-fail");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "broke").await;
+        let before = live_export(&handle);
+        let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        log.fail.store(true, Ordering::SeqCst);
+        let err = import_charged(&runtime, "broke", json, &log)
+            .await
+            .unwrap_err();
+        assert!(err.is::<ImportChargeFailed>(), "{err:#}");
+        assert_eq!(live_export(&handle), before);
+        let outcome = last_import(&handle).unwrap();
+        assert_eq!(outcome.result, "failed");
+        assert!(!outcome.charged);
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A job's charge is made once and refunded once, whoever asks again.
+    #[tokio::test]
+    async fn a_job_is_charged_once_and_refunded_once() {
+        let log = Arc::new(ChargeLog::default());
+        let charge = JobCharge::new(log.clone(), "job-1".to_string());
+        charge.charge().await.unwrap();
+        charge.charge().await.unwrap();
+        assert_eq!(log.debits(), ["job-1"]);
+        assert!(charge.charged().await);
+        charge.refund().await;
+        charge.refund().await;
+        assert_eq!(log.refunds(), ["job-1"]);
+        assert!(
+            charge.charge().await.is_err(),
+            "charged again after a refund"
+        );
+        assert_eq!(log.debits(), ["job-1"]);
+        assert_ne!(new_import_job_id(), new_import_job_id());
+    }
+
+    /// The request is dropped once the build is done (a client or proxy
+    /// timeout) and the workspace stays busy for longer than the old 2 s
+    /// lease wait: the import still installs and persists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_import_outlives_its_dropped_request_and_a_busy_workspace() {
+        let root = temp_root("import-detached");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "det").await;
+        let (json, imported_neurons) = other_network_snapshot(23);
+        let before = total_neurons(&handle);
+        assert_ne!(before, imported_neurons);
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            let json = json.clone();
+            tokio::spawn(async move {
+                runtime
+                    .import_workspace_json("alice", "det", snapshot_request(json))
+                    .await
+            })
+        };
+        gate.prepared.notified().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let lease = runtime
+            .acquire_workspace_lease(&handle, Duration::from_secs(5))
+            .await
+            .unwrap();
+        gate.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert_eq!(
+            total_neurons(&handle),
+            before,
+            "installed under a held lease"
+        );
+        drop(lease);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while last_import_result(&handle).as_deref() != Some("installed") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the detached import did not install"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(total_neurons(&handle), imported_neurons);
+        let on_disk = std::fs::read_to_string(handle.latest_snapshot_path()).unwrap();
+        assert_eq!(
+            on_disk,
+            live_export(&handle),
+            "the import was not persisted"
+        );
+        assert!(handle.import_statuses().is_empty());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Once the cancel route answers `cancelled: true`, the import never
+    /// replaces the running network, even when its build had finished.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_acknowledged_cancel_leaves_the_running_network() {
+        let root = temp_root("import-cancel");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "can").await;
+        let before = live_export(&handle);
+        let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "can", json, &log).await })
+        };
+        gate.prepared.notified().await;
+        assert!(
+            runtime
+                .cancel_workspace_import("alice", "can")
+                .await
+                .unwrap()
+        );
+        gate.release.notify_one();
+        let err = request.await.unwrap().unwrap_err();
+        assert!(err.is::<crate::runner::ImportCancelled>(), "{err:#}");
+        assert_eq!(live_export(&handle), before);
+        assert_eq!(last_import_result(&handle).as_deref(), Some("cancelled"));
+        assert!(log.debits().is_empty(), "a cancelled import was charged");
+        // Nothing left to cancel.
+        assert!(
+            !runtime
+                .cancel_workspace_import("alice", "can")
+                .await
+                .unwrap()
+        );
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A workspace deleted while an import builds stays deleted: the import
+    /// fails, recreates no directory and installs nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_workspace_deleted_during_an_import_stays_deleted() {
+        let root = temp_root("import-delete");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "del").await;
+        let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "del", json, &log).await })
+        };
+        gate.prepared.notified().await;
+        runtime.delete_workspace("alice", "del").await.unwrap();
+        assert!(!handle.dir.exists());
+        gate.release.notify_one();
+        let err = request.await.unwrap().unwrap_err();
+        assert!(err.is::<WorkspaceDeleted>(), "{err:#}");
+        assert!(!handle.dir.exists(), "the import recreated the workspace");
+        assert!(
+            log.debits().is_empty(),
+            "an import into a deleted workspace was charged"
+        );
+        assert!(runtime.workspace_handle("alice", "del").await.is_err());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Reset lands while an import builds: the import refuses to install
+    /// over the newer engine instead of silently replacing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_import_refuses_to_install_over_a_newer_engine() {
+        let root = temp_root("import-conflict");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "cfl").await;
+        let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "cfl", json, &log).await })
+        };
+        gate.prepared.notified().await;
+        *lock_ignoring_poison(&handle.import_gate) = None;
+        runtime
+            .control_workspace("alice", "cfl", WorkspaceControlAction::Reset)
+            .await
+            .unwrap();
+        let after_reset = live_export(&handle);
+        gate.release.notify_one();
+        let err = request.await.unwrap().unwrap_err();
+        assert!(err.is::<WorkspaceImportConflict>(), "{err:#}");
+        assert_eq!(live_export(&handle), after_reset);
+        assert!(log.debits().is_empty(), "a conflicting import was charged");
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The cancel route cancels user imports only; a disk refresh or a
+    /// Repeat/Reset never cancels a user import; a newer user import
+    /// supersedes an older one; a registration ends even when its import
+    /// unwinds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn import_registrations_are_kept_apart_by_kind() {
+        let root = temp_root("import-kinds");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "kind").await;
+        let user = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+        let baseline = ImportRegistration::begin(&handle, WorkspaceImportKind::Baseline);
+        let refresh = ImportRegistration::begin(&handle, WorkspaceImportKind::DiskRefresh);
+        assert!(
+            !user.control().is_cancelled(),
+            "a refresh or Reset cancelled a user import"
+        );
+        let kinds: Vec<_> = handle.import_statuses().iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                WorkspaceImportKind::DiskRefresh,
+                WorkspaceImportKind::Baseline,
+                WorkspaceImportKind::User
+            ]
+        );
+        assert!(
+            runtime
+                .cancel_workspace_import("alice", "kind")
+                .await
+                .unwrap()
+        );
+        assert!(user.control().is_cancelled());
+        assert!(!baseline.control().is_cancelled() && !refresh.control().is_cancelled());
+
+        let older = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+        let newer = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+        assert!(older.control().is_cancelled() && !newer.control().is_cancelled());
+
+        let unwound = {
+            let handle = handle.clone();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _registration = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+                panic!("the import failed");
+            }))
+        };
+        assert!(unwound.is_err());
+        drop((user, baseline, refresh, older, newer));
+        assert!(
+            handle.import_statuses().is_empty(),
+            "a registration was left behind"
+        );
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An import with no memory headroom for the new engine is refused and
+    /// leaves the running network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_without_memory_headroom_is_refused() {
+        let root = temp_root("import-memory");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "mem").await;
+        let before = live_export(&handle);
+        let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        *lock_ignoring_poison(&runtime.import_admission.headroom_override) = Some(1 << 10);
+        let err = import_charged(&runtime, "mem", json.clone(), &log)
+            .await
+            .unwrap_err();
+        assert!(err.is::<ImportMemoryRefused>(), "{err:#}");
+        assert_eq!(live_export(&handle), before);
+        assert_eq!(last_import_result(&handle).as_deref(), Some("failed"));
+        assert!(log.debits().is_empty(), "a refused import was charged");
+        *lock_ignoring_poison(&runtime.import_admission.headroom_override) = Some(u64::MAX);
+        import_charged(&runtime, "mem", json, &log).await.unwrap();
+        assert_ne!(live_export(&handle), before);
+        assert_eq!(log.debits().len(), 1);
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

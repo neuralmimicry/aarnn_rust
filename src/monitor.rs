@@ -442,6 +442,82 @@ impl ResourceSample {
     }
 }
 
+/// Default minimum wall time between two rate-limited heap trims
+/// ([`release_free_heap`]); `NM_MALLOC_TRIM_INTERVAL_MS` overrides it and
+/// `0` turns the rate-limited trims off.
+pub const MALLOC_TRIM_INTERVAL_MS_DEFAULT: u64 = 10_000;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_trim_interval() -> Option<Duration> {
+    static VALUE: OnceLock<Option<Duration>> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let ms = std::env::var("NM_MALLOC_TRIM_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(MALLOC_TRIM_INTERVAL_MS_DEFAULT);
+        (ms > 0).then(|| Duration::from_millis(ms))
+    })
+}
+
+/// Hand the free pages the allocator keeps in its arenas back to the kernel
+/// after a large transient (a snapshot import or export, a structural
+/// change). glibc keeps freed memory in per-thread arenas: after loading
+/// the shared brain's 2.6 GB snapshot (10 Dec 2026) the resident set stayed
+/// 0.1-0.5 GiB above what the runner held until `malloc_trim(0)` returned
+/// the free pages.
+///
+/// `rate_limited` calls (the stepping path) run at most once per
+/// [`MALLOC_TRIM_INTERVAL_MS_DEFAULT`] ms (`NM_MALLOC_TRIM_INTERVAL_MS`; `0`
+/// disables them), on a short-lived helper thread so the step never waits
+/// for the trim; they return whether a trim was started. The others run
+/// inline and return whether memory was released. Only glibc Linux has
+/// `malloc_trim`; elsewhere this does nothing. It never changes what the
+/// simulation computes.
+pub fn release_free_heap(rate_limited: bool) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        fn trim() -> bool {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+            }
+            // SAFETY: malloc_trim only returns free arena pages to the
+            // kernel; it takes the allocator's own locks and touches no live
+            // memory.
+            unsafe { malloc_trim(0) != 0 }
+        }
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let now = Instant::now();
+        {
+            let Ok(mut last) = LAST.lock() else {
+                return false;
+            };
+            if rate_limited {
+                let Some(interval) = malloc_trim_interval() else {
+                    return false;
+                };
+                if last.is_some_and(|t| now.duration_since(t) < interval) {
+                    return false;
+                }
+            }
+            *last = Some(now);
+        }
+        if rate_limited {
+            return std::thread::Builder::new()
+                .name("malloc-trim".to_owned())
+                .spawn(|| {
+                    trim();
+                })
+                .is_ok();
+        }
+        trim()
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = rate_limited;
+        false
+    }
+}
+
 /// Reserve (MB) kept free for the host and the other processes; below it the
 /// level is critical, below twice it (or 10 % of the limit) it is a warning.
 /// `NM_MEM_RESERVE_MB` (default 1024).
@@ -507,6 +583,14 @@ fn cgroup_memory() -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
+/// Headroom below which the pacer is in Warn (shedding optional work and
+/// delaying steps): twice the reserve, or a tenth of the effective limit.
+pub fn memory_warn_band_bytes(limit: Option<u64>) -> u64 {
+    memory_reserve_bytes()
+        .saturating_mul(2)
+        .max(limit.map(|l| l / 10).unwrap_or(0))
+}
+
 /// Classify headroom against the reserve and the effective limit.
 pub fn classify_pressure(
     headroom: Option<u64>,
@@ -517,9 +601,7 @@ pub fn classify_pressure(
     let Some(h) = headroom else {
         return PressureLevel::Normal;
     };
-    let warn_band = reserve
-        .saturating_mul(2)
-        .max(limit.map(|l| l / 10).unwrap_or(0));
+    let warn_band = memory_warn_band_bytes(limit);
     if h < reserve {
         PressureLevel::Critical
     } else if h < warn_band || psi_avg10.is_some_and(|p| p >= 10.0) {
@@ -656,15 +738,6 @@ pub fn admit_allocation(what: &str, bytes: u64) -> Result<ResourceSample, String
     Ok(sample)
 }
 
-/// Memory a loaded network may transiently need on top of its steady state:
-/// one more decoded checkpoint plus its JSON text while a load command
-/// re-imports it or a full snapshot export serialises it. Heuristic:
-/// `max(4 x payload, steady / 2)`; the pretty JSON an export writes is up to
-/// ~4x a compact payload (FAFB: 693 MB compact, 2.7 GB pretty).
-pub fn runtime_peak_transient_bytes(steady_estimate: u64, payload_bytes: u64) -> u64 {
-    payload_bytes.saturating_mul(4).max(steady_estimate / 2)
-}
-
 /// Bytes by which `steady + transient` (plus the reserve) exceed `headroom`,
 /// or `None` when the peak fits or the headroom is unknown. `headroom` is
 /// already `min(cgroup cap - usage, MemAvailable)` (`ResourceSample`), so a
@@ -683,6 +756,15 @@ pub fn peak_shortfall_bytes(headroom: Option<u64>, steady: u64, transient: u64) 
 mod resource_tests {
     use super::*;
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn rate_limited_heap_trims_wait_for_the_interval() {
+        // An inline trim restarts the interval, so a rate-limited one right
+        // after it is skipped (and with the interval off, always skipped).
+        release_free_heap(false);
+        assert!(!release_free_heap(true));
+    }
+
     #[test]
     fn peak_check_flags_an_admitted_load_without_room_for_a_second_copy() {
         let mb = 1024 * 1024u64;
@@ -691,8 +773,7 @@ mod resource_tests {
         // cap). One transient (~10.4 GB) still fitted, by ~80 MB; the stacked
         // snapshot exports that followed did not. 2 GB less headroom warns.
         let steady = 20_097 * mb;
-        let transient = runtime_peak_transient_bytes(steady, 2_723_094_964);
-        assert_eq!(transient, 2_723_094_964 * 4);
+        let transient = 2_723_094_964 * 4;
         assert!(peak_shortfall_bytes(Some(29_591 * mb), steady, transient).is_some());
         // Plenty of room: no warning; unknown headroom: no claim either way.
         assert_eq!(
@@ -700,8 +781,6 @@ mod resource_tests {
             None
         );
         assert_eq!(peak_shortfall_bytes(None, steady, transient), None);
-        // A small network is dominated by half its steady estimate.
-        assert_eq!(runtime_peak_transient_bytes(400 * mb, mb), 200 * mb);
     }
 
     #[test]
@@ -799,6 +878,12 @@ pub struct Pacer {
     paused: bool,
     /// Since when memory has been below critical while paused.
     calm_since: Option<Instant>,
+    /// Where the shed decision goes: the process-wide flag every runner's
+    /// growth reads ([`shed_optional_work`]). None in unit tests, which run
+    /// many networks in one process: a test's pacer, driven by hand or by the
+    /// host's real memory, must not decide whether another test's network
+    /// grows.
+    shed_flag: Option<&'static AtomicBool>,
 }
 
 impl Pacer {
@@ -826,6 +911,13 @@ impl Pacer {
             last_resume: None,
             paused: false,
             calm_since: None,
+            shed_flag: (!cfg!(test)).then_some(&SHED_OPTIONAL),
+        }
+    }
+
+    fn publish_shed(&self, shed: bool) {
+        if let Some(flag) = self.shed_flag {
+            flag.store(shed, Ordering::Relaxed);
         }
     }
 
@@ -873,19 +965,19 @@ impl Pacer {
             PressureLevel::Normal => {
                 self.delay = Duration::ZERO;
                 self.critical_since = None;
-                SHED_OPTIONAL.store(false, Ordering::Relaxed);
+                self.publish_shed(false);
             }
             PressureLevel::Warn => {
                 self.critical_since = None;
                 self.delay = (self.delay * 2)
                     .max(Duration::from_millis(1))
                     .min(self.max_delay);
-                SHED_OPTIONAL.store(true, Ordering::Relaxed);
+                self.publish_shed(true);
             }
             PressureLevel::Critical => {
                 self.critical_since.get_or_insert_with(Instant::now);
                 self.delay = self.max_delay;
-                SHED_OPTIONAL.store(true, Ordering::Relaxed);
+                self.publish_shed(true);
             }
         }
     }
@@ -949,18 +1041,13 @@ impl Pacer {
 mod pacer_tests {
     use super::*;
 
-    /// The pacers share the process-wide shed flag; run them one at a time.
-    static PACER_TESTS: Mutex<()> = Mutex::new(());
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        PACER_TESTS.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     #[test]
     fn pacer_slows_holds_and_pauses_under_pressure_then_recovers() {
-        let _serial = serial();
+        // This test's own shed flag, not the process-wide one.
+        static SHED: AtomicBool = AtomicBool::new(false);
         let mut p = Pacer::new("test");
         p.enabled = true;
+        p.shed_flag = Some(&SHED);
         p.grace = Duration::ZERO;
         p.apply(PressureLevel::Normal, "");
         assert_eq!(p.action(), PaceAction::Continue);
@@ -968,19 +1055,32 @@ mod pacer_tests {
         assert_eq!(p.action(), PaceAction::Delay(Duration::from_millis(1)));
         p.apply(PressureLevel::Warn, "");
         assert_eq!(p.action(), PaceAction::Delay(Duration::from_millis(2)));
-        assert!(shed_optional_work());
+        assert!(SHED.load(Ordering::Relaxed));
         p.apply(PressureLevel::Critical, "");
         assert!(matches!(p.action(), PaceAction::Pause(_)));
+        assert!(SHED.load(Ordering::Relaxed));
         p.resume_after = Duration::ZERO;
         p.apply(PressureLevel::Normal, "");
         assert!(matches!(p.action(), PaceAction::Resume(_)));
         assert_eq!(p.action(), PaceAction::Continue);
+        assert!(!SHED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_unit_test_pacer_never_sheds_growth_process_wide() {
+        // Every runner in this process reads the process-wide flag: under
+        // pressure a test's pacer must leave it alone, or another test's
+        // network stops growing.
+        let mut p = Pacer::new("test");
+        p.enabled = true;
+        p.apply(PressureLevel::Warn, "");
+        assert!(matches!(p.action(), PaceAction::Delay(_)));
+        p.apply(PressureLevel::Critical, "");
         assert!(!shed_optional_work());
     }
 
     #[test]
     fn a_pause_is_undone_only_after_a_calm_period_below_critical() {
-        let _serial = serial();
         let mut p = Pacer::new("test");
         p.enabled = true;
         p.grace = Duration::ZERO;
@@ -1006,12 +1106,10 @@ mod pacer_tests {
             other => panic!("expected a resume, got {other:?}"),
         }
         assert!(matches!(p.action(), PaceAction::Delay(_)));
-        p.apply(PressureLevel::Normal, "");
     }
 
     #[test]
     fn repeated_relapses_back_off_the_resume_up_to_a_ceiling() {
-        let _serial = serial();
         let mut p = Pacer::new("test");
         p.enabled = true;
         p.grace = Duration::ZERO;
@@ -1034,12 +1132,10 @@ mod pacer_tests {
         // A pause long after the last resume starts from the base again.
         p.relapse_window = Duration::ZERO;
         assert_eq!(pause(&mut p), Duration::from_secs(30));
-        p.apply(PressureLevel::Normal, "");
     }
 
     #[test]
     fn a_pacer_that_never_paused_never_resumes() {
-        let _serial = serial();
         let mut p = Pacer::new("test");
         p.enabled = true;
         p.resume_after = Duration::ZERO;

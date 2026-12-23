@@ -21,7 +21,7 @@ pub const SNAPSHOT_PAYLOAD_JSON: u32 = 1;
 pub const SNAPSHOT_PAYLOAD_CHANNEL_STATE: u32 = 2;
 pub const SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE: u32 = 3;
 
-fn digest(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn digest(payload: &[u8]) -> Vec<u8> {
     Sha256::digest(payload).to_vec()
 }
 
@@ -128,6 +128,239 @@ impl Iterator for SnapshotChunkEncoder {
             *offset = end;
         }
         Some(chunk)
+    }
+}
+
+/// Size and SHA-256 of everything written to it; keeps no bytes. The
+/// streamed export serialises a snapshot into one first, for the transfer
+/// metadata, then again into a [`SnapshotFrameWriter`].
+#[derive(Default)]
+pub struct HashingCounter {
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl HashingCounter {
+    pub fn finish(self) -> (u64, Vec<u8>) {
+        (self.bytes, self.hasher.finalize().to_vec())
+    }
+}
+
+impl std::io::Write for HashingCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(data);
+        self.bytes += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the payloads of one snapshot transfer as the frames
+/// [`SnapshotChunkEncoder`] makes of the same bytes (same sequence, offsets,
+/// sizes and final flag), handing each frame to `emit` as soon as it is
+/// full, so a payload never exists as one buffer. The metadata declares
+/// every payload's size and digest, so it must be known before the first
+/// byte ([`HashingCounter`]). Write the payloads in order (snapshot JSON,
+/// channel state, authoritative state) with [`Self::payload`]; one the
+/// metadata declares empty is skipped. A payload whose bytes differ from
+/// the declaration is an error (the receiver would reject the transfer).
+pub struct SnapshotFrameWriter<F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    emit: F,
+    metadata: Option<NetworkSnapshotTransferMetadata>,
+    /// Non-empty payloads still to write: (kind, size, digest).
+    declared: VecDeque<(u32, u64, Vec<u8>)>,
+    sequence: u64,
+}
+
+impl<F> SnapshotFrameWriter<F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    pub fn new(metadata: NetworkSnapshotTransferMetadata, emit: F) -> Self {
+        let declared = [
+            (
+                SNAPSHOT_PAYLOAD_JSON,
+                metadata.snapshot_bytes,
+                metadata.snapshot_sha256.clone(),
+            ),
+            (
+                SNAPSHOT_PAYLOAD_CHANNEL_STATE,
+                metadata.channel_state_bytes,
+                metadata.channel_state_sha256.clone(),
+            ),
+            (
+                SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE,
+                metadata.authoritative_state_bytes,
+                metadata.authoritative_state_sha256.clone(),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, bytes, _)| *bytes > 0)
+        .collect();
+        Self {
+            emit,
+            metadata: Some(metadata),
+            declared,
+            sequence: 0,
+        }
+    }
+
+    /// Writes payload `kind` through `write` (for example a serialiser).
+    pub fn payload(
+        &mut self,
+        kind: u32,
+        write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let Some((declared_kind, total, sha)) = self.declared.front().cloned() else {
+            return Ok(());
+        };
+        if declared_kind != kind {
+            // Declared empty: nothing to send.
+            return Ok(());
+        }
+        self.declared.pop_front();
+        let last = self.declared.is_empty();
+        let mut frames = PayloadFrames {
+            writer: self,
+            kind,
+            total,
+            offset: 0,
+            buffer: Vec::with_capacity(SNAPSHOT_TRANSFER_CHUNK_BYTES * 2),
+            hasher: Sha256::new(),
+            last,
+        };
+        write(&mut frames)?;
+        frames.finish(&sha)
+    }
+
+    /// The empty transfer's single sentinel frame, when nothing was declared.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        if !self.declared.is_empty() {
+            return Err(std::io::Error::other(
+                "snapshot payloads were not all written",
+            ));
+        }
+        if self.sequence == 0 {
+            (self.emit)(NetworkSnapshotChunk {
+                sequence: 0,
+                payload_kind: 0,
+                offset: 0,
+                total_bytes: 0,
+                payload: Vec::new(),
+                metadata: self.metadata.take(),
+                final_chunk: true,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn frame(
+        &mut self,
+        kind: u32,
+        offset: u64,
+        total: u64,
+        data: Vec<u8>,
+        last: bool,
+    ) -> std::io::Result<()> {
+        let chunk = NetworkSnapshotChunk {
+            sequence: self.sequence,
+            payload_kind: kind,
+            offset,
+            total_bytes: total,
+            final_chunk: last && offset + data.len() as u64 == total,
+            payload: data,
+            metadata: self.metadata.take(),
+        };
+        self.sequence += 1;
+        (self.emit)(chunk)
+    }
+}
+
+struct PayloadFrames<'a, F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    writer: &'a mut SnapshotFrameWriter<F>,
+    kind: u32,
+    total: u64,
+    offset: u64,
+    buffer: Vec<u8>,
+    hasher: Sha256,
+    last: bool,
+}
+
+impl<F> PayloadFrames<'_, F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    /// Sends full frames while more bytes than one frame are buffered: the
+    /// payload's last frame is only known at the end. Each byte is copied
+    /// once into its frame and the remainder (at most one frame) once to the
+    /// front, however much one write buffered.
+    fn drain_full(&mut self) -> std::io::Result<()> {
+        let mut start = 0;
+        let mut result = Ok(());
+        while self.buffer.len() - start > SNAPSHOT_TRANSFER_CHUNK_BYTES {
+            let data = self.buffer[start..start + SNAPSHOT_TRANSFER_CHUNK_BYTES].to_vec();
+            start += SNAPSHOT_TRANSFER_CHUNK_BYTES;
+            if let Err(error) = self.send(data) {
+                result = Err(error);
+                break;
+            }
+        }
+        self.buffer.drain(..start);
+        result
+    }
+
+    fn send(&mut self, data: Vec<u8>) -> std::io::Result<()> {
+        let length = data.len() as u64;
+        if self.offset + length > self.total {
+            return Err(std::io::Error::other(format!(
+                "snapshot payload {} is longer than the declared {} bytes",
+                self.kind, self.total
+            )));
+        }
+        self.writer
+            .frame(self.kind, self.offset, self.total, data, self.last)?;
+        self.offset += length;
+        Ok(())
+    }
+
+    fn finish(mut self, declared_sha: &[u8]) -> std::io::Result<()> {
+        let data = std::mem::take(&mut self.buffer);
+        if !data.is_empty() {
+            self.send(data)?;
+        }
+        let sha = std::mem::take(&mut self.hasher).finalize();
+        if self.offset != self.total || sha[..] != *declared_sha {
+            return Err(std::io::Error::other(format!(
+                "snapshot payload {} differs from its declaration ({} of {} bytes)",
+                self.kind, self.offset, self.total
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<F> std::io::Write for PayloadFrames<'_, F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(data);
+        self.buffer.extend_from_slice(data);
+        self.drain_full()?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -249,6 +482,312 @@ pub async fn collect_snapshot_stream(
     assembler.finish()
 }
 
+/// Stream a snapshot transfer's biological payload (kind
+/// [`SNAPSHOT_PAYLOAD_JSON`]) into a new file at `path` without holding it in
+/// memory: frames go to a temporary file next to `path`, the size and
+/// SHA-256 are checked against the transfer metadata, the file is flushed and
+/// renamed into place, and the directory is flushed. Memory stays at one
+/// frame whatever the network's size. `skip` sees the metadata from the first
+/// frame; returning `true` stops before anything is written (`Ok(None)`). An
+/// existing `path` is replaced only by the final rename, never partially.
+pub async fn write_snapshot_stream_to_file<S>(
+    stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<Option<NetworkSnapshotTransferMetadata>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    Ok(write_snapshot_stream_to_file_seeded(stream, path, skip)
+        .await?
+        .map(|(metadata, _)| metadata))
+}
+
+/// [`write_snapshot_stream_to_file`], also returning the load-command
+/// fingerprint seed of the written bytes
+/// ([`crate::central_backup::LoadSeed`]), computed on the way so a central
+/// backup never rereads its file to describe it.
+pub async fn write_snapshot_stream_to_file_seeded<S>(
+    stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    write_snapshot_stream(stream, path, skip, true).await
+}
+
+/// [`write_snapshot_stream_to_file_seeded`] into a file that must not exist
+/// yet: an existing `path` is never replaced (the transfer fails instead).
+/// Central owner backups are written this way, so no backup file is ever
+/// overwritten.
+pub async fn write_snapshot_stream_to_new_file_seeded<S>(
+    stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    write_snapshot_stream(stream, path, skip, false).await
+}
+
+async fn write_snapshot_stream<S>(
+    mut stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+    replace: bool,
+) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let first = next_frame(&mut stream).await?;
+    if first.sequence != 0 {
+        return Err("snapshot chunk sequence is invalid".to_owned());
+    }
+    let metadata = first
+        .metadata
+        .clone()
+        .ok_or_else(|| "snapshot stream omitted transfer metadata".to_owned())?;
+    if metadata.network_id.trim().is_empty() {
+        return Err("snapshot transfer has an empty network ID".to_owned());
+    }
+    if skip(&metadata) {
+        return Ok(None);
+    }
+    if metadata.snapshot_bytes == 0 {
+        return Err("the node returned an empty snapshot".to_owned());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("{} is not a file path", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let temp = parent.join(format!(
+        ".{file_name}.partial-{}-{}",
+        std::process::id(),
+        fastrand::u32(..)
+    ));
+    // A write that never finishes (a timeout or a cancel drops it) removes
+    // its partial file all the same: it can be as large as the snapshot.
+    let mut partial = PartialFile(Some(temp.clone()));
+    let result = async {
+        let mut file = tokio::fs::File::create(&temp)
+            .await
+            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        let mut hasher = Sha256::new();
+        let mut seed = crate::central_backup::LoadSeed::new(metadata.snapshot_bytes);
+        let mut written = 0u64;
+        let mut expected_sequence = 0u64;
+        let mut chunk = first;
+        loop {
+            if chunk.sequence != expected_sequence
+                || (expected_sequence > 0 && chunk.metadata.is_some())
+            {
+                return Err("snapshot chunk sequence is invalid".to_owned());
+            }
+            expected_sequence = expected_sequence.saturating_add(1);
+            if chunk.payload.len() > SNAPSHOT_TRANSFER_CHUNK_BYTES {
+                return Err("snapshot chunk bounds are invalid".to_owned());
+            }
+            if chunk.payload_kind == SNAPSHOT_PAYLOAD_JSON {
+                if chunk.offset != written
+                    || chunk.total_bytes != metadata.snapshot_bytes
+                    || written + chunk.payload.len() as u64 > metadata.snapshot_bytes
+                {
+                    return Err(format!(
+                        "snapshot frame at offset {} does not follow {written} of {} bytes",
+                        chunk.offset, metadata.snapshot_bytes
+                    ));
+                }
+                hasher.update(&chunk.payload);
+                seed.update(&chunk.payload);
+                file.write_all(&chunk.payload)
+                    .await
+                    .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+                written += chunk.payload.len() as u64;
+            }
+            if chunk.final_chunk {
+                break;
+            }
+            chunk = next_frame(&mut stream).await?;
+        }
+        if written != metadata.snapshot_bytes
+            || hasher.finalize()[..] != metadata.snapshot_sha256[..]
+        {
+            return Err(format!(
+                "snapshot transfer failed verification ({written} of {} bytes, SHA-256 checked)",
+                metadata.snapshot_bytes
+            ));
+        }
+        file.sync_all()
+            .await
+            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+        drop(file);
+        // A new file placed under its name: a write dropped from then until
+        // it returns leaves an orphan, logged (see `Placing`).
+        let mut placed = None;
+        if replace {
+            tokio::fs::rename(&temp, path)
+                .await
+                .map_err(|error| format!("cannot rename to {}: {error}", path.display()))?;
+        } else {
+            // Never over a file already at `path` (a hard link, or a
+            // no-replace rename where the filesystem has none).
+            let (from, to) = (temp.clone(), path.to_path_buf());
+            let (placed_tx, placed_rx) = tokio::sync::oneshot::channel();
+            let placing = Placing {
+                path: Some(path.to_path_buf()),
+                placed: placed_rx,
+            };
+            tokio::task::spawn_blocking(move || {
+                let placed = crate::central_backup::link_new(&from, &to);
+                // The write was abandoned while the file was placed: it
+                // stays, and nothing records it.
+                if let Err(Ok(_)) = placed_tx.send(placed) {
+                    log_orphan(&to);
+                }
+            });
+            placing
+                .wait()
+                .await
+                .map_err(|error| format!("cannot place {}: {error}", path.display()))?
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!("{} already exists: it is never replaced", path.display())
+                    } else {
+                        format!("cannot place {}: {error}", path.display())
+                    }
+                })?;
+            placed = Some(Placed(Some(path.to_path_buf())));
+        }
+        // Make the rename itself durable.
+        if let Ok(directory) = tokio::fs::File::open(parent).await {
+            let _ = directory.sync_all().await;
+        }
+        if let Some(mut placed) = placed {
+            placed.0 = None;
+        }
+        Ok(seed.finish())
+    }
+    .await;
+    let result = match result {
+        Ok(seed) => Ok(Some((metadata, seed))),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            Err(error)
+        }
+    };
+    partial.disarm();
+    result
+}
+
+/// A new file being placed under its name on a blocking thread. A write
+/// dropped meanwhile (a timeout, a cancel) cannot stop that: a file placed
+/// then is an orphan nothing records, logged with its path (by whichever
+/// side sees it last) and never removed automatically.
+struct Placing {
+    path: Option<std::path::PathBuf>,
+    placed: tokio::sync::oneshot::Receiver<std::io::Result<crate::central_backup::NewName>>,
+}
+
+impl Placing {
+    async fn wait(
+        mut self,
+    ) -> Result<
+        std::io::Result<crate::central_backup::NewName>,
+        tokio::sync::oneshot::error::RecvError,
+    > {
+        let placed = (&mut self.placed).await;
+        self.path = None;
+        placed
+    }
+}
+
+impl Drop for Placing {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Ok(Ok(_)) = self.placed.try_recv()
+        {
+            log_orphan(&path);
+        }
+    }
+}
+
+/// A new file in place whose write has not returned yet: dropping the write
+/// now leaves an orphan, logged with its path.
+struct Placed(Option<std::path::PathBuf>);
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            log_orphan(&path);
+        }
+    }
+}
+
+fn log_orphan(path: &std::path::Path) {
+    nm_err!(
+        "[warn] snapshot transfer: {} was placed after its write was abandoned (a timeout or a cancel); it is kept and nothing records it",
+        path.display()
+    );
+}
+
+/// A partial transfer file, removed when its write is dropped before it
+/// ends (see [`write_snapshot_stream`]).
+struct PartialFile(Option<std::path::PathBuf>);
+
+impl PartialFile {
+    /// The write ended (placed or removed): nothing left to remove.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        let remove = move || {
+            let _ = std::fs::remove_file(&path);
+        };
+        // Off the async workers where there are some: unlinking a large
+        // file takes a while.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(remove);
+            }
+            Err(_) => remove(),
+        }
+    }
+}
+
+async fn next_frame<S>(stream: &mut S) -> Result<NetworkSnapshotChunk, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    stream
+        .next()
+        .await
+        .ok_or_else(|| "snapshot stream ended before its final frame".to_owned())?
+        .map_err(|status| format!("snapshot stream failed: {status}"))
+}
+
+/// Lower-case hexadecimal form of a digest.
+pub fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +822,157 @@ mod tests {
             assembler.push(chunk).expect("valid snapshot chunk");
         }
         assert_eq!(assembler.finish().expect("complete snapshot"), expected);
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aarnn-snapshot-file-{tag}-{}-{}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_stream_is_written_to_disk_and_verified() {
+        let expected = response("y".repeat(2 * SNAPSHOT_TRANSFER_CHUNK_BYTES + 5));
+        let dir = temp_dir("ok");
+        let path = dir.join("fetched.snapshot.json");
+        let chunks = SnapshotChunkEncoder::new(expected.clone()).map(Ok::<_, Status>);
+        let metadata = write_snapshot_stream_to_file(tokio_stream::iter(chunks), &path, |_| false)
+            .await
+            .expect("stream written")
+            .expect("not skipped");
+        assert_eq!(metadata.step, 42);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            expected.snapshot_json
+        );
+        assert_eq!(
+            hex_digest(&metadata.snapshot_sha256),
+            hex_digest(&Sha256::digest(expected.snapshot_json.as_bytes()))
+        );
+        // Only the snapshot is left in the directory.
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_or_truncated_stream_leaves_no_file() {
+        let expected = response("z".repeat(SNAPSHOT_TRANSFER_CHUNK_BYTES + 9));
+        let dir = temp_dir("bad");
+        let path = dir.join("fetched.snapshot.json");
+        let mut corrupt = SnapshotChunkEncoder::new(expected.clone()).collect::<Vec<_>>();
+        corrupt[1].payload[0] ^= 1;
+        let error = write_snapshot_stream_to_file(
+            tokio_stream::iter(corrupt.into_iter().map(Ok::<_, Status>)),
+            &path,
+            |_| false,
+        )
+        .await
+        .expect_err("digest mismatch");
+        assert!(error.contains("verification"), "{error}");
+        let truncated = SnapshotChunkEncoder::new(expected)
+            .take(1)
+            .map(Ok::<_, Status>);
+        let error = write_snapshot_stream_to_file(tokio_stream::iter(truncated), &path, |_| false)
+            .await
+            .expect_err("truncated");
+        assert!(error.contains("ended"), "{error}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Owner backups are written create-new: a file already at the path is
+    /// never replaced, and no temporary file is left behind.
+    #[tokio::test]
+    async fn a_new_file_write_never_replaces_an_existing_file() {
+        let expected = response("w".repeat(SNAPSHOT_TRANSFER_CHUNK_BYTES + 3));
+        let dir = temp_dir("new");
+        let path = dir.join("b00000001-l0.snapshot.json");
+        let chunks = || {
+            tokio_stream::iter(
+                SnapshotChunkEncoder::new(expected.clone())
+                    .map(Ok::<_, Status>)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        write_snapshot_stream_to_new_file_seeded(chunks(), &path, |_| false)
+            .await
+            .expect("written")
+            .expect("not skipped");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            expected.snapshot_json
+        );
+        std::fs::write(&path, b"an existing backup").expect("existing");
+        let error = write_snapshot_stream_to_new_file_seeded(chunks(), &path, |_| false)
+            .await
+            .expect_err("never replaced");
+        assert!(error.contains("never replaced"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("file"), b"an existing backup");
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A transfer dropped part way (a timeout, a cancel) leaves no partial
+    /// file behind.
+    #[tokio::test]
+    async fn a_dropped_transfer_removes_its_partial_file() {
+        let expected = response("p".repeat(SNAPSHOT_TRANSFER_CHUNK_BYTES * 2 + 3));
+        let dir = temp_dir("dropped");
+        let path = dir.join("b00000002-l0.snapshot.json");
+        let first = SnapshotChunkEncoder::new(expected)
+            .map(Ok::<_, Status>)
+            .take(2)
+            .collect::<Vec<_>>();
+        // Two frames, then the owner never sends another.
+        let stream =
+            tokio_stream::StreamExt::chain(tokio_stream::iter(first), tokio_stream::pending());
+        let mut write = Box::pin(write_snapshot_stream_to_new_file_seeded(
+            stream,
+            &path,
+            |_| false,
+        ));
+        // Run it until its partial file is there, then drop it.
+        let partial_files = || {
+            std::fs::read_dir(&dir)
+                .expect("dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".partial-"))
+                .count()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while partial_files() == 0 {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), write.as_mut())
+                    .await
+                    .is_err(),
+                "the owner never finished"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the partial file is written"
+            );
+        }
+        assert_eq!(
+            partial_files(),
+            1,
+            "the partial file existed before the drop"
+        );
+        drop(write);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_dir(&dir).expect("dir").count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the partial file is removed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -327,6 +1017,83 @@ mod tests {
         }
         assert_eq!(total, total_bytes);
         assert_eq!(count, bytes.div_ceil(SNAPSHOT_TRANSFER_CHUNK_BYTES) + 2);
+    }
+
+    #[test]
+    fn the_frame_writer_matches_the_encoder_frame_for_frame() {
+        for (snapshot_len, channel_len, authoritative_len) in [
+            (3 * SNAPSHOT_TRANSFER_CHUNK_BYTES + 17, 9, 0),
+            (2 * SNAPSHOT_TRANSFER_CHUNK_BYTES, 0, 5),
+            (11, 0, 0),
+            (0, 0, 0),
+        ] {
+            let text = |len: usize, seed: u8| {
+                (0..len)
+                    .map(|i| (b'a' + ((i as u8).wrapping_mul(seed) % 26)) as char)
+                    .collect::<String>()
+            };
+            let response = NetworkSnapshotResponse {
+                network_id: "net".to_owned(),
+                snapshot_json: text(snapshot_len, 7),
+                step: 42,
+                sim_time_ms_bits: 1.5f64.to_bits(),
+                channel_state_json: text(channel_len, 3),
+                authoritative_state_json: text(authoritative_len, 5),
+                ..Default::default()
+            };
+            let expected = SnapshotChunkEncoder::new(response.clone()).collect::<Vec<_>>();
+            // Uneven writes, as a serialiser makes them, and one write of a
+            // whole multi-frame payload.
+            for piece_len in [4093, usize::MAX] {
+                let metadata = expected[0].metadata.clone().expect("metadata");
+                let mut frames = Vec::new();
+                let mut writer = SnapshotFrameWriter::new(metadata, |chunk| {
+                    frames.push(chunk);
+                    Ok(())
+                });
+                for (kind, payload) in [
+                    (SNAPSHOT_PAYLOAD_JSON, &response.snapshot_json),
+                    (SNAPSHOT_PAYLOAD_CHANNEL_STATE, &response.channel_state_json),
+                    (
+                        SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE,
+                        &response.authoritative_state_json,
+                    ),
+                ] {
+                    writer
+                        .payload(kind, |out| {
+                            for piece in payload.as_bytes().chunks(piece_len) {
+                                out.write_all(piece)?;
+                            }
+                            Ok(())
+                        })
+                        .expect("payload");
+                }
+                writer.finish().expect("finish");
+                assert_eq!(
+                    frames, expected,
+                    "{snapshot_len}/{channel_len}/{authoritative_len} in pieces of {piece_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_frame_writer_refuses_bytes_that_differ_from_the_declaration() {
+        let response = NetworkSnapshotResponse {
+            network_id: "net".to_owned(),
+            snapshot_json: "{\"t\":1}".to_owned(),
+            ..Default::default()
+        };
+        let metadata = SnapshotChunkEncoder::new(response)
+            .next()
+            .and_then(|chunk| chunk.metadata)
+            .expect("metadata");
+        let mut writer = SnapshotFrameWriter::new(metadata, |_| Ok(()));
+        assert!(
+            writer
+                .payload(SNAPSHOT_PAYLOAD_JSON, |out| out.write_all(b"{\"t\":2}"))
+                .is_err()
+        );
     }
 
     #[test]
