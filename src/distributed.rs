@@ -7666,6 +7666,39 @@ enum LoadAdmission {
     /// running copy's, else refused as the refusal says.
     WithoutImport(crate::node_loads::LoadPermit, proto::LoadRefusal),
     Refused(proto::LoadRefusal),
+    /// A warm-copy load that stopped waiting for the budget: an owner load
+    /// of its network arrived ([`DistributedNode::supersede_waiting_warm_load`]).
+    Superseded,
+}
+
+/// How long a warm-copy load waits for the node's load budget (behind owner
+/// loads, M0d) before its missing redundancy is alerted. It goes on
+/// waiting: a warm copy never starts while an owner load waits or runs.
+const WARM_COPY_WAIT_ALERT: Duration = Duration::from_secs(600);
+
+/// The class a node's load budget and import threads serve a load in
+/// (M0d): an owner load of a protected network, any other owner load, or a
+/// warm copy.
+///
+/// The protected set is the worker's own
+/// [`crate::node_sharing::NodeSharing`] (`NM_PLACEMENT_PROTECTED_NETWORKS`,
+/// default `neuralmimicry-shared-snn` and `shared-brain-gen2`), which the
+/// orchestrator also uses for its placement: the two must be configured
+/// alike (swarmhpc sets neither, so both use the default). A worker that
+/// disagrees only orders its own waiting owner loads differently; owner
+/// against warm copy comes from the command itself.
+fn load_class(command: &NetworkCommand) -> crate::node_loads::LoadClass {
+    use crate::node_loads::LoadClass;
+    static PROTECTED: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    if !load_makes_owner(command) {
+        return LoadClass::WarmCopy;
+    }
+    let protected =
+        PROTECTED.get_or_init(|| crate::node_sharing::NodeSharing::from_env().protected);
+    match protected.contains(&command.network_id) {
+        true => LoadClass::ProtectedOwner,
+        false => LoadClass::Owner,
+    }
 }
 
 /// Whether applying a `LoadNetwork` makes the node an owner of the network:
@@ -11176,14 +11209,19 @@ async fn apply_warm_copy_source<B>(
                 Some(parameters) => {
                     let bytes =
                         crate::node_loads::estimate_load_bytes(snapshot_json.len() as u64, 0);
-                    let permit = budget.acquire(bytes).await;
-                    let built = crate::node_loads::run_background({
-                        let source = source.clone();
-                        move || {
-                            let _importing = crate::node_loads::ImportActivity::begin();
-                            build(parameters, &source, snapshot_json)
-                        }
-                    })
+                    let permit = budget
+                        .acquire_as(crate::node_loads::LoadClass::WarmCopy, bytes)
+                        .await;
+                    let built = crate::node_loads::run_background_as(
+                        crate::node_loads::LoadClass::WarmCopy,
+                        {
+                            let source = source.clone();
+                            move || {
+                                let _importing = crate::node_loads::ImportActivity::begin();
+                                build(parameters, &source, snapshot_json)
+                            }
+                        },
+                    )
                     .await
                     .unwrap_or_else(|error| Err(format!("refresh task failed: {error}")));
                     built.map(|(runner, owner_step)| {
@@ -12261,10 +12299,12 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
 async fn fingerprint_config_payload(
     payload: Vec<u8>,
     recorded: Option<ConfigFingerprint>,
+    class: crate::node_loads::LoadClass,
 ) -> Result<(ConfigFingerprint, Option<ConfigPayload>), String> {
     // On the low-priority import pool: a large decode must not take the
-    // cores the co-hosted networks step on.
-    crate::node_loads::run_background(move || {
+    // cores the co-hosted networks step on. A warm copy's decode takes the
+    // warm copy's share of them.
+    crate::node_loads::run_background_as(class, move || {
         let raw = raw_payload_hash(&payload);
         if let Some(recorded) = recorded.filter(|recorded| recorded.raw == raw) {
             return (recorded, None);
@@ -14393,6 +14433,10 @@ pub struct DistributedNode {
     spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// Relayed batches refused by a full per-target queue.
     spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
+    /// Worker: warm-copy loads still waiting for the node's load budget, by
+    /// network. An owner load of the network that arrives meanwhile stops
+    /// the wait ([`Self::supersede_waiting_warm_load`]) and takes its place.
+    waiting_warm_loads: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     /// Spike batch bytes this node's network workers sent to peers, and the
     /// counters of their output queues.
     spike_out: Arc<SpikeOutMeter>,
@@ -14973,6 +15017,7 @@ impl DistributedNode {
             load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            waiting_warm_loads: Arc::default(),
             spike_out: Arc::new(SpikeOutMeter::from_env()),
             heartbeat_view: Arc::new(HeartbeatViewCache::from_env()),
             eviction_timer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -23506,6 +23551,7 @@ impl DistributedNode {
                     self.note_load_refusal(refusal).await;
                     return None;
                 }
+                LoadAdmission::Superseded => return None,
             }
         } else {
             (None, None)
@@ -23545,6 +23591,96 @@ impl DistributedNode {
             self.state.write().await.load_refusals.remove(&network_id);
         }
         result
+    }
+
+    /// A warm-copy load's wait for the budget (`wait`), stopped (`None`)
+    /// when an owner load of `network_id` arrives meanwhile
+    /// ([`Self::supersede_waiting_warm_load`]): the network's command lane
+    /// then takes the owner load, which the orchestrator sends again until
+    /// it is applied. A wait past [`WARM_COPY_WAIT_ALERT`] is alerted once
+    /// (the network has no warm copy here meanwhile) and goes on.
+    async fn wait_as_warm_copy<T>(
+        &self,
+        network_id: &str,
+        wait: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let superseded = Arc::new(tokio::sync::Notify::new());
+        self.waiting_warm_loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(network_id.to_owned(), Arc::clone(&superseded));
+        // Unregistered however the wait ends: a started load is no longer
+        // waiting, so nothing supersedes it.
+        struct Waiting<'a> {
+            loads: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+            network_id: &'a str,
+            superseded: &'a Arc<tokio::sync::Notify>,
+        }
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+                if loads
+                    .get(self.network_id)
+                    .is_some_and(|waiting| Arc::ptr_eq(waiting, self.superseded))
+                {
+                    loads.remove(self.network_id);
+                }
+            }
+        }
+        let _waiting = Waiting {
+            loads: &self.waiting_warm_loads,
+            network_id,
+            superseded: &superseded,
+        };
+        let started = std::time::Instant::now();
+        let mut wait = std::pin::pin!(wait);
+        let mut alerted = false;
+        loop {
+            tokio::select! {
+                admitted = &mut wait => return Some(admitted),
+                () = superseded.notified() => {
+                    nm_log!(
+                        "[info] Network {}: its warm-copy load stopped waiting for the load budget after {:.0} s; an owner load of it takes its place",
+                        network_id,
+                        started.elapsed().as_secs_f64()
+                    );
+                    return None;
+                }
+                () = tokio::time::sleep(WARM_COPY_WAIT_ALERT), if !alerted => {
+                    alerted = true;
+                    nm_err!(
+                        "[alert] Network {}: its warm-copy load has waited {} s for this node's load budget behind owner loads; the network has no warm copy here until it starts",
+                        network_id,
+                        started.elapsed().as_secs()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Worker: an owner `LoadNetwork` of a network whose warm-copy load is
+    /// still waiting for the budget (not started) stops that wait, so the
+    /// owner load is not held behind it. Returns whether one was waiting.
+    /// A load that has started is never stopped.
+    pub fn supersede_waiting_warm_load(&self, command: &NetworkCommand) -> bool {
+        if command.r#type != proto::network_command::CommandType::LoadNetwork as i32
+            || !load_makes_owner(command)
+        {
+            return false;
+        }
+        let waiting = self
+            .waiting_warm_loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&command.network_id)
+            .map(Arc::clone);
+        match waiting {
+            Some(superseded) => {
+                superseded.notify_one();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Records a load the node's budget refused, for its heartbeats
@@ -23756,7 +23892,7 @@ impl DistributedNode {
     /// The budget's answer for a load: no permit for one that is already
     /// applied or small; a permit; or a refusal, when its estimated peak
     /// does not fit in what the node can still allocate beside the networks
-    /// it runs (`LoadBudget::acquire_beside`).
+    /// it runs (`LoadBudget::acquire_classed`).
     ///
     /// - An owner load (one that makes the node own layers of its network,
     ///   [`load_makes_owner`]) makes room first: the node drops its warm
@@ -23794,6 +23930,7 @@ impl DistributedNode {
         let load = (command.load_fingerprint != 0)
             .then_some((command.network_id.as_str(), command.load_fingerprint));
         let owner = load_makes_owner(command);
+        let class = load_class(command);
         // The networks this node runs, asked whenever the load is judged:
         // one that started while the load waited counts. A warm load is
         // judged as if one ran: it never runs alone past the node's room.
@@ -23816,9 +23953,18 @@ impl DistributedNode {
             evicted: false,
             owner_load: owner,
         };
-        let mut admitted = budget
-            .acquire_beside(load, bytes, networks_running.clone())
-            .await;
+        let first_wait = budget.acquire_classed(load, class, bytes, networks_running.clone());
+        let mut admitted = if class == crate::node_loads::LoadClass::WarmCopy {
+            match self
+                .wait_as_warm_copy(&command.network_id, first_wait)
+                .await
+            {
+                Some(admitted) => admitted,
+                None => return LoadAdmission::Superseded,
+            }
+        } else {
+            first_wait.await
+        };
         if owner {
             let mut dropped = Vec::new();
             loop {
@@ -23832,7 +23978,7 @@ impl DistributedNode {
                 };
                 dropped.push(evicted.0);
                 admitted = budget
-                    .acquire_beside(load, bytes, networks_running.clone())
+                    .acquire_classed(load, class, bytes, networks_running.clone())
                     .await;
             }
             if !dropped.is_empty() {
@@ -23856,7 +24002,7 @@ impl DistributedNode {
             Err(refused) if reload => {
                 let payload_bytes = command.payload_bytes.max(command.config_json.len() as u64);
                 match budget
-                    .acquire_beside(load, payload_bytes, networks_running)
+                    .acquire_classed(load, class, payload_bytes, networks_running)
                     .await
                 {
                     Ok(permit) => {
@@ -23997,6 +24143,7 @@ impl DistributedNode {
                 );
                 drop(state);
                 let mut cmd = cmd;
+                let class = load_class(&cmd);
                 let load_fingerprint = network_load_command_fingerprint(
                     &cmd.config_json,
                     &cmd.layers,
@@ -24069,7 +24216,8 @@ impl DistributedNode {
                     let (incoming_fingerprint, mut decoded) = if payload.is_empty() {
                         (None, None)
                     } else {
-                        match fingerprint_config_payload(payload, recorded_fingerprint).await {
+                        match fingerprint_config_payload(payload, recorded_fingerprint, class).await
+                        {
                             Ok((fingerprint, decoded)) => (Some(fingerprint), decoded),
                             Err(error) => {
                                 nm_err!(
@@ -24136,7 +24284,7 @@ impl DistributedNode {
                         let has_snapshot_topo = snapshot.topo.is_some();
                         #[cfg(not(feature = "growth3d"))]
                         let has_snapshot_topo = false;
-                        let built = crate::node_loads::run_background(move || {
+                        let built = crate::node_loads::run_background_as(class, move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
                             runner_parameters
                                 .new_runner_for(&snapshot)
@@ -24343,7 +24491,7 @@ impl DistributedNode {
                     let mut last_config_fingerprint = None;
                     let mut net_cfg = if !payload.is_empty() {
                         let (fingerprint, decoded) =
-                            match fingerprint_config_payload(payload, None).await {
+                            match fingerprint_config_payload(payload, None, class).await {
                                 Ok((fingerprint, Some(decoded))) => (fingerprint, decoded),
                                 // Without a recorded fingerprint the payload is always decoded.
                                 Ok((fingerprint, None)) => (
@@ -24434,7 +24582,7 @@ impl DistributedNode {
                         let network_id = cmd.network_id.clone();
                         let hosted_layers = cmd.layers.clone();
                         let active_layers = active_layers.clone();
-                        crate::node_loads::run_background(move || {
+                        crate::node_loads::run_background_as(class, move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
                             // A network this model cannot run is refused
                             // with its reason: here, or for an import shell
@@ -42160,6 +42308,93 @@ mod copy_discipline_tests {
         );
         assert!(load_makes_owner(&load(&[], &[])), "a single-target load");
         assert!(!load_makes_owner(&load(&[0, 1], &[0, 1])), "a warm copy");
+    }
+
+    /// An owner load of a network whose warm-copy load is still waiting for
+    /// the budget stops that wait and takes its place: the warm load ends
+    /// unapplied at once, not after the owner loads ahead of it. A warm load
+    /// that is not waiting is not superseded.
+    #[tokio::test]
+    async fn an_owner_load_supersedes_a_waiting_warm_load_of_its_network() {
+        let node = DistributedNode::new("qc04".to_owned(), false);
+        let load = |layers: &[u32], backup: &[u32]| NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "tenant".to_owned(),
+            layers: layers.to_vec(),
+            redundant_layers: backup.to_vec(),
+            ..Default::default()
+        };
+        let owner_load = load(&[0], &[]);
+        assert!(
+            !node.supersede_waiting_warm_load(&owner_load),
+            "no warm load waits"
+        );
+        // A warm load waiting on a budget that never admits it.
+        let waiting = {
+            let node = node.clone();
+            tokio::spawn(async move {
+                node.wait_as_warm_copy("tenant", std::future::pending::<()>())
+                    .await
+            })
+        };
+        let registered = async {
+            while !node
+                .waiting_warm_loads
+                .lock()
+                .unwrap()
+                .contains_key("tenant")
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), registered)
+            .await
+            .expect("the warm load waits");
+        assert!(
+            !node.supersede_waiting_warm_load(&load(&[0], &[0])),
+            "a warm load does not supersede one"
+        );
+        assert!(node.supersede_waiting_warm_load(&owner_load));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the warm load stops waiting at once")
+            .expect("no panic");
+        assert_eq!(outcome, None, "superseded, not admitted");
+        assert!(
+            node.waiting_warm_loads.lock().unwrap().is_empty(),
+            "it no longer waits"
+        );
+        // Admitted first: nothing is left to supersede.
+        assert_eq!(node.wait_as_warm_copy("tenant", async { 7 }).await, Some(7));
+        assert!(!node.supersede_waiting_warm_load(&owner_load));
+    }
+
+    #[test]
+    fn a_load_is_classed_as_a_protected_owner_another_owner_or_a_warm_copy() {
+        use crate::node_loads::LoadClass;
+        let load = |network: &str, layers: &[u32], backup: &[u32]| NetworkCommand {
+            network_id: network.to_owned(),
+            layers: layers.to_vec(),
+            redundant_layers: backup.to_vec(),
+            ..Default::default()
+        };
+        // The protected set is the node's (`NM_PLACEMENT_PROTECTED_NETWORKS`,
+        // which the tests leave at its default).
+        let protected = crate::node_sharing::NodeSharing::from_env().protected;
+        assert!(protected.contains("neuralmimicry-shared-snn"));
+        assert_eq!(
+            load_class(&load("neuralmimicry-shared-snn", &[0], &[])),
+            LoadClass::ProtectedOwner
+        );
+        assert_eq!(
+            load_class(&load("drosophila_banc_0", &[0], &[])),
+            LoadClass::Owner
+        );
+        assert_eq!(
+            load_class(&load("neuralmimicry-shared-snn", &[0, 1, 2], &[0, 1, 2])),
+            LoadClass::WarmCopy,
+            "a warm copy of a protected network is still a warm copy"
+        );
     }
 
     #[test]

@@ -1037,15 +1037,29 @@ fn configured_tokio_worker_threads() -> Option<usize> {
         .filter(|threads| *threads > 0)
 }
 
+/// Queue a command from a heartbeat response. A load of a network whose
+/// load is in flight is dropped (the orchestrator sends a pending load again
+/// until it is applied), but first `supersede` is asked to stop a warm-copy
+/// load of it that still waits for the load budget when this one is an
+/// owner load ([`crate::distributed::DistributedNode::supersede_waiting_warm_load`]):
+/// the lane is then free for the owner load when it is sent again, rather
+/// than after the owner loads ahead of the warm copy (M0d).
 fn queue_received_worker_command(
     pending: &mut std::collections::VecDeque<crate::distributed::proto::NetworkCommand>,
     in_flight_loads: &std::collections::HashSet<String>,
     command: crate::distributed::proto::NetworkCommand,
+    supersede: impl FnOnce(&crate::distributed::proto::NetworkCommand) -> bool,
 ) -> bool {
     let is_load = command.r#type
         == crate::distributed::proto::network_command::CommandType::LoadNetwork as i32;
     if is_load {
         if in_flight_loads.contains(&command.network_id) {
+            if supersede(&command) {
+                nm_log!(
+                    "[info] Network {}: an owner load arrived while its warm-copy load waits for the load budget; the warm load stops, and the owner load is applied when the orchestrator sends it again",
+                    command.network_id
+                );
+            }
             return false;
         }
         if let Some(existing) = pending.iter_mut().find(|existing| {
@@ -7576,6 +7590,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                     &mut pending_commands,
                                     &in_flight_loads,
                                     command,
+                                    |command| node_inner.supersede_waiting_warm_load(command),
                                 );
                             }
                             while let Some(command) = pending_commands.pop_front() {
@@ -7896,12 +7911,14 @@ mod worker_command_queue_tests {
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            first.clone()
+            first.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            first.clone()
+            first.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&first));
@@ -7910,19 +7927,30 @@ mod worker_command_queue_tests {
         assert!(queue_received_worker_command(
             &mut pending,
             &no_load_in_flight,
-            revised.clone()
+            revised.clone(),
+            |_| unreachable!("nothing is in flight")
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&revised));
 
         let load_in_flight = HashSet::from(["alpha".to_owned()]);
+        let mut asked = Vec::new();
         assert!(!queue_received_worker_command(
             &mut pending,
             &load_in_flight,
-            load_command(b"snapshot-c")
+            load_command(b"snapshot-c"),
+            |command| {
+                asked.push(command.network_id.clone());
+                true
+            }
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.front(), Some(&revised));
+        assert_eq!(
+            asked,
+            vec!["alpha".to_owned()],
+            "the in-flight network's waiting warm load is asked to stop"
+        );
     }
 }
 
