@@ -98,6 +98,7 @@ fn start_network(network_id: &str) -> NetworkUpdateRequest {
         network_id: network_id.to_owned(),
         update: Some(network_update_request::Update::Control(ControlUpdate {
             action: control_update::Action::Start as i32,
+            reason: String::new(),
         })),
     }
 }
