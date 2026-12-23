@@ -62,6 +62,10 @@ pub struct Neuron {
     pub nt: Option<String>,
     pub nt_source: &'static str,
     pub nt_score: Option<f64>,
+    /// The body's own transmitter prediction (BANC
+    /// `neurotransmitter_predicted`, male CNS `predicted_nt`), kept when
+    /// `nt` comes from elsewhere or the prediction is not taken.
+    pub nt_predicted: Option<String>,
     pub position_nm: Option<[f64; 3]>,
 }
 
@@ -118,6 +122,55 @@ impl Dataset {
     pub fn get(&self, id: u64) -> Option<&Neuron> {
         self.index.get(&id).map(|&i| &self.neurons[i as usize])
     }
+
+    /// Take a body-level monoamine prediction only at `min_score` or above.
+    /// Monoamine predictions are unreliable at low scores: on the BANC cells
+    /// with a verified transmitter they are right 16-40 % of the time over
+    /// all scores and 90-94 % at 0.8 or more. Below the threshold the cell's
+    /// transmitter becomes unknown (`nt_source =
+    /// "predicted-monoamine-below-score"`), so it is neither modulatory nor a
+    /// volume-transmission source; its prediction and score stay in
+    /// `nt_predicted` and `nt_score`. A verified transmitter and the male CNS
+    /// cell-type consensus are taken as they are, and a fast-transmitter
+    /// prediction is not affected. Every cell is kept. A prediction without
+    /// a score is taken only at `min_score` 0, which takes every
+    /// prediction.
+    pub fn apply_monoamine_min_score(&mut self, min_score: f64) -> MonoamineCut {
+        let mut cut = MonoamineCut {
+            min_score,
+            ..MonoamineCut::default()
+        };
+        for n in &mut self.neurons {
+            let Some(nt) = n.nt.as_deref().filter(|t| MONOAMINES.contains(t)) else {
+                continue;
+            };
+            let confident = min_score <= 0.0 || n.nt_score.is_some_and(|x| x >= min_score);
+            if n.nt_source == "predicted" && !confident {
+                *cut.dropped.entry(nt.to_string()).or_default() += 1;
+                n.nt = None;
+                n.nt_source = "predicted-monoamine-below-score";
+            } else {
+                *cut.kept
+                    .entry(format!("{nt} ({})", n.nt_source))
+                    .or_default() += 1;
+            }
+        }
+        cut
+    }
+}
+
+/// The monoamines: metabotropic, modulatory transmitters (the runner's
+/// volume-transmission sources).
+pub const MONOAMINES: [&str; 4] = ["dopamine", "serotonin", "octopamine", "tyramine"];
+
+/// What [`Dataset::apply_monoamine_min_score`] did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MonoamineCut {
+    pub min_score: f64,
+    /// Monoamine cells kept, by transmitter and source.
+    pub kept: std::collections::BTreeMap<String, u64>,
+    /// Predicted monoamines below the score, by transmitter: now unknown.
+    pub dropped: std::collections::BTreeMap<String, u64>,
 }
 
 /// All edges between known neurons, as dataset indices.
@@ -293,6 +346,7 @@ pub fn load_banc(meta: &Path) -> Result<Dataset> {
                 nt,
                 nt_source,
                 nt_score: score[i].filter(|x| x.is_finite()),
+                nt_predicted: norm_nt(ntp[i].clone()),
                 position_nm,
             });
         }
@@ -442,6 +496,7 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
                 nt: None,
                 nt_source: "missing",
                 nt_score: None,
+                nt_predicted: None,
                 position_nm: pos,
             });
         }
@@ -475,6 +530,7 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
             n.nt = nt;
             n.nt_source = src;
             n.nt_score = conf[i].filter(|x| x.is_finite());
+            n.nt_predicted = norm_nt(pred[i].clone());
         }
         Ok(())
     })?;
@@ -522,4 +578,77 @@ pub fn load_malecns_edges(ds: &mut Dataset, weights: &Path) -> Result<EdgeStore>
     st.rows = rows;
     ds.sources.push(source("connections", weights, rows)?);
     Ok(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn neuron(id: u64, nt: &str, nt_source: &'static str, score: Option<f64>) -> Neuron {
+        Neuron {
+            id,
+            super_class: "central_brain_intrinsic".into(),
+            nt: Some(nt.into()),
+            nt_source,
+            nt_score: score,
+            nt_predicted: Some(nt.into()),
+            ..Neuron::default()
+        }
+    }
+
+    /// Only a confident body-level monoamine prediction is taken; verified
+    /// and consensus transmitters and fast predictions are untouched, and
+    /// every cell is kept.
+    #[test]
+    fn only_confident_monoamine_predictions_are_taken() {
+        let mut ds = finish(
+            Kind::MaleCns,
+            vec![
+                neuron(1, "dopamine", "predicted", Some(0.8)),
+                neuron(2, "serotonin", "predicted", Some(0.79)),
+                neuron(3, "octopamine", "predicted", None),
+                neuron(4, "dopamine", "verified", Some(0.1)),
+                neuron(5, "serotonin", "consensus", Some(0.2)),
+                neuron(6, "gaba", "predicted", Some(0.3)),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let cut = ds.apply_monoamine_min_score(0.8);
+        let nt: Vec<Option<&str>> = ds.neurons.iter().map(|n| n.nt.as_deref()).collect();
+        assert_eq!(
+            nt,
+            [
+                Some("dopamine"),
+                None,
+                None,
+                Some("dopamine"),
+                Some("serotonin"),
+                Some("gaba")
+            ]
+        );
+        assert_eq!(ds.neurons[1].nt_source, "predicted-monoamine-below-score");
+        assert_eq!(ds.neurons[1].nt_predicted.as_deref(), Some("serotonin"));
+        assert_eq!(ds.neurons[1].nt_score, Some(0.79));
+        assert_eq!(ds.neurons[2].nt_source, "predicted-monoamine-below-score");
+        assert_eq!(ds.neurons.len(), 6);
+        assert_eq!(cut.dropped.get("serotonin"), Some(&1));
+        assert_eq!(cut.dropped.get("octopamine"), Some(&1));
+        assert_eq!(cut.kept.get("dopamine (predicted)"), Some(&1));
+        assert_eq!(cut.kept.get("dopamine (verified)"), Some(&1));
+        assert_eq!(cut.kept.get("serotonin (consensus)"), Some(&1));
+        // Threshold 0 takes every prediction (the rule before 19 Dec 2026).
+        let mut ds = finish(
+            Kind::Banc,
+            vec![
+                neuron(1, "tyramine", "predicted", Some(0.01)),
+                neuron(2, "dopamine", "predicted", None),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(ds.apply_monoamine_min_score(0.0).dropped.is_empty());
+        assert_eq!(ds.neurons[0].nt.as_deref(), Some("tyramine"));
+        assert_eq!(ds.neurons[1].nt.as_deref(), Some("dopamine"));
+    }
 }

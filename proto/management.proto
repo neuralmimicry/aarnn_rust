@@ -55,6 +55,9 @@ enum OperationKind {
   STOP = 2;
   RESET = 3;
   EXPORT = 4;
+  // Retire the brain's network for good (needs the Retire capability, which
+  // Operate does not imply). Executed by the orchestrator's RETIRE control.
+  RETIRE = 5;
 }
 
 message OperationRequest {

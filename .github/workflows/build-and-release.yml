@@ -370,6 +370,16 @@ jobs:
         # both architectures (n1sdp is aarch64).
         run: cargo test --locked -p nm-gpu
 
+      - name: Run Freenove hexapod body crate tests
+        # crates/aarnn-body-freenove (the real Freenove Big Hexapod bridge)
+        # is a workspace crate outside the default members. Its tests run
+        # the bridge, the safety supervisor and the datasheet drivers against
+        # a register-level simulated robot (no hardware): every stop path and
+        # the recorded hexapod CPG gait through the AER1 reference client.
+        # The rpi feature (rppal I2C and GPIO) is compiled too. Runs on both
+        # architectures (the robot's computer is a 64-bit Pi).
+        run: cargo test --locked -p aarnn-body-freenove --all-features
+
       - name: Run experiment crate tests
         # crates/aarnn-experiment (the agentic experiment spec, schema,
         # validation, estimate, stimulus compiler and job service) is a

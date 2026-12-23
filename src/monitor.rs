@@ -878,6 +878,12 @@ pub struct Pacer {
     paused: bool,
     /// Since when memory has been below critical while paused.
     calm_since: Option<Instant>,
+    /// Where the shed decision goes: the process-wide flag every runner's
+    /// growth reads ([`shed_optional_work`]). None in unit tests, which run
+    /// many networks in one process: a test's pacer, driven by hand or by the
+    /// host's real memory, must not decide whether another test's network
+    /// grows.
+    shed_flag: Option<&'static AtomicBool>,
 }
 
 impl Pacer {
@@ -905,6 +911,13 @@ impl Pacer {
             last_resume: None,
             paused: false,
             calm_since: None,
+            shed_flag: (!cfg!(test)).then_some(&SHED_OPTIONAL),
+        }
+    }
+
+    fn publish_shed(&self, shed: bool) {
+        if let Some(flag) = self.shed_flag {
+            flag.store(shed, Ordering::Relaxed);
         }
     }
 
@@ -952,19 +965,19 @@ impl Pacer {
             PressureLevel::Normal => {
                 self.delay = Duration::ZERO;
                 self.critical_since = None;
-                SHED_OPTIONAL.store(false, Ordering::Relaxed);
+                self.publish_shed(false);
             }
             PressureLevel::Warn => {
                 self.critical_since = None;
                 self.delay = (self.delay * 2)
                     .max(Duration::from_millis(1))
                     .min(self.max_delay);
-                SHED_OPTIONAL.store(true, Ordering::Relaxed);
+                self.publish_shed(true);
             }
             PressureLevel::Critical => {
                 self.critical_since.get_or_insert_with(Instant::now);
                 self.delay = self.max_delay;
-                SHED_OPTIONAL.store(true, Ordering::Relaxed);
+                self.publish_shed(true);
             }
         }
     }
@@ -1028,18 +1041,13 @@ impl Pacer {
 mod pacer_tests {
     use super::*;
 
-    /// The pacers share the process-wide shed flag; run them one at a time.
-    static PACER_TESTS: Mutex<()> = Mutex::new(());
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        PACER_TESTS.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     #[test]
     fn pacer_slows_holds_and_pauses_under_pressure_then_recovers() {
-        let _serial = serial();
+        // This test's own shed flag, not the process-wide one.
+        static SHED: AtomicBool = AtomicBool::new(false);
         let mut p = Pacer::new("test");
         p.enabled = true;
+        p.shed_flag = Some(&SHED);
         p.grace = Duration::ZERO;
         p.apply(PressureLevel::Normal, "");
         assert_eq!(p.action(), PaceAction::Continue);
@@ -1047,19 +1055,32 @@ mod pacer_tests {
         assert_eq!(p.action(), PaceAction::Delay(Duration::from_millis(1)));
         p.apply(PressureLevel::Warn, "");
         assert_eq!(p.action(), PaceAction::Delay(Duration::from_millis(2)));
-        assert!(shed_optional_work());
+        assert!(SHED.load(Ordering::Relaxed));
         p.apply(PressureLevel::Critical, "");
         assert!(matches!(p.action(), PaceAction::Pause(_)));
+        assert!(SHED.load(Ordering::Relaxed));
         p.resume_after = Duration::ZERO;
         p.apply(PressureLevel::Normal, "");
         assert!(matches!(p.action(), PaceAction::Resume(_)));
         assert_eq!(p.action(), PaceAction::Continue);
+        assert!(!SHED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_unit_test_pacer_never_sheds_growth_process_wide() {
+        // Every runner in this process reads the process-wide flag: under
+        // pressure a test's pacer must leave it alone, or another test's
+        // network stops growing.
+        let mut p = Pacer::new("test");
+        p.enabled = true;
+        p.apply(PressureLevel::Warn, "");
+        assert!(matches!(p.action(), PaceAction::Delay(_)));
+        p.apply(PressureLevel::Critical, "");
         assert!(!shed_optional_work());
     }
 
     #[test]
     fn a_pause_is_undone_only_after_a_calm_period_below_critical() {
-        let _serial = serial();
         let mut p = Pacer::new("test");
         p.enabled = true;
         p.grace = Duration::ZERO;
@@ -1085,12 +1106,10 @@ mod pacer_tests {
             other => panic!("expected a resume, got {other:?}"),
         }
         assert!(matches!(p.action(), PaceAction::Delay(_)));
-        p.apply(PressureLevel::Normal, "");
     }
 
     #[test]
     fn repeated_relapses_back_off_the_resume_up_to_a_ceiling() {
-        let _serial = serial();
         let mut p = Pacer::new("test");
         p.enabled = true;
         p.grace = Duration::ZERO;
@@ -1113,12 +1132,10 @@ mod pacer_tests {
         // A pause long after the last resume starts from the base again.
         p.relapse_window = Duration::ZERO;
         assert_eq!(pause(&mut p), Duration::from_secs(30));
-        p.apply(PressureLevel::Normal, "");
     }
 
     #[test]
     fn a_pacer_that_never_paused_never_resumes() {
-        let _serial = serial();
         let mut p = Pacer::new("test");
         p.enabled = true;
         p.resume_after = Duration::ZERO;

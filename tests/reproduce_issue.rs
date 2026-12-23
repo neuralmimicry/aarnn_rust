@@ -228,7 +228,8 @@ fn test_configurable_io_layers() {
         &sensory_spikes,
         NeuronModel::Lif,
         Learning::Stdp,
-    );
+    )
+    .expect("a LIF network runs in batch mode");
 
     assert_eq!(out.spikes_h.len(), 3);
 }

@@ -54,6 +54,8 @@ pub mod cluster_snapshot;
 pub mod config;
 /// Asynchronous GVT and distributed consistent-cut coordination.
 pub mod consistent_cut;
+/// Bearer credentials of the cluster control plane (`UpdateNetwork`).
+pub mod control_auth;
 /// Reliable bounded causal data-plane reference types.
 pub mod data_plane;
 /// Deployment modes, topology intent, and infrastructure autodetection helpers.
@@ -194,6 +196,9 @@ pub mod neuron_shard;
 pub mod node_liveness;
 /// How a worker node loads networks without disturbing the ones it runs.
 pub mod node_loads;
+/// A worker node's startup network, loaded without building the network its
+/// startup snapshot replaces.
+pub mod node_preload;
 /// N5: large networks kept off the shared brain's node.
 pub mod node_sharing;
 #[cfg(feature = "openmpi")]
@@ -214,13 +219,20 @@ pub mod shadow_feed;
 pub mod shared_brain_seed;
 /// Shared file/lease primitives for runtime coordination on PVC-backed deployments.
 pub mod shared_fs;
+/// Where network step loops run: OS threads of their own, off the async runtime.
+pub mod sim_executor;
 /// Bounded-frame transfer for complete network snapshots.
 pub mod snapshot_transfer;
+/// SONATA circuits (Blue Brain / Open Brain Institute / Allen) as AARNN
+/// networks, losslessly (crate `aarnn-sonata`).
+pub mod sonata;
 /// Per-network step gaps and depth on a worker node, logged and exported.
 pub mod step_watch;
 /// Hosted tenancy: subscription entitlements and quota decisions for
 /// customer-owned runtime workspaces.
 pub mod tenancy;
+/// Async runtime watch: wake-up lateness and worker busy time.
+pub mod tokio_watch;
 
 #[cfg(feature = "growth3d")]
 /// Topological and spatial layout definitions for 3D neural growth.
@@ -403,7 +415,11 @@ mod libm_model_path_tests {
     /// into the library, scanned like `src/` (their files named
     /// `<path>/<file>`). Every `path = "..."` dependency in Cargo.toml is
     /// here or in [`EXEMPT_CRATES`].
-    const SCANNED_CRATES: [&str; 2] = ["crates/aarnn-aer-legacy", "crates/nm-gpu"];
+    const SCANNED_CRATES: [&str; 3] = [
+        "crates/aarnn-aer-legacy",
+        "crates/aarnn-sonata",
+        "crates/nm-gpu",
+    ];
 
     /// Path dependencies outside the scan, with the reason.
     const EXEMPT_CRATES: [(&str, &str); 4] = [

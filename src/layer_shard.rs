@@ -263,6 +263,9 @@ impl LayerShardGroup {
         }
         for (runner, range) in shards.iter_mut().zip(&ranges) {
             runner.layer_range = Some(range.clone());
+            if let Some(split) = runner.output_junction_split() {
+                return Err(split);
+            }
         }
         let owners: Vec<usize> = (0..shards.len())
             .filter(|&i| shards[i].owns_output_stage())
@@ -684,6 +687,65 @@ pub(crate) mod tests {
         r
     }
 
+    /// Output-cell junctions couple the readout layer and the output stage
+    /// in one implicit solve: a layer split that separates them is refused
+    /// (group bind and import), never run with the junctions switched off.
+    #[test]
+    fn output_junctions_refuse_a_split_output_stage() {
+        let bio = Features {
+            biological_io: true,
+            ..PLAIN
+        };
+        let plain = snapshot_with_layers(bio, 0, 1);
+        let mut snap: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        let (o, h) = (
+            snap["w_out"]["rows"].as_u64().unwrap() as usize,
+            snap["w_out"]["cols"].as_u64().unwrap() as usize,
+        );
+        let mut ho = vec![0.0; o * h];
+        ho[0] = 0.4;
+        snap["w_gap_out"] = serde_json::json!([{"rows": o, "cols": h, "data": ho}]);
+        let json = snap.to_string();
+        let probe = runner_from(&json);
+        // One hidden layer and the biological output stage.
+        assert_eq!(execution_layer_count(&probe), 2);
+        assert!(probe.output_junction_split().is_none(), "unsliced");
+        let split = LayerShardGroup::new(
+            vec![runner_from(&json), runner_from(&json)],
+            vec![0..1, 1..2],
+            BoundaryExchange::Staged,
+        );
+        let error = split.err().expect("a split output stage is refused");
+        assert!(error.contains("w_gap_out"), "{error}");
+        assert!(
+            LayerShardGroup::new(
+                vec![runner_from(&json)],
+                vec![0..2],
+                BoundaryExchange::Staged
+            )
+            .is_ok()
+        );
+        let mut sliced = snap.clone();
+        sliced["layer_range"] = serde_json::json!([0, 1]);
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert!(r.import_network_json(&sliced.to_string()).is_err());
+        // Without output junctions the same split stays valid.
+        assert!(
+            LayerShardGroup::new(
+                vec![runner_from(&plain), runner_from(&plain)],
+                vec![0..1, 1..2],
+                BoundaryExchange::Staged,
+            )
+            .is_ok()
+        );
+    }
+
     pub(crate) fn sensory_frame(step: usize) -> Vec<i8> {
         (0..SENSORY)
             .map(|i| i8::from((step * 7 + i * 3) % 5 < 2 || (step / 40 + i) % 6 == 0))
@@ -740,7 +802,29 @@ pub(crate) mod tests {
         exchange: BoundaryExchange,
         steps: usize,
     ) -> Divergence {
-        let json = snapshot_with_layers(f, depth, layers);
+        compare_json(
+            &snapshot_with_layers(f, depth, layers),
+            shards,
+            exchange,
+            steps,
+        )
+    }
+
+    /// The test network `json` with separate excitatory / inhibitory
+    /// synaptic integration (`aarnn_synaptic_integration = separate`).
+    pub(crate) fn separate_integration(json: &str) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(json).expect("snapshot json");
+        v["net"]["aarnn_synaptic_integration"] = serde_json::Value::from("separate");
+        serde_json::to_string(&v).expect("snapshot json")
+    }
+
+    fn compare_json(
+        json: &str,
+        shards: usize,
+        exchange: BoundaryExchange,
+        steps: usize,
+    ) -> Divergence {
+        let json = json.to_string();
         let mut single = runner_from(&json);
         let layers = execution_layer_count(&single);
         let ranges = even_layer_ranges(layers, shards);
@@ -929,6 +1013,43 @@ pub(crate) mod tests {
             }
         }
         assert!(skipped_total > 0, "routing never skipped a frame");
+    }
+
+    /// Separate excitatory / inhibitory synaptic integration across layer
+    /// shards: staged and routed delivery reproduce single-node execution
+    /// exactly at depths 0 and 3, and the mode changes the run (the
+    /// networks carry signed weights), so the check is not vacuous.
+    #[test]
+    fn layer_shards_reproduce_separate_synaptic_integration() {
+        for depth in [0usize, 3] {
+            for (name, f) in CASES {
+                let net_json = snapshot_with_layers(f, depth, LAYERS);
+                let json = separate_integration(&net_json);
+                let layers = LAYERS + usize::from(f.biological_io);
+                for (shards, exchange) in [
+                    (2usize, BoundaryExchange::Staged),
+                    (layers, BoundaryExchange::Staged),
+                    (3, BoundaryExchange::Routed),
+                ] {
+                    let d = compare_json(&json, shards, exchange, 150);
+                    assert!(
+                        d.exact(),
+                        "{name}, depth {depth}, {shards} shards ({exchange:?}) diverged: {d:?}"
+                    );
+                }
+                let (mut a, mut b) = (runner_from(&net_json), runner_from(&json));
+                let mut differs = false;
+                for step in 0..150 {
+                    a.step(Some(&sensory_frame(step)));
+                    b.step(Some(&sensory_frame(step)));
+                    differs |= a.v_h != b.v_h || a.v_o != b.v_o;
+                }
+                assert!(
+                    differs,
+                    "{name}, depth {depth}: separate integration changed nothing"
+                );
+            }
+        }
     }
 
     #[test]

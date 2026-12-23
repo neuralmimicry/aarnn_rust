@@ -31,6 +31,7 @@ hex = "0.4"
 clap = { version = "4.6", features = ["derive"] }
 toml = "0.9"
 anyhow = "1.0"
+aarnn-sonata = { path = "../aarnn-sonata" }
 aarnn-explorer = { path = "../aarnn-explorer", optional = true }
 
 [dev-dependencies]

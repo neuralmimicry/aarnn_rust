@@ -1426,34 +1426,33 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
         let _ = dead.offer(f2);
         net2.apply(dead.drain_commands());
     }
+    // A report says what the node knew when it was sent: the layers are
+    // assessed from the frames, the board's round trip is known once the
+    // pool has polled the gateway, each on its own thread. Wait for a report
+    // with both, rather than take whichever came last.
+    let latest = |complete: bool| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|(p, _)| p == "/api/ames/v1/fpaa/demand")
+            .find(|(_, v)| {
+                !complete
+                    || (v["layers_total"] == 3
+                        && v["rtt_ms_to_boards"]["crowpi2:0"].as_f64().is_some())
+            })
+            .map(|(_, v)| v.clone())
+    };
     assert!(
-        wait_for(
-            || seen
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(p, v)| p == "/api/ames/v1/fpaa/demand" && v["layers_total"] == 3),
-            15.0
-        ),
-        "no demand report with the assessed layers"
+        wait_for(|| latest(true).is_some(), 15.0),
+        "no demand report with the assessed layers and the board's round trip; the last: {:?}",
+        latest(false).map(|v| (v["layers_total"].clone(), v["boards"].clone()))
     );
-    let report = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(p, _)| p == "/api/ames/v1/fpaa/demand")
-        .unwrap()
-        .1
-        .clone();
+    let report = latest(true).unwrap();
     assert_eq!(report["node_id"], "qc01_mpi0");
     assert_eq!(report["host"], "qc01");
     assert_eq!(report["network_id"], "brain-7");
     assert!(report.get("brain_id").is_none(), "one name for the network");
-    assert!(
-        report["rtt_ms_to_boards"]["crowpi2:0"].as_f64().is_some(),
-        "{report}"
-    );
     assert!(report["kernels_wanted"]["fpaa_rhythm"].as_u64().is_some());
     assert_eq!(report["kernels_wanted"]["synaptic_filter"], 2);
     assert_eq!(report["kernels_wanted"]["active_dendrite"], 0);
@@ -1465,10 +1464,35 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
             .unwrap(),
         served
     );
-    assert!(h.stats().demand_reports_sent > 0);
+    // The hub keeps a report while it handles the POST, before it answers;
+    // the node counts the report as sent only once the answer is back, on its
+    // reporting thread. The hub having it does not mean the count has moved:
+    // wait for the count itself.
+    assert!(
+        wait_for(|| h.stats().demand_reports_sent > 0, 10.0),
+        "the hub has demand reports but the node never counted one as sent: {:?}",
+        h.stats()
+    );
+    // Only answered reports are counted: never more than the hub received.
+    let sent = h.stats().demand_reports_sent;
+    let received = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "/api/ames/v1/fpaa/demand")
+        .count() as u64;
+    assert!(
+        sent <= received,
+        "{sent} reports counted as sent, {received} received"
+    );
     // The node whose hub is missing ran on, counting the failures.
-    assert!(wait_for(|| dead.stats().demand_report_errors > 0, 10.0));
+    assert!(
+        wait_for(|| dead.stats().demand_report_errors > 0, 10.0),
+        "the node without a hub never counted a failed report: {:?}",
+        dead.stats()
+    );
     assert!(dead.stats().worker_alive);
+    // A failure is recorded before it is counted, so its reason is there.
     assert!(dead.stats().demand_last_error.is_some());
 }
 

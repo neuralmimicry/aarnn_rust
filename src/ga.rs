@@ -4159,7 +4159,18 @@ impl GASearch {
             sim::Learning::Stdp
         };
 
-        let mut runner = Runner::new(lif, stdp, eval_config.clone(), neuron_model, learning);
+        // An individual this model cannot run (its synaptic reversal
+        // potentials) scores nothing, like one over the connection cap.
+        let mut runner =
+            match Runner::try_new(lif, stdp, eval_config.clone(), neuron_model, learning) {
+                Ok(runner) => runner,
+                Err(error) => {
+                    nm_err!(
+                        "[warn] GA eval refused its configuration: {error}. Aborting individual."
+                    );
+                    return 0.0;
+                }
+            };
         #[cfg(feature = "opencl")]
         {
             let allow_opencl =
