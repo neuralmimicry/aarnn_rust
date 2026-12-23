@@ -496,6 +496,23 @@ message Resources {
   // drops the refused load, places the network elsewhere and keeps it off
   // this node while the node lacks room for it. Absent from older workers.
   repeated LoadRefusal load_refusals = 65;
+  // Control commands this node refused (a Reset whose configured network did
+  // not fit in its load budget beside what it runs), reported like
+  // load_refusals. A refused Reset leaves this shard as it was while the
+  // others reset: the orchestrator stops the network on every node. Absent
+  // from older workers; older orchestrators ignore it.
+  repeated ControlRefusal control_refusals = 66;
+}
+
+// A control command a worker refused, rather than risk the networks it runs.
+message ControlRefusal {
+  string network_id = 1;
+  NetworkCommand.CommandType command_type = 2;
+  // Why, with the sizes, as the worker logged it.
+  string reason = 3;
+  // When it refused, in milliseconds since the Unix epoch: the orchestrator
+  // acts once per refusal.
+  uint64 refused_at_ms = 4;
 }
 
 // A load a worker refused, rather than risk the networks it runs.

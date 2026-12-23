@@ -899,6 +899,24 @@ impl PendingCommand {
         }
     }
 
+    /// The load's peak on the legacy load path: the legacy estimate it was
+    /// queued with, and never below the queued (current) one.
+    fn legacy_load_peak(&self) -> u64 {
+        self.legacy_load_memory_bytes
+            .max(self.command.load_memory_bytes)
+    }
+
+    /// The peak this load declares to a worker declared its loads by
+    /// `declared_model` ([`declared_load_model`]): the queued estimate on
+    /// this build's load path, else the legacy one.
+    fn declared_load_memory_bytes(&self, declared_model: u32) -> u64 {
+        if declared_model == crate::runner::LOAD_MEMORY_MODEL_CURRENT {
+            self.command.load_memory_bytes
+        } else {
+            self.legacy_load_peak()
+        }
+    }
+
     /// The held payload this load carries by reference, if any.
     pub fn held_payload(&self) -> Option<&Arc<HeldNetworkPayload>> {
         self.held_payload.as_ref()
@@ -927,16 +945,21 @@ impl PendingCommand {
     /// placement-only load changes the layers of a copy the worker already
     /// runs). The steady footprint comes from the held payload it carries,
     /// else from `held`, the network's held payload (an owner backup of the
-    /// same network); unknown, it counts as the peak.
+    /// same network); unknown, it counts as the peak. The peak is the one
+    /// its worker is declared, by `declared_model` ([`declared_load_model`]).
     fn queued_load(
         &self,
         held: Option<&HeldNetworkPayload>,
+        declared_model: u32,
     ) -> Option<crate::node_sharing::QueuedLoads> {
         (self.command.r#type == proto::network_command::CommandType::LoadNetwork as i32
             && self.placement_base.is_none())
         .then(|| {
             crate::node_sharing::QueuedLoads::of(
-                load_command_bytes(&self.command),
+                crate::node_loads::estimate_load_bytes(
+                    load_command_payload_bytes(&self.command),
+                    self.declared_load_memory_bytes(declared_model),
+                ),
                 self.held_payload
                     .as_deref()
                     .or(held)
@@ -995,6 +1018,34 @@ impl std::ops::Deref for PendingCommand {
     }
 }
 
+/// A `LoadNetwork` of the owner backup `entry` of `network_id` (stored under
+/// `root`): it declares this build's peak for the file
+/// ([`crate::central_backup::BackupEntry::load_memory_bytes_for_this_build`])
+/// and, to a worker that predates this build's load path, the legacy one
+/// ([`declare_load_memory`]).
+fn backup_load(
+    command: NetworkCommand,
+    root: &std::path::Path,
+    network_id: &str,
+    entry: &crate::central_backup::BackupEntry,
+    fingerprint: u64,
+) -> PendingCommand {
+    PendingCommand::with_payload_file(
+        NetworkCommand {
+            load_memory_bytes: entry.load_memory_bytes_for_this_build().unwrap_or(0),
+            ..command
+        },
+        BackupPayloadFile {
+            path: crate::central_backup::entry_path(root, network_id, entry),
+            bytes: entry.bytes,
+            network_id: network_id.to_owned(),
+            seq: entry.seq,
+            legacy_load_memory_bytes: entry.load_memory_bytes.unwrap_or(0),
+        },
+        fingerprint,
+    )
+}
+
 /// A load a worker cannot fetch (before 0.1.40) is not sent; said once a
 /// minute per network, not on every heartbeat under the cluster lock.
 fn warn_unfetchable_load(network_id: &str, what: std::fmt::Arguments<'_>) {
@@ -1020,33 +1071,96 @@ fn warn_unfetchable_load(network_id: &str, what: std::fmt::Arguments<'_>) {
     }
 }
 
+/// The load model an orchestrator declares a worker's loads by, from the
+/// bits `worker_model` its heartbeat advertises
+/// (`HeartbeatRequest.load_memory_model`): this build's
+/// ([`crate::runner::LOAD_MEMORY_MODEL_CURRENT`]) to a worker that has every
+/// bit of it, else [`crate::runner::LOAD_MEMORY_MODEL_LEGACY`]. A worker that
+/// predates the import shell builds the configured network before a dense
+/// import (BANC v888: 39.4 GiB more), and its budget trusts the declared
+/// peak.
+fn declared_load_model(worker_model: u32) -> u32 {
+    use crate::runner::{LOAD_MEMORY_MODEL_CURRENT, LOAD_MEMORY_MODEL_LEGACY};
+    if worker_model & LOAD_MEMORY_MODEL_CURRENT == LOAD_MEMORY_MODEL_CURRENT {
+        LOAD_MEMORY_MODEL_CURRENT
+    } else {
+        LOAD_MEMORY_MODEL_LEGACY
+    }
+}
+
+/// [`declared_load_model`] of `node_id`, by its last heartbeat; legacy for
+/// a node that has not sent one.
+fn node_declared_load_model(models: &HashMap<String, u32>, node_id: &str) -> u32 {
+    declared_load_model(
+        models
+            .get(node_id)
+            .copied()
+            .unwrap_or(crate::runner::LOAD_MEMORY_MODEL_LEGACY),
+    )
+}
+
+/// A held payload's load peak as a worker's budget charges it
+/// ([`crate::node_loads::estimate_load_bytes`]), on each model a worker is
+/// declared by ([`declared_load_model`]). Every node of a network imports
+/// the whole payload, whatever its share of the layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadNeed {
+    current: u64,
+    legacy: u64,
+}
+
+impl LoadNeed {
+    /// A bare configuration builds its network in full on a node that does
+    /// not run it ([`configured_load_bytes`]), on either path.
+    fn of(held: &HeldNetworkPayload) -> Self {
+        let configured = held
+            .bare_config()
+            .map_or(0, crate::runner::estimate_configured_runner_bytes);
+        let need = |model| {
+            crate::node_loads::estimate_load_bytes(
+                held.len() as u64,
+                held.load_memory_bytes_for(model),
+            )
+            .max(configured)
+        };
+        Self {
+            current: need(crate::runner::LOAD_MEMORY_MODEL_CURRENT),
+            legacy: need(crate::runner::LOAD_MEMORY_MODEL_LEGACY),
+        }
+    }
+
+    /// On a node declared its loads by `declared_model`.
+    fn on(self, declared_model: u32) -> u64 {
+        if declared_model == crate::runner::LOAD_MEMORY_MODEL_CURRENT {
+            self.current
+        } else {
+            self.legacy
+        }
+    }
+
+    /// The most it takes on any node (for the logs).
+    fn most(self) -> u64 {
+        self.current.max(self.legacy)
+    }
+}
+
+/// Declares to a worker whose load path has the bits `worker_model` the
+/// load peak [`PendingCommand::declared_load_memory_bytes`] gives it. Every
+/// delivery carries the legacy estimate too, for a worker to fall back on
+/// ([`load_command_bytes`]).
+fn declare_load_memory(command: &mut NetworkCommand, pending: &PendingCommand, worker_model: u32) {
+    let model = declared_load_model(worker_model);
+    command.legacy_load_memory_bytes = pending.legacy_load_peak();
+    command.load_memory_bytes = pending.declared_load_memory_bytes(model);
+    command.load_memory_model = model;
+}
+
 /// What a heartbeat sends for a pending `LoadNetwork` the worker has not yet
 /// reported as applied. A payload above
 /// [`crate::load_payload::LOAD_PAYLOAD_INLINE_MAX_BYTES`] is never sent
 /// inline: it goes by reference to a worker that can fetch it, and not at all
 /// to one that cannot (releases before 0.1.40). Copying a checkpoint into a
 /// heartbeat response under the cluster lock took 0.3 s per 615 MB.
-/// The load peak a `LoadNetwork` declares to a worker whose load path has
-/// the bits `worker_model` (`HeartbeatRequest.load_memory_model`): the
-/// queued estimate ([`crate::runner::LOAD_MEMORY_MODEL_CURRENT`]'s) to a
-/// worker that takes that path, else the legacy estimate. A worker that
-/// predates the import shell builds the configured network before a dense
-/// import (BANC v888: 39.4 GiB more), and its budget trusts the declared
-/// peak. Every delivery carries the legacy estimate too, for a worker to
-/// fall back on ([`load_command_bytes`]).
-fn declare_load_memory(command: &mut NetworkCommand, pending: &PendingCommand, worker_model: u32) {
-    use crate::runner::{LOAD_MEMORY_MODEL_CURRENT, LOAD_MEMORY_MODEL_LEGACY};
-    let legacy = pending
-        .legacy_load_memory_bytes
-        .max(command.load_memory_bytes);
-    command.legacy_load_memory_bytes = legacy;
-    if worker_model & LOAD_MEMORY_MODEL_CURRENT == LOAD_MEMORY_MODEL_CURRENT {
-        command.load_memory_model = LOAD_MEMORY_MODEL_CURRENT;
-    } else {
-        command.load_memory_model = LOAD_MEMORY_MODEL_LEGACY;
-        command.load_memory_bytes = legacy;
-    }
-}
 
 fn pending_load_delivery(
     pending: &PendingCommand,
@@ -1952,20 +2066,7 @@ fn plan_backed_node_load(
             format!("the held payload ({} bytes)", held.len()),
         ),
         PlannedSource::Backup(entry) => (
-            PendingCommand::with_payload_file(
-                NetworkCommand {
-                    load_memory_bytes: entry.load_memory_bytes.unwrap_or(0),
-                    ..command
-                },
-                BackupPayloadFile {
-                    path: crate::central_backup::entry_path(&store.config.root, network_id, entry),
-                    bytes: entry.bytes,
-                    network_id: network_id.to_owned(),
-                    seq: entry.seq,
-                    legacy_load_memory_bytes: entry.legacy_load_memory_bytes().unwrap_or(0),
-                },
-                fingerprint,
-            ),
+            backup_load(command, &store.config.root, network_id, entry, fingerprint),
             format!(
                 "owner backup {} (layers {:?} from {}, step {}, {} bytes)",
                 entry.seq, entry.layers, entry.source_node, entry.step, entry.bytes
@@ -2299,14 +2400,37 @@ fn apply_control_to_managed_network(
     net: &mut ManagedNetwork,
     action: proto::control_update::Action,
 ) -> Result<(), String> {
-    // The build a Reset makes, admitted before anything changes.
-    let _reset_permit = match action {
-        proto::control_update::Action::Reset => Some(crate::node_loads::admit_configured_build(
+    let permit = admit_control(net, action)?;
+    apply_admitted_control(net, action, permit);
+    Ok(())
+}
+
+/// Admits into the node's load budget what `action` builds: a Reset's
+/// configured network ([`crate::node_loads::admit_configured_build`]).
+/// Hold the permit until the action is applied
+/// ([`apply_admitted_control`]). Refused: why, with the sizes.
+fn admit_control(
+    net: &ManagedNetwork,
+    action: proto::control_update::Action,
+) -> Result<Option<crate::node_loads::LoadPermit>, String> {
+    match action {
+        proto::control_update::Action::Reset => crate::node_loads::admit_configured_build(
             &format!("Reset of network {}", net.id),
             &net.initial_config,
-        )?),
-        _ => None,
-    };
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// [`apply_control_to_managed_network`] of an action [`admit_control`]
+/// admitted, with its permit (held until the build has replaced the
+/// runner).
+fn apply_admitted_control(
+    net: &mut ManagedNetwork,
+    action: proto::control_update::Action,
+    _permit: Option<crate::node_loads::LoadPermit>,
+) {
     // A control command decides the playing state from here on; a pending
     // resource resume must not undo it.
     net.resource_paused = false;
@@ -2406,7 +2530,6 @@ fn apply_control_to_managed_network(
             net.initial_stdp = stdp;
         }
     }
-    Ok(())
 }
 
 /// Pause a playing network because memory stayed critical. Its state stays
@@ -3802,11 +3925,10 @@ impl HeldNetworkPayload {
     }
 
     /// [`Self::load_memory_bytes`] on a worker whose load path has the bits
-    /// `model` ([`crate::runner::estimate_runner_memory_for`]).
+    /// `model` ([`crate::runner::worker_load_peak_for`]).
     pub fn load_memory_bytes_for(&self, model: u32) -> u64 {
         self.metadata.as_deref().map_or(0, |metadata| {
-            crate::runner::estimate_runner_memory_for(metadata, self.payload.len() as u64, model)
-                .worker_load_peak(self.payload.len() as u64)
+            crate::runner::worker_load_peak_for(metadata, self.payload.len() as u64, model)
         })
     }
 
@@ -7727,18 +7849,119 @@ fn load_refusal_report_window() -> Duration {
 /// every path: it never trusts a peak estimated for a cheaper path than its
 /// own.
 fn load_command_bytes(command: &NetworkCommand) -> u64 {
-    let payload_bytes = if command.payload_bytes > 0 {
-        command.payload_bytes
-    } else {
-        command.config_json.len() as u64
-    };
     let declared = match command.load_memory_model & !crate::runner::LOAD_MEMORY_MODEL_CURRENT {
         0 => command.load_memory_bytes,
+        // Estimated for a path this build does not take, and no legacy
+        // estimate to bound it: the declared figure is not this path's, so
+        // the payload multiple stands in (`estimate_load_bytes` of 0).
+        _ if command.legacy_load_memory_bytes == 0 => 0,
         _ => command
             .load_memory_bytes
             .max(command.legacy_load_memory_bytes),
     };
-    crate::node_loads::estimate_load_bytes(payload_bytes, declared)
+    crate::node_loads::estimate_load_bytes(load_command_payload_bytes(command), declared)
+}
+
+/// A configuration payload larger than this is not parsed by
+/// [`configured_load_bytes`]: a network's configuration is a few KB.
+const CONFIGURATION_PAYLOAD_MAX_BYTES: usize = 4 << 20;
+
+/// What building a `LoadNetwork`'s network from its payload takes when that
+/// payload is a configuration, not a checkpoint: `Runner::new` of it
+/// ([`crate::runner::estimate_configured_runner_bytes`]). A BANC-sized
+/// configuration of a few KB builds 39.4 GiB of dense weights. 0 for a
+/// checkpoint, a payload by reference, or none.
+fn configured_load_bytes(command: &NetworkCommand) -> u64 {
+    let payload = command.config_json.as_slice();
+    if payload.is_empty()
+        || payload.len() > CONFIGURATION_PAYLOAD_MAX_BYTES
+        || json_slice_names_member(payload, "net")
+    {
+        return 0;
+    }
+    crate::aarnn::nmda_retune::network_config_from_json_slice(payload).map_or(0, |config| {
+        crate::runner::estimate_configured_runner_bytes(&config)
+    })
+}
+
+/// Orchestrator: acts on the control refusals a worker's heartbeat
+/// reports, once each. A refused Reset left that worker's shard as it was
+/// while the other nodes reset theirs (and stopped): the network is
+/// stopped on every node, so the shards never step out of step, until a
+/// Reset is admitted everywhere.
+fn note_control_refusals(state: &mut NodeState, node_id: &str, refusals: &[proto::ControlRefusal]) {
+    for refusal in refusals {
+        if refusal.network_id.is_empty() || refusal.network_id.len() > 256 {
+            continue;
+        }
+        let key = (
+            node_id.to_owned(),
+            refusal.network_id.clone(),
+            refusal.refused_at_ms,
+        );
+        if !state.control_refusals_seen.insert(key) {
+            continue;
+        }
+        let what = proto::network_command::CommandType::try_from(refusal.command_type).map_or_else(
+            |_| "a control command".to_owned(),
+            |kind| format!("{kind:?}"),
+        );
+        let stopped = match state.network_registry.get_mut(&refusal.network_id) {
+            Some(status)
+                if refusal.command_type == proto::network_command::CommandType::Reset as i32 =>
+            {
+                status.playing = false;
+                let nodes = status.distribution.keys().cloned().collect::<Vec<_>>();
+                for node in &nodes {
+                    enqueue_pending_command(
+                        &mut state.pending_commands,
+                        node.clone(),
+                        NetworkCommand {
+                            r#type: proto::network_command::CommandType::Stop as i32,
+                            network_id: refusal.network_id.clone(),
+                            desired_aarnn_depth: status.desired_aarnn_depth,
+                            ..NetworkCommand::default()
+                        },
+                    );
+                }
+                nodes
+            }
+            _ => Vec::new(),
+        };
+        nm_err!(
+            "[alert] Node {} refused {} of network {}: {}. {}",
+            node_id,
+            what,
+            refusal.network_id,
+            refusal.reason,
+            if stopped.is_empty() {
+                "Nothing else was changed".to_owned()
+            } else {
+                format!(
+                    "Its shard was not reset while the others were: the network is stopped on {stopped:?}; Reset it again once {node_id} has room"
+                )
+            }
+        );
+    }
+    let reported = refusals
+        .iter()
+        .map(|refusal| (refusal.network_id.as_str(), refusal.refused_at_ms))
+        .collect::<HashSet<_>>();
+    state
+        .control_refusals_seen
+        .retain(|(node, network_id, at)| {
+            node != node_id || reported.contains(&(network_id.as_str(), *at))
+        });
+}
+
+/// Bytes of the payload a `LoadNetwork` command delivers, inline or by
+/// reference.
+fn load_command_payload_bytes(command: &NetworkCommand) -> u64 {
+    if command.payload_bytes > 0 {
+        command.payload_bytes
+    } else {
+        command.config_json.len() as u64
+    }
 }
 
 /// N5: adds a load queued for `node_id` to the ledger; a newer load of
@@ -7787,7 +8010,12 @@ fn note_applied_loads(state: &mut NodeState, node_id: &str, applied: &[PendingCo
             .is_some_and(|(copy, held)| {
                 crate::node_sharing::reload_replaces_copy(copy, held.configured_counts())
             });
-        if !replaced && let Some(load) = command.queued_load(held) {
+        if !replaced
+            && let Some(load) = command.queued_load(
+                held,
+                node_declared_load_model(&state.node_load_memory_models, node_id),
+            )
+        {
             sample.usable = sample
                 .usable
                 .saturating_sub(crate::node_loads::usable_share(load.steady));
@@ -13171,6 +13399,11 @@ pub struct NodeState {
     /// Workers whose heartbeats say they cannot fetch load payloads by
     /// reference (before 0.1.40): never sent a placement-only load.
     inline_only_nodes: HashSet<String>,
+    /// Each worker's load path, as its last heartbeat advertised it
+    /// (`HeartbeatRequest.load_memory_model`): placement judges a node's
+    /// room by the peak that node is declared ([`declared_load_model`]). A
+    /// node not listed is judged as a legacy one.
+    node_load_memory_models: HashMap<String, u32>,
     /// Held payloads a placement pass found to need work too heavy for the
     /// cluster lock (`DistributedNode::prepare_held_off_lock`), and the
     /// networks such work is running for.
@@ -13214,6 +13447,13 @@ pub struct NodeState {
     /// Orchestrator: the worker refusals acted on (node, network, when
     /// refused): each refusal drops its load and is logged once.
     load_refusals_seen: HashSet<(String, String, u64)>,
+    /// Worker: control commands it refused (a Reset that did not fit), by
+    /// network, with when: reported in its heartbeats
+    /// (`Resources::control_refusals`) for [`load_refusal_report_window`].
+    control_refusals: HashMap<String, (proto::ControlRefusal, std::time::Instant)>,
+    /// Orchestrator: the control refusals acted on (node, network, when
+    /// refused): each stops its network once.
+    control_refusals_seen: HashSet<(String, String, u64)>,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -14915,6 +15155,7 @@ impl DistributedNode {
                 layer_pin_range_alerts: BTreeSet::new(),
                 unplaceable_alerts: BTreeSet::new(),
                 inline_only_nodes: HashSet::new(),
+                node_load_memory_models: HashMap::new(),
                 held_preparations_due: Vec::new(),
                 held_preparations_in_flight: HashSet::new(),
                 spread_alerts: BTreeMap::new(),
@@ -14927,6 +15168,8 @@ impl DistributedNode {
                 node_idle_load_memory: HashMap::new(),
                 load_refusals: HashMap::new(),
                 load_refusals_seen: HashSet::new(),
+                control_refusals: HashMap::new(),
+                control_refusals_seen: HashSet::new(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -16942,7 +17185,7 @@ impl DistributedNode {
         // The depth the owner ran at, from the start of the file only, and
         // the peak memory of loading the file, from its metadata (streamed,
         // never read whole), for the worker's load budget.
-        let (aarnn_depth, load_memory_bytes, legacy_load_memory_bytes) = match &transfer {
+        let (aarnn_depth, load_peaks) = match &transfer {
             Ok(Some((metadata, _))) => {
                 let path = reservation.path.clone();
                 let bytes = metadata.snapshot_bytes;
@@ -16950,25 +17193,14 @@ impl DistributedNode {
                     let peaks = crate::runner::decode_snapshot_metadata_from_path(&path)
                         .ok()
                         .map(|metadata| {
-                            (
-                                crate::central_backup::snapshot_load_memory_bytes(&metadata, bytes),
-                                crate::central_backup::snapshot_load_memory_bytes_for(
-                                    &metadata,
-                                    bytes,
-                                    crate::runner::LOAD_MEMORY_MODEL_LEGACY,
-                                ),
-                            )
+                            crate::central_backup::SnapshotLoadPeaks::of(&metadata, bytes)
                         });
-                    (
-                        crate::central_backup::snapshot_aarnn_depth(&path),
-                        peaks.map(|(current, _)| current),
-                        peaks.map(|(_, legacy)| legacy),
-                    )
+                    (crate::central_backup::snapshot_aarnn_depth(&path), peaks)
                 })
                 .await
-                .unwrap_or((None, None, None))
+                .unwrap_or((None, None))
             }
-            _ => (None, None, None),
+            _ => (None, None),
         };
         let OwnerBackupReservation {
             root,
@@ -17013,7 +17245,7 @@ impl DistributedNode {
                     .copied()
                     .filter(|layer| still_owned.contains(layer))
                     .collect::<Vec<_>>();
-                let entry = crate::central_backup::BackupEntry {
+                let mut entry = crate::central_backup::BackupEntry {
                     seq,
                     file,
                     layers: if layers.is_empty() {
@@ -17031,9 +17263,11 @@ impl DistributedNode {
                     source_node: job.owner.clone(),
                     invalid: false,
                     aarnn_depth,
-                    load_memory_bytes,
-                    legacy_load_memory_bytes,
+                    load_memory_bytes: None,
+                    current_load_memory_bytes: None,
+                    load_memory_model: None,
                 };
+                entry.set_load_memory(load_peaks);
                 if layers.is_empty() {
                     nm_err!(
                         "[warn] Owner backup {} of network {} discarded: {} no longer owns layers {:?}",
@@ -18351,6 +18585,7 @@ impl DistributedNode {
 
         // Loads this worker refused (node_loads), before the read lock below.
         let load_refusals = self.reported_load_refusals().await;
+        let control_refusals = self.reported_control_refusals().await;
         // This short snapshot is taken only after all potentially blocking
         // per-network reads have completed.
         let state = self.state.read().await;
@@ -18506,6 +18741,7 @@ impl DistributedNode {
             spike_out_failed_total: self.spike_out.failed_total(),
             spike_out_queued: self.spike_output_queued_now(),
             load_refusals,
+            control_refusals,
         }
     }
 
@@ -21793,6 +22029,10 @@ impl DistributedNode {
             .retain(|_, evicted_at| grace_now.duration_since(*evicted_at) < record_grace);
         let record_grace_nodes: Vec<String> = state.recently_evicted.keys().cloned().collect();
         let inline_only_nodes = state.inline_only_nodes.clone();
+        let node_load_memory_models = state.node_load_memory_models.clone();
+        // The load model a node is declared its loads by.
+        let declared_model_on =
+            |node_id: &str| node_declared_load_model(&node_load_memory_models, node_id);
         // N5 (crate::node_sharing): where each protected network's primary
         // is, and the memory that loads sent to each node, and not yet
         // reported by it, will take there.
@@ -21813,9 +22053,10 @@ impl DistributedNode {
         for (node_id, queue) in &state.pending_commands {
             for pending in queue {
                 let network_id = &pending.command().network_id;
-                if let Some(load) =
-                    pending.queued_load(state.network_snapshots.held(network_id).map(Arc::as_ref))
-                {
+                if let Some(load) = pending.queued_load(
+                    state.network_snapshots.held(network_id).map(Arc::as_ref),
+                    declared_model_on(node_id),
+                ) {
                     promise_load(&mut promised_memory, node_id, network_id, load);
                 }
             }
@@ -22351,12 +22592,12 @@ impl DistributedNode {
             // it, now or once its queued loads are done. A node that runs
             // it, or that it is assigned to, is never left out: nothing is
             // moved for N5.
-            let large_load = large_network.then(|| {
-                crate::node_loads::estimate_load_bytes(
-                    config_source.len() as u64,
-                    config_source.load_memory_bytes(),
-                )
-            });
+            // What a load of the network takes on a node: the peak that
+            // node's worker is declared, and charges (the legacy one to a
+            // worker that predates this build's load path).
+            let load_need = LoadNeed::of(&config_source);
+            let need_on = |node_id: &str| load_need.on(declared_model_on(node_id));
+            let large_load = large_network.then(|| load_need.most());
             if let Some(need) = large_load {
                 let avoid = protected_homes
                     .values()
@@ -22378,6 +22619,7 @@ impl DistributedNode {
                     // holds its placement, with nothing queued (a resumed
                     // placement after an orchestrator restart, 20 Dec 2026),
                     // is judged by its memory.
+                    let need = need_on(node_id);
                     let queued_here = promised_memory
                         .get(node_id)
                         .is_some_and(|loads| loads.contains_key(net_id.as_str()));
@@ -22995,10 +23237,7 @@ impl DistributedNode {
                 // the network nor has a load of it queued, and cannot hold it
                 // beside what it runs and has queued (or refused it), holds
                 // no warm copy of it.
-                let warm_need = crate::node_loads::estimate_load_bytes(
-                    config_source.len() as u64,
-                    config_source.load_memory_bytes(),
-                );
+                let warm_need = load_need.most();
                 let lacks_room_for_warm_copy = |node_id: &str| {
                     if existing_affinity_nodes.contains(node_id)
                         || promised_memory
@@ -23032,7 +23271,7 @@ impl DistributedNode {
                                 idle_load_memory.get(node_id).copied(),
                             ),
                             queued,
-                            warm_need,
+                            need_on(node_id),
                         ),
                         crate::node_sharing::Room::Now | crate::node_sharing::Room::Queued
                     )
@@ -23244,20 +23483,11 @@ impl DistributedNode {
             // the large networks placed after it in the pass (a warm copy of
             // the brain placed first, for example), as the queued loads do
             // from the next pass on.
-            let mut queued_here = None;
+            let mut steady = None;
             for node_id in net_status.distribution.keys() {
                 if !previous_nodes.contains(node_id) && !existing_affinity_nodes.contains(node_id) {
-                    let load = *queued_here.get_or_insert_with(|| {
-                        crate::node_sharing::QueuedLoads::of(
-                            large_load.unwrap_or_else(|| {
-                                crate::node_loads::estimate_load_bytes(
-                                    config_source.len() as u64,
-                                    config_source.load_memory_bytes(),
-                                )
-                            }),
-                            config_source.steady_memory_bytes(),
-                        )
-                    });
+                    let steady = *steady.get_or_insert_with(|| config_source.steady_memory_bytes());
+                    let load = crate::node_sharing::QueuedLoads::of(need_on(node_id), steady);
                     promise_load(&mut promised_memory, node_id, net_id, load);
                 }
             }
@@ -23691,6 +23921,54 @@ impl DistributedNode {
         Some((victim, neurons))
     }
 
+    /// Records a control command this node refused, for its heartbeats
+    /// (`Resources::control_refusals`): the orchestrator stops the network
+    /// on every node, whose other shards it reset.
+    async fn note_control_refusal(
+        &self,
+        network_id: &str,
+        command_type: proto::network_command::CommandType,
+        reason: String,
+    ) {
+        let refusal = proto::ControlRefusal {
+            network_id: network_id.to_owned(),
+            command_type: command_type as i32,
+            reason,
+            refused_at_ms: now_ms(),
+        };
+        self.state
+            .write()
+            .await
+            .control_refusals
+            .insert(network_id.to_owned(), (refusal, std::time::Instant::now()));
+    }
+
+    /// The control refusals this node reports in its heartbeat: those of
+    /// the last [`load_refusal_report_window`] (older ones are dropped).
+    async fn reported_control_refusals(&self) -> Vec<proto::ControlRefusal> {
+        let window = load_refusal_report_window();
+        let (mut refusals, stale) = {
+            let state = self.state.read().await;
+            let fresh = state
+                .control_refusals
+                .values()
+                .filter(|(_, at)| at.elapsed() < window)
+                .map(|(refusal, _)| refusal.clone())
+                .collect::<Vec<_>>();
+            let stale = fresh.len() < state.control_refusals.len();
+            (fresh, stale)
+        };
+        if stale {
+            self.state
+                .write()
+                .await
+                .control_refusals
+                .retain(|_, (_, at)| at.elapsed() < window);
+        }
+        refusals.sort_by(|lhs, rhs| lhs.network_id.cmp(&rhs.network_id));
+        refusals
+    }
+
     /// The refusals this node reports in its heartbeat: those of the last
     /// [`load_refusal_report_window`] (older ones are dropped), and every
     /// owner-load refusal ([`refusal_still_reported`]).
@@ -23797,7 +24075,13 @@ impl DistributedNode {
         if applied {
             return LoadAdmission::Unbudgeted;
         }
-        let bytes = load_command_bytes(command);
+        let mut bytes = load_command_bytes(command);
+        if !reload {
+            // A new network from a configuration alone is built in full
+            // (`Runner::try_new`), however small its payload: charged that
+            // build. A reload applies a configuration to the running copy.
+            bytes = bytes.max(configured_load_bytes(command));
+        }
         if bytes <= crate::node_loads::SMALL_LOAD_BYTES {
             return LoadAdmission::Unbudgeted;
         }
@@ -24719,20 +25003,28 @@ impl DistributedNode {
                 let net_arc = state.networks.get(&cmd.network_id).cloned();
                 drop(state);
                 if let Some(net_arc) = net_arc {
-                    let mut net = net_arc.write().await;
-                    if let Some(action) = control_action_from_command(cmd_type) {
-                        if let Err(error) = apply_control_to_managed_network(&mut net, action) {
-                            nm_err!("[alert] {error}");
+                    let mut refused = None;
+                    {
+                        let mut net = net_arc.write().await;
+                        if let Some(action) = control_action_from_command(cmd_type) {
+                            if let Err(error) = apply_control_to_managed_network(&mut net, action) {
+                                nm_err!("[alert] {error}");
+                                refused = Some(error);
+                            }
+                            lock_external_sensory_ingress(&net.external_sensory_ingress)
+                                .sync_network_metadata(&net);
+                            if cmd_type == CommandType::Start {
+                                nm_log!(
+                                    "[distributed] simulator network {} armed (playing={})",
+                                    net.id,
+                                    net.playing
+                                );
+                            }
                         }
-                        lock_external_sensory_ingress(&net.external_sensory_ingress)
-                            .sync_network_metadata(&net);
-                        if cmd_type == CommandType::Start {
-                            nm_log!(
-                                "[distributed] simulator network {} armed (playing={})",
-                                net.id,
-                                net.playing
-                            );
-                        }
+                    }
+                    if let Some(reason) = refused {
+                        self.note_control_refusal(&cmd.network_id, cmd_type, reason)
+                            .await;
                     }
                 }
             }
@@ -26277,6 +26569,7 @@ impl DistributedNeuromorphic for DistributedNode {
                     .retain(|(node_id, network_id, at)| {
                         node_id != &req.node_id || reported.contains(&(network_id.as_str(), *at))
                     });
+                note_control_refusals(&mut state, &req.node_id, &resources.control_refusals);
             }
             // N5: whether the node still runs loads (see
             // `note_applied_loads` below).
@@ -26413,6 +26706,9 @@ impl DistributedNeuromorphic for DistributedNode {
             } else {
                 state.inline_only_nodes.insert(req.node_id.clone());
             }
+            state
+                .node_load_memory_models
+                .insert(req.node_id.clone(), req.load_memory_model);
             // Every fingerprint of the live state each of this node's records
             // describes: a placement-only load is delivered while the worker
             // reports any of them (an earlier change may have applied).
@@ -26926,6 +27222,22 @@ impl DistributedNeuromorphic for DistributedNode {
                 return Err(Status::not_found("Network not found"));
             }
         }
+        // A Reset of a network this node runs is admitted here, before any
+        // node is sent it: refused, no shard is reset and they stay in step.
+        let mut local_reset_permit = None;
+        if let Some(proto::network_update_request::Update::Control(control)) = req.update.as_ref()
+            && control.action == proto::control_update::Action::Reset as i32
+        {
+            let local = self.state.read().await.networks.get(&network_id).cloned();
+            if let Some(net_arc) = local {
+                let net = net_arc.read().await;
+                local_reset_permit = admit_control(&net, proto::control_update::Action::Reset)
+                    .map_err(|error| {
+                        nm_err!("[alert] {error}; no node was sent the Reset");
+                        Status::resource_exhausted(error)
+                    })?;
+            }
+        }
         // The payload is taken out of the request and prepared and validated
         // before the cluster lock is taken: under it only cached projections
         // are read and the prepared payload is published (see
@@ -27219,7 +27531,15 @@ impl DistributedNeuromorphic for DistributedNode {
 
         if let (Some(net_arc), Some(action)) = (local_net_arc, local_control) {
             let mut net = net_arc.write().await;
-            if let Err(error) = apply_control_to_managed_network(&mut net, action) {
+            let applied = match local_reset_permit.take() {
+                Some(permit) => {
+                    apply_admitted_control(&mut net, action, Some(permit));
+                    Ok(())
+                }
+                // Not admitted above (no local copy then, or not a Reset).
+                None => apply_control_to_managed_network(&mut net, action),
+            };
+            if let Err(error) = applied {
                 nm_err!("[alert] {error}");
                 return Err(Status::resource_exhausted(error));
             }
@@ -28892,6 +29212,86 @@ mod tests {
             load_command_bytes(&foreign),
             crate::node_loads::estimate_load_bytes(payload, legacy)
         );
+        // A peak for a path it lacks, with no legacy figure to bound it, is
+        // not trusted: the payload multiple stands in.
+        let unbounded = NetworkCommand {
+            legacy_load_memory_bytes: 0,
+            ..foreign.clone()
+        };
+        assert_eq!(
+            load_command_bytes(&unbounded),
+            crate::node_loads::estimate_load_bytes(payload, 0)
+        );
+
+        // Placement charges each node the peak it is declared: the
+        // heartbeats recorded each worker's model, and a node never heard
+        // from is charged as a legacy one. So is the ledger of the loads
+        // queued for it.
+        let models = node.state.read().await.node_load_memory_models.clone();
+        assert_eq!(models.get("old"), Some(&LOAD_MEMORY_MODEL_LEGACY));
+        assert_eq!(models.get("new"), Some(&LOAD_MEMORY_MODEL_CURRENT));
+        let queued =
+            PendingCommand::with_held_payload(command.clone(), Arc::clone(&held), fingerprint);
+        let need = LoadNeed::of(&held);
+        for (worker, peak) in [("old", legacy), ("new", current), ("unknown", legacy)] {
+            let model = node_declared_load_model(&models, worker);
+            let charged = crate::node_loads::estimate_load_bytes(payload, peak);
+            assert_eq!(need.on(model), charged, "{worker}");
+            assert_eq!(
+                queued.queued_load(Some(&held), model).expect("a load").peak,
+                charged,
+                "{worker}"
+            );
+        }
+        assert!(need.on(LOAD_MEMORY_MODEL_LEGACY) > need.on(LOAD_MEMORY_MODEL_CURRENT));
+
+        // An owner backup declares the cheaper peak only when it was
+        // estimated for this build's path; the legacy one otherwise, and
+        // always to an old worker.
+        let root = PathBuf::from("/nonexistent/backups");
+        let mut entry = crate::central_backup::BackupEntry {
+            seq: 4,
+            file: "alpha-4.json".to_owned(),
+            layers: vec![0],
+            step: 1,
+            sim_time_ms: 1.0,
+            written_at_ms: 1,
+            confirmed_at_ms: 0,
+            bytes: 5 << 20,
+            sha256: String::new(),
+            load_seed: 4,
+            source_node: "new".to_owned(),
+            invalid: false,
+            aarnn_depth: None,
+            load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
+        };
+        entry.set_load_memory(Some(crate::central_backup::SnapshotLoadPeaks {
+            legacy: 9_000 << 20,
+            current: 700 << 20,
+        }));
+        let declared = |entry: &crate::central_backup::BackupEntry, worker_model: u32| {
+            let pending = backup_load(command.clone(), &root, "alpha", entry, 42);
+            pending_load_delivery(&pending, true, worker_model)
+                .expect("by reference")
+                .load_memory_bytes
+        };
+        assert_eq!(declared(&entry, 0), 9_000 << 20);
+        assert_eq!(declared(&entry, LOAD_MEMORY_MODEL_CURRENT), 700 << 20);
+        let newer = crate::central_backup::BackupEntry {
+            load_memory_model: Some(LOAD_MEMORY_MODEL_CURRENT | 1 << 30),
+            ..entry.clone()
+        };
+        assert_eq!(declared(&newer, LOAD_MEMORY_MODEL_CURRENT), 9_000 << 20);
+        let older = crate::central_backup::BackupEntry {
+            current_load_memory_bytes: None,
+            load_memory_model: None,
+            load_memory_bytes: Some(3_000 << 20),
+            ..entry
+        };
+        assert_eq!(declared(&older, 0), 3_000 << 20);
+        assert_eq!(declared(&older, LOAD_MEMORY_MODEL_CURRENT), 3_000 << 20);
 
         // A backup file is declared the legacy peak recorded with it.
         let file = PendingCommand::with_payload_file(
@@ -42252,11 +42652,246 @@ mod resource_pause_tests {
             .expect("a Reset that fits");
         assert_eq!(net.runner.t, 0);
         assert!(!net.playing);
-        assert_eq!(
-            crate::node_loads::LoadBudget::node().usage().0,
-            0,
-            "permit given back"
+        // The permit's return is not asserted on the process-wide budget,
+        // which other tests use at the same time.
+    }
+}
+
+/// Second review of the stack: a Reset one node has no room for leaves no
+/// shard out of step, and a bare configuration's build is charged.
+#[cfg(test)]
+mod control_refusal_tests {
+    use super::*;
+    use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+    const NET: &str = "control-refusal-test";
+
+    /// A network playing at step 77, configured far past any node's memory
+    /// (six layers of 50 million cells): a Reset of it is refused.
+    fn oversize_network() -> ManagedNetwork {
+        let cfg = NetworkConfig::default();
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
         );
+        let mut net = ManagedNetwork::new(
+            NET.to_owned(),
+            runner,
+            cfg,
+            NeuronModel::Lif,
+            Learning::Stdp,
+            LIFParams::default(),
+            STDPParams::default(),
+        );
+        net.playing = true;
+        net.runner.t = 77;
+        net.initial_config.num_hidden_layers = 6;
+        net.initial_config.num_hidden_per_layer_initial = 50_000_000;
+        net
+    }
+
+    fn layers(layers: &[u32]) -> LayerRange {
+        LayerRange {
+            layers: layers.to_vec(),
+            layer_neuron_counts: HashMap::new(),
+            backup_layers: Vec::new(),
+        }
+    }
+
+    /// The network on `nodes`, playing.
+    fn status(nodes: &[&str]) -> NetworkStatus {
+        NetworkStatus {
+            network_id: NET.to_owned(),
+            distribution: nodes
+                .iter()
+                .zip(0u32..)
+                .map(|(node, layer)| ((*node).to_owned(), layers(&[layer])))
+                .collect(),
+            playing: true,
+            ..Default::default()
+        }
+    }
+
+    /// Stop commands queued for `node`.
+    fn stops_for(state: &NodeState, node: &str) -> usize {
+        state.pending_commands.get(node).map_or(0, |queued| {
+            queued
+                .iter()
+                .filter(|pending| {
+                    pending.command.network_id == NET
+                        && pending.command.r#type
+                            == proto::network_command::CommandType::Stop as i32
+                })
+                .count()
+        })
+    }
+
+    /// Whether this node's memory can be judged (the budget admits
+    /// anything where it cannot).
+    fn judged_by_memory() -> bool {
+        crate::monitor::resource_sample().headroom_bytes.is_some()
+    }
+
+    /// Finding 3: the orchestrator admits its own shard's Reset before it
+    /// sends the command to any node. Refused, no node resets.
+    #[tokio::test]
+    async fn an_orchestrator_that_cannot_reset_its_shard_sends_no_node_the_reset() {
+        if !judged_by_memory() {
+            return;
+        }
+        let node = DistributedNode::new("orch".to_owned(), true);
+        {
+            let mut state = node.state.write().await;
+            state
+                .network_registry
+                .insert(NET.to_owned(), status(&["orch", "worker"]));
+            state
+                .networks
+                .insert(NET.to_owned(), Arc::new(RwLock::new(oversize_network())));
+        }
+        let refused = node
+            .update_network(Request::new(NetworkUpdateRequest {
+                network_id: NET.to_owned(),
+                update: Some(proto::network_update_request::Update::Control(
+                    ControlUpdate {
+                        action: proto::control_update::Action::Reset as i32,
+                    },
+                )),
+            }))
+            .await
+            .expect_err("a Reset far past this node's memory is refused");
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            refused
+                .message()
+                .contains("Reset of network control-refusal-test refused"),
+            "{refused:?}"
+        );
+        let state = node.state.read().await;
+        assert!(
+            state.pending_commands.values().all(Vec::is_empty),
+            "no node was sent the Reset"
+        );
+        assert!(state.network_registry[NET].playing);
+        let net = state.networks[NET].read().await;
+        assert_eq!(net.runner.t, 77, "the running network is kept");
+        assert!(net.playing);
+    }
+
+    /// Finding 3: a worker that refuses a Reset reports it in its
+    /// heartbeats, and keeps its shard as it was.
+    #[tokio::test]
+    async fn a_worker_reports_the_reset_it_refused() {
+        if !judged_by_memory() {
+            return;
+        }
+        let worker = DistributedNode::new("worker".to_owned(), false);
+        worker
+            .state
+            .write()
+            .await
+            .networks
+            .insert(NET.to_owned(), Arc::new(RwLock::new(oversize_network())));
+        worker
+            .handle_command(NetworkCommand {
+                r#type: proto::network_command::CommandType::Reset as i32,
+                network_id: NET.to_owned(),
+                ..NetworkCommand::default()
+            })
+            .await;
+        let refusals = worker.reported_control_refusals().await;
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].network_id, NET);
+        assert_eq!(
+            refusals[0].command_type,
+            proto::network_command::CommandType::Reset as i32
+        );
+        assert!(refusals[0].reason.contains("refused"), "{refusals:?}");
+        let state = worker.state.read().await;
+        let net = state.networks[NET].read().await;
+        assert_eq!(net.runner.t, 77, "its shard is kept");
+    }
+
+    /// Finding 3: a Reset a worker refused stops the network on every node
+    /// (the others reset theirs), once for each refusal it reports; a
+    /// refusal it no longer reports is forgotten.
+    #[tokio::test]
+    async fn a_refused_reset_stops_the_network_on_every_node_once() {
+        let node = DistributedNode::new("orch".to_owned(), true);
+        let mut state = node.state.write().await;
+        state
+            .network_registry
+            .insert(NET.to_owned(), status(&["orch", "a", "b"]));
+        let refusal = proto::ControlRefusal {
+            network_id: NET.to_owned(),
+            command_type: proto::network_command::CommandType::Reset as i32,
+            reason: "Reset of network control-refusal-test refused: no room".to_owned(),
+            refused_at_ms: 5,
+        };
+        note_control_refusals(&mut state, "a", std::slice::from_ref(&refusal));
+        assert!(!state.network_registry[NET].playing);
+        for node in ["orch", "a", "b"] {
+            assert_eq!(stops_for(&state, node), 1, "{node}");
+        }
+
+        // Reported again by the next heartbeat: already acted on.
+        state.network_registry.get_mut(NET).expect("status").playing = true;
+        note_control_refusals(&mut state, "a", std::slice::from_ref(&refusal));
+        assert!(state.network_registry[NET].playing, "acted on once");
+
+        // No longer reported: forgotten, so a later one is acted on.
+        note_control_refusals(&mut state, "a", &[]);
+        assert!(state.control_refusals_seen.is_empty());
+
+        // Any other refused command changes nothing.
+        let stop = proto::ControlRefusal {
+            command_type: proto::network_command::CommandType::Stop as i32,
+            refused_at_ms: 6,
+            ..refusal
+        };
+        note_control_refusals(&mut state, "b", std::slice::from_ref(&stop));
+        assert!(state.network_registry[NET].playing);
+    }
+
+    /// Finding 4: a `LoadNetwork` of a bare configuration builds its network
+    /// in full (`Runner::try_new`). The worker's budget and placement charge
+    /// that build; a checkpoint's own estimate covers its load.
+    #[test]
+    fn a_bare_configuration_is_charged_its_configured_build() {
+        use crate::runner::{LOAD_MEMORY_MODEL_CURRENT, LOAD_MEMORY_MODEL_LEGACY};
+        let mut cfg = NetworkConfig::default();
+        cfg.num_hidden_layers = 6;
+        cfg.num_hidden_per_layer_initial = 2_000;
+        let json = serde_json::to_string(&cfg).expect("config json");
+        let built = crate::runner::estimate_configured_runner_bytes(&cfg);
+        assert!(built >= 2_000u64 * 2_000 * 16 * 8, "{built}");
+        let command = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: NET.to_owned(),
+            config_json: json.clone().into_bytes(),
+            ..NetworkCommand::default()
+        };
+        assert_eq!(configured_load_bytes(&command), built);
+        let checkpoint = NetworkCommand {
+            config_json: format!("{{\"net\":{json}}}").into_bytes(),
+            ..command.clone()
+        };
+        assert_eq!(configured_load_bytes(&checkpoint), 0);
+        let by_reference = NetworkCommand {
+            config_json: Vec::new(),
+            payload_bytes: 1 << 30,
+            ..command.clone()
+        };
+        assert_eq!(configured_load_bytes(&by_reference), 0);
+
+        let held = HeldNetworkPayload::prepare(json);
+        assert!(held.bare_config().is_some());
+        let need = LoadNeed::of(&held);
+        assert!(need.on(LOAD_MEMORY_MODEL_CURRENT) >= built, "{need:?}");
+        assert!(need.on(LOAD_MEMORY_MODEL_LEGACY) >= built, "{need:?}");
     }
 }
 
@@ -43576,7 +44211,8 @@ mod central_backup_tests {
             invalid: false,
             aarnn_depth: None,
             load_memory_bytes: None,
-            legacy_load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
         };
         let status = |orchestrator: &DistributedNode| {
             let orchestrator = orchestrator.clone();
@@ -44627,7 +45263,8 @@ mod central_backup_tests {
                 invalid: false,
                 aarnn_depth: None,
                 load_memory_bytes: None,
-                legacy_load_memory_bytes: None,
+                current_load_memory_bytes: None,
+                load_memory_model: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -44760,7 +45397,8 @@ mod central_backup_tests {
                 invalid: false,
                 aarnn_depth: None,
                 load_memory_bytes: None,
-                legacy_load_memory_bytes: None,
+                current_load_memory_bytes: None,
+                load_memory_model: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -46621,7 +47259,8 @@ mod central_backup_tests {
             invalid: false,
             aarnn_depth: None,
             load_memory_bytes: None,
-            legacy_load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
         }
     }
 

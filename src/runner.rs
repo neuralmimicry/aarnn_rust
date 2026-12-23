@@ -1112,6 +1112,9 @@ pub struct SnapshotMetadata {
     pub w_out: SnapshotMatrixMetadata,
     /// Bytes the JSON decoder holds for the presence matrices given as CSR.
     pub presence_csr_decoded_bytes: u64,
+    /// Bytes the JSON decoder holds for the presence matrices given as
+    /// dense `data`, whichever way their weights load.
+    pub presence_dense_decoded_bytes: u64,
     /// Whether the snapshot stores a morphology (`runtime_state.morph`),
     /// which the import restores.
     pub stores_morphology: bool,
@@ -1160,6 +1163,9 @@ struct SnapshotPresenceMetadata {
     bytes: u64,
     /// Bytes the JSON decoder holds for it when it is CSR (else 0).
     decoded_csr: u64,
+    /// Bytes the JSON decoder holds for it when it is dense `data` (else
+    /// 0): a `u32` vector grown by doubling.
+    decoded_dense: u64,
 }
 
 impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
@@ -1167,12 +1173,13 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
         use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
         /// Non-zero counters per row of `cols` (all in one row when the
-        /// width is not known yet), and whether the width was known.
+        /// width is not known yet), whether the width was known, and how
+        /// many counters there were.
         struct RowCounts {
             cols: Option<usize>,
         }
         impl<'de> DeserializeSeed<'de> for RowCounts {
-            type Value = (Vec<usize>, bool);
+            type Value = (Vec<usize>, bool, u64);
             fn deserialize<D: serde::Deserializer<'de>>(
                 self,
                 deserializer: D,
@@ -1181,7 +1188,7 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
             }
         }
         impl<'de> Visitor<'de> for RowCounts {
-            type Value = (Vec<usize>, bool);
+            type Value = (Vec<usize>, bool, u64);
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a sequence of presence counters")
             }
@@ -1189,6 +1196,7 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
                 let width = self.cols.filter(|&c| c > 0).unwrap_or(usize::MAX);
                 let mut rows = vec![0usize];
                 let mut in_row = 0usize;
+                let mut counters = 0u64;
                 while let Some(v) = seq.next_element::<u64>()? {
                     if in_row == width {
                         rows.push(0);
@@ -1198,8 +1206,9 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
                         *rows.last_mut().expect("one row") += 1;
                     }
                     in_row += 1;
+                    counters += 1;
                 }
-                Ok((rows, self.cols.is_some()))
+                Ok((rows, self.cols.is_some(), counters))
             }
         }
 
@@ -1211,7 +1220,7 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let (mut rows, mut cols) = (None::<usize>, None::<usize>);
-                let mut counts: Option<(Vec<usize>, bool)> = None;
+                let mut counts: Option<(Vec<usize>, bool, u64)> = None;
                 let mut csr: Option<sparse::CsrOffsets> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -1233,9 +1242,13 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
                         .map(|n| PresenceCounts::row_bytes(cols, n as usize) as u64)
                         .sum();
                     let decoded_csr = sparse::decoded_csr_bytes(rows as u64, csr.entries(), 4);
-                    return Ok(SnapshotPresenceMetadata { bytes, decoded_csr });
+                    return Ok(SnapshotPresenceMetadata {
+                        bytes,
+                        decoded_csr,
+                        decoded_dense: 0,
+                    });
                 }
-                let (per_row, by_row) = counts.unwrap_or((Vec::new(), true));
+                let (per_row, by_row, counters) = counts.unwrap_or((Vec::new(), true, 0));
                 let bytes = if by_row {
                     // Rows the import pads with zeros cost a header only.
                     (0..rows)
@@ -1252,6 +1265,10 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
                 Ok(SnapshotPresenceMetadata {
                     bytes: bytes as u64,
                     decoded_csr: 0,
+                    decoded_dense: match counters {
+                        0 => 0,
+                        n => n.next_power_of_two().saturating_mul(4),
+                    },
                 })
             }
         }
@@ -1671,14 +1688,18 @@ pub const LOAD_MEMORY_MODEL_DENSITY_SPARSE: u32 = 2;
 /// is charged more sparse than dense, and only a sparse load is charged
 /// its morphology per synapse. A worker may then trust a peak estimated
 /// for fewer bits than its own (`load_command_bytes` in `distributed`).
-pub fn estimate_runner_memory_for(
+///
+/// Each figure is the largest on its own, so the three may come from
+/// different paths: the peak a worker is charged is
+/// [`worker_load_peak_for`], not [`RunnerMemoryEstimate::worker_load_peak`]
+/// of this. Only tests compare the paths' figures this way.
+#[cfg(test)]
+fn estimate_runner_memory_for(
     meta: &SnapshotMetadata,
     payload_bytes: u64,
     model: u32,
 ) -> RunnerMemoryEstimate {
-    let model = model & LOAD_MEMORY_MODEL_CURRENT;
-    (0..=LOAD_MEMORY_MODEL_CURRENT)
-        .filter(|&path| path & model == model && path & !LOAD_MEMORY_MODEL_CURRENT == 0)
+    load_paths_with(model)
         .map(|path| estimate_runner_memory_breakdown_for(meta, payload_bytes, path).estimate())
         .fold(RunnerMemoryEstimate::default(), |most, path| {
             RunnerMemoryEstimate {
@@ -1687,6 +1708,34 @@ pub fn estimate_runner_memory_for(
                 export_peak: most.export_peak.max(path.export_peak),
             }
         })
+}
+
+/// The peak a worker whose load path has the bits `model` is charged for
+/// loading a checkpoint of `payload_bytes` with `meta`: the largest
+/// [`RunnerMemoryEstimate::worker_load_peak`] of the paths with at least
+/// `model`'s bits, each on its own path's estimate. The peak of the
+/// componentwise largest estimate would mix paths:
+/// [`RunnerMemoryEstimate::load_peak_with_text`] falls as `steady` rises
+/// while `steady` is below the payload, so one path's import peak beside
+/// another's larger steady figure can fall below either path's peak.
+pub fn worker_load_peak_for(meta: &SnapshotMetadata, payload_bytes: u64, model: u32) -> u64 {
+    load_paths_with(model)
+        .map(|path| {
+            estimate_runner_memory_breakdown_for(meta, payload_bytes, path)
+                .estimate()
+                .worker_load_peak(payload_bytes)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The load paths a worker with the bits `model` may take: every
+/// combination of [`LOAD_MEMORY_MODEL_CURRENT`]'s bits that has `model`'s
+/// (a bit this build does not know is ignored).
+fn load_paths_with(model: u32) -> impl Iterator<Item = u32> {
+    let model = model & LOAD_MEMORY_MODEL_CURRENT;
+    (0..=LOAD_MEMORY_MODEL_CURRENT)
+        .filter(move |&path| path & model == model && path & !LOAD_MEMORY_MODEL_CURRENT == 0)
 }
 
 /// [`estimate_runner_memory`] item by item.
@@ -1745,7 +1794,9 @@ pub fn estimate_configured_runner_bytes(net: &crate::config::NetworkConfig) -> u
         .saturating_add(ESTIMATE_BASE_BYTES)
 }
 
-/// [`estimate_runner_memory_for`] item by item.
+/// [`estimate_runner_memory`] item by item, for a worker whose load path
+/// has the bits `model` (`LOAD_MEMORY_MODEL_*`; a bit this build does not
+/// know is ignored).
 pub fn estimate_runner_memory_breakdown_for(
     meta: &SnapshotMetadata,
     payload_bytes: u64,
@@ -1863,13 +1914,9 @@ pub fn estimate_runner_memory_breakdown_for(
                 .map(|&(r, c)| decoded_matrix((r as u64).saturating_mul(c as u64), 8))
                 .sum::<u64>(),
         );
-    let decoded_dense_presence: u64 = if meta.presence_bytes.is_some() {
-        dense_shapes()
-            .map(|(r, c)| decoded_matrix(r.saturating_mul(c), 4))
-            .sum()
-    } else {
-        0
-    };
+    // Every presence matrix given as dense `data` is decoded dense, also
+    // when its weights load sparse by their density.
+    let decoded_dense_presence = meta.presence_dense_decoded_bytes;
     let decoded_presence =
         decoded_dense_presence.saturating_add(if loads_sparse { 0 } else { presence_csr });
     // The runner a load imports into: an import shell for every snapshot
@@ -2182,6 +2229,18 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         )
         .map(|m| m.decoded_csr)
         .sum();
+    let presence_dense_decoded_bytes = raw
+        .p_in
+        .iter()
+        .chain(raw.p_out.iter())
+        .chain(
+            [&raw.p_fwd, &raw.p_bwd, &raw.p_rec]
+                .into_iter()
+                .flatten()
+                .flatten(),
+        )
+        .map(|m| m.decoded_dense)
+        .sum();
     Ok(SnapshotMetadata {
         net,
         t: raw.t,
@@ -2206,6 +2265,7 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         w_hh_rec: raw.w_hh_rec,
         w_out: raw.w_out,
         presence_csr_decoded_bytes,
+        presence_dense_decoded_bytes,
         stores_morphology: raw
             .runtime_state
             .as_ref()

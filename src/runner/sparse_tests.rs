@@ -976,6 +976,125 @@ fn a_worker_without_the_density_rule_is_charged_the_matrix_dense() {
     }
 }
 
+/// Second review of the stack, finding 5: the peak a worker is charged is
+/// the largest of its paths' peaks, each on its own path's estimate. The
+/// componentwise largest estimate mixes paths, and its peak can fall below
+/// a path's: `load_peak_with_text` falls as `steady` rises below the
+/// payload.
+#[test]
+fn a_worker_is_charged_its_largest_paths_peak() {
+    let a = RunnerMemoryEstimate {
+        steady: 10,
+        import_peak: 100,
+        export_peak: 0,
+    };
+    let b = RunnerMemoryEstimate {
+        steady: 60,
+        import_peak: 105,
+        export_peak: 0,
+    };
+    // What `estimate_runner_memory_for` gives for the two paths.
+    let mixed = RunnerMemoryEstimate {
+        steady: a.steady.max(b.steady),
+        import_peak: a.import_peak.max(b.import_peak),
+        export_peak: 0,
+    };
+    let payload = 80;
+    assert_eq!(a.load_peak_with_text(payload), 170);
+    assert_eq!(b.load_peak_with_text(payload), 125);
+    assert!(mixed.load_peak_with_text(payload) < a.load_peak_with_text(payload));
+
+    let json = small_network(1, false, true, false);
+    let s = density_twin(&json, EVERY_MATRIX, 0);
+    for text in [
+        json.clone(),
+        serde_json::to_string(&s.snapshot()).expect("snapshot json"),
+    ] {
+        let meta = decode_snapshot_metadata_from_slice(text.as_bytes()).expect("metadata");
+        let payload = text.len() as u64;
+        for model in [
+            LOAD_MEMORY_MODEL_LEGACY,
+            LOAD_MEMORY_MODEL_IMPORT_SHELL,
+            LOAD_MEMORY_MODEL_DENSITY_SPARSE,
+            LOAD_MEMORY_MODEL_CURRENT,
+        ] {
+            let paths: Vec<u64> = (0..=LOAD_MEMORY_MODEL_CURRENT)
+                .filter(|&path| path & model == model)
+                .map(|path| {
+                    estimate_runner_memory_breakdown_for(&meta, payload, path)
+                        .estimate()
+                        .worker_load_peak(payload)
+                })
+                .collect();
+            let charged = worker_load_peak_for(&meta, payload, model);
+            assert_eq!(Some(charged), paths.iter().copied().max(), "model {model}");
+            assert!(
+                charged
+                    >= estimate_runner_memory_for(&meta, payload, model).worker_load_peak(payload),
+                "model {model}"
+            );
+            assert!(
+                charged >= worker_load_peak_for(&meta, payload, LOAD_MEMORY_MODEL_CURRENT),
+                "fewer bits are never charged less (model {model})"
+            );
+        }
+    }
+}
+
+/// Second review of the stack, finding 6: a presence matrix given as dense
+/// `data` is decoded dense whichever way its weights load. A snapshot whose
+/// matrices load sparse by their density is charged the decoded presence
+/// as one whose matrices load dense.
+#[test]
+fn dense_presence_is_charged_when_its_weights_load_sparse() {
+    let json = small_network(1, false, true, false);
+    let dense_text = |max: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        v["net"]["weight_storage_sparse_density_max"] = max.into();
+        v["net"]["weight_storage_density_min_bytes"] = 0.into();
+        v.to_string()
+    };
+    let (on, off) = (dense_text(EVERY_MATRIX), dense_text(0.0));
+    let meta_on = decode_snapshot_metadata_from_slice(on.as_bytes()).expect("metadata");
+    let meta_off = decode_snapshot_metadata_from_slice(off.as_bytes()).expect("metadata");
+    assert!(meta_on.loads_sparse() && !meta_off.loads_sparse());
+
+    // Every presence matrix's counters, as `u32` vectors grown by doubling.
+    let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let presence = [&v["p_in"], &v["p_out"]].into_iter().chain(
+        ["p_fwd", "p_bwd", "p_rec"]
+            .into_iter()
+            .filter_map(|k| v[k].as_array())
+            .flatten(),
+    );
+    let expected: u64 = presence
+        .filter_map(|p| p["data"].as_array())
+        .map(|data| match data.len() as u64 {
+            0 => 0,
+            n => n.next_power_of_two() * 4,
+        })
+        .sum();
+    assert!(expected > 0, "the fixture stores dense presence");
+    assert_eq!(meta_on.presence_dense_decoded_bytes, expected);
+    assert_eq!(meta_off.presence_dense_decoded_bytes, expected);
+
+    let decoded = |meta: &SnapshotMetadata, text: &str| {
+        estimate_runner_memory_breakdown(meta, text.len() as u64)
+            .import_decoded
+            .into_iter()
+            .find(|(item, _)| *item == "decoded dense weights and presence")
+            .map(|(_, bytes)| bytes)
+            .expect("decoded item")
+    };
+    let charged_on = decoded(&meta_on, &on);
+    assert!(charged_on >= expected);
+    assert_eq!(
+        charged_on,
+        decoded(&meta_off, &off),
+        "the same dense data is decoded"
+    );
+}
+
 /// The step's per-cell passes on Rayon (graded release and the sparse
 /// graded drive, the synaptic filter, short-term plasticity, threshold and
 /// homeostat decay, active dendrites, the sparse row walks) give the serial

@@ -440,6 +440,10 @@ impl LoadBudget {
     /// must not wait for loads. Unlike [`Self::acquire_beside`], an oversize
     /// build is refused even on a node that runs no network: it is a
     /// fallback or a control action, never the node's only way to run.
+    ///
+    /// It never overtakes the loads that come first in line: the room of a
+    /// starved load (waiting [`STARVATION_AFTER`]), and with no load running
+    /// that of the oldest waiting one (the next to start), is kept for them.
     pub fn try_acquire_now(self: &Arc<Self>, bytes: u64) -> Result<LoadPermit, LoadRefused> {
         let permit = |budget: Option<Arc<LoadBudget>>, bytes: u64| LoadPermit {
             budget,
@@ -460,10 +464,21 @@ impl LoadBudget {
             state.idle_capacity.min(usable)
         });
         let known = usable_now.is_some() || state.idle_capacity > 0;
-        if known && state.in_use.saturating_add(bytes) > capacity {
+        let now = Instant::now();
+        let oldest = state.waiting.keys().next().copied();
+        let reserved = state
+            .waiting
+            .iter()
+            .filter(|(place, _)| {
+                now.saturating_duration_since(place.0) >= STARVATION_AFTER
+                    || (state.running == 0 && Some(**place) == oldest)
+            })
+            .fold(0u64, |sum, (_, waiting)| sum.saturating_add(*waiting));
+        let committed = state.in_use.saturating_add(reserved);
+        if known && committed.saturating_add(bytes) > capacity {
             return Err(LoadRefused {
                 bytes,
-                available: capacity.saturating_sub(state.in_use),
+                available: capacity.saturating_sub(committed),
                 networks_running: 0,
             });
         }
@@ -983,6 +998,50 @@ mod tests {
             .expect("starts after the oversize load")
             .unwrap();
         drop(next);
+    }
+
+    /// Second review of the stack, finding 9: a build admitted now (a
+    /// Reset, a preload's fallback) must not take the room a load that has
+    /// waited its turn is about to start in.
+    #[test]
+    fn a_build_taken_now_does_not_overtake_the_loads_first_in_line() {
+        let budget = LoadBudget::with_capacity(|| 4000 * MB);
+        let starved = (
+            Instant::now() - STARVATION_AFTER - Duration::from_secs(1),
+            1,
+        );
+        budget
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .insert(starved, 3000 * MB);
+        let refused = budget
+            .try_acquire_now(1500 * MB)
+            .err()
+            .expect("the starved load's 3000 MB is kept for it");
+        assert_eq!(refused.available, 1000 * MB);
+        let fits = budget.try_acquire_now(1000 * MB).expect("fits beside it");
+        assert_eq!(budget.usage(), (1000 * MB, 1, 1));
+        drop(fits);
+
+        // Nothing running: the oldest waiting load starts next, starved or
+        // not, and its room is kept too.
+        let mut state = budget.state.lock().unwrap();
+        state.waiting.clear();
+        state.waiting.insert((Instant::now(), 2), 3600 * MB);
+        drop(state);
+        assert_eq!(
+            budget
+                .try_acquire_now(600 * MB)
+                .err()
+                .expect("next in line")
+                .available,
+            400 * MB
+        );
+        budget.state.lock().unwrap().waiting.clear();
+        drop(budget.try_acquire_now(600 * MB).expect("no one in line"));
+        assert_eq!(budget.usage(), (0, 0, 0), "permits given back");
     }
 
     #[test]

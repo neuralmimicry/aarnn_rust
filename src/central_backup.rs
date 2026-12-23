@@ -72,24 +72,71 @@ pub struct BackupEntry {
     /// backup was written or registered (absent in older entries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aarnn_depth: Option<u32>,
-    /// Estimated peak memory of a worker loading this file
-    /// ([`crate::runner::estimate_runner_memory`] from the file's metadata),
-    /// sent with the load so the worker's load budget admits it by that
-    /// rather than by a multiple of its size (absent in older entries).
+    /// Estimated peak memory of a worker loading this file on the legacy
+    /// load path ([`crate::runner::LOAD_MEMORY_MODEL_LEGACY`], the costliest,
+    /// from the file's metadata), sent with the load so the worker's load
+    /// budget admits it by that rather than by a multiple of its size
+    /// (absent in older entries). It always means the legacy path: every
+    /// release reads this field, and one that predates a cheaper load path
+    /// declares it to any worker (a rolled-back orchestrator to rolled-back
+    /// workers, which build the configured network before the import).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_memory_bytes: Option<u64>,
-    /// [`Self::load_memory_bytes`] on the legacy load path
-    /// ([`crate::runner::LOAD_MEMORY_MODEL_LEGACY`]), declared to a worker
-    /// that predates the import shell. Absent in entries written before it:
-    /// their `load_memory_bytes` was estimated for that path.
+    /// The peak on the load path [`Self::load_memory_model`] names, cheaper
+    /// than [`Self::load_memory_bytes`] (absent in entries written before
+    /// it). Declared only by a build whose own model is that one
+    /// ([`Self::load_memory_bytes_for_this_build`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_load_memory_bytes: Option<u64>,
+    pub current_load_memory_bytes: Option<u64>,
+    /// The `LOAD_MEMORY_MODEL_*` bits [`Self::current_load_memory_bytes`]
+    /// was estimated for: [`crate::runner::LOAD_MEMORY_MODEL_CURRENT`] of
+    /// the build that wrote the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_memory_model: Option<u32>,
 }
 
 impl BackupEntry {
-    /// The entry's load peak on the legacy load path, if known.
-    pub fn legacy_load_memory_bytes(&self) -> Option<u64> {
-        self.legacy_load_memory_bytes.or(self.load_memory_bytes)
+    /// The entry's load peak on this build's load path
+    /// ([`crate::runner::LOAD_MEMORY_MODEL_CURRENT`]): the current figure
+    /// when the entry's was estimated for exactly this model, else the
+    /// legacy one. A figure for another model is not this build's: one
+    /// with fewer bits is costlier, but one with more (a newer build's) may
+    /// be cheaper than this build's path.
+    pub fn load_memory_bytes_for_this_build(&self) -> Option<u64> {
+        match (self.load_memory_model, self.current_load_memory_bytes) {
+            (Some(model), Some(bytes)) if model == crate::runner::LOAD_MEMORY_MODEL_CURRENT => {
+                Some(bytes)
+            }
+            _ => self.load_memory_bytes,
+        }
+    }
+
+    /// Records `peaks` as the entry's load peaks.
+    pub fn set_load_memory(&mut self, peaks: Option<SnapshotLoadPeaks>) {
+        self.load_memory_bytes = peaks.map(|peaks| peaks.legacy);
+        self.current_load_memory_bytes = peaks.map(|peaks| peaks.current);
+        self.load_memory_model = peaks.map(|_| crate::runner::LOAD_MEMORY_MODEL_CURRENT);
+    }
+}
+
+/// A snapshot file's estimated load peaks: on the legacy load path and on
+/// this build's ([`snapshot_load_memory_bytes_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotLoadPeaks {
+    pub legacy: u64,
+    pub current: u64,
+}
+
+impl SnapshotLoadPeaks {
+    pub fn of(metadata: &crate::runner::SnapshotMetadata, bytes: u64) -> Self {
+        Self {
+            legacy: snapshot_load_memory_bytes_for(
+                metadata,
+                bytes,
+                crate::runner::LOAD_MEMORY_MODEL_LEGACY,
+            ),
+            current: snapshot_load_memory_bytes(metadata, bytes),
+        }
     }
 }
 
@@ -100,13 +147,13 @@ pub fn snapshot_load_memory_bytes(metadata: &crate::runner::SnapshotMetadata, by
 }
 
 /// [`snapshot_load_memory_bytes`] on a worker whose load path has the bits
-/// `model` ([`crate::runner::estimate_runner_memory_for`]).
+/// `model` ([`crate::runner::worker_load_peak_for`]).
 pub fn snapshot_load_memory_bytes_for(
     metadata: &crate::runner::SnapshotMetadata,
     bytes: u64,
     model: u32,
 ) -> u64 {
-    crate::runner::estimate_runner_memory_for(metadata, bytes, model).worker_load_peak(bytes)
+    crate::runner::worker_load_peak_for(metadata, bytes, model)
 }
 
 /// All backups of one network.
@@ -1070,8 +1117,7 @@ pub struct CopiedSnapshot {
     sha256: String,
     load_seed: u64,
     aarnn_depth: u32,
-    load_memory_bytes: u64,
-    legacy_load_memory_bytes: u64,
+    load_peaks: SnapshotLoadPeaks,
 }
 
 impl CopiedSnapshot {
@@ -1115,12 +1161,7 @@ impl CopiedSnapshot {
             sha256,
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
-            load_memory_bytes: snapshot_load_memory_bytes(&metadata, bytes),
-            legacy_load_memory_bytes: snapshot_load_memory_bytes_for(
-                &metadata,
-                bytes,
-                crate::runner::LOAD_MEMORY_MODEL_LEGACY,
-            ),
+            load_peaks: SnapshotLoadPeaks::of(&metadata, bytes),
         })
     }
 
@@ -1156,12 +1197,7 @@ impl CopiedSnapshot {
             sha256,
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
-            load_memory_bytes: snapshot_load_memory_bytes(&metadata, bytes),
-            legacy_load_memory_bytes: snapshot_load_memory_bytes_for(
-                &metadata,
-                bytes,
-                crate::runner::LOAD_MEMORY_MODEL_LEGACY,
-            ),
+            load_peaks: SnapshotLoadPeaks::of(&metadata, bytes),
         })
     }
 
@@ -1191,7 +1227,7 @@ impl CopiedSnapshot {
         let mut sorted = layers.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        let entry = BackupEntry {
+        let mut entry = BackupEntry {
             seq,
             file,
             layers: sorted,
@@ -1205,9 +1241,11 @@ impl CopiedSnapshot {
             source_node: source_node.to_owned(),
             invalid: false,
             aarnn_depth: Some(self.aarnn_depth),
-            load_memory_bytes: Some(self.load_memory_bytes),
-            legacy_load_memory_bytes: Some(self.legacy_load_memory_bytes),
+            load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
         };
+        entry.set_load_memory(Some(self.load_peaks));
         catalog.record(entry.clone());
         Ok(entry)
     }
@@ -3198,7 +3236,8 @@ mod tests {
             invalid: false,
             aarnn_depth: None,
             load_memory_bytes: None,
-            legacy_load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
         }
     }
 
@@ -3208,6 +3247,76 @@ mod tests {
             catalog.record(entry);
         }
         catalog
+    }
+
+    /// An entry's cheaper figure is declared only by the build whose load
+    /// path it was estimated for. Any other build, an older one rolled back
+    /// to or a newer one with more bits, reads the legacy figure, in the
+    /// field every release reads.
+    #[test]
+    fn an_entry_declares_its_current_peak_only_for_its_own_model() {
+        use crate::runner::LOAD_MEMORY_MODEL_CURRENT;
+        let peaks = SnapshotLoadPeaks {
+            legacy: 45 << 30,
+            current: 6 << 30,
+        };
+        let mut written = entry(1, &[0], 1);
+        written.set_load_memory(Some(peaks));
+        assert_eq!(written.load_memory_bytes, Some(peaks.legacy));
+        assert_eq!(written.current_load_memory_bytes, Some(peaks.current));
+        assert_eq!(written.load_memory_model, Some(LOAD_MEMORY_MODEL_CURRENT));
+        assert_eq!(
+            written.load_memory_bytes_for_this_build(),
+            Some(peaks.current)
+        );
+
+        // A newer build's figure, estimated for a path with a bit this build
+        // lacks, may be below this build's path.
+        let newer = BackupEntry {
+            load_memory_model: Some(LOAD_MEMORY_MODEL_CURRENT | 1 << 30),
+            ..written.clone()
+        };
+        assert_eq!(newer.load_memory_bytes_for_this_build(), Some(peaks.legacy));
+        // An older build's (fewer bits) is not this path's either.
+        let older = BackupEntry {
+            load_memory_model: Some(0),
+            ..written.clone()
+        };
+        assert_eq!(older.load_memory_bytes_for_this_build(), Some(peaks.legacy));
+
+        // What a release from before the model reads from the same entry:
+        // `load_memory_bytes`, the legacy peak, safe for its own workers.
+        #[derive(Deserialize)]
+        struct OlderRelease {
+            #[serde(default)]
+            load_memory_bytes: Option<u64>,
+        }
+        let json = serde_json::to_string(&written).expect("entry json");
+        let read: OlderRelease = serde_json::from_str(&json).expect("an older release reads it");
+        assert_eq!(read.load_memory_bytes, Some(peaks.legacy));
+
+        written.set_load_memory(None);
+        assert_eq!(written.load_memory_bytes_for_this_build(), None);
+        assert_eq!(written.load_memory_model, None);
+    }
+
+    /// An entry an older release wrote (no current figure, no model) parses,
+    /// and its one figure is the legacy path's, as it was estimated.
+    #[test]
+    fn an_older_catalog_entry_reads_its_peak_as_the_legacy_one() {
+        let mut json = serde_json::to_value(entry(4, &[0, 1], 9)).expect("entry json");
+        let object = json.as_object_mut().expect("an object");
+        assert!(!object.contains_key("current_load_memory_bytes"));
+        assert!(!object.contains_key("load_memory_model"));
+        object.insert("load_memory_bytes".to_owned(), (7u64 << 30).into());
+        let read: BackupEntry = serde_json::from_value(json).expect("an older entry parses");
+        assert_eq!(read.load_memory_bytes_for_this_build(), Some(7 << 30));
+        assert_eq!(read.current_load_memory_bytes, None);
+
+        let bare: BackupEntry =
+            serde_json::from_value(serde_json::to_value(entry(5, &[0], 9)).expect("entry json"))
+                .expect("an entry without peaks parses");
+        assert_eq!(bare.load_memory_bytes_for_this_build(), None);
     }
 
     #[test]
