@@ -226,14 +226,14 @@ struct Bench {
         const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
         const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
         G[static_cast<std::size_t>(r) * nm + static_cast<std::size_t>(c)] +=
-            unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
-            body.muscle_length_ratio * 1e-9 * nm_webots::fly::torque_scale();
+            cf_gain(i, unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
+                           body.muscle_length_ratio * 1e-9 * nm_webots::fly::torque_scale());
       }
     }
     for (const auto &dm : f.legs.direct()) {
       const int c = col[static_cast<std::size_t>(dm.output)], r = row[static_cast<std::size_t>(dm.dof)];
       if (c >= 0 && r >= 0)
-        G[static_cast<std::size_t>(r) * nm + static_cast<std::size_t>(c)] += dm.per_unit;
+        G[static_cast<std::size_t>(r) * nm + static_cast<std::size_t>(c)] += cf_gain(dm.dof, dm.per_unit);
     }
     posture_G = G;
     // box-constrained least squares by projected gradient, warm-started
@@ -360,6 +360,138 @@ struct Bench {
     std::printf("       %s: muscle torque %+.3f of max (%.3e N m model), max %.3e\n", one,
                 sum / body.dofs[i].max_torque_model, sum, body.dofs[i].max_torque_model);
   }
+  // TEST-ONLY counterfactual, diagnostics only (FOOT_DIAG_CF; never in the closed loop, never
+  // in a model or a shipped value): the leg muscles' torque in chosen directions of chosen leg
+  // DOFs multiplied, to ask whether the wall and lid holds fail for want of muscle capacity.
+  // The gain is per DOF and per direction, applied to every muscle unit's (and tarsal MN's)
+  // torque on that DOF in that direction, in the drive's fit and in the torque applied; the
+  // DOF's torque clamp stays. Gains come from the capacities at the rest pose (every non-inert
+  // MN fully excited, force-length and force-velocity at 1, as in "capacity"):
+  //   "sym"      every leg DOF's weaker direction raised to its stronger direction's capacity
+  //   "flexpro"  only FTi flexion (+) and ThC pitch - (promotion) raised to their antagonists'
+  //   "az"       as "flexpro", but FTi flexion raised to the DOF's clamp: Azevedo et al. 2020
+  //              (eLife, PMID 32490810, doi:10.7554/eLife.56754) measured about 85-100 uN at
+  //              the tibia tip of the front leg, about 35-42 uN mm at the FTi joint, more than
+  //              the clamp (20 / 12 uN mm real, female / male), so the clamp binds
+  // A direction with no MN at all stays at zero (reported).
+  std::string cf;
+  std::vector<double> cf_pos, cf_neg;  // per kDofs index
+  double cf_gain(int dof, double torque) const {
+    if (cf.empty() || cf_pos.empty())
+      return torque;
+    return torque * (torque > 0.0 ? cf_pos[static_cast<std::size_t>(dof)] : cf_neg[static_cast<std::size_t>(dof)]);
+  }
+  void cf_setup() {
+    cf_pos.assign(kDofCount, 1.0);
+    cf_neg.assign(kDofCount, 1.0);
+    if (cf.empty())
+      return;
+    Fly &f = fly();
+    const auto &body = nm_webots::fly::motor_body(f.male);
+    std::vector<double> pos(kDofCount, 0.0), neg(kDofCount, 0.0);
+    for (std::size_t u = 0; u < f.legs.units(); ++u) {
+      const auto &unit = f.legs.unit(u);
+      if (!f.map.outputs[static_cast<std::size_t>(unit.output)].inert.empty())
+        continue;
+      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+      for (int d = 0; d < unit.dof_count; ++d) {
+        const int i = unit.dof[d];
+        const double qa = w.d->qpos[f.qadr[i]] + nm_webots::fly::joint_zero(i);
+        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] + unit.mirror[d] * (qa - kDofs[i].neutral_rad);
+        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
+        const double tq = unit.mirror[d] * unit.share * g.peak_force_uN * body.muscle_force_ratio * arm *
+                          body.muscle_length_ratio * 1e-9 * nm_webots::fly::torque_scale();
+        (tq > 0.0 ? pos : neg)[static_cast<std::size_t>(i)] += std::fabs(tq);
+      }
+    }
+    for (const auto &dm : f.legs.direct())
+      if (f.map.outputs[static_cast<std::size_t>(dm.output)].inert.empty())
+        (dm.per_unit > 0.0 ? pos : neg)[static_cast<std::size_t>(dm.dof)] += std::fabs(dm.per_unit);
+    std::string zero;
+    for (int i : posture_dofs) {
+      const auto k = static_cast<std::size_t>(i);
+      const std::string n = kDofs[i].motor;
+      const bool fti = n.size() > 4 && n.compare(n.size() - 4, 4, "_fti") == 0;
+      const bool pitch = n.size() > 10 && n.compare(n.size() - 10, 10, "_thc_pitch") == 0;
+      const double mx = body.dofs[i].max_torque_model;
+      if (cf == "sym") {
+        if (pos[k] < neg[k] && pos[k] > 0.0)
+          cf_pos[k] = neg[k] / pos[k];
+        else if (pos[k] < neg[k])
+          zero += " " + n + "+";
+        else if (neg[k] < pos[k] && neg[k] > 0.0)
+          cf_neg[k] = pos[k] / neg[k];
+        else if (neg[k] < pos[k])
+          zero += " " + n + "-";
+      } else {
+        if (fti && pos[k] > 0.0)
+          cf_pos[k] = std::max(1.0, (cf == "az" ? mx : neg[k]) / pos[k]);
+        if (pitch && neg[k] > 0.0)
+          cf_neg[k] = std::max(1.0, pos[k] / neg[k]);
+        if ((fti && pos[k] <= 0.0) || (pitch && neg[k] <= 0.0))
+          zero += " " + n + (fti ? "+" : "-");
+      }
+    }
+    std::string line;
+    for (int i : posture_dofs) {
+      const auto k = static_cast<std::size_t>(i);
+      if (cf_pos[k] != 1.0 || cf_neg[k] != 1.0) {
+        char t[96];
+        std::snprintf(t, sizeof t, " %s x%.3g/x%.3g", kDofs[i].motor, cf_pos[k], cf_neg[k]);
+        line += t;
+      }
+    }
+    std::printf("     TEST-ONLY counterfactual %s (%s): gains +/-:%s%s%s\n", cf.c_str(), f.male ? "male" : "female",
+                line.c_str(),
+                zero.empty() ? "" : "; no MN at all, left at 0:", zero.c_str());
+  }
+  // After pre_step: the fly's leg torques again, with the gains, clamped, into its controls.
+  long cf_checks = 0;
+  void cf_apply() {
+    if (cf.empty())
+      return;
+    Fly &f = fly();
+    const auto &body = nm_webots::fly::motor_body(f.male);
+    std::vector<double> raw(kDofCount, 0.0), tq(kDofCount, 0.0);
+    std::vector<char> leg(kDofCount, 0);
+    for (std::size_t u = 0; u < f.legs.units(); ++u) {
+      const auto &unit = f.legs.unit(u);
+      const auto &g = nm_webots::fly::kMuscles[unit.muscle];
+      for (int d = 0; d < unit.dof_count; ++d) {
+        const int i = unit.dof[d];
+        const double ql = kDofs[i].neutral_rad + unit.lf_offset[d] +
+                          unit.mirror[d] * (f.q[static_cast<std::size_t>(i)] - kDofs[i].neutral_rad);
+        const double arm = nm_webots::fly::sample(g.dofs[d].q_rad, g.dofs[d].r_mm, nm_webots::fly::kMuscleSamples, ql);
+        const double t = unit.mirror[d] * unit.reading.force_uN * arm * body.muscle_length_ratio * 1e-9 *
+                         nm_webots::fly::torque_scale();
+        raw[static_cast<std::size_t>(i)] += t;
+        tq[static_cast<std::size_t>(i)] += cf_gain(i, t);
+        leg[static_cast<std::size_t>(i)] = 1;
+      }
+    }
+    for (const auto &dm : f.legs.direct()) {
+      const double t = dm.per_unit * f.legs.activation(static_cast<std::size_t>(dm.output));
+      raw[static_cast<std::size_t>(dm.dof)] += t;
+      tq[static_cast<std::size_t>(dm.dof)] += cf_gain(dm.dof, t);
+      leg[static_cast<std::size_t>(dm.dof)] = 1;
+    }
+    double diff = 0.0;
+    for (int i = 0; i < kDofCount; ++i) {
+      const auto k = static_cast<std::size_t>(i);
+      if (!leg[k] || f.act[k] < 0 || kDofs[i].kinematic)
+        continue;
+      const double mx = body.dofs[i].max_torque_model;
+      diff = std::max(diff, std::fabs(std::clamp(raw[k], -mx, mx) - f.torque[k]) / mx);
+      f.torque[k] = std::clamp(tq[k], -mx, mx);
+      w.d->ctrl[f.act[k]] = f.torque[k];
+    }
+    // the recomputation without the gains must be the muscles' own torque
+    if (cf_checks++ < 3 || diff > 1e-9)
+      if (cf_checks < 50)
+        std::printf("     counterfactual check: the leg torques recomputed without the gains differ by %.2e of the clamp\n",
+                    diff);
+  }
+
   // Posture error (rad): rms and max over the driven DOFs, against the target.
   std::pair<double, double> posture_error() const {
     double s = 0.0, mx = 0.0;
@@ -457,6 +589,14 @@ struct Bench {
     w.setup_fly(w.fly[1], "m_", true, ml);
     diag_overrides();
     rest.assign(w.d->qpos, w.d->qpos + w.m->nq);
+    if (const char *e = std::getenv("FOOT_DIAG_CF"); e && *e) {  // TEST-ONLY counterfactual
+      cf = e;
+      if (cf != "sym" && cf != "flexpro" && cf != "az") {
+        std::fprintf(stderr, "FOOT_DIAG_CF: \"sym\", \"flexpro\" or \"az\"\n");
+        std::exit(2);
+      }
+      std::printf("TEST-ONLY counterfactual FOOT_DIAG_CF=%s: leg muscle capacity changed, never shipped\n", e);
+    }
     if (const char *e = std::getenv("FOOT_TEST_POSTURE"); e && *e) {
       posture = e;
       if (posture != "neutral" && posture != "standing") {
@@ -634,6 +774,7 @@ struct Bench {
     }
     Fly &f = fly();
     posture_setup();
+    cf_setup();
     weight = body_weight_model_n(f.male);
     stand = rest[static_cast<std::size_t>(f.free_qpos + 2)];
     const V x = p.ahead, z = p.normal, y = cross(z, x);
@@ -680,6 +821,7 @@ struct Bench {
     }
     for (Fly &f : w.fly)
       w.pre_step(f, dt_ms);
+    cf_apply();  // TEST-ONLY counterfactual (FOOT_DIAG_CF); nothing without it
     if (ltm_tita_scale != 1.0) {  // diagnostic: the LTM's own TiTa torque scaled
       Fly &f = fly();
       for (const auto &dm : f.legs.direct())
@@ -861,7 +1003,9 @@ void test_hold(Bench &b, const std::string &out) {
         bool other = false;
         double other_ms = 0.0;
         std::string other_geom;
-        const double tilt_end_ms = (140.0 + (p.name == "floor" ? 0.0 : 70.0)) * time_stretch();
+        // (the tilt's own duration: up to 23 Dec 2026 this took 70 ms whatever FOOT_TEST_TILT_MS, so
+        // the other_surface_ms of the 2000 ms rounds 11-12 count from 1930 ms before the tilt's end)
+        const double tilt_end_ms = (140.0 + (p.name == "floor" ? 0.0 : Bench::tilt_real_ms())) * time_stretch();
         const auto watch_other = [&] {
           if (other)
             return;
@@ -873,31 +1017,115 @@ void test_hold(Bench &b, const std::string &out) {
             other_geom = gn ? gn : std::to_string(g);
           }
         };
-        // FOOT_DIAG_FEETLOG (diagnostics only): each foot's state every 1 ms of fly time
+        // FOOT_DIAG_FEETLOG (diagnostics only): each foot's state every 1 ms of fly time: as well
+        // as the foot's own readings, the law's two limits (lim_area_bw c x 6.6 bw, lim_shear_bw
+        // c x 0.087 bw + 0.47 x S held; F is the smaller), the pull off the surface (pull_bw =
+        // -load: positive, the leg pulls the pad off; F must exceed it) and the pad's height
+        // above the thorax against gravity (up_mm, real mm: > 0 uphill)
         std::ofstream flog;
         if (std::getenv("FOOT_DIAG_FEETLOG"))
           flog.open(dir + "/feet_log.jsonl");
-        double next_log = 0.0;
+        // FOOT_DIAG_JOINTLOG (diagnostics only): the posture drive's leg DOFs every 1 ms of fly
+        // time, as fractions of each DOF's torque clamp: err_deg target - q; ask, the drive's PD
+        // torque; got, the muscles' torque applied; cap_pos / cap_neg, every drive MN at full
+        // excitation each way at the current angles (no force-length or -velocity); use_pos /
+        // use_neg, the part of that capacity the fit's excitations use; full_pos / full_neg,
+        // the drive MNs at e > 0.99 over those pulling that way; con, the constraint (contact,
+        // limit) torque on the DOF; bias, gravity and velocity terms (qfrc_bias); pas, the
+        // joint's passive spring and damper
+        std::ofstream jlog;
+        if (std::getenv("FOOT_DIAG_JOINTLOG")) {
+          jlog.open(dir + "/joints_log.jsonl");
+          jlog << "{\"dofs\":[";
+          for (std::size_t r = 0; r < b.posture_dofs.size(); ++r)
+            jlog << (r ? "," : "") << "\"" << kDofs[b.posture_dofs[r]].motor << "\"";
+          jlog << "],\"cf\":\"" << b.cf << "\"}\n";
+          jlog.precision(4);
+        }
+        double next_log = 0.0, next_jlog = 0.0;
+        const auto log_joints = [&] {
+          if (!jlog.is_open() || b.w.now_ms / time_stretch() < next_jlog || b.posture_dofs.empty())
+            return;
+          next_jlog += 1.0;
+          const Fly &f = b.fly();
+          const auto &body = nm_webots::fly::motor_body(f.male);
+          const std::size_t nd = b.posture_dofs.size(), nm = b.posture_mns.size();
+          const bool g_ok = b.posture_G.size() == nd * nm;
+          std::array<std::vector<double>, 12> col;
+          for (auto &c2 : col)
+            c2.assign(nd, 0.0);
+          for (std::size_t r = 0; r < nd; ++r) {
+            const int i = b.posture_dofs[r];
+            const double mx = body.dofs[i].max_torque_model;
+            const int qa = f.qadr[static_cast<std::size_t>(i)], da = f.dadr[static_cast<std::size_t>(i)];
+            const double q = b.w.d->qpos[qa], qd = b.w.d->qvel[da];
+            const double kp = mx / Bench::kPostureSatRad;
+            const double tgt = b.posture_target[static_cast<std::size_t>(i)];
+            double cp = 0.0, cn = 0.0, up = 0.0, un = 0.0;
+            int np = 0, nn = 0, fp = 0, fn = 0;
+            if (g_ok)
+              for (std::size_t c2 = 0; c2 < nm; ++c2) {
+                const double gx = b.posture_G[r * nm + c2], e = b.posture_e[c2];
+                if (gx > 0.0) {
+                  cp += gx, up += e * gx, ++np, fp += e > 0.99;
+                } else if (gx < 0.0) {
+                  cn += gx, un += e * gx, ++nn, fn += e > 0.99;
+                }
+              }
+            col[0][r] = (tgt - q) * 180.0 / M_PI;
+            col[1][r] = (kp * (tgt - q) - kp * Bench::kPostureDampMs * 1e-3 * qd) / mx;
+            col[2][r] = f.torque[static_cast<std::size_t>(i)] / mx;
+            col[3][r] = cp / mx;
+            col[4][r] = cn / mx;
+            col[5][r] = cp > 0.0 ? up / cp : 0.0;
+            col[6][r] = cn < 0.0 ? un / cn : 0.0;
+            col[7][r] = np ? static_cast<double>(fp) / np : 0.0;
+            col[8][r] = nn ? static_cast<double>(fn) / nn : 0.0;
+            col[9][r] = b.w.d->qfrc_constraint[da] / mx;
+            col[10][r] = b.w.d->qfrc_bias[da] / mx;
+            col[11][r] = b.w.d->qfrc_passive[da] / mx;
+          }
+          static const char *keys[12] = {"err_deg", "ask", "got", "cap_pos", "cap_neg", "use_pos",
+                                         "use_neg", "full_pos", "full_neg", "con", "bias", "pas"};
+          jlog << "{\"t_ms\":" << (b.w.now_ms - tilt_end_ms) / time_stretch();
+          for (int k = 0; k < 12; ++k) {
+            jlog << ",\"" << keys[k] << "\":[";
+            for (std::size_t r = 0; r < nd; ++r)
+              jlog << (r ? "," : "") << col[static_cast<std::size_t>(k)][r];
+            jlog << "]";
+          }
+          jlog << "}\n";
+        };
         const auto log_feet = [&] {
+          log_joints();
           if (!flog.is_open() || b.w.now_ms / time_stretch() < next_log)
             return;
           next_log += 1.0;
           const V th = b.thorax();
           const auto on = b.pads_on_surface(p.name);
+          const double gn = norm(V{b.w.m->opt.gravity[0], b.w.m->opt.gravity[1], b.w.m->opt.gravity[2]});
+          const V upv = V{b.w.m->opt.gravity[0], b.w.m->opt.gravity[1], b.w.m->opt.gravity[2]} * (-1.0 / gn);
+          const double full_bw = nm_fly_feet::kFootFullBw;
+          const auto &fc = b.fly().feet.config();
           flog << "{\"t_ms\":" << (b.w.now_ms - tilt_end_ms) / time_stretch() << ",\"g\":[" << b.w.m->opt.gravity[0] / 9.81
                << "," << b.w.m->opt.gravity[1] / 9.81 << "," << b.w.m->opt.gravity[2] / 9.81 << "],\"thorax_mm\":["
                << th[0] / kBodyScale * 1e3 << "," << th[1] / kBodyScale * 1e3 << "," << th[2] / kBodyScale * 1e3
                << "],\"other\":\"" << other_geom << "\",\"feet\":[";
-          const auto &ft = b.fly().feet.feet();
+          auto &ft = b.fly().feet.feet();
           for (std::size_t i = 0; i < ft.size(); ++i) {
             const auto &f = ft[i];
-            char row[320];
+            const V pad = b.pad_at(static_cast<int>(i));
+            const double up_mm = dot(pad + th * -1.0, upv) / kBodyScale * 1e3;
+            const double lim_area = f.contact * full_bw;
+            const double lim_shear = f.contact * fc.shear_free_bw + fc.shear_slope * f.shear_held / b.weight;
+            char row[480];
             std::snprintf(row, sizeof row,
                           "%s{\"on\":%d,\"touch\":%d,\"contact\":%.3g,\"flex\":%.3g,\"claw\":%.3g,\"shear_bw\":%.4g,"
-                          "\"shear_held_bw\":%.4g,\"force_bw\":%.4g,\"applied_bw\":%.4g,\"load_bw\":%.4g}",
+                          "\"shear_held_bw\":%.4g,\"force_bw\":%.4g,\"applied_bw\":%.4g,\"load_bw\":%.4g,"
+                          "\"pull_bw\":%.4g,\"lim_area_bw\":%.4g,\"lim_shear_bw\":%.4g,\"up_mm\":%.4g}",
                           i ? "," : "", static_cast<int>(on[i]), static_cast<int>(f.touching), f.contact, f.flex, f.claw,
                           f.shear / b.weight, f.shear_held / b.weight, f.force / b.weight, f.applied / b.weight,
-                          f.load / b.weight);
+                          f.load / b.weight, -f.load / b.weight, lim_area, lim_shear, up_mm);
             flog << row;
           }
           flog << "]}\n";
