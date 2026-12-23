@@ -59,6 +59,8 @@ struct GatewayOptions {
     agentic_exposure: Option<agentic::Exposure>,
     /// Serve `/api/mcp`.
     agentic_mcp: bool,
+    /// The agent routes off, as a deploy without `NM_AARNN_AGENTIC_HTTP`.
+    agentic_off: bool,
 }
 
 /// A web UI gateway served from [`build_app`] on `127.0.0.1:<ephemeral>`.
@@ -155,6 +157,7 @@ impl TestGateway {
             fpv_job_root: root.0.join("fpv-jobs"),
             tenancy,
             agentic: match (options.agentic_exposure.clone(), options.agentic_mcp) {
+                _ if options.agentic_off => agentic::AgenticState::for_tests_off(),
                 (None, false) => agentic::AgenticState::for_tests(),
                 (exposure, mcp) => agentic::AgenticState::for_tests_full(
                     exposure.unwrap_or_else(|| {
@@ -1423,6 +1426,65 @@ async fn agent_request(
         status,
         serde_json::from_str(&text).unwrap_or(Value::String(text)),
     )
+}
+
+/// With `NM_AARNN_AGENTIC_HTTP` unset (the default), no agent route is
+/// served and the chat script is a no-op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_routes_are_absent_without_the_flag() {
+    use ::reqwest::Method as M;
+    // NM_AARNN_AGENTIC_HTTP unset: the next deploy must expose no agent
+    // route. Authentication is off on loopback, so nothing but routing can
+    // refuse these calls.
+    let gateway = TestGateway::start(GatewayOptions {
+        auth_none: true,
+        agentic_off: true,
+        ..GatewayOptions::default()
+    })
+    .await;
+    let alice = [("x-nm-runtime-user", "alice")];
+    let absent = [
+        (M::GET, "/api/agentic/tools", None),
+        (
+            M::POST,
+            "/api/agentic/tools/experiment_list",
+            Some(json!({})),
+        ),
+        (M::POST, "/api/agentic/sessions", None),
+        (M::GET, "/api/agentic/audit", None),
+        (M::GET, "/api/agentic/chat", None),
+        (M::GET, "/api/agentic/chat/s1", None),
+        (
+            M::POST,
+            "/api/agentic/chat/s1",
+            Some(json!({"message": "hi"})),
+        ),
+        (M::POST, "/api/agentic/approvals", Some(json!({}))),
+        (M::GET, "/api/experiments", None),
+        (M::GET, "/api/experiments/exp-1", None),
+        (M::POST, "/api/experiments/exp-1/cancel", None),
+        (M::POST, "/api/mcp", Some(json!({}))),
+    ];
+    for (method, path, body) in absent {
+        let (status, body) = agent_request(&gateway, method.clone(), path, &alice, body).await;
+        assert_eq!(status, 404, "{method} {path}: {body}");
+    }
+    let (status, script) = agent_request(&gateway, M::GET, "/experiment-chat.js", &[], None).await;
+    assert_eq!(status, 200);
+    let script = script.as_str().unwrap_or_default().to_string();
+    assert!(!script.contains("/api/agentic"), "{script}");
+    gateway.state.runtime.shutdown().await;
+}
+
+#[test]
+fn agentic_http_is_off_unless_set() {
+    assert!(!agentic::agentic_http_enabled(None));
+    for off in ["", "0", "false", "no", "off", "2"] {
+        assert!(!agentic::agentic_http_enabled(Some(off)), "{off:?}");
+    }
+    for on in ["1", "true", "yes", " TRUE "] {
+        assert!(agentic::agentic_http_enabled(Some(on)), "{on:?}");
+    }
 }
 
 /// Review finding 3: with authentication off on a reachable bind, nobody

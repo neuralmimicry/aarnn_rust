@@ -3102,7 +3102,10 @@ async fn sim_content_js() -> impl IntoResponse {
     )
 }
 
-async fn experiment_chat_js() -> impl IntoResponse {
+/// The experiment chat panel, or a no-op script while the agent routes are
+/// off (`NM_AARNN_AGENTIC_HTTP` unset), so the page shows no launcher for
+/// routes that are not served.
+async fn experiment_chat_js(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         axum::http::header::CONTENT_TYPE,
@@ -3112,7 +3115,12 @@ async fn experiment_chat_js() -> impl IntoResponse {
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, max-age=0"),
     );
-    (headers, include_str!("../../web_ui/experiment-chat.js"))
+    let body = if state.agentic.http_enabled() {
+        include_str!("../../web_ui/experiment-chat.js")
+    } else {
+        "// The experiment chat is off on this server (NM_AARNN_AGENTIC_HTTP).\n"
+    };
+    (headers, body)
 }
 
 async fn shell_js() -> impl IntoResponse {

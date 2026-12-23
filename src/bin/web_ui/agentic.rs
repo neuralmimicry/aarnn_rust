@@ -305,8 +305,22 @@ impl SessionBook {
     }
 }
 
+/// Serve the agent routes (`/api/agentic/*`, `/api/experiments/*`, and
+/// `/api/mcp` with `NM_AARNN_MCP_HTTP`). Off by default, so a deploy of this
+/// release exposes no new agent surface on the public web UI until the
+/// owner turns it on (estate M3 review).
+pub(super) const AGENTIC_HTTP_ENV: &str = "NM_AARNN_AGENTIC_HTTP";
+
+/// Whether a value of [`AGENTIC_HTTP_ENV`] turns the agent routes on: only
+/// an explicit `1`, `true` or `yes`. Unset means off.
+pub(super) fn agentic_http_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 /// Agent state shared by the routes.
 pub(super) struct AgenticState {
+    /// The agent routes are served ([`AGENTIC_HTTP_ENV`]); off by default.
+    http: bool,
     registry: ToolRegistry,
     chat: ChatManager,
     /// The chat model's name, read once (for `GET /api/agentic/chat`).
@@ -322,6 +336,12 @@ impl AgenticState {
     /// Gail when `NM_AGENTIC_GAIL_URL` is set, and `/api/mcp` when
     /// `NM_AARNN_MCP_HTTP=1` and estate rule G6 allows it.
     pub(super) fn from_env(listen: &str, auth_enabled: bool) -> Arc<Self> {
+        let http = agentic_http_enabled(std::env::var(AGENTIC_HTTP_ENV).ok().as_deref());
+        if !http {
+            eprintln!(
+                "[web_ui] agent routes off (/api/agentic, /api/experiments, /api/mcp): set {AGENTIC_HTTP_ENV}=1 to serve them"
+            );
+        }
         let service = ExperimentService::new(
             Arc::new(RunnerExecutor::from_env()),
             ServiceConfig::from_env(),
@@ -338,13 +358,14 @@ impl AgenticState {
             }
         });
         let exposure = Exposure::new(listen, auth_enabled);
-        if exposure.open() {
+        if http && exposure.open() {
             eprintln!(
                 "[web_ui] authentication is off and the listen address `{listen}` is not a loopback IP address: the agent API is read only (no approvals, chat turns or runs); use 127.0.0.1 or [::1] for local development"
             );
         }
-        let wanted = std::env::var("NM_AARNN_MCP_HTTP")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let wanted = http
+            && std::env::var("NM_AARNN_MCP_HTTP")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
         let mcp = match (wanted, parse_listen(listen)) {
             (true, Some(addr)) => match aarnn_mcp::http::guard_bind(addr, auth_enabled) {
                 Ok(()) => Some(HttpConfig::from_env()),
@@ -362,6 +383,7 @@ impl AgenticState {
             _ => None,
         };
         Arc::new(Self {
+            http,
             chat: ChatManager::new(registry.clone(), model, ChatConfig::default()),
             chat_model,
             registry,
@@ -386,9 +408,34 @@ impl AgenticState {
         Self::for_tests_full(exposure, false)
     }
 
+    /// A test state as a deploy without [`AGENTIC_HTTP_ENV`] builds it: the
+    /// agent routes are off.
+    #[cfg(test)]
+    pub(super) fn for_tests_off() -> Arc<Self> {
+        Self::for_tests_built(
+            Exposure::with_hosts(
+                Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+                true,
+                Vec::new(),
+            ),
+            false,
+            false,
+        )
+    }
+
+    /// Whether the agent routes are served.
+    pub(super) fn http_enabled(&self) -> bool {
+        self.http
+    }
+
     /// A test state, optionally serving `/api/mcp`.
     #[cfg(test)]
     pub(super) fn for_tests_full(exposure: Exposure, mcp: bool) -> Arc<Self> {
+        Self::for_tests_built(exposure, mcp, true)
+    }
+
+    #[cfg(test)]
+    fn for_tests_built(exposure: Exposure, mcp: bool, http: bool) -> Arc<Self> {
         let service = ExperimentService::new(
             Arc::new(RunnerExecutor::from_env()),
             ServiceConfig::default(),
@@ -396,6 +443,7 @@ impl AgenticState {
         );
         let registry = aarnn_mcp::registry_from_env(service, None);
         Arc::new(Self {
+            http,
             chat: ChatManager::new(registry.clone(), None, ChatConfig::default()),
             chat_model: None,
             registry,
@@ -1109,6 +1157,9 @@ async fn mcp_caller(
 
 /// The agent routes, merged into the authenticated `/api` router.
 pub(super) fn routes(agentic: &AgenticState) -> Router<Arc<AppState>> {
+    if !agentic.http {
+        return Router::new();
+    }
     let mut router = Router::new()
         .route("/agentic/tools", get(list_tools))
         .route("/agentic/tools/{name}", post(call_tool))
