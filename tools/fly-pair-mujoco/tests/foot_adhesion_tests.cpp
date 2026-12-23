@@ -1413,6 +1413,113 @@ void test_pull(Bench &b, const std::string &out) {
     }
 }
 
+// Validation of the pad law against the whole-fly measurement it is scaled from (Rebora et
+// al. 2020, Insects 11:189, PMID 32192070, doi:10.3390/insects11030189, methods 2.6, results
+// 3.3): Bactrocera oleae females on clean glass, wings fixed, a ~15 cm human hair waxed to
+// the thorax and tied to a FORT-10 load cell (a force transducer, not a centrifuge); the
+// substrate moved at 200 um/s perpendicular to it (pull-off) or parallel to it, opposite to
+// the fly's pull (friction); the peak force over the fly's weight: pull-off 39.7 +- 2.0,
+// friction 133.4 +- 9.7 (n = 15). Here: the fly standing on the chamber lid (smooth, pad=1
+// claw=0) with gravity towards it, the claw flexors in tetanus (500 Hz, full LTM), the
+// posture drive as FOOT_TEST_POSTURE says (the live fly grips actively; off: passive legs),
+// and the hair a spring from an anchor that moves at 200 um/s real away from the surface or
+// backwards along it, pulling the thorax (the measuring apparatus, as in test_pull; it never
+// runs in the closed loop). The hair cannot push. Its stiffness is an estimate of the
+// apparatus (FOOT_REBORA_K_N_M, real N/m, default 50: a 15 cm hair of ~60 um and E ~3 GPa);
+// Froude similarity scales it by S^2. The run ends when no pad is on the glass, the force
+// has fallen below half its peak after it, or the anchor has travelled FOOT_REBORA_MM (real
+// mm, default 0.8). Records the peak, the state of every foot at it, and when it fell.
+void test_rebora(Bench &b, const std::string &out) {
+  std::ofstream o(out + "/rebora.jsonl");
+  const Pose glass = poses()[4];
+  const char *ek = std::getenv("FOOT_REBORA_K_N_M");
+  const char *em = std::getenv("FOOT_REBORA_MM");
+  const double k = (ek ? std::atof(ek) : 50.0) * kBodyScale * kBodyScale;  // model N/m
+  const double travel = (em ? std::atof(em) : 0.8) * 1e-3 * kBodyScale;    // model m
+  const double v = 200e-6 * kBodyScale / time_stretch();                    // model m/s
+  const char *only = std::getenv("FOOT_REBORA_ONLY");                        // <sex>_<dir>
+  for (int s = 0; s < 2; ++s)
+    for (const std::string dir_name : {"pull_off", "friction"}) {
+      if (only && std::string(only) != std::string(sex(s)) + "_" + dir_name)
+        continue;
+      b.reset(s, glass, true);
+      b.ltm_hz = 500.0;
+      b.run(300.0);
+      const V dir = dir_name == "pull_off" ? glass.normal : glass.ahead * -1.0;
+      const V start = b.thorax();
+      V anchor = start;
+      const double dt = b.w.m->opt.timestep;
+      double peak = 0.0, peak_ms = 0.0, moved_at_peak = 0.0, force = 0.0, hold_at_peak = 0.0;
+      int pads_at_peak = 0, pads_min = 6;
+      std::array<double, 6> f_at{}, c_at{}, s_at{}, l_at{};
+      std::string why = "travel";
+      const double t0 = b.w.now_ms;
+      bool done = false;
+      const long n = std::lround(travel / v / dt);
+      std::ofstream trace(out + "/rebora_" + sex(s) + "_" + dir_name + ".jsonl");
+      for (long i = 0; i < n && !done; ++i) {
+        b.step([&] {
+          anchor = anchor + dir * (v * dt);
+          const double stretch = dot(anchor + b.thorax() * -1.0, dir);
+          force = k * std::max(0.0, stretch);
+          mjtNum *x = b.w.d->xfrc_applied + 6 * b.fly().root;
+          for (int c = 0; c < 3; ++c)
+            x[c] += dir[static_cast<std::size_t>(c)] * force;
+        });
+        const int on = b.pads_on();
+        pads_min = std::min(pads_min, on);
+        if (force > peak) {
+          peak = force;
+          peak_ms = (b.w.now_ms - t0) / time_stretch();
+          moved_at_peak = dot(b.thorax() + start * -1.0, dir) / kBodyScale * 1e3;
+          pads_at_peak = on;
+          hold_at_peak = b.hold();
+          const auto &feet = b.fly().feet.feet();
+          for (std::size_t j = 0; j < 6; ++j) {
+            f_at[j] = feet[j].force / b.weight;
+            c_at[j] = feet[j].contact;
+            s_at[j] = feet[j].shear_held / b.weight;
+            l_at[j] = feet[j].load / b.weight;
+          }
+        }
+        if (i % std::max(1L, std::lround(1e-3 * time_stretch() / dt)) == 0)  // every 1 ms real
+          trace << "{\"t_ms\":" << (b.w.now_ms - t0) / time_stretch() << ",\"force_bw\":" << force / b.weight
+                << ",\"moved_mm\":" << dot(b.thorax() + start * -1.0, dir) / kBodyScale * 1e3
+                << ",\"pads\":" << on << ",\"hold_bw\":" << b.hold() << "}\n";
+        if (on == 0) {
+          why = "no pad on the glass";
+          done = true;
+        } else if (peak > b.weight && force < 0.5 * peak) {
+          why = "force fell below half its peak";
+          done = true;
+        } else if (!b.finite()) {
+          why = "non-finite state";
+          done = true;
+        }
+      }
+      auto arr = [](const std::array<double, 6> &a) {
+        std::string t = "[";
+        for (std::size_t j = 0; j < 6; ++j)
+          t += (j ? "," : "") + std::to_string(a[j]);
+        return t + "]";
+      };
+      const char *posture_env = std::getenv("FOOT_TEST_POSTURE");
+      o << "{\"fly\":\"" << sex(s) << "\",\"test\":\"" << dir_name << "\",\"posture\":\""
+        << (posture_env ? posture_env : "none") << "\",\"ltm_hz\":500,\"k_real_n_m\":" << k / (kBodyScale * kBodyScale)
+        << ",\"speed_real_um_s\":200,\"peak_bw\":" << peak / b.weight << ",\"literature_bw\":"
+        << (dir_name == "pull_off" ? 39.7 : 133.4) << ",\"peak_real_ms\":" << peak_ms
+        << ",\"moved_real_mm_at_peak\":" << moved_at_peak << ",\"pads_at_peak\":" << pads_at_peak
+        << ",\"pads_min\":" << pads_min << ",\"hold_bw_at_peak\":" << hold_at_peak << ",\"end\":\"" << why
+        << "\",\"feet\":\"lf lm lh rf rm rh\",\"force_bw\":" << arr(f_at) << ",\"contact\":" << arr(c_at)
+        << ",\"shear_held_bw\":" << arr(s_at) << ",\"load_bw\":" << arr(l_at) << "}\n";
+      o.flush();
+      std::printf("%s %s (posture %s): peak %.3f bw (literature %.1f) at %.0f ms real, moved %.3f mm, pads %d, end: %s\n",
+                  sex(s), dir_name.c_str(), posture_env ? posture_env : "none", peak / b.weight,
+                  dir_name == "pull_off" ? 39.7 : 133.4, peak_ms, moved_at_peak, pads_at_peak, why.c_str());
+      std::fflush(stdout);
+    }
+}
+
 // Can a leg lift its foot? The leg's own trochanter levation torque at its limit, on the
 // oak table, with the foot relaxed, held by the claw flexor, and released by its relaxation.
 void test_step(Bench &b, const std::string &out) {
@@ -2532,7 +2639,7 @@ void test_tension(Bench &b, const std::string &out) {
 
 int main(int argc, char **argv) {
   if (argc < 6) {
-    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|step|floor|senses|walk|tension...\n");
+    std::printf("usage: foot_adhesion_tests ARENA.xml FEMALE_LABELS MALE_LABELS OUT_DIR hold|pull|rebora|step|floor|senses|walk|tension...\n");
     return 2;
   }
   // Wall-clock cost (diagnostic): MuJoCo's control callback runs once per mj_step and mj_forward,
@@ -2551,6 +2658,8 @@ int main(int argc, char **argv) {
       test_hold(b, out);
     else if (t == "pull")
       test_pull(b, out);
+    else if (t == "rebora")
+      test_rebora(b, out);
     else if (t == "step")
       test_step(b, out);
     else if (t == "floor")
