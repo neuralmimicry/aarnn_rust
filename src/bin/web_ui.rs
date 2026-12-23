@@ -143,6 +143,53 @@ fn grpc_max_message_bytes() -> usize {
         .unwrap_or(DEFAULT)
 }
 
+/// Request body limits by route class. Every `/api` route takes the small
+/// default; routes that carry AER frames, LLM text or FPV scenes take the
+/// data limit; only the routes that upload a network or snapshot keep the
+/// gRPC message bound ([`upload_body_limit`]), since that is where the
+/// payload goes next.
+const DEFAULT_API_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_DATA_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const MIN_BODY_LIMIT_BYTES: usize = 64 * 1024;
+
+/// The most `/api/aer/stream` reads before the caller is authorised for a
+/// brain: the first frame, when the query does not name the network.
+const AER_STREAM_PREAUTH_BYTES: usize = 1024 * 1024;
+
+fn body_limit_from_env(key: &str, default: usize) -> usize {
+    env_opt(key)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value >= MIN_BODY_LIMIT_BYTES)
+        .unwrap_or(default)
+}
+
+/// Default for `/api` routes (`NM_WEB_UI_BODY_LIMIT_BYTES`, 2 MiB).
+fn api_body_limit() -> usize {
+    body_limit_from_env("NM_WEB_UI_BODY_LIMIT_BYTES", DEFAULT_API_BODY_LIMIT_BYTES)
+}
+
+/// AER inject and stream, LLM mirror and FPV job routes
+/// (`NM_WEB_UI_DATA_BODY_LIMIT_BYTES`, 64 MiB).
+fn data_body_limit() -> usize {
+    body_limit_from_env(
+        "NM_WEB_UI_DATA_BODY_LIMIT_BYTES",
+        DEFAULT_DATA_BODY_LIMIT_BYTES,
+    )
+}
+
+/// Network and snapshot uploads (`NM_GRPC_MAX_MESSAGE_BYTES`, 512 MiB).
+fn upload_body_limit() -> usize {
+    grpc_max_message_bytes()
+}
+
+fn payload_too_large(message: impl ToString) -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({ "error": message.to_string() })),
+    )
+        .into_response()
+}
+
 fn env_duration_ms(key: &str, default: Duration) -> Duration {
     env_opt(key)
         .and_then(|value| value.parse::<u64>().ok())
@@ -186,9 +233,12 @@ async fn connect_cluster_endpoint(
     let client = DistributedNeuromorphicClient::connect(endpoint)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(client
-        .max_decoding_message_size(grpc_max_msg_bytes)
-        .max_encoding_message_size(grpc_max_msg_bytes))
+    Ok(aarnn_rust::distributed::with_grpc_compression(
+        client
+            .max_decoding_message_size(grpc_max_msg_bytes)
+            .max_encoding_message_size(grpc_max_msg_bytes),
+        aarnn_rust::distributed::grpc_client_compression(),
+    ))
 }
 
 /// Client for ordinary cluster calls: bounded connect and a bounded request
@@ -875,7 +925,8 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         ("POST", ["api", "runtime", "workspaces", _, "control"]) => {
             Some(AccessRequirement::aarnn_use())
         }
-        ("POST", ["api", "runtime", "workspaces", _, "import"]) => {
+        ("POST", ["api", "runtime", "workspaces", _, "import"])
+        | ("POST", ["api", "runtime", "workspaces", _, "import", "cancel"]) => {
             Some(AccessRequirement::aarnn_use())
         }
         ("GET", ["api", "runtime", "workspaces", _, "export"]) => {
@@ -2775,6 +2826,8 @@ async fn shutdown_signal() {
 /// Kept separate from `main` so router-level tests exercise exactly the
 /// routing, nesting and middleware order that production serves.
 fn build_app(state: Arc<AppState>) -> Router {
+    let upload_limit = DefaultBodyLimit::max(upload_body_limit());
+    let data_limit = DefaultBodyLimit::max(data_body_limit());
     let api = Router::new()
         .route("/openapi.json", get(openapi_json))
         .route("/config", get(api_config))
@@ -2790,7 +2843,9 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/runtime/resources", get(runtime_resources))
         .route(
             "/runtime/workspaces",
-            get(runtime_workspaces).post(create_runtime_workspace),
+            get(runtime_workspaces)
+                .post(create_runtime_workspace)
+                .layer(upload_limit),
         )
         .route(
             "/runtime/workspaces/{workspace_id}",
@@ -2814,7 +2869,11 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route(
             "/runtime/workspaces/{workspace_id}/import",
-            post(import_runtime_workspace),
+            post(import_runtime_workspace).layer(upload_limit),
+        )
+        .route(
+            "/runtime/workspaces/{workspace_id}/import/cancel",
+            post(cancel_runtime_workspace_import),
         )
         .route(
             "/runtime/workspaces/{workspace_id}/export",
@@ -2822,7 +2881,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route(
             "/runtime/workspaces/{workspace_id}/aer/inject",
-            post(runtime_workspace_aer_inject),
+            post(runtime_workspace_aer_inject).layer(data_limit),
         )
         .route(
             "/runtime/workspaces/{workspace_id}/aer/output",
@@ -2856,7 +2915,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(management_http_get_migration),
         )
         .route("/operations/{operation_id}", get(management_http_operation))
-        .route("/fpv/jobs", get(fpv_list_jobs).post(fpv_submit_job))
+        .route(
+            "/fpv/jobs",
+            get(fpv_list_jobs).post(fpv_submit_job).layer(data_limit),
+        )
         .route("/fpv/jobs/{job_id}", get(fpv_get_job))
         .route("/fpv/jobs/{job_id}/cancel", post(fpv_cancel_job))
         .route("/fpv/jobs/{job_id}/retry", post(fpv_retry_job))
@@ -2872,16 +2934,23 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/cluster_snapshot", get(cluster_snapshot))
         .route("/activity", get(activity))
         .route("/export", get(export))
-        .route("/aer/inject", post(aer_inject))
-        .route("/simulation/aer/inject", post(aer_simulation_inject))
-        .route("/aer/infer", post(aer_infer))
+        .route("/aer/inject", post(aer_inject).layer(data_limit))
+        .route(
+            "/simulation/aer/inject",
+            post(aer_simulation_inject).layer(data_limit),
+        )
+        .route("/aer/infer", post(aer_infer).layer(data_limit))
+        // Reads its body as a stream, which `DefaultBodyLimit` does not
+        // bound: the handler enforces `data_body_limit` itself.
         .route("/aer/stream", post(aer_stream))
-        .route("/llm/mirror", post(llm_mirror))
-        .route("/update_network", post(update_network))
+        .route("/llm/mirror", post(llm_mirror).layer(data_limit))
+        .route("/update_network", post(update_network).layer(upload_limit))
         .route("/control_network", post(control_network))
         .merge(neuro_explorer::routes())
         .merge(neuro_explorer_phase2::routes())
-        .layer(DefaultBodyLimit::max(grpc_max_message_bytes()))
+        // The default for every route above without a limit of its own (a
+        // route's own layer is applied after this one, so it wins).
+        .layer(DefaultBodyLimit::max(api_body_limit()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             api_auth_middleware,
@@ -6487,6 +6556,32 @@ async fn control_runtime_workspace(
     }
 }
 
+/// Cancel the snapshot import being prepared for a workspace. The running
+/// network is not affected; the import request returns its cancellation.
+async fn cancel_runtime_workspace_import(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<RuntimeWorkspaceOwnerQuery>,
+) -> axum::response::Response {
+    let owner = match resolve_runtime_workspace_owner(&user, query.owner.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match state
+        .runtime
+        .cancel_workspace_import(&owner, &workspace_id)
+        .await
+    {
+        Ok(cancelled) => Json(json!({ "cancelled": cancelled })).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn import_runtime_workspace(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
@@ -6518,53 +6613,101 @@ async fn import_runtime_workspace(
         )
             .into_response();
     }
+    let charge: Option<Arc<dyn aarnn_rust::runtime::ImportCharge>> = (cost > 0).then(|| {
+        Arc::new(WorkspaceImportTokens {
+            state: state.clone(),
+            user: user.clone(),
+            owner: owner.clone(),
+            workspace_id: workspace_id.clone(),
+            cost,
+        }) as Arc<dyn aarnn_rust::runtime::ImportCharge>
+    });
     match state
         .runtime
-        .import_workspace_json_with_limits(&owner, &workspace_id, payload, limits)
+        .import_workspace_json_charged(&owner, &workspace_id, payload, limits, charge)
         .await
     {
-        Ok(detail) => {
-            if cost > 0 {
-                let request_id = format!(
-                    "aarnn:import:{}:{}:{}:{}",
-                    user.username.trim(),
-                    owner.trim(),
-                    workspace_id.trim(),
-                    now_ts()
-                );
-                if let Err(err) = debit_tokens(
-                    &state,
-                    &user,
-                    cost,
-                    request_id,
-                    json!({
-                        "operation": "import_workspace",
-                        "workspace_owner": owner,
-                        "workspace_id": workspace_id,
-                        "network_id": detail.summary.network_id,
-                        "source": "aarnn_web_ui",
-                    }),
-                )
-                .await
-                {
-                    return (
-                        StatusCode::PAYMENT_REQUIRED,
-                        Json(json!({ "error": err.to_string(), "required_tokens": cost })),
-                    )
-                        .into_response();
-                }
-            }
-            Json(detail).into_response()
-        }
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) if err.is::<aarnn_rust::runtime::ImportChargeFailed>() => (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({ "error": err.to_string(), "required_tokens": cost })),
+        )
+            .into_response(),
         Err(err) => neuron_cap_error_response(&err, entitlement.as_ref())
             .or_else(|| sonata_error_response(&err))
             .unwrap_or_else(|| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    import_error_status(&err),
                     Json(json!({ "error": err.to_string() })),
                 )
                     .into_response()
             }),
+    }
+}
+
+/// Tokens for a workspace import, charged by the import job when the
+/// import commits (not when this request answers), with the job id in the
+/// billing request id so that a repeated debit for the same job is not
+/// charged twice.
+struct WorkspaceImportTokens {
+    state: Arc<AppState>,
+    user: AuthUser,
+    owner: String,
+    workspace_id: String,
+    cost: i64,
+}
+
+impl WorkspaceImportTokens {
+    fn request_id(&self, job_id: &str) -> String {
+        format!(
+            "aarnn:import:{}:{}:{}:{}",
+            self.user.username.trim(),
+            self.owner.trim(),
+            self.workspace_id.trim(),
+            job_id
+        )
+    }
+
+    fn meta(&self, job_id: &str) -> Value {
+        json!({
+            "operation": "import_workspace",
+            "workspace_owner": self.owner,
+            "workspace_id": self.workspace_id,
+            "network_id": self.workspace_id,
+            "import_job_id": job_id,
+            "source": "aarnn_web_ui",
+        })
+    }
+}
+
+impl aarnn_rust::runtime::ImportCharge for WorkspaceImportTokens {
+    fn charge(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>> {
+        let (state, user, cost) = (self.state.clone(), self.user.clone(), self.cost);
+        let (request_id, meta) = (self.request_id(job_id), self.meta(job_id));
+        Box::pin(async move { debit_tokens(&state, &user, cost, request_id, meta).await })
+    }
+
+    fn refund(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, ()> {
+        let (state, user, cost) = (self.state.clone(), self.user.clone(), self.cost);
+        let (request_id, meta) = (self.request_id(job_id), self.meta(job_id));
+        Box::pin(async move { refund_tokens(&state, &user, cost, request_id, meta).await })
+    }
+}
+
+/// HTTP status of a failed workspace import: a cancelled import or one that
+/// lost a race with another change is a conflict, a deleted workspace is
+/// gone, no memory for the new engine is a temporary refusal.
+fn import_error_status(err: &anyhow::Error) -> StatusCode {
+    if err.is::<aarnn_rust::runner::ImportCancelled>()
+        || err.is::<aarnn_rust::runtime::WorkspaceImportConflict>()
+    {
+        StatusCode::CONFLICT
+    } else if err.is::<aarnn_rust::runtime::WorkspaceDeleted>() {
+        StatusCode::GONE
+    } else if err.is::<aarnn_rust::runtime::ImportMemoryRefused>() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
     }
 }
 
@@ -7973,6 +8116,11 @@ async fn execute_http_management_operation(
                     .map(|_| ())
                     .ok_or_else(|| anyhow::anyhow!("workspace has no published snapshot"))
             }),
+        // A cluster network is retired through the orchestrator's management
+        // API or its RETIRE control, never through a workspace.
+        OperationKind::Retire => Err(anyhow::anyhow!(
+            "retire is an orchestrator operation (--cluster-control-action retire)"
+        )),
     };
     let final_state = match result {
         Ok(()) => OperationState::Succeeded,
@@ -8055,6 +8203,7 @@ async fn management_http_submit(
         OperationKind::Reset => ManagementCapability::Reset,
         OperationKind::Export => ManagementCapability::Export,
         OperationKind::Start | OperationKind::Stop => ManagementCapability::Operate,
+        OperationKind::Retire => ManagementCapability::Retire,
     };
     let Some(management) = state.management.as_ref().cloned() else {
         return management_http_error(
@@ -8735,6 +8884,7 @@ async fn control_network(
 
     let update = network_update_request::Update::Control(ControlUpdate {
         action: action as i32,
+        reason: String::new(),
     });
 
     let resp = match client
@@ -11216,8 +11366,26 @@ async fn aer_stream(
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty());
 
+    // Authorise before reading the body: from the query when it names the
+    // network, otherwise from the first frame (read up to
+    // `AER_STREAM_PREAUTH_BYTES`). Every later frame must name the same
+    // network, so one decision covers the stream.
+    let mut authorised = false;
+    if let Some(network_id) = query_network_id.as_deref() {
+        if let Err(response) = authorize_peripheral_aer_input(&state, &user, &headers, network_id) {
+            return response;
+        }
+        authorised = true;
+    }
+    // `DefaultBodyLimit` does not bound a streamed body; count it here.
+    let body_limit = data_body_limit();
+    let mut body_bytes = 0usize;
+
     let mut stream = body.into_data_stream();
     let mut buffer = Vec::<u8>::new();
+    // Leading bytes of `buffer` already searched for a newline: each byte is
+    // searched once, however long a frame is.
+    let mut scanned = 0usize;
     let mut parsed_lines = 0usize;
     let mut queued = Vec::<SpikeBatch>::new();
     let mut stream_network_id = query_network_id.clone();
@@ -11233,9 +11401,18 @@ async fn aer_stream(
                     .into_response();
             }
         };
+        body_bytes = body_bytes.saturating_add(chunk.len());
+        if body_bytes > body_limit {
+            return payload_too_large(format!("AER stream body exceeds {body_limit} bytes"));
+        }
         buffer.extend_from_slice(&chunk);
 
-        while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+        while let Some(pos) = buffer[scanned..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|offset| scanned + offset)
+        {
+            scanned = 0;
             let line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
             let line = match std::str::from_utf8(&line_bytes) {
                 Ok(s) => s.trim(),
@@ -11293,6 +11470,14 @@ async fn aer_stream(
                 )
                     .into_response();
             }
+            if !authorised {
+                if let Err(response) =
+                    authorize_peripheral_aer_input(&state, &user, &headers, &frame_network_id)
+                {
+                    return response;
+                }
+                authorised = true;
+            }
             let batch = match build_aer_batch(
                 &orchestrator_addr,
                 frame_network_id,
@@ -11312,6 +11497,12 @@ async fn aer_stream(
                 Err(err) => return err.into_response(),
             };
             queued.push(batch);
+        }
+        scanned = buffer.len();
+        if !authorised && buffer.len() > AER_STREAM_PREAUTH_BYTES {
+            return payload_too_large(format!(
+                "the first AER frame must fit in {AER_STREAM_PREAUTH_BYTES} bytes, or name network_id in the query"
+            ));
         }
     }
 
@@ -11369,6 +11560,14 @@ async fn aer_stream(
                 )
                     .into_response();
             }
+            if !authorised {
+                if let Err(response) =
+                    authorize_peripheral_aer_input(&state, &user, &headers, &frame_network_id)
+                {
+                    return response;
+                }
+                authorised = true;
+            }
             let batch = match build_aer_batch(
                 &orchestrator_addr,
                 frame_network_id,
@@ -11410,11 +11609,9 @@ async fn aer_stream(
         }
     };
 
-    if let Err(response) =
-        authorize_peripheral_aer_input(&state, &user, &headers, &resolved_network_id)
-    {
-        return response;
-    }
+    // Authorised above, before the first batch was built: every frame
+    // names `resolved_network_id`.
+    debug_assert!(authorised);
 
     let target_addr = if query.node_id.is_some() {
         match resolve_network_addr(

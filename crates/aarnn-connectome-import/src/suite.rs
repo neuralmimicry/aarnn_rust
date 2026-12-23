@@ -100,11 +100,17 @@ impl Drive {
                     .is_some_and(|v| v.split(',').any(|p| p.trim() == w))
             })
         };
+        // An electrode input names the cell it stimulates in `stim_of`.
+        let id_key = if n.get("stim_of").is_some() {
+            "stim_of"
+        } else {
+            "id"
+        };
         n["role"] == "sensory"
             && eq(&self.cell_type, "cell_type")
             && eq(&self.side, "side")
             && eq(&self.group, "group")
-            && eq(&self.id, "id")
+            && eq(&self.id, id_key)
             && contains(&self.peripheral_target_type, "peripheral_target_type")
             && contains(&self.body_part, "body_part")
     }

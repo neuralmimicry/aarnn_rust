@@ -546,7 +546,9 @@ if sensory != expected_sensory:
     raise SystemExit(1)
 if output != 96:
     raise SystemExit(1)
-if layers != 1 or hidden != 302:
+# 302 neurons, then any passive (non-neuronal) cells that electrical
+# synapses join to them; the sensory/output contracts are unchanged.
+if layers != 1 or hidden < 302:
     raise SystemExit(1)
 if bool(net.get("io_channels_are_biological", True)):
     raise SystemExit(1)
@@ -586,7 +588,12 @@ if not set(map(str, motor_neuron_nodes)).issubset(set(map(str, hidden_nodes))):
 if labels.get("motor_output_channels") != labels.get("output_nodes"):
     raise SystemExit(1)
 io_semantics = labels.get("io_semantics") or {}
-if int(io_semantics.get("biological_neuron_count", 0) or 0) != hidden:
+neurons = int(io_semantics.get("biological_neuron_count", 0) or 0)
+passive = int(io_semantics.get("passive_cell_count", 0) or 0)
+if neurons != 302 or neurons + passive != hidden:
+    raise SystemExit(1)
+if passive and (labels.get("neuron_nodes") != hidden_nodes[:neurons]
+                or labels.get("passive_cell_nodes") != hidden_nodes[neurons:]):
     raise SystemExit(1)
 if int(io_semantics.get("motor_readout_channel_count", 0) or 0) != output:
     raise SystemExit(1)
@@ -633,7 +640,8 @@ PY
 
 celegans_config_matches_sensory() {
   local cfg_path="$1"
-  python3 - "$cfg_path" <<'PY'
+  local net_path="${2:-}"
+  python3 - "$cfg_path" "$net_path" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -650,7 +658,17 @@ if int((data.get("num_output_neurons", 0) or 0)) != 96:
     raise SystemExit(1)
 if bool(data.get("io_channels_are_biological", True)):
     raise SystemExit(1)
-if int((data.get("num_hidden_per_layer_initial", 0) or 0)) != 302:
+# The configuration matches the network it was built from: 302 neurons plus
+# its passive cells.
+hidden = int((data.get("num_hidden_per_layer_initial", 0) or 0))
+expected_h = None
+if len(sys.argv) > 2 and Path(sys.argv[2]).is_file():
+    try:
+        expected_h = int((json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")).get("net") or {})
+                         .get("num_hidden_per_layer_initial", 0) or 0)
+    except Exception:
+        expected_h = None
+if hidden < 302 or (expected_h is not None and hidden != expected_h):
     raise SystemExit(1)
 raise SystemExit(0)
 PY
@@ -1113,7 +1131,7 @@ if [ "$COUNT_CELEGANS" -gt 0 ]; then
   if [ -f "$CELEGANS_NETWORK_FILE" ] && { [ ! -f "$CELEGANS_CONFIG_FILE" ] || [ "$CELEGANS_NETWORK_FILE" -nt "$CELEGANS_CONFIG_FILE" ]; }; then
     CELEGANS_ASSET_STALE=1
   fi
-  if [ -f "$CELEGANS_CONFIG_FILE" ] && ! celegans_config_matches_sensory "$CELEGANS_CONFIG_FILE"; then
+  if [ -f "$CELEGANS_CONFIG_FILE" ] && ! celegans_config_matches_sensory "$CELEGANS_CONFIG_FILE" "$CELEGANS_NETWORK_FILE"; then
     CELEGANS_ASSET_STALE=1
   fi
   if [ -f "$CELEGANS_NETWORK_FILE" ] && [ -f "$CELEGANS_PROTO_FILE" ] && ! celegans_sensor_alignment_matches_proto "$CELEGANS_NETWORK_FILE" "$CELEGANS_PROTO_FILE"; then
