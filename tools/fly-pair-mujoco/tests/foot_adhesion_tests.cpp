@@ -191,6 +191,14 @@ struct Bench {
       if (posture == "standing" && (n == "lf_fti" || n == "rf_fti"))
         posture_target[static_cast<std::size_t>(i)] =
             M_PI - kRestingFemurTibiaDeg * M_PI / 180.0 - nm_webots::fly::joint_zero(i);
+      // FOOT_DIAG_PRETENSION_DEG (TEST-ONLY diagnostic, never in the closed loop): every
+      // leg's FTi target this much more flexed (FTi + is flexion), so that a leg whose pad is
+      // anchored keeps pulling it towards the body, the pre-tension of a hanging insect
+      // (Labonte and Federle 2016, PMID 27605165); the drive's error saturates at
+      // kPostureSatRad, so 20 degrees asks for the DOF's full torque
+      if (const char *e = std::getenv("FOOT_DIAG_PRETENSION_DEG");
+          e && n.size() > 4 && n.compare(n.size() - 4, 4, "_fti") == 0)
+        posture_target[static_cast<std::size_t>(i)] += std::atof(e) * M_PI / 180.0;
     }
     posture_e.assign(posture_mns.size(), 0.0);
     posture_last_ms.assign(posture_mns.size(), -1e9);
@@ -1118,14 +1126,31 @@ void test_hold(Bench &b, const std::string &out) {
             const double up_mm = dot(pad + th * -1.0, upv) / kBodyScale * 1e3;
             const double lim_area = f.contact * full_bw;
             const double lim_shear = f.contact * fc.shear_free_bw + fc.shear_slope * f.shear_held / b.weight;
-            char row[480];
+            // the surface's whole tangential force on the pad (tan_bw) and its part against gravity
+            // (tan_up_bw: > 0, the surface holds the pad up), to tell sliding from peeling; the
+            // pad's centre (pad_mm, real mm, world)
+            V tan{0, 0, 0};
+            for (int c = 0; c < b.w.d->ncon; ++c) {
+              const mjContact &con = b.w.d->contact[c];
+              if (con.efc_address < 0 || (con.geom[0] != f.geom && con.geom[1] != f.geom))
+                continue;
+              mjtNum cf6[6];
+              mj_contactForce(b.w.m, b.w.d, c, cf6);
+              const double sgn = con.geom[0] == f.geom ? -1.0 : 1.0;
+              for (int k = 0; k < 3; ++k)
+                tan[static_cast<std::size_t>(k)] += sgn * (cf6[1] * con.frame[3 + k] + cf6[2] * con.frame[6 + k]);
+            }
+            const double tan_bw = norm(tan) / b.weight, tan_up_bw = dot(tan, upv) / b.weight;  // > 0: holds it up
+            char row[640];
             std::snprintf(row, sizeof row,
                           "%s{\"on\":%d,\"touch\":%d,\"contact\":%.3g,\"flex\":%.3g,\"claw\":%.3g,\"shear_bw\":%.4g,"
                           "\"shear_held_bw\":%.4g,\"force_bw\":%.4g,\"applied_bw\":%.4g,\"load_bw\":%.4g,"
-                          "\"pull_bw\":%.4g,\"lim_area_bw\":%.4g,\"lim_shear_bw\":%.4g,\"up_mm\":%.4g}",
+                          "\"pull_bw\":%.4g,\"lim_area_bw\":%.4g,\"lim_shear_bw\":%.4g,\"up_mm\":%.4g,"
+                          "\"tan_bw\":%.4g,\"tan_up_bw\":%.4g,\"pad_mm\":[%.5g,%.5g,%.5g]}",
                           i ? "," : "", static_cast<int>(on[i]), static_cast<int>(f.touching), f.contact, f.flex, f.claw,
                           f.shear / b.weight, f.shear_held / b.weight, f.force / b.weight, f.applied / b.weight,
-                          f.load / b.weight, -f.load / b.weight, lim_area, lim_shear, up_mm);
+                          f.load / b.weight, -f.load / b.weight, lim_area, lim_shear, up_mm, tan_bw, tan_up_bw,
+                          pad[0] / kBodyScale * 1e3, pad[1] / kBodyScale * 1e3, pad[2] / kBodyScale * 1e3);
             flog << row;
           }
           flog << "]}\n";
