@@ -2813,6 +2813,41 @@ fn reports(
         }
     }
 
+    // MN muscles: which annotation named each, and where BANC's peripheral
+    // target and the curated MANC type disagree (fly_motor::resolve_target).
+    let mut target_basis: BTreeMap<String, u64> = BTreeMap::new();
+    let mut conflicts_by_type: BTreeMap<String, u64> = BTreeMap::new();
+    let mut conflict_rows: Vec<Value> = Vec::new();
+    let (mut overridden, mut kept) = (0u64, 0u64);
+    for (k, &i) in lay.outputs.iter().enumerate() {
+        let m = &lay.output_map[k];
+        *target_basis.entry(m.target_basis.clone()).or_default() += 1;
+        if let Some(c) = &m.target_conflict {
+            let n = &ds.neurons[i as usize];
+            if c.chosen == c.peripheral_target {
+                kept += 1;
+            } else {
+                overridden += 1;
+            }
+            *conflicts_by_type
+                .entry(format!(
+                    "{} (MANC {}) vs BANC {} -> {}",
+                    c.manc_cell_type, c.manc_target, c.peripheral_target, c.chosen
+                ))
+                .or_default() += 1;
+            conflict_rows.push(json!({"id": n.id, "cell_type": n.cell_type, "leg": m.leg,
+                "side": m.side, "conflict": c}));
+        }
+    }
+    let mn_target = json!({
+        "basis": target_basis,
+        "conflicts": conflict_rows.len(), "conflicts_manc_preferred": overridden,
+        "conflicts_peripheral_target_kept": kept,
+        "conflicts_by_type": conflicts_by_type,
+        "rule": fly_motor::MANC_PRECEDENCE, "automated_matches": fly_motor::MANC_AUTO_KEPT,
+        "table": "mn_target_conflicts.csv", "rows": conflict_rows,
+    });
+
     // Channels and devices: a contract group passes when one of its
     // channels drives an afferent; a device when one of its groups does.
     // R1-R6 channels drive the lamina through the reconstruction (no R1-R6
@@ -3088,6 +3123,7 @@ fn reports(
             "input_by_presynaptic_type": input_by_pre,
             "mn_side": {"basis": side_basis, "unresolved_by_effector": side_unresolved_by_effector,
                         "muscle_side_differs_from_soma": side_differs},
+            "mn_target": mn_target,
         },
         "weights": {"w_in": weight_stats(&b.w_in), "w_hh_rec": weight_stats(&b.w_rec),
                     "w_out": weight_stats(&b.w_out),
@@ -3187,13 +3223,16 @@ fn tables(
 ) -> Result<Vec<(String, String)>> {
     let q = |s: &str| format!("\"{}\"", s.replace('"', "'"));
     let mut mn = String::from(
-        "output_index,label,id,cell_type,manc_type,side,soma_side,side_basis,effector,leg,peripheral_target,action,dofs,model_units,class,confidence,source,nt,input_synapses\n",
+        "output_index,label,id,cell_type,manc_type,side,soma_side,side_basis,effector,leg,peripheral_target,action,dofs,model_units,class,confidence,source,nt,input_synapses,target_basis\n",
+    );
+    let mut tc = String::from(
+        "output_index,label,id,cell_type,leg,side,banc_peripheral_target,manc_cell_type,manc_target,chosen,reason\n",
     );
     for (k, &i) in lay.outputs.iter().enumerate() {
         let n = &ds.neurons[i as usize];
         let m = &lay.output_map[k];
         mn.push_str(&format!(
-            "{k},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{k},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             q(&output_labels[k]),
             n.id,
             q(n.cell_type.as_deref().unwrap_or("")),
@@ -3216,7 +3255,23 @@ fn tables(
             q(&m.source),
             n.nt.as_deref().unwrap_or(""),
             b.in_syn[i as usize],
+            m.target_basis,
         ));
+        if let Some(c) = &m.target_conflict {
+            tc.push_str(&format!(
+                "{k},{},{},{},{},{},{},{},{},{},{}\n",
+                q(&output_labels[k]),
+                n.id,
+                q(n.cell_type.as_deref().unwrap_or("")),
+                m.leg,
+                m.side,
+                c.peripheral_target,
+                q(&c.manc_cell_type),
+                c.manc_target,
+                c.chosen,
+                q(&c.reason),
+            ));
+        }
     }
     let mut sn = String::from(
         "input_index,label,kind,group,organ,device_source,site,side,modality,afferents,afferent_ids,afferent_types\n",
@@ -3343,6 +3398,7 @@ fn tables(
     }
     Ok(vec![
         ("mn_outputs.csv".into(), mn),
+        ("mn_target_conflicts.csv".into(), tc),
         ("sensory_inputs.csv".into(), sn),
         ("sensory_types.csv".into(), st),
         ("dn_paths.csv".into(), dn),
