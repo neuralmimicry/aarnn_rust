@@ -2899,12 +2899,77 @@ fn replay_row_ms(time_s: f64) -> f64 {
     (time_s * 1e6).round() / 1e3
 }
 
+/// One recorded frame of a replay input: dense (`sensors`: trace and probe
+/// inputs) or a `fly-pair-sensors-v2` row (`spikes`, the inputs that fired,
+/// and `levels`, the graded channels' levels in the header's
+/// `graded_channels` order), kept sparse: a per-afferent network has some
+/// 20,000 inputs.
+#[cfg(feature = "ui_screenshot")]
+#[derive(Debug, Clone, PartialEq)]
+enum ReplayRow {
+    Dense(Vec<f64>),
+    Sparse { spikes: Vec<u32>, levels: Vec<u8> },
+}
+
+#[cfg(feature = "ui_screenshot")]
+impl ReplayRow {
+    /// The frame time (ms) and row of one trace line; None if it is not a row.
+    fn parse(v: &serde_json::Value) -> Option<(f64, Self)> {
+        let t = replay_row_ms(v["time_s"].as_f64()?);
+        if let Some(sensors) = v["sensors"].as_array() {
+            if sensors.is_empty() {
+                return None;
+            }
+            let dense = sensors.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
+            return Some((t, Self::Dense(dense)));
+        }
+        let spikes = v["spikes"]
+            .as_array()?
+            .iter()
+            .filter_map(|x| x.as_u64().and_then(|i| u32::try_from(i).ok()))
+            .collect();
+        let levels = v["levels"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64().map(|l| l.min(255) as u8))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((t, Self::Sparse { spikes, levels }))
+    }
+
+    /// The row's value per input: `n` inputs, the graded levels at `graded`.
+    fn values(&self, n: usize, graded: &[usize]) -> Vec<f64> {
+        match self {
+            Self::Dense(v) => v.clone(),
+            Self::Sparse { spikes, levels } => {
+                let mut v = vec![0.0; n];
+                for &i in spikes {
+                    if let Some(x) = v.get_mut(i as usize) {
+                        *x = 1.0;
+                    }
+                }
+                for (&i, &l) in graded.iter().zip(levels) {
+                    if let Some(x) = v.get_mut(i) {
+                        *x = f64::from(l);
+                    }
+                }
+                v
+            }
+        }
+    }
+}
+
 /// Recorded sensory stream for lock-step replay capture (see
 /// `App::replay_capture_tick`). Input: the JSONL of a trace or probe input
-/// (header line, then `{"time_s", "sensors"}` rows).
+/// (header line, then `{"time_s", "sensors"}` or `{"time_s", "spikes",
+/// "levels"}` rows).
 #[cfg(feature = "ui_screenshot")]
 struct ReplayCapture {
-    rows: Vec<(f64, Vec<f64>)>,
+    rows: Vec<(f64, ReplayRow)>,
+    /// Inputs of a sparse row (header `sensory`).
+    n_inputs: usize,
     cursor: usize,
     phase: Vec<f64>,
     frame: u64,
@@ -3004,22 +3069,28 @@ impl ReplayCapture {
             );
             return None;
         }
-        let mut rows = Vec::new();
-        for line in text.lines().skip(1) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let (Some(t), Some(sensors)) = (v["time_s"].as_f64(), v["sensors"].as_array()) else {
-                continue;
-            };
-            if sensors.is_empty() {
-                continue;
-            }
-            rows.push((
-                replay_row_ms(t),
-                sensors.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(),
-            ));
-        }
+        let rows: Vec<(f64, ReplayRow)> = text
+            .lines()
+            .skip(1)
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|v| ReplayRow::parse(&v))
+            .collect();
+        // a sparse row names its inputs; the header says how many there are
+        let n_inputs = header["sensory"].as_u64().map_or_else(
+            || {
+                rows.iter()
+                    .filter_map(|(_, r)| match r {
+                        ReplayRow::Sparse { spikes, .. } => spikes.iter().max().copied(),
+                        ReplayRow::Dense(_) => None,
+                    })
+                    .max()
+                    .map_or(0, |m| m as usize + 1)
+                    .max(graded.iter().max().map_or(0, |m| m + 1))
+            },
+            |n| n as usize,
+        );
+        // the closed loop took its inputs as they came (no encoder floor)
+        let pass_through = (header["input"] == "pass_through").then_some(true);
         if rows.is_empty() {
             nm_err!("[ui.replay] no sensory rows in {}", input);
             return None;
@@ -3074,6 +3145,7 @@ impl ReplayCapture {
             .ok();
         Some(Self {
             rows,
+            n_inputs,
             cursor: 0,
             phase: Vec::new(),
             frame: 0,
@@ -3097,7 +3169,7 @@ impl ReplayCapture {
             index: 0,
             awaiting: false,
             warmup: env_u64("NM_UI_REPLAY_WARMUP_FRAMES", 60) as u32,
-            pass_through: None,
+            pass_through,
             act_s: Vec::new(),
             act_h: Vec::new(),
             act_o: Vec::new(),
@@ -3153,7 +3225,7 @@ impl ReplayCapture {
         while self.cursor + 1 < self.rows.len() && self.rows[self.cursor + 1].0 <= t_ms {
             self.cursor += 1;
         }
-        self.rows[self.cursor].1.clone()
+        self.rows[self.cursor].1.values(self.n_inputs, &self.graded)
     }
 
     fn exhausted(&self) -> bool {
@@ -12650,6 +12722,24 @@ mod replay_probe_name_tests {
         assert!((0.5 * (x0 + x1) - rect.center().x).abs() < 1.0);
         assert!((0.5 * (y0 + y1) - rect.center().y).abs() < 1.0);
         assert!(parse_fit_rect("1,2,3").is_none() && parse_fit_rect("5,5,1,9").is_none());
+    }
+
+    #[test]
+    fn replay_rows_read_dense_and_sparse_traces() {
+        let row = |line: &str| ReplayRow::parse(&serde_json::from_str(line).unwrap());
+        // v1: dense values
+        let (t, r) = row(r#"{"time_s":0.004,"sensors":[0,1,200,0]}"#).unwrap();
+        assert_eq!(t, 4.0);
+        assert_eq!(r.values(4, &[2]), [0.0, 1.0, 200.0, 0.0]);
+        // v2: the inputs that fired, the graded levels in graded_channels order
+        let (t, r) = row(r#"{"time_s":0.006,"spikes":[0,3],"levels":[17,255]}"#).unwrap();
+        assert_eq!(t, 6.0);
+        assert_eq!(r.values(6, &[2, 5]), [1.0, 0.0, 17.0, 1.0, 0.0, 255.0]);
+        let (_, r) = row(r#"{"time_s":0.0,"spikes":[]}"#).unwrap();
+        assert_eq!(r.values(3, &[]), [0.0; 3]);
+        // headers and empty dense rows are not rows
+        assert!(row(r#"{"schema":"fly-pair-sensors-v2","sensory":6}"#).is_none());
+        assert!(row(r#"{"time_s":0.0,"sensors":[]}"#).is_none());
     }
 
     #[test]

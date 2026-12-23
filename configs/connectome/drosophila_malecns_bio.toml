@@ -51,6 +51,11 @@ output_effectors = ["front_leg", "middle_leg", "hind_leg", "wing", "neck", "prob
 type_fields = ["cell_type", "xref_type"]
 # Every sensory cell type outside the contract is an input channel.
 type_channels = true
+# One input node per afferent (`<channel>@<cell id>`): each afferent of a channel fires on
+# its own timing (the world's --afferent-trains renewal), not on one train shared by the
+# whole channel; the input is taken as it comes (no encoder floor). Eye channels stay one
+# node each.
+afferent_inputs = true
 
 # The full minconf-0.5 weights also have rows naming bodies outside the
 # 211,577-row annotation table: segmentation fragments, not cells. Their

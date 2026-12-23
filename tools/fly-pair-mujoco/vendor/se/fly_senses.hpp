@@ -496,6 +496,48 @@ struct GradedPhotoreceptor {
 // carries each photoreceptor's graded depolarisation (GradedPhotoreceptor) as a level.
 enum class PhotoreceptorIo { spike, graded };
 
+// How a spiking channel turns its rate into spikes (a local change, LOCAL_CHANGES.md):
+//   phase    a deterministic phase accumulator per channel, its phase seeded by the label
+//            (the original encoder);
+//   renewal  an independent renewal process per channel: Poisson at the channel's
+//            instantaneous rate outside an absolute dead time after each spike, its random
+//            stream seeded by the label. With one label per afferent (`<channel>@<cell id>`,
+//            the importer's io.afferent_inputs) every afferent of a population fires on its
+//            own timing, as the sensilla of a population do, instead of all of them taking
+//            the channel's single train. Outside the dead time tau the hazard is
+//            r / (1 - r tau), so the mean rate stays r (a dead-time renewal process fires at
+//            h / (1 + h tau)); r is capped at 0.9 / tau.
+enum class AfferentTrains { phase, renewal };
+// Absolute dead time of the renewal trains, real fly ms. ESTIMATED [E]: no insect
+// mechanoreceptor afferent refractory period was found on PubMed. It must exceed the
+// network frame (2 model ms = 0.71 real ms, one spike per input per frame) and stay below
+// the shortest interval of the fastest encoder here (420 Hz, 2.4 ms); 1 ms is in that range.
+// The 2 ms of the inhomogeneous Poisson model of Clifford & Ibbotson 2000 (Vis Neurosci
+// 17:207, doi:10.1017/s0952523800172037; mammalian motion neurons) is a precedent for the
+// form, not the value.
+inline constexpr double kAfferentDeadTimeMs = 1.0;
+inline constexpr double kAfferentMaxDuty = 0.9;  // r tau cap
+
+// The channel a per-afferent label belongs to: `<channel>@<digits>` -> `<channel>`; any other
+// label is its own channel.
+inline std::string afferent_base(const std::string &label) {
+  const std::size_t at = label.rfind('@');
+  if (at == std::string::npos || at == 0 || at + 1 >= label.size() ||
+      label.find_first_not_of("0123456789", at + 1) != std::string::npos)
+    return label;
+  return label.substr(0, at);
+}
+
+// 64-bit FNV-1a of a label (the renewal trains' seeds).
+inline std::uint64_t label_hash64(const std::string &label) {
+  std::uint64_t h = 1469598103934665603ull;
+  for (unsigned char ch : label) {
+    h ^= ch;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
 // ---------------------------------------------------------------------------------------
 // Per-sex body constants (fly_sense_tables.hpp, from body_spec*.json and the PROTOs; the
 // sex from the PROTO type, fly_body_is_male in fly_body.hpp).
@@ -683,6 +725,14 @@ struct SenseChannel {
   double r_spont = 0.0;  // Hz
   // state
   double phase = 0.0;
+  // the first channel with the same base label (per-afferent labels share one transduction;
+  // -1: this channel transduces its own stimulus)
+  int leader = -1;
+  double rate = 0.0;    // Hz, this basic step's rate (leaders)
+  // renewal trains: integrated hazard, its spike threshold (Exp(1)), dead time left (real s),
+  // random state
+  double hazard = 0.0, budget = 1.0, dead_s = 0.0;
+  std::uint64_t rng = 0;
   double a = 0.0;      // adaptation / slow state
   double b = 0.0;      // second state (onset time, previous value, high-pass)
   bool prev_contact = false;
@@ -821,6 +871,7 @@ class FlySenses {
     channels_.reserve(labels.size());
     unknown_.clear();
     absent_.clear();
+    std::unordered_map<std::string, int> first;
     for (const auto &label : labels) {
       channels_.push_back(resolve(label));
       auto &ch = channels_.back();
@@ -828,6 +879,14 @@ class FlySenses {
         unknown_.push_back(label);
       else if (ch.organ == Organ::absent)
         absent_.push_back(label);
+      // per-afferent labels of one channel: the first transduces, the others follow it
+      const std::string base = afferent_base(label);
+      if (base != label && ch.organ != Organ::photoreceptor) {
+        const auto [it, fresh] = first.emplace(base, static_cast<int>(channels_.size() - 1));
+        if (!fresh)
+          ch.leader = it->second;
+      }
+      seed_train(ch);
     }
     primed_ = false;
     eye_primed_ = {false, false};
@@ -876,6 +935,18 @@ class FlySenses {
   }
   bool photon_noise() const { return pr_noise_on_; }
   PhotoreceptorIo photoreceptor_io() const { return pr_io_; }
+  // Spike trains of the spiking channels (phase by default); `seed` mixes into every
+  // label's renewal stream. Set before configure().
+  void set_afferent_trains(AfferentTrains mode, std::uint64_t seed = 0) {
+    trains_ = mode;
+    trains_seed_ = seed;
+  }
+  AfferentTrains afferent_trains() const { return trains_; }
+  // Channels that share another channel's transduction (per-afferent labels).
+  std::size_t followers() const {
+    return static_cast<std::size_t>(
+        std::count_if(channels_.begin(), channels_.end(), [](const SenseChannel &c) { return c.leader >= 0; }));
+  }
   // Whether channel i carries a graded level (0..255) in take() rather than a spike bit.
   bool graded_channel(std::size_t i) const { return i < pr_index_.size() && pr_index_[i] >= 0; }
   std::size_t graded_count() const { return pr_.size(); }
@@ -932,7 +1003,17 @@ class FlySenses {
       if (pr_index_[c] >= 0)
         continue;  // graded: no spike train
       auto &ch = channels_[c];
-      const double rate = std::max(0.0, transduce(ch, in, dt_adapt));
+      double rate;
+      if (ch.leader >= 0) {
+        rate = channels_[static_cast<std::size_t>(ch.leader)].rate;
+      } else {
+        rate = std::max(0.0, transduce(ch, in, dt_adapt));
+        ch.rate = rate;
+      }
+      if (trains_ == AfferentTrains::renewal) {
+        renewal_step(ch, rate, dt);
+        continue;
+      }
       ch.phase += rate * dt;
       if (ch.phase >= 1.0) {
         const double spikes = std::floor(ch.phase);
@@ -941,6 +1022,32 @@ class FlySenses {
         ch.latched = true;
       }
     }
+  }
+
+  // One basic step of a renewal train (AfferentTrains::renewal): dead time first, then the
+  // hazard r / (1 - r tau) integrated towards the spike threshold; the dead time of a spike
+  // runs from its crossing within the step.
+  static void renewal_step(SenseChannel &ch, double rate, double dt) {
+    const double tau = kAfferentDeadTimeMs * 1e-3;
+    double t = dt;
+    if (ch.dead_s > 0.0) {
+      const double d = std::min(ch.dead_s, t);
+      ch.dead_s -= d;
+      t -= d;
+    }
+    if (!(t > 0.0) || !(rate > 0.0))
+      return;
+    const double r = std::min(rate, kAfferentMaxDuty / tau);
+    const double h = r / (1.0 - r * tau);
+    ch.hazard += h * t;
+    if (ch.hazard < ch.budget)
+      return;
+    const double after = (ch.hazard - ch.budget) / h;  // time since the crossing
+    ch.count += 1;
+    ch.latched = true;
+    ch.hazard = 0.0;
+    ch.budget = exp1(ch.rng);
+    ch.dead_s = std::max(0.0, tau - after);
   }
 
   // Frame values in label order: 1 for each channel that fired since the previous take; a
@@ -957,6 +1064,24 @@ class FlySenses {
       out[i] = channels_[i].latched ? T(1) : T(0);
       channels_[i].latched = false;
     }
+  }
+
+  // An Exp(1) draw from a splitmix64 stream.
+  static double exp1(std::uint64_t &state) {
+    std::uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    const double u = (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -std::log(u);
+  }
+  // A renewal train's start: its stream from the label (and the set seed), the first
+  // threshold drawn from it, so each train starts at its own random phase.
+  void seed_train(SenseChannel &ch) const {
+    ch.rng = label_hash64(ch.label) ^ (trains_seed_ * 0x9e3779b97f4a7c15ull);
+    ch.hazard = 0.0;
+    ch.dead_s = 0.0;
+    ch.budget = exp1(ch.rng);
   }
 
   // Cumulative spike counts (probes).
@@ -981,7 +1106,8 @@ class FlySenses {
     ch.label = label;
     ch.phase = label_phase(label);
     const auto &index = sense_label_index();
-    const auto it = index.find(label);
+    // a per-afferent label (`<channel>@<cell id>`) is its channel's afferent
+    const auto it = index.find(afferent_base(label));
     if (it == index.end()) {
       // an eye with more ommatidia than the compiled table (a per-individual lattice,
       // set_eye_ommatidia): dros_s_eye_{l|r}_{id}_{r16|r7|r8} with id past the table joins
@@ -1765,6 +1891,8 @@ class FlySenses {
 
   bool male_ = false;
   PhotoreceptorIo pr_io_ = PhotoreceptorIo::spike;
+  AfferentTrains trains_ = AfferentTrains::phase;
+  std::uint64_t trains_seed_ = 0;
   bool pr_noise_on_ = true;
   PhotonNoise pr_noise_;
   std::vector<GradedPhotoreceptor> pr_;

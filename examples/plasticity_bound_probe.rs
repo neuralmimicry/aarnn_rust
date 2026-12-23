@@ -117,19 +117,39 @@ struct Labels {
 /// A `drosophila_senses_v1` trace (`fly_pair_brains`' `<fly>_sensors.jsonl`), as
 /// `fly_rate_probe` reads it.
 fn load_trace(path: &PathBuf, n_s: usize) -> Result<Vec<Vec<u8>>, String> {
+    // v1 rows are dense (`sensors`); v2 rows list the inputs that fired (`spikes`) and the
+    // graded levels in the header's `graded_channels` order (`levels`)
     #[derive(Deserialize)]
     struct Row {
         sensors: Option<Vec<u8>>,
+        spikes: Option<Vec<usize>>,
+        levels: Option<Vec<u8>>,
+        graded_channels: Option<Vec<usize>>,
     }
     let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut frames = Vec::new();
+    let mut graded: Vec<usize> = Vec::new();
     for line in BufReader::new(f).lines() {
         let line = line.map_err(|e| e.to_string())?;
         let Ok(row) = serde_json::from_str::<Row>(&line) else {
             continue;
         };
+        if let Some(g) = row.graded_channels {
+            graded = g;
+        }
         if let Some(mut s) = row.sensors {
             s.resize(n_s, 0);
+            frames.push(s);
+        } else if let Some(spikes) = row.spikes {
+            let mut s = vec![0u8; n_s];
+            for i in spikes.into_iter().filter(|&i| i < n_s) {
+                s[i] = 1;
+            }
+            for (&i, l) in graded.iter().zip(row.levels.unwrap_or_default()) {
+                if i < n_s {
+                    s[i] = l;
+                }
+            }
             frames.push(s);
         }
     }

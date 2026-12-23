@@ -27,8 +27,12 @@ for fly in ('female', 'male'):
         next(fh)
         for line in fh:
             r = json.loads(line); frames += 1
-            for i, v in enumerate(r['sensors']):
-                if v: counts[i] += 1
+            if 'sensors' in r:  # fly-pair-sensors-v1: dense
+                for i, v in enumerate(r['sensors']):
+                    if v: counts[i] += 1
+            else:  # v2: the inputs that fired (graded levels are not counted as spikes)
+                for i in r['spikes']:
+                    counts[i] += 1
     secs = frames * 0.002
     org = collections.defaultdict(lambda: [0, 0])
     for name, c in zip(sens, counts):

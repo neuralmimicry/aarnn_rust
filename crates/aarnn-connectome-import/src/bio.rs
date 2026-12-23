@@ -474,6 +474,18 @@ pub struct BioIo {
     /// input. Off: such cells are neurons without an input channel.
     #[serde(default = "yes")]
     pub type_channels: bool,
+    /// One input node per afferent: every spiking channel with afferents
+    /// becomes one node per transduction entry, labelled
+    /// `<channel label>@<cell id>`, so the body gives each afferent its own
+    /// spike train from its channel's rate (independent timing, as the
+    /// sensilla of a population fire). Eye channels (graded photoreceptors
+    /// and the R1-R6 reconstruction) and channels without an afferent stay
+    /// one node each. The network then takes its input spikes as they come
+    /// (`spike_io.input_strategy` threshold: no encoder floor). Off: one node
+    /// per channel, whose single spike train every afferent of the channel
+    /// shares.
+    #[serde(default)]
+    pub afferent_inputs: bool,
     /// Edge rows naming a body outside the neuron table.
     #[serde(default)]
     pub fragments: FragmentPolicy,
@@ -813,6 +825,9 @@ pub struct Layout {
     /// Eye groups whose individual lattice has more ommatidia than the
     /// contract: the number of channels added in the contract's pattern.
     pub eye_labels_from_lattice: BTreeMap<String, usize>,
+    /// `io.afferent_inputs`: channels split into per-afferent nodes, and
+    /// the nodes they became.
+    pub afferent_split: Option<[u64; 2]>,
 }
 
 pub struct Sources<'a> {
@@ -1049,6 +1064,7 @@ fn layout(
         r16: Vec::new(),
         vision: None,
         eye_labels_from_lattice: BTreeMap::new(),
+        afferent_split: None,
     };
     let bump = |m: &mut BTreeMap<String, u64>, k: String| *m.entry(k).or_default() += 1;
 
@@ -1389,6 +1405,67 @@ fn layout(
         }
     }
     Ok(lay)
+}
+
+/// `io.afferent_inputs`: one input node per transduction entry of every
+/// spiking channel with afferents, labelled `<channel label>@<cell id>` and in
+/// cell-id order within the channel, so each afferent can be given its own
+/// spike train. Eye channels (graded photoreceptors; the R1-R6
+/// reconstruction reads them) and channels without an afferent keep one node.
+/// An afferent fed by several channels (a pool smaller than its channels)
+/// gets a node per channel, each with its share of the weight.
+fn split_afferent_inputs(mut lay: Layout, ds: &Dataset) -> Layout {
+    let n_ch = lay.channels.len();
+    let mut per_ch: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n_ch];
+    for &(i, ch, share) in &lay.feeds {
+        per_ch[ch as usize].push((i, share));
+    }
+    let mut channels = Vec::with_capacity(n_ch + lay.feeds.len());
+    let mut feeds = Vec::with_capacity(lay.feeds.len());
+    let mut kept = vec![u32::MAX; n_ch];
+    let (mut split, mut nodes) = (0u64, 0u64);
+    for (k, c) in lay.channels.iter().enumerate() {
+        let fs = &mut per_ch[k];
+        let eye = c.group.is_some_and(|g| eye_group(&lay.groups[g]).is_some());
+        if eye || fs.is_empty() {
+            let n = channels.len() as u32;
+            kept[k] = n;
+            feeds.extend(fs.iter().map(|&(i, share)| (i, n, share)));
+            channels.push(c.clone());
+            continue;
+        }
+        fs.sort_by_key(|&(i, _)| ds.neurons[i as usize].id);
+        split += 1;
+        for &(i, share) in fs.iter() {
+            feeds.push((i, channels.len() as u32, share));
+            channels.push(Channel {
+                label: format!("{}@{}", c.label, ds.neurons[i as usize].id),
+                group: c.group,
+                auto: c.auto.clone(),
+            });
+            nodes += 1;
+        }
+    }
+    // The R1-R6 reconstruction and the eye plan name eye channels only,
+    // which are kept.
+    for e in &mut lay.r16 {
+        e.0 = kept[e.0 as usize];
+        debug_assert_ne!(e.0, u32::MAX, "R1-R6 entry on a split channel");
+    }
+    if let Some(plan) = lay.vision.as_mut() {
+        for cols in plan.columns.iter_mut() {
+            for col in cols.iter_mut() {
+                for ch in col.channels.values_mut() {
+                    *ch = kept[*ch as usize];
+                    debug_assert_ne!(*ch, u32::MAX, "eye plan on a split channel");
+                }
+            }
+        }
+    }
+    lay.channels = channels;
+    lay.feeds = feeds;
+    lay.afferent_split = Some([split, nodes]);
+    lay
 }
 
 /// A BANC MN matched to a male CNS type (BANC `malecns_cell_type`).
@@ -2307,7 +2384,15 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
         t0.elapsed().as_secs_f64()
     );
     let groups = channels::load(src.channels)?;
-    let lay = layout(cfg, &ds, &es, &bref, groups)?;
+    let mut lay = layout(cfg, &ds, &es, &bref, groups)?;
+    if cfg.io.afferent_inputs {
+        lay = split_afferent_inputs(lay, &ds);
+        if let Some([split, nodes]) = lay.afferent_split {
+            eprintln!(
+                "[bio] afferent inputs: {split} spiking channels split into {nodes} per-afferent nodes"
+            );
+        }
+    }
     let mut seen: HashSet<&str> = HashSet::new();
     for c in &lay.channels {
         if !seen.insert(c.label.as_str()) {
@@ -2536,7 +2621,10 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
         // networks hold their synapses in the weight matrices (D40), so it
         // would delete connectome cells one at a time (D55). Off.
         "development_pruning_interval_ms": 1.0e12,
-        "spike_io": {"profile": "drosophila", "input_strategy": "profile_default",
+        // Per-afferent nodes carry the afferents' own spikes: taken as they
+        // come (threshold), without the profile encoder's random floor.
+        "spike_io": {"profile": "drosophila",
+                     "input_strategy": if cfg.io.afferent_inputs { "threshold" } else { "profile_default" },
                      "output_strategy": "profile_default"},
     });
     if let (Some(netm), Some(off)) = (net.as_object_mut(), no_artificial_drives().as_object()) {
@@ -3117,6 +3205,10 @@ fn reports(
             "eye_channels_beyond_the_contract_eye": lay.eye_labels_from_lattice,
             "type_channels": n_type, "channels_driving_an_afferent": driving,
             "afferent_entries": lay.feeds.len(),
+            "afferent_inputs": lay.afferent_split.map(|[split, nodes]| json!({
+                "channels_split": split, "per_afferent_nodes": nodes,
+                "label": "<channel label>@<cell id>",
+                "note": "one input node per afferent of each spiking channel; eye channels and channels without an afferent stay one node"})),
             "sensory_neurons_without_a_channel": lay.sensory_without_channel,
             "effector_units": o, "effector_units_by_effector": by_eff,
             "effector_units_unresolved": unresolved,
@@ -3584,5 +3676,113 @@ mod tests {
         text = text.replace("monoamine_min_score = 0.8", "monoamine_min_score = 1.5");
         let err = BioConfig::parse(&text).unwrap_err().to_string();
         assert!(err.contains("transmitters.monoamine_min_score"), "{err}");
+    }
+
+    fn group(name: &str, labels: &[&str]) -> ChannelGroup {
+        ChannelGroup {
+            group: name.into(),
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            sex: "both".into(),
+            organ: String::new(),
+            device_source: String::new(),
+            site: String::new(),
+            side: String::new(),
+            modality: String::new(),
+            confidence: String::new(),
+            banc: None,
+            male_cns: None,
+        }
+    }
+
+    #[test]
+    fn afferent_inputs_give_each_afferent_its_own_node() {
+        // cells: 0..4 with ids 50, 30, 10, 40, 20
+        let neurons: Vec<Neuron> = [50u64, 30, 10, 40, 20]
+            .iter()
+            .map(|&id| Neuron {
+                id,
+                super_class: "sensory".into(),
+                ..Neuron::default()
+            })
+            .collect();
+        let index = neurons
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i as u32))
+            .collect();
+        let ds = Dataset {
+            kind: Kind::Banc,
+            neurons,
+            index,
+            sources: Vec::new(),
+        };
+        let ch = |label: &str, group: Option<usize>| Channel {
+            label: label.into(),
+            group,
+            auto: None,
+        };
+        let mut lay = Layout {
+            channels: vec![
+                ch("dros_s_eye_l_000_r16", Some(0)), // R1-R6: reconstruction only
+                ch("dros_s_eye_l_000_r7", Some(1)),
+                ch("dros_s_brs_lf_ta_0", Some(2)),
+                ch("dros_s_brs_lf_ta_1", Some(2)), // no afferent
+                ch("dros_s_type_x_l", None),
+            ],
+            groups: vec![
+                group("eye_l_r16", &["dros_s_eye_l_000_r16"]),
+                group("eye_l_r7", &["dros_s_eye_l_000_r7"]),
+                group("brs_lf_ta", &["dros_s_brs_lf_ta_0", "dros_s_brs_lf_ta_1"]),
+            ],
+            groups_skipped: BTreeMap::new(),
+            // cell 3 is shared by the bristle and the type channel
+            feeds: vec![
+                (4, 1, 1.0),
+                (0, 2, 1.0),
+                (2, 2, 1.0),
+                (3, 2, 0.5),
+                (3, 4, 0.5),
+                (1, 4, 1.0),
+            ],
+            outputs: Vec::new(),
+            output_map: Vec::new(),
+            mn_without_unit: BTreeMap::new(),
+            sensory_without_channel: BTreeMap::new(),
+            type_override: HashMap::new(),
+            r16: vec![(0, 7, 3.0)],
+            vision: None,
+            eye_labels_from_lattice: BTreeMap::new(),
+            afferent_split: None,
+        };
+        lay = split_afferent_inputs(lay, &ds);
+        let labels: Vec<&str> = lay.channels.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "dros_s_eye_l_000_r16",
+                "dros_s_eye_l_000_r7",
+                "dros_s_brs_lf_ta_0@10",
+                "dros_s_brs_lf_ta_0@40",
+                "dros_s_brs_lf_ta_0@50",
+                "dros_s_brs_lf_ta_1",
+                "dros_s_type_x_l@30",
+                "dros_s_type_x_l@40",
+            ]
+        );
+        // every split node drives exactly one afferent, with its share
+        assert_eq!(
+            lay.feeds,
+            vec![
+                (4, 1, 1.0),
+                (2, 2, 1.0),
+                (3, 3, 0.5),
+                (0, 4, 1.0),
+                (1, 6, 1.0),
+                (3, 7, 0.5),
+            ]
+        );
+        assert_eq!(lay.r16, vec![(0, 7, 3.0)]);
+        assert_eq!(lay.afferent_split, Some([2, 5]));
+        assert!(lay.channels[2..5].iter().all(|c| c.group == Some(2)));
     }
 }

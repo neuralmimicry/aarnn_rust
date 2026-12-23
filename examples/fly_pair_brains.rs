@@ -7,11 +7,12 @@
 //! lock-step.
 //!
 //! Every 2 ms frame the world sends each fly's drosophila_senses_v1 afferent spikes
-//! (1 = fired since the previous frame); each brain encodes them as the embodiment client
-//! and the UI replay do (phase accumulator, the profile encoder's 1 % floor, 8 % when the
-//! frame is silent, unless the network passes AER spikes through), takes two
-//! `step_sync(1.0)` substeps with the frame on the first, and returns its MN spikes (OR of
-//! both substeps) for the world's drosophila_mn_muscles_v1 decoder. Growth stays as the
+//! (1 = fired since the previous frame); each brain takes them as they come (no random
+//! floor: an input spikes only when its afferent fired, and a silent body is a silent input;
+//! with the importer's `io.afferent_inputs` every afferent has its own input and its own
+//! train, the world's `--afferent-trains renewal`), takes two `step_sync(1.0)` substeps
+//! with the frame on the first, and returns its MN spikes (OR of both substeps) for the
+//! world's drosophila_mn_muscles_v1 decoder. Growth stays as the
 //! network sets it (on), neuromodulation as the runner sets it (transmission on at depth
 //! >= 1). Writes, per fly, the sensory trace that `NM_UI_REPLAY_INPUT` replays, the MN
 //! spikes, and neuromodulator samples.
@@ -33,9 +34,10 @@
 //! with no random floor; the histaminergic synapses onto the lamina monopolar cells are
 //! inhibitory in the network. `spike` keeps the old rate-coded spike trains for comparison.
 //! Eye levels are logged every `--eye-level-every` frames (default 10) to
-//! `<fly>_eye_levels.jsonl`. In `<fly>_sensors.jsonl` those channels carry their level
-//! (0..255) and the header lists them (`graded_channels`, `graded_release_hz_at_255`), so
-//! the UI replay (`NM_UI_REPLAY_INPUT`) drives them graded too; spike channels read 0/1.
+//! `<fly>_eye_levels.jsonl`. `<fly>_sensors.jsonl` (`fly-pair-sensors-v2`) has a row per
+//! frame: `spikes`, the spiking inputs that fired, and `levels`, the graded channels' levels
+//! (0..255) in the header's `graded_channels` order (with `graded_release_hz_at_255`), so
+//! the UI replay (`NM_UI_REPLAY_INPUT`) drives the same inputs, as they come.
 //!
 //! `--world-arg` passes one argument through to the world (repeatable). `--type-log`
 //! writes `<fly>_types.jsonl`: per window, the mean spike rate of every hidden cell group
@@ -242,6 +244,38 @@ fn checkpoints(out: &Path) -> Vec<(u64, PathBuf)> {
     v
 }
 
+/// A frame's network input: each spiking input fires when its afferent fired since the
+/// previous frame, and only then (no random floor; graded channels carry no spikes).
+fn afferent_input(senses: &[u8], is_graded: &[bool], n_s: usize) -> Vec<i8> {
+    (0..n_s)
+        .map(|i| {
+            let fired = senses.get(i).copied().unwrap_or(0) != 0;
+            i8::from(fired && !is_graded.get(i).copied().unwrap_or(false))
+        })
+        .collect()
+}
+
+/// One `fly-pair-sensors-v2` row: the spiking inputs that fired, and the graded channels'
+/// levels in `graded` order.
+fn sensors_row(t_s: f64, input: &[i8], senses: &[u8], graded: &[usize]) -> String {
+    let spikes: Vec<usize> = input
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| **x != 0)
+        .map(|(i, _)| i)
+        .collect();
+    let mut row = format!("{{\"time_s\":{t_s:.3},\"spikes\":{spikes:?}");
+    if !graded.is_empty() {
+        let levels: Vec<u8> = graded
+            .iter()
+            .map(|&i| senses.get(i).copied().unwrap_or(0))
+            .collect();
+        row.push_str(&format!(",\"levels\":{levels:?}"));
+    }
+    row.push_str("}\n");
+    row
+}
+
 /// The checkpoint a run resumes from.
 struct Resume {
     dir: PathBuf,
@@ -255,9 +289,8 @@ struct Brain {
     runner: Runner,
     n_s: usize,
     n_o: usize,
-    phase: Vec<f64>,
-    pass_through: bool,
-    rng: fastrand::Rng,
+    /// Inputs with a per-afferent label (`<channel>@<cell id>`).
+    per_afferent: usize,
     trace: BufWriter<std::fs::File>,
     spikes: BufWriter<std::fs::File>,
     neuromod: BufWriter<std::fs::File>,
@@ -496,9 +529,9 @@ impl TypeLog {
 impl Brain {
     fn load(name: &'static str, a: &Args, resume: Option<&Resume>) -> Result<Self, String> {
         let t0 = Instant::now();
-        let (path, seed) = match name {
-            "female" => (&a.female, a.seed),
-            _ => (&a.male, a.seed.wrapping_add(1)),
+        let path = match name {
+            "female" => &a.female,
+            _ => &a.male,
         };
         let graded_eyes = a.graded_eyes;
         let out = &a.out;
@@ -544,10 +577,6 @@ impl Brain {
         });
         let n_s = runner.net.num_sensory_neurons;
         let n_o = runner.last_spk_o.len().max(runner.net.num_output_neurons);
-        let pass_through = matches!(
-            runner.net.spike_io.input_strategy,
-            aarnn_rust::spike_io::profiles::SpikeInputEncodingStrategy::Threshold
-        );
         let hidden: usize = runner.v_h.iter().map(|v| v.len()).sum();
         let graded: Vec<usize> = if graded_eyes {
             if sensory_labels.len() != n_s {
@@ -566,6 +595,7 @@ impl Brain {
         for &i in &graded {
             is_graded[i] = true;
         }
+        let per_afferent = sensory_labels.iter().filter(|l| l.contains('@')).count();
         let info = serde_json::json!({
             "brain": name,
             "network": path,
@@ -579,7 +609,8 @@ impl Brain {
             "neuromod_env_enabled": runner.net.aarnn_neuromod_env_enabled,
             "plasticity_enabled": runner.net.aarnn_plasticity_enabled,
             "input_strategy": format!("{:?}", runner.net.spike_io.input_strategy),
-            "pass_through": pass_through,
+            "input": "afferent spikes as they come (no encoder floor)",
+            "per_afferent_inputs": per_afferent,
             "photoreceptor_io": if graded_eyes { "graded" } else { "spike" },
             "graded_photoreceptors": graded.len(),
             "photoreceptor_release_hz_model": PHOTORECEPTOR_RELEASE_HZ,
@@ -625,11 +656,13 @@ impl Brain {
         header(
             &mut trace,
             serde_json::json!({
-                "schema": "fly-pair-sensors-v1",
+                "schema": "fly-pair-sensors-v2",
                 "brain": name,
                 "network": path,
                 "frame_ms": 2.0,
-                "encoding": "1 = the drosophila_senses_v1 afferent fired since the previous frame",
+                "sensory": n_s,
+                "input": "pass_through",
+                "encoding": "spikes: the spiking inputs whose drosophila_senses_v1 afferent fired since the previous frame, taken as they come on the first 1 ms substep (no encoder floor); levels: the graded channels' levels, in graded_channels order",
                 "graded_channels": graded,
                 "graded_release_hz_at_255": PHOTORECEPTOR_RELEASE_HZ,
                 "graded_encoding": "graded channels: photoreceptor depolarisation level 0..255 (0..60 mV above dark rest), released tonically at level / 255 x graded_release_hz_at_255 (model Hz) on every 1 ms substep",
@@ -661,9 +694,7 @@ impl Brain {
             runner,
             n_s,
             n_o,
-            phase: vec![0.0; n_s],
-            pass_through,
-            rng: fastrand::Rng::with_seed(seed),
+            per_afferent,
             trace,
             spikes: open("mn_spikes")?,
             neuromod: open("neuromod")?,
@@ -730,8 +761,6 @@ impl Brain {
             add("eye_levels", e)?;
         }
         Ok(serde_json::json!({
-            "phase": bits(&self.phase),
-            "rng": self.rng.get_seed(),
             "in_total": self.in_total,
             "hidden_total": self.hidden_total,
             "out_total": self.out_total,
@@ -743,12 +772,12 @@ impl Brain {
     }
 
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
-        let phase = from_bits(&v["phase"], "encoder phases")?;
-        if phase.len() != self.n_s {
-            return Err(format!("checkpoint: {} has other sensory cells", self.name));
+        if v.get("phase").is_some() {
+            return Err(format!(
+                "checkpoint: {} was written by the encoder with a random floor; this one has none",
+                self.name
+            ));
         }
-        self.phase = phase;
-        self.rng = fastrand::Rng::with_seed(number(&v["rng"], "rng")?);
         self.in_total = number(&v["in_total"], "in_total")?;
         self.hidden_total = number(&v["hidden_total"], "hidden_total")?;
         self.out_total = number(&v["out_total"], "out_total")?;
@@ -793,23 +822,14 @@ impl Brain {
         Ok(v)
     }
 
-    /// One 2 ms frame: record and encode the senses, two 1 ms substeps, MN spikes out.
+    /// One 2 ms frame: record the senses, take them as input, two 1 ms substeps, MN spikes
+    /// out.
     fn frame(&mut self, k: u64, senses: &[u8]) -> Vec<u8> {
         let t_s = k as f64 * 0.002;
-        let mut row = String::with_capacity(self.n_s * 2 + self.graded.len() * 2 + 40);
-        row.push_str(&format!("{{\"time_s\":{t_s:.3},\"sensors\":["));
-        for (i, v) in senses.iter().enumerate() {
-            if i > 0 {
-                row.push(',');
-            }
-            if self.is_graded[i] {
-                row.push_str(&v.to_string());
-            } else {
-                row.push(if *v != 0 { '1' } else { '0' });
-            }
-        }
-        row.push_str("]}\n");
-        let _ = self.trace.write_all(row.as_bytes());
+        let input = afferent_input(senses, &self.is_graded, self.n_s);
+        let _ = self
+            .trace
+            .write_all(sensors_row(t_s, &input, senses, &self.graded).as_bytes());
         // graded photoreceptors: tonic release from the depolarisation level, both substeps
         let mut graded_hz = Vec::with_capacity(self.graded.len());
         for &i in &self.graded {
@@ -829,7 +849,6 @@ impl Brain {
             let _ = writeln!(f, "{{\"time_s\":{t_s:.3},\"levels\":{levels:?}}}");
         }
         self.graded_events += graded_hz.iter().map(|&(_, hz)| hz * 0.002).sum::<f64>();
-        let graded_active = !graded_hz.is_empty();
         if !self.graded.is_empty() {
             let sent = graded_hz.len();
             self.runner.set_graded_sensory_rates(graded_hz);
@@ -842,34 +861,6 @@ impl Brain {
                 "the runner dropped {} of {sent} graded photoreceptor channels",
                 sent - accepted
             );
-        }
-        // embodiment client encoder: deterministic phase accumulator
-        let mut input = vec![0i8; self.n_s];
-        for i in 0..self.n_s {
-            if self.is_graded[i] {
-                continue;
-            }
-            let v = if senses.get(i).copied().unwrap_or(0) != 0 {
-                1.0
-            } else {
-                0.0
-            };
-            self.phase[i] += v;
-            if self.phase[i] >= 1.0 {
-                self.phase[i] -= 1.0;
-                input[i] = 1;
-            }
-        }
-        // profile encoder floor on binary inputs (as the UI replay); graded photoreceptors
-        // carry no spikes and get none
-        if !self.pass_through {
-            let silent = !graded_active && input.iter().all(|x| *x == 0);
-            let floor = if silent { 0.08 } else { 0.01 };
-            for (i, x) in input.iter_mut().enumerate() {
-                if *x == 0 && !self.is_graded[i] && self.rng.f64() < floor {
-                    *x = 1;
-                }
-            }
         }
         self.in_total += input.iter().filter(|x| **x != 0).count() as u64;
         let zero = vec![0i8; self.n_s];
@@ -1100,6 +1091,18 @@ fn main() -> Result<(), String> {
     let start = resume.as_ref().map_or(0, |r| r.frames);
     let mut female = Brain::load("female", &a, resume.as_ref())?;
     let mut male = Brain::load("male", &a, resume.as_ref())?;
+    let renewal = a
+        .world_args
+        .windows(2)
+        .any(|w| w[0] == "--afferent-trains" && w[1] == "renewal");
+    if female.per_afferent + male.per_afferent > 0 && !renewal {
+        eprintln!(
+            "[brains] warning: {} + {} per-afferent inputs, but the world runs without \
+             `--world-arg --afferent-trains --world-arg renewal`: each afferent keeps a \
+             deterministic phase-accumulator train",
+            female.per_afferent, male.per_afferent
+        );
+    }
     let world_log = std::fs::File::create(a.out.join("world.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&a.world);
     cmd.arg(&a.model)
@@ -1116,6 +1119,12 @@ fn main() -> Result<(), String> {
     cmd.arg("--photoreceptor-io")
         .arg(if a.graded_eyes { "graded" } else { "spike" });
     cmd.args(&a.world_args);
+    // per-afferent trains take the run's seed (an older world has no such option)
+    if a.world_args.iter().any(|x| x == "--afferent-trains")
+        && !a.world_args.iter().any(|x| x == "--afferent-seed")
+    {
+        cmd.arg("--afferent-seed").arg(a.seed.to_string());
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1220,4 +1229,38 @@ fn main() -> Result<(), String> {
         .and_then(|_| std::fs::rename(&tmp, a.out.join("summary.json")))
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_has_no_random_floor() {
+        // a silent body: no input spike in any frame, however many frames
+        let is_graded = [false, false, true, false];
+        for _ in 0..10_000 {
+            assert_eq!(afferent_input(&[0, 0, 0, 0], &is_graded, 4), [0, 0, 0, 0]);
+        }
+        // an afferent spike is one input spike; a graded level never is
+        assert_eq!(afferent_input(&[1, 0, 200, 1], &is_graded, 4), [1, 0, 0, 1]);
+        // a short frame leaves the rest silent
+        assert_eq!(afferent_input(&[1], &is_graded, 4), [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn sensors_rows_are_sparse_spikes_and_graded_levels() {
+        let senses = [1u8, 0, 17, 1, 0, 255];
+        let is_graded = [false, false, true, false, false, true];
+        let input = afferent_input(&senses, &is_graded, senses.len());
+        let row = sensors_row(0.004, &input, &senses, &[2, 5]);
+        assert!(row.ends_with('\n'));
+        let v: serde_json::Value = serde_json::from_str(row.trim_end()).unwrap();
+        assert_eq!(v["time_s"].as_f64(), Some(0.004));
+        assert_eq!(v["spikes"], serde_json::json!([0, 3]));
+        assert_eq!(v["levels"], serde_json::json!([17, 255]));
+        // no graded channels: no levels
+        let row = sensors_row(0.0, &[0, 0], &[0, 0], &[]);
+        assert_eq!(row, "{\"time_s\":0.000,\"spikes\":[]}\n");
+    }
 }

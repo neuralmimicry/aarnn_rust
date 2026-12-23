@@ -404,6 +404,9 @@ class World {
   double eye_ms = 2.0;  // compound-eye frame period (model ms); 0 = eyes off
   PhotoreceptorIo pr_io = PhotoreceptorIo::spike;
   bool photon_noise = true;
+  // --afferent-trains: how spiking channels turn rates into spikes (vendor/se/fly_senses.hpp)
+  AfferentTrains trains = AfferentTrains::phase;
+  std::uint64_t trains_seed = 0;
   // --female-eye-lattice / --male-eye-lattice: each fly's own eye (examples/fly_eye_lattice.rs
   // from its connectome); empty = the compiled NeuroMechFly table
   std::string eye_lattice[2];
@@ -532,6 +535,7 @@ class World {
     f.wings.set_sex(male);
     f.wings.configure(f.map);
     f.senses.set_photoreceptor_io(pr_io, photon_noise, male ? 0x6d616c65ull : 0x66656d61ull);
+    f.senses.set_afferent_trains(trains, trains_seed ^ (male ? 0x6d616c65ull : 0x66656d61ull));
     nm_fly_eye::EyeLattice lattice = nm_fly_eye::EyeLattice::compiled();
     const std::string &lattice_path = eye_lattice[male ? 1 : 0];
     if (!lattice_path.empty()) {
@@ -653,8 +657,17 @@ class World {
                 << std::endl;
     for (const auto &[mod, n] : f.senses.modality_counts())
       std::cerr << "[world] " << prefix << " sensory modality " << mod << ": " << n << std::endl;
+    if (trains == AfferentTrains::renewal)
+      std::cerr << "[world] " << prefix << " afferent trains: renewal (dead time "
+                << kAfferentDeadTimeMs << " real ms), " << f.senses.followers()
+                << " per-afferent labels share another's transduction" << std::endl;
+    // per-afferent labels (`<channel>@<cell id>`): one line per channel
+    std::map<std::string, int> unknown;
     for (const auto &u : f.senses.unknown())
-      std::cerr << "[world] " << prefix << " unknown sensory label " << u << std::endl;
+      ++unknown[afferent_base(u)];
+    for (const auto &[u, n] : unknown)
+      std::cerr << "[world] " << prefix << " unknown sensory label " << u
+                << (n > 1 ? " (" + std::to_string(n) + " afferent labels)" : std::string()) << std::endl;
   }
 
   void add_part(Fly &f, const std::string &name, PartRef ref) {
@@ -1218,7 +1231,8 @@ int main(int argc, char **argv) {
                  "[--placement xf yf yawf xm ym yawm] [--eye-ms 2 (0 = eyes off)] "
                  "[--eye-trace] [--puppet-male x0 y0 x1 y1 t0_ms t1_ms] "
                  "[--dump-eye-lattice PATH] [--photoreceptor-io spike|graded] [--photon-noise on|off] "
-                 "[--female-eye-lattice PATH] [--male-eye-lattice PATH] [--foot-adhesion on|off]"
+                 "[--female-eye-lattice PATH] [--male-eye-lattice PATH] [--foot-adhesion on|off] "
+                 "[--afferent-trains phase|renewal] [--afferent-seed N]"
               << std::endl;
     return 2;
   }
@@ -1236,6 +1250,8 @@ int main(int argc, char **argv) {
   PhotoreceptorIo pr_io = PhotoreceptorIo::spike;
   bool photon_noise = true;
   bool foot_adhesion = true;
+  AfferentTrains trains = AfferentTrains::phase;
+  std::uint64_t trains_seed = 0;
   std::string eye_lattice[2];
   for (int i = 6; i < argc; ++i) {
     const std::string a = argv[i];
@@ -1269,6 +1285,15 @@ int main(int argc, char **argv) {
       photon_noise = std::string(argv[++i]) != "off";
     else if (a == "--foot-adhesion" && i + 1 < argc)
       foot_adhesion = std::string(argv[++i]) != "off";
+    else if (a == "--afferent-trains" && i + 1 < argc) {
+      const std::string v = argv[++i];
+      if (v != "phase" && v != "renewal") {
+        std::cerr << "--afferent-trains: phase or renewal, not " << v << std::endl;
+        return 2;
+      }
+      trains = v == "renewal" ? AfferentTrains::renewal : AfferentTrains::phase;
+    } else if (a == "--afferent-seed" && i + 1 < argc)
+      trains_seed = std::strtoull(argv[++i], nullptr, 10);
     else if (a == "--female-eye-lattice" && i + 1 < argc)
       eye_lattice[0] = argv[++i];
     else if (a == "--male-eye-lattice" && i + 1 < argc)
@@ -1283,6 +1308,8 @@ int main(int argc, char **argv) {
   w.eye_ms = eye_ms < 0.0 ? frame_ms : eye_ms;
   w.pr_io = pr_io;
   w.photon_noise = photon_noise;
+  w.trains = trains;
+  w.trains_seed = trains_seed;
   w.foot_cfg.adhesion = foot_adhesion;
   w.eye_lattice[0] = eye_lattice[0];
   w.eye_lattice[1] = eye_lattice[1];
@@ -1334,7 +1361,9 @@ int main(int argc, char **argv) {
         << ",\"timestep_ms\":" << w.m->opt.timestep * 1e3 << ",\"frame_ms\":" << frame_ms
         << ",\"trace_every_frames\":" << trace_every << ",\"eye_ms\":" << w.eye_ms
         << ",\"photoreceptor_io\":\"" << (pr_io == PhotoreceptorIo::graded ? "graded" : "spike") << "\""
-        << ",\"photon_noise\":" << (photon_noise ? "true" : "false") << ",\"eye_lattice\":{";
+        << ",\"photon_noise\":" << (photon_noise ? "true" : "false")
+        << ",\"afferent_trains\":\"" << (trains == AfferentTrains::renewal ? "renewal" : "phase") << "\""
+        << ",\"afferent_dead_time_real_ms\":" << kAfferentDeadTimeMs << ",\"eye_lattice\":{";
   for (int f = 0; f < 2; ++f)
     trace << (f ? "," : "") << "\"" << (f ? "male" : "female") << "\":{\"source\":"
           << nlohmann::json(w.fly[f].lattice_source).dump() << ",\"ommatidia\":[" << w.fly[f].ommatidia[0]

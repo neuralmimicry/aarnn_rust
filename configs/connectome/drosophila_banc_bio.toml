@@ -43,6 +43,11 @@ source_prefix = "banc_888"
 output_effectors = ["front_leg", "middle_leg", "hind_leg", "wing", "neck", "proboscis", "pharynx", "abdomen"]
 # Every sensory cell type outside the contract is an input channel.
 type_channels = true
+# One input node per afferent (`<channel>@<cell id>`): each afferent of a channel fires on
+# its own timing (the world's --afferent-trains renewal), not on one train shared by the
+# whole channel; the input is taken as it comes (no encoder floor). Eye channels stay one
+# node each.
+afferent_inputs = true
 
 [channels]
 sex = "female"
