@@ -709,8 +709,14 @@ message NetworkCommand {
   // budget, and a shard whose descent is not known, are refused as that
   // Reset (a ControlRefusal) and the shard is stopped, its state kept. Zero:
   // no Reset in force, or an older orchestrator.
+  //
+  // A RESET carrying it is that Reset delivered again to a node that
+  // reports state it did not build (it missed it): the worker holds the
+  // shard it runs to it by reset_hold, as after a load, and keeps whether
+  // it plays. Zero on a RESET: the operator's Reset, applied as it is.
   uint64 reset_issued_at_ms = 16;
-  // How the worker holds the load to reset_issued_at_ms.
+  // How the worker holds the load (or the Reset delivered again) to
+  // reset_issued_at_ms.
   ResetHold reset_hold = 17;
 }
 

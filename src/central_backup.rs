@@ -47,6 +47,45 @@ pub const RESET_MARKER_VERSION: u32 = 2;
 /// [`OwnerBackupStore::reset_held_dirs`]) and it is read again later.
 const STORE_READ_ATTEMPTS: u32 = 3;
 const STORE_READ_RETRY: std::time::Duration = std::time::Duration::from_millis(40);
+/// Round 2: how often a hold that lasts (a load, a network's Reset or
+/// catalog, a placement) is alerted again, naming what releases it.
+pub const RESET_HOLD_ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
+/// `NM_OWNER_BACKUP_RESET_SETTLE_SECS` (default 600, at least 60): how long
+/// a Reset found recorded and not settled ([`ResetStatus::Recorded`]) holds
+/// its network's loads before it is withdrawn when no node or backup shows
+/// its state (round 2, N1). Withdrawing rebuilds nothing.
+pub const DEFAULT_RESET_SETTLE_SECS: u64 = 600;
+
+/// [`DEFAULT_RESET_SETTLE_SECS`], or `NM_OWNER_BACKUP_RESET_SETTLE_SECS`.
+pub fn reset_settle_grace() -> std::time::Duration {
+    static GRACE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        std::time::Duration::from_secs(
+            std::env::var("NM_OWNER_BACKUP_RESET_SETTLE_SECS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(DEFAULT_RESET_SETTLE_SECS)
+                .max(60),
+        )
+    })
+}
+
+/// Whether the hold alert of `key` is due at `now`: the first time, then
+/// once every [`RESET_HOLD_ALERT_EVERY`] while it lasts (the caller forgets
+/// the key when the hold ends).
+pub fn hold_alert_due<K: std::hash::Hash + Eq>(
+    alerted: &mut HashMap<K, std::time::Instant>,
+    key: K,
+    now: std::time::Instant,
+) -> bool {
+    match alerted.get(&key) {
+        Some(at) if now.saturating_duration_since(*at) < RESET_HOLD_ALERT_EVERY => false,
+        _ => {
+            alerted.insert(key, now);
+            true
+        }
+    }
+}
 /// Generations kept per distinct layer group (besides every restore point).
 pub const DEFAULT_GENERATIONS: usize = 2;
 
@@ -230,6 +269,12 @@ pub struct BackupCatalog {
     /// or rebuilds anything.
     #[serde(skip)]
     pub reset: ResetStatus,
+    /// The first sequence reserved while [`Self::reset_hold`] holds (this
+    /// orchestrator's view, never written): entries from before it are
+    /// kept whole while it lasts, those since are rotated
+    /// ([`Self::prune`]).
+    #[serde(skip)]
+    pub hold_from_seq: Option<u64>,
     /// Operator forced restores already applied (`NM_OWNER_BACKUP_FORCE_RESTORE`):
     /// each (node, seq), or (node, SHA-256) for an import, is applied once,
     /// never again on a later start.
@@ -422,6 +467,7 @@ impl BackupCatalog {
             entries: Vec::new(),
             replaced_at_ms: 0,
             reset: ResetStatus::None,
+            hold_from_seq: None,
             forced_restores: Vec::new(),
             imports: Vec::new(),
             extra: BTreeMap::new(),
@@ -568,14 +614,26 @@ impl BackupCatalog {
     pub fn reset_hold(&self) -> Option<String> {
         match &self.reset {
             ResetStatus::Unknown(error) => Some(format!(
-                "its Reset marker cannot be read ({error}); it is read again every minute"
+                "its Reset marker cannot be read ({error}). It is read again every minute. To release the hold without a restart: repair {RESET_FILE} in its owner-backup directory, or remove it if the network was not Reset since its last replacement. A forced restore of a chosen backup ({FORCE_RESTORE_ENV}) still loads"
             )),
             ResetStatus::Recorded(marker) => Some(format!(
-                "its Reset at {} ms was recorded by an orchestrator that stopped before it said whether it issued it; the nodes' reports and the backups tell",
-                marker.reset_issued_at_ms
+                "its Reset at {} ms was recorded by an orchestrator that stopped before it said whether it issued it. It is issued once a node or backup shows its state, and withdrawn (nothing rebuilt) once every node running the network shows state from before it, or after {} s with neither. To settle it now without a restart: set \"state\" in {RESET_FILE} to \"issued\" or \"lifted\" (read every minute). A forced restore of a chosen backup ({FORCE_RESTORE_ENV}) still loads",
+                marker.reset_issued_at_ms,
+                reset_settle_grace().as_secs()
             )),
             _ => None,
         }
+    }
+
+    /// The first sequence of the backups taken during the hold
+    /// ([`Self::reset_hold`]), from the next one on when it begins; `None`
+    /// (and forgotten) when nothing holds.
+    pub fn hold_era_from(&mut self) -> Option<u64> {
+        if self.reset_hold().is_none() {
+            self.hold_from_seq = None;
+            return None;
+        }
+        Some(*self.hold_from_seq.get_or_insert(self.next_seq))
     }
 
     /// The least stamp a new Reset of the network may carry: above its last
@@ -613,6 +671,15 @@ impl BackupCatalog {
         target: ResetTarget,
     ) -> ResetLoad {
         if let Some(hold) = self.reset_hold() {
+            // Round 2, N1: an operator's forced restore is the way out of a
+            // hold: the backup they chose is loaded as it is, by its own
+            // lineage, and nothing is rebuilt (no Reset is sent with it).
+            if reason == LoadReason::ForcedRestore {
+                return ResetLoad::Send {
+                    reset: 0,
+                    mode: ResetHoldMode::ByLineage,
+                };
+            }
             return ResetLoad::Hold(hold);
         }
         let Some(reset) = self.reset_in_force() else {
@@ -626,7 +693,7 @@ impl BackupCatalog {
         };
         if !target.capable {
             return ResetLoad::Hold(format!(
-                "its Reset at {reset} ms is in force and the node runs a release that does not hold loads to a Reset"
+                "its Reset at {reset} ms is in force and the node runs a release that does not hold loads to a Reset: upgrade it (placement places the network on other nodes meanwhile)"
             ));
         }
         let uncertain_since = |after: Option<u64>| {
@@ -638,7 +705,7 @@ impl BackupCatalog {
         };
         let uncertain = |seq: u64| {
             ResetLoad::Hold(format!(
-                "owner backup {seq} of these layers was written since its Reset at {reset} ms without a recorded lineage (an older release wrote or rewrote it): it is not known to descend from that Reset or to predate it"
+                "owner backup {seq} of these layers was written since its Reset at {reset} ms without a recorded lineage (an older release wrote or rewrote it, or its node runs state an older release loaded): it is not known to descend from that Reset or to predate it, so neither it nor a rebuild is loaded in its place. To release the hold: force-restore a chosen backup of these layers ({FORCE_RESTORE_ENV}), or set \"state\" in {RESET_FILE} to \"lifted\""
             ))
         };
         let send = |mode| ResetLoad::Send { reset, mode };
@@ -826,15 +893,36 @@ impl BackupCatalog {
     /// can be deleted). Kept: every restore point, the newest `generations`
     /// valid entries of each distinct layer group, and `pinned` entries
     /// (files an in-flight load still streams).
-    /// While the network's Reset is not known nothing is dropped, and an
-    /// entry whose lineage is not known is always kept
-    /// ([`Self::uncertain_entries`]).
+    ///
+    /// While the network's Reset is not known ([`Self::reset_hold`]) no
+    /// entry can be told a restore point or not: every entry from before
+    /// the hold is kept, and those taken during it are rotated by line of
+    /// state ([`newest_per_line`]), so the store stays bounded however long
+    /// the hold lasts (round 2, N2). Entries whose lineage is not known
+    /// ([`Self::uncertain_entries`]) are rotated the same way, never by
+    /// the restore points.
     pub fn prune(&mut self, generations: usize, pinned: &HashSet<u64>) -> Vec<BackupEntry> {
-        if self.reset_hold().is_some() {
-            return Vec::new();
-        }
         let mut keep = pinned.clone();
-        keep.extend(self.uncertain_entries().map(|entry| entry.seq));
+        if let Some(from) = self.hold_era_from() {
+            keep.extend(
+                self.entries
+                    .iter()
+                    .filter(|entry| entry.seq < from)
+                    .map(|entry| entry.seq),
+            );
+            keep.extend(newest_per_line(
+                self.entries
+                    .iter()
+                    .filter(|entry| entry.seq >= from && !entry.invalid),
+                generations,
+            ));
+            let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
+                .into_iter()
+                .partition(|entry| keep.contains(&entry.seq));
+            self.entries = kept;
+            return dropped;
+        }
+        keep.extend(newest_per_line(self.uncertain_entries(), generations));
         let mut layers = BTreeSet::new();
         for entry in &self.entries {
             layers.extend(entry.layers.iter().copied());
@@ -865,6 +953,34 @@ impl BackupCatalog {
     }
 }
 
+/// The newest `generations` (at least one) of `entries` of each line of
+/// state: the same layer group from the same node with the same lineage.
+/// A node's later backups of a line supersede its earlier ones as a
+/// restore point would, while every line keeps its newest, whichever turns
+/// out to be the state to restore.
+fn newest_per_line<'a>(
+    entries: impl Iterator<Item = &'a BackupEntry>,
+    generations: usize,
+) -> Vec<u64> {
+    let mut lines = BTreeMap::<(Vec<u32>, &str, Option<u64>), Vec<u64>>::new();
+    for entry in entries {
+        let mut group = entry.layers.clone();
+        group.sort_unstable();
+        lines
+            .entry((group, entry.source_node.as_str(), entry.reset_lineage_ms))
+            .or_default()
+            .push(entry.seq);
+    }
+    lines
+        .into_values()
+        .flat_map(|mut seqs| {
+            seqs.sort_unstable_by(|a, b| b.cmp(a));
+            seqs.truncate(generations.max(1));
+            seqs
+        })
+        .collect()
+}
+
 /// `b00000012-l0-1.snapshot.json`: sequence and authoritative layers.
 pub fn backup_file_name(seq: u64, layers: &[u32]) -> String {
     let mut sorted = layers.to_vec();
@@ -875,6 +991,12 @@ pub fn backup_file_name(seq: u64, layers: &[u32]) -> String {
         .collect::<Vec<_>>()
         .join("-");
     format!("b{seq:08}-l{layers}.snapshot.json")
+}
+
+/// Whether `name` is a directory name [`safe_name`] gives some network id
+/// (it gives itself), and not the archive of retired generations.
+pub fn is_network_dir_name(name: &str) -> bool {
+    name != RETIRED_ARCHIVE_DIR && safe_name(name) == name
 }
 
 /// A network id as a directory name: one path component directly under
@@ -1200,6 +1322,7 @@ pub fn read_catalog(
         Ok(marker) => ResetStatus::of_marker(Some(marker), catalog.replaced_at_ms),
         Err(error) => ResetStatus::Unknown(error),
     };
+    catalog.hold_era_from();
     Ok(Some(catalog))
 }
 
@@ -1267,6 +1390,10 @@ fn read_store_file(path: &Path) -> std::io::Result<Vec<u8>> {
 
 fn read_store_file_once(path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(test)]
+    if let Some(delay) = read_faults::take_delay(path) {
+        std::thread::sleep(delay);
+    }
+    #[cfg(test)]
     if read_faults::take(path) {
         return Err(std::io::Error::other(format!(
             "injected EIO reading {}",
@@ -1302,6 +1429,26 @@ pub(crate) mod read_faults {
             .iter()
             .find(|(faulty, _)| faulty == path)
             .map_or(0, |(_, count)| *count)
+    }
+
+    static DELAYS: std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// The next read of `path` takes `delay` first (a hung NFS read).
+    pub(crate) fn delay(path: &Path, delay: std::time::Duration) {
+        let mut delays = DELAYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        delays.retain(|(slow, _)| slow != path);
+        delays.push((path.to_owned(), delay));
+    }
+
+    pub(super) fn take_delay(path: &Path) -> Option<std::time::Duration> {
+        let mut delays = DELAYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = delays.iter().position(|(slow, _)| slow == path)?;
+        Some(delays.remove(index).1)
     }
 
     pub(super) fn take(path: &Path) -> bool {
@@ -1403,6 +1550,14 @@ pub fn load_catalogs_holding(root: &Path) -> LoadedCatalogs {
             continue;
         }
         let name = directory.file_name().to_string_lossy().into_owned();
+        // Only a network's directory: a stray file or a directory no
+        // network id names (`lost+found`) is no catalog, and an error
+        // reading inside it holds nothing.
+        if !is_network_dir_name(&name)
+            || !std::fs::metadata(directory.path()).is_ok_and(|metadata| metadata.is_dir())
+        {
+            continue;
+        }
         let path = directory.path().join(CATALOG_FILE);
         let marker = directory.path().join(RESET_FILE);
         let has_marker = std::fs::symlink_metadata(&marker).is_ok();
@@ -1454,6 +1609,7 @@ pub fn load_catalogs_holding(root: &Path) -> LoadedCatalogs {
             Ok(marker) => ResetStatus::of_marker(Some(marker), catalog.replaced_at_ms),
             Err(error) => ResetStatus::Unknown(error),
         };
+        catalog.hold_era_from();
         loaded.catalogs.push(catalog);
     }
     loaded
@@ -3223,8 +3379,20 @@ pub struct OwnerBackupStore {
     /// theirs is registered, their networks' loads hold, and they are read
     /// again (`DistributedNode::refresh_reset_state`, and before a backup).
     pub reset_held_dirs: BTreeMap<String, String>,
-    /// Loads held for a Reset not known, already alerted: (network, node).
-    pub reset_hold_alerts: HashSet<(String, String)>,
+    /// Loads held for a Reset not known, and when last alerted:
+    /// (network, node) ([`hold_alert_due`]).
+    pub reset_hold_alerts: HashMap<(String, String), std::time::Instant>,
+    /// Networks whose Reset or catalog holds every load, by network id (a
+    /// held directory by its name), and when last alerted.
+    pub reset_status_alerts: HashMap<String, std::time::Instant>,
+    /// Networks placement cannot place while their Reset is in force or
+    /// not known (only nodes of an older release are candidates), and when
+    /// last alerted.
+    pub reset_placement_alerts: HashMap<String, std::time::Instant>,
+    /// When this orchestrator first found each network's Reset recorded
+    /// and not settled ([`ResetStatus::Recorded`]): it is withdrawn after
+    /// [`reset_settle_grace`] when nothing shows its state.
+    pub reset_recorded_since: HashMap<String, std::time::Instant>,
     /// Reset markers to settle, retried until written: network -> (the
     /// recorded Reset's stamp, how).
     pub reset_settlements: BTreeMap<String, (u64, ResetSettlement)>,
@@ -3347,7 +3515,10 @@ impl OwnerBackupStore {
                 retired,
                 retiring: BTreeMap::new(),
                 reset_held_dirs,
-                reset_hold_alerts: HashSet::new(),
+                reset_hold_alerts: HashMap::new(),
+                reset_status_alerts: HashMap::new(),
+                reset_placement_alerts: HashMap::new(),
+                reset_recorded_since: HashMap::new(),
                 reset_settlements: BTreeMap::new(),
                 lineage_reread: HashSet::new(),
             },
@@ -4052,6 +4223,17 @@ impl OwnerBackupStore {
         self.catalogs
             .get(network_id)
             .and_then(BackupCatalog::reset_hold)
+    }
+
+    /// Whether `network_id`'s Reset is in force or not known (held): its
+    /// loads then carry it, or hold, so only a node that holds loads to a
+    /// Reset can take one (round 2, N4).
+    pub fn reset_binds(&self, network_id: &str) -> bool {
+        self.reset_hold(network_id).is_some()
+            || self
+                .catalogs
+                .get(network_id)
+                .is_some_and(|catalog| catalog.reset_in_force().is_some())
     }
 
     /// [`BackupCatalog::reset_load`] of `network_id`; [`Self::reset_hold`]
@@ -5497,10 +5679,6 @@ mod tests {
             ),
             (LoadReason::KeepLiveState, PlannedSource::PlacementOnly),
             (LoadReason::AdoptLiveState, PlannedSource::PlacementOnly),
-            (
-                LoadReason::ForcedRestore,
-                PlannedSource::Backup(entry(1, &[0], 1_000)),
-            ),
         ] {
             assert!(
                 matches!(
@@ -5510,7 +5688,23 @@ mod tests {
                 "{reason:?} {source:?}"
             );
         }
-        // Nothing of it is pruned meanwhile.
+        // Round 2: but an operator's forced restore, the way out of the
+        // hold, loads the backup they chose as it is, rebuilding nothing.
+        assert_eq!(
+            store.reset_load(
+                "net",
+                LoadReason::ForcedRestore,
+                &PlannedSource::Backup(entry(1, &[0], 1_000)),
+                &[0],
+                target
+            ),
+            ResetLoad::Send {
+                reset: 0,
+                mode: ResetHoldMode::ByLineage
+            }
+        );
+        // Nothing from before the hold is pruned meanwhile, and each line
+        // of state taken during it keeps its newest backups.
         let catalog = store.catalogs.get_mut("net").unwrap();
         for seq in 2..6 {
             catalog.record(BackupEntry {
@@ -5540,6 +5734,169 @@ mod tests {
         .unwrap();
         let (store, _) = OwnerBackupStore::open(config.clone());
         assert!(store.reset_hold("net").is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An entry of layers `layers` written by `node`, of the state the
+    /// Reset `lineage` built.
+    fn entry_of(seq: u64, layers: &[u32], node: &str, lineage: Option<u64>) -> BackupEntry {
+        BackupEntry {
+            source_node: node.to_owned(),
+            reset_lineage_ms: lineage,
+            ..entry(seq, layers, 1_000 + seq)
+        }
+    }
+
+    fn seqs(catalog: &BackupCatalog) -> Vec<u64> {
+        catalog.entries.iter().map(|entry| entry.seq).collect()
+    }
+
+    /// Round 2, N2: while a network's Reset is not known nothing tells a
+    /// restore point from a backup to drop, so every backup from before the
+    /// hold is kept; but the owners' backups go on every interval, so those
+    /// taken during the hold are rotated by line of state (layer group,
+    /// node, lineage), the newest of each kept: the store stays bounded
+    /// however long the hold lasts. Once it ends the usual rules apply.
+    #[test]
+    fn a_hold_rotates_the_backups_taken_during_it_and_keeps_the_rest() {
+        let mut catalog = BackupCatalog::new("net");
+        for seq in 1..=3 {
+            catalog.record(entry_of(seq, &[0], "a", Some(0)));
+        }
+        catalog.reset = ResetStatus::Unknown("injected".to_owned());
+        assert_eq!(catalog.hold_era_from(), Some(4), "the hold begins here");
+        for seq in 4..=8 {
+            catalog.record(entry_of(seq, &[0], "a", Some(0)));
+        }
+        for seq in 9..=11 {
+            catalog.record(entry_of(seq, &[0], "b", None));
+        }
+        let mut broken = entry_of(12, &[0], "a", Some(0));
+        broken.invalid = true;
+        catalog.record(broken);
+        let dropped = catalog.prune(2, &HashSet::from([4]));
+        assert_eq!(seqs(&catalog), vec![1, 2, 3, 4, 7, 8, 10, 11]);
+        assert_eq!(
+            dropped.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![5, 6, 9, 12]
+        );
+        // However many more are taken, each line keeps its newest two.
+        for seq in 13..=40 {
+            catalog.record(entry_of(seq, &[0], "a", Some(0)));
+        }
+        catalog.prune(2, &HashSet::new());
+        assert_eq!(seqs(&catalog), vec![1, 2, 3, 10, 11, 39, 40]);
+        // The hold ends: the usual rules, and the next one starts afresh.
+        catalog.reset = ResetStatus::None;
+        catalog.prune(2, &HashSet::new());
+        assert_eq!(catalog.hold_from_seq, None);
+        assert_eq!(seqs(&catalog), vec![39, 40]);
+    }
+
+    /// Round 2, N3: backups whose lineage is not known (a node runs state
+    /// an older release loaded, and exports it every interval) are never
+    /// restore points and never dropped by the restore points, but they are
+    /// rotated by line too: the newest of each node's are kept, the store
+    /// stays bounded.
+    #[test]
+    fn backups_of_unknown_lineage_are_rotated_never_all_kept() {
+        const RESET: u64 = 5_000;
+        let mut catalog = BackupCatalog::new("net");
+        catalog.record(entry_of(1, &[0], "a", Some(0)));
+        catalog.reset = issued_reset(RESET, catalog.next_seq);
+        for seq in 2..=6 {
+            catalog.record(entry_of(seq, &[0], "b", None));
+        }
+        assert_eq!(catalog.uncertain_entries().count(), 5);
+        catalog.record(entry_of(7, &[0], "a", Some(RESET)));
+        catalog.record(entry_of(8, &[0], "a", Some(RESET)));
+        catalog.prune(2, &HashSet::new());
+        assert_eq!(seqs(&catalog), vec![5, 6, 7, 8]);
+        assert_eq!(catalog.latest_for_layer(0).map(|entry| entry.seq), Some(8));
+    }
+
+    /// Round 2, N1: an operator's forced restore is the way out of a hold:
+    /// while the Reset is not known it loads the backup they chose as it
+    /// is, by its own lineage, with no Reset (nothing rebuilt); every other
+    /// load still holds.
+    #[test]
+    fn a_forced_restore_loads_through_a_hold_and_rebuilds_nothing() {
+        let backup = entry_of(1, &[0], "a", Some(0));
+        let target = ResetTarget {
+            capable: true,
+            lineage: None,
+        };
+        for reset in [
+            ResetStatus::Unknown("injected".to_owned()),
+            ResetStatus::Recorded(ResetMarker::recorded("net", 9_000, "old", 1, 0)),
+        ] {
+            let mut catalog = BackupCatalog::new("net");
+            catalog.record(backup.clone());
+            catalog.reset = reset;
+            assert_eq!(
+                catalog.reset_load(
+                    LoadReason::ForcedRestore,
+                    &PlannedSource::Backup(backup.clone()),
+                    &[0],
+                    target
+                ),
+                ResetLoad::Send {
+                    reset: 0,
+                    mode: ResetHoldMode::ByLineage
+                }
+            );
+            for source in [PlannedSource::Backup(backup.clone()), PlannedSource::Held] {
+                assert!(matches!(
+                    catalog.reset_load(LoadReason::Restore, &source, &[0], target),
+                    ResetLoad::Hold(why) if why.contains("To ")
+                ));
+            }
+        }
+    }
+
+    /// Round 2: a hold that lasts is alerted when it begins and again every
+    /// interval while it lasts, never only once.
+    #[test]
+    fn a_lasting_hold_is_alerted_again_every_interval() {
+        let mut alerted = HashMap::new();
+        let now = std::time::Instant::now();
+        assert!(hold_alert_due(&mut alerted, "net", now));
+        assert!(!hold_alert_due(&mut alerted, "net", now));
+        assert!(!hold_alert_due(
+            &mut alerted,
+            "net",
+            now + RESET_HOLD_ALERT_EVERY - std::time::Duration::from_secs(1)
+        ));
+        assert!(hold_alert_due(
+            &mut alerted,
+            "net",
+            now + RESET_HOLD_ALERT_EVERY
+        ));
+        assert!(hold_alert_due(&mut alerted, "other", now));
+    }
+
+    /// Round 2: only a network's directory in the store root is read as
+    /// one. A stray file, or a directory no network id names
+    /// (`lost+found`), raises no hold and no error, whatever reading inside
+    /// it gives.
+    #[test]
+    fn stray_entries_in_the_store_root_hold_nothing() {
+        let root = std::env::temp_dir().join(format!("nm-store-stray-{}", fastrand::u64(..)));
+        save_catalog(&root, &BackupCatalog::new("net")).unwrap();
+        std::fs::write(root.join("notes.txt"), "not a network").unwrap();
+        let lost = root.join("lost+found");
+        std::fs::create_dir_all(&lost).unwrap();
+        read_faults::inject(&lost.join(CATALOG_FILE), u32::MAX);
+        let loaded = load_catalogs_holding(&root);
+        read_faults::inject(&lost.join(CATALOG_FILE), 0);
+        assert!(loaded.held.is_empty(), "{:?}", loaded.held);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.catalogs.len(), 1);
+        // A network's own directory that cannot be read still holds.
+        read_faults::inject(&catalog_path(&root, "net"), u32::MAX);
+        let loaded = load_catalogs_holding(&root);
+        read_faults::inject(&catalog_path(&root, "net"), 0);
+        assert!(loaded.held.contains_key("net"));
         let _ = std::fs::remove_dir_all(root);
     }
 
