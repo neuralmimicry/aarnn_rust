@@ -1053,7 +1053,15 @@ fn layout(
     let bump = |m: &mut BTreeMap<String, u64>, k: String| *m.entry(k).or_default() += 1;
 
     // 1. Effector units: one per MN whose effector the body has. Every MN
-    //    is a neuron whatever happens here.
+    //    is a neuron whatever happens here. MNs whose BANC target and curated
+    //    MANC type disagree are kept for the bilateral second pass (1b).
+    let mut disputed: Vec<(
+        usize,
+        Neuron,
+        fly_motor::MuscleSide,
+        Option<String>,
+        Option<String>,
+    )> = Vec::new();
     for (i, n) in ds.neurons.iter().enumerate() {
         if n.super_class != "motor" {
             continue;
@@ -1100,8 +1108,31 @@ fn layout(
             bump(&mut lay.mn_without_unit, m.action.clone());
             continue;
         }
+        if fly_motor::consensus_key(&m).is_some() {
+            disputed.push((
+                lay.output_map.len(),
+                nn,
+                side,
+                x.target.clone(),
+                x.cell_type.clone(),
+            ));
+        }
         lay.outputs.push(i as u32);
         lay.output_map.push(m);
+    }
+    // 1b. A disagreement found on both sides is systematic: those MNs take
+    //     their MANC type's muscle (fly_motor::consensus_keys).
+    let keys = fly_motor::consensus_keys(&lay.output_map);
+    for (k, nn, side, xt, xty) in disputed {
+        if fly_motor::consensus_key(&lay.output_map[k]).is_some_and(|key| keys.contains(&key)) {
+            lay.output_map[k] = fly_motor::map_mn_rule(
+                &nn,
+                xt.as_deref(),
+                xty.as_deref(),
+                &side,
+                fly_motor::MancRule::Consensus,
+            );
+        }
     }
 
     // 2. Graded (non-spiking) classes, then spiking classes with their own
@@ -2817,6 +2848,7 @@ fn reports(
     // target and the curated MANC type disagree (fly_motor::resolve_target).
     let mut target_basis: BTreeMap<String, u64> = BTreeMap::new();
     let mut conflicts_by_type: BTreeMap<String, u64> = BTreeMap::new();
+    let mut conflicts_by_rule: BTreeMap<String, u64> = BTreeMap::new();
     let mut conflict_rows: Vec<Value> = Vec::new();
     let (mut overridden, mut kept) = (0u64, 0u64);
     for (k, &i) in lay.outputs.iter().enumerate() {
@@ -2829,10 +2861,11 @@ fn reports(
             } else {
                 overridden += 1;
             }
+            *conflicts_by_rule.entry(c.rule.clone()).or_default() += 1;
             *conflicts_by_type
                 .entry(format!(
-                    "{} (MANC {}) vs BANC {} -> {}",
-                    c.manc_cell_type, c.manc_target, c.peripheral_target, c.chosen
+                    "{} (MANC {}) vs BANC {} -> {} [{}]",
+                    c.manc_cell_type, c.manc_target, c.peripheral_target, c.chosen, c.rule
                 ))
                 .or_default() += 1;
             conflict_rows.push(json!({"id": n.id, "cell_type": n.cell_type, "leg": m.leg,
@@ -2843,8 +2876,11 @@ fn reports(
         "basis": target_basis,
         "conflicts": conflict_rows.len(), "conflicts_manc_preferred": overridden,
         "conflicts_peripheral_target_kept": kept,
+        "conflicts_by_rule": conflicts_by_rule,
         "conflicts_by_type": conflicts_by_type,
-        "rule": fly_motor::MANC_PRECEDENCE, "automated_matches": fly_motor::MANC_AUTO_KEPT,
+        "rules": {"bilateral_consensus": fly_motor::MANC_CONSENSUS,
+                  "one_sided": fly_motor::BANC_ONE_SIDED,
+                  "automated_match": fly_motor::MANC_AUTO_KEPT},
         "table": "mn_target_conflicts.csv", "rows": conflict_rows,
     });
 
@@ -3226,7 +3262,7 @@ fn tables(
         "output_index,label,id,cell_type,manc_type,side,soma_side,side_basis,effector,leg,peripheral_target,action,dofs,model_units,class,confidence,source,nt,input_synapses,target_basis\n",
     );
     let mut tc = String::from(
-        "output_index,label,id,cell_type,leg,side,banc_peripheral_target,manc_cell_type,manc_target,chosen,reason\n",
+        "output_index,label,id,cell_type,leg,side,banc_peripheral_target,manc_cell_type,manc_target,chosen,rule,reason\n",
     );
     for (k, &i) in lay.outputs.iter().enumerate() {
         let n = &ds.neurons[i as usize];
@@ -3259,7 +3295,7 @@ fn tables(
         ));
         if let Some(c) = &m.target_conflict {
             tc.push_str(&format!(
-                "{k},{},{},{},{},{},{},{},{},{},{}\n",
+                "{k},{},{},{},{},{},{},{},{},{},{},{}\n",
                 q(&output_labels[k]),
                 n.id,
                 q(n.cell_type.as_deref().unwrap_or("")),
@@ -3269,6 +3305,7 @@ fn tables(
                 q(&c.manc_cell_type),
                 c.manc_target,
                 c.chosen,
+                c.rule,
                 q(&c.reason),
             ));
         }

@@ -8,7 +8,8 @@
 //! Each motor neuron (MN) is identified in its connectome and mapped by its
 //! peripheral target (BANC `peripheral_target_type`; for the male CNS the
 //! MANC cell type names the muscle; where BANC's target and its curated
-//! `manc_cell_type` disagree the MANC type wins, see `resolve_target`) to
+//! `manc_cell_type` disagree on both sides the MANC type wins, see
+//! `resolve_target` and `consensus_keys`) to
 //! the muscle it innervates, that
 //! muscle's anatomical action, the body DOFs it acts on and the
 //! musculoskeletal-model unit(s) that give its moment arms where the model
@@ -24,6 +25,8 @@
 //! steering). Where an action or direction is not established the row says
 //! so in `confidence` and the controller must not guess (D15: no tone, no
 //! invented drive).
+
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -59,7 +62,8 @@ pub struct MnMap {
     /// `manc_cell_type`, `cell_type`, `cross_reference` or empty (none).
     pub target_basis: String,
     /// Set when the release's peripheral target and its MANC cell type name
-    /// different muscles (BANC): both columns, the muscle chosen and why.
+    /// different muscles (BANC): both columns, the muscle chosen, the rule
+    /// that decided and why.
     pub target_conflict: Option<TargetConflict>,
 }
 
@@ -74,26 +78,50 @@ pub struct TargetConflict {
     pub manc_target: String,
     /// The muscle used.
     pub chosen: String,
+    /// The rule that decided: `bilateral_consensus` (MANC chosen),
+    /// `one_sided` or `automated_match` (BANC kept).
+    pub rule: String,
     pub reason: String,
 }
 
-/// Why a curated MANC MN type wins over BANC's peripheral target.
-pub const MANC_PRECEDENCE: &str = "manc_cell_type preferred: the MANC MN type is the \
-    serial-homology-validated identity (Cheong et al. 2026 eLife 13, PMID 42474298, \
-    doi:10.7554/eLife.96084; its per-neuromere counts match the MANC type, e.g. 1 femur \
-    reductor MN per side in T2/T3 against BANC's 6/6/5)";
+/// How a disagreement between BANC's peripheral target and a curated MANC
+/// MN type is settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MancRule {
+    /// Keep BANC's target (the default, and every one-sided disagreement).
+    KeepBanc,
+    /// Use the MANC type's muscle: the importer's second pass found the same
+    /// disagreement on both sides (`consensus_keys`).
+    Consensus,
+}
+
+/// Why the MANC type wins when the disagreement is found on both sides.
+pub const MANC_CONSENSUS: &str = "manc_cell_type preferred: the same (BANC target, \
+    neuromere) -> MANC target disagreement is found on both the left and the right side; leg \
+    MN complements are bilaterally symmetric, so a two-sided disagreement is systematic, not \
+    an error in matching neurons between datasets (MANC MN types: Cheong et al. 2026 eLife \
+    13, PMID 42474298, doi:10.7554/eLife.96084)";
+
+/// Why BANC's target is kept when the disagreement is on one side only.
+pub const BANC_ONE_SIDED: &str = "peripheral_target kept: the disagreement is found on one \
+    side only; leg MN complements are bilaterally symmetric, so it is likelier an error in \
+    matching neurons between datasets than in BANC's muscle annotation";
 
 /// Why an automated MANC match does not override the peripheral target.
 pub const MANC_AUTO_KEPT: &str = "peripheral_target kept: the manc_cell_type is an \
     automated match (auto:), not a curated MANC identity";
 
-/// The MN's muscle and which annotation named it. A curated MANC MN type
-/// (BANC `manc_cell_type`, male CNS `mancType`) is preferred to BANC's
-/// `peripheral_target_type` when the two disagree; an automated match
-/// (`auto:` prefix, often an interneuron type) never overrides it.
+/// The MN's muscle and which annotation named it. BANC's
+/// `peripheral_target_type` is used unless `rule` is `Consensus` and a
+/// curated MANC MN type (BANC `manc_cell_type`) names another muscle; an
+/// automated match (`auto:` prefix, often an interneuron type) never
+/// overrides it. Without a peripheral target (male CNS) the MANC type
+/// (`mancType`) names the muscle, then the cell type, then the cross
+/// reference.
 fn resolve_target(
     n: &Neuron,
     xref_target: Option<&str>,
+    rule: MancRule,
 ) -> (Option<String>, &'static str, Option<TargetConflict>) {
     let manc = n.manc_type.as_deref().map(str::trim).unwrap_or("");
     let auto = manc.strip_prefix("auto:").map(str::trim);
@@ -107,24 +135,32 @@ fn resolve_target(
         .as_deref()
         .filter(|t| !t.trim().is_empty())
     {
-        let conflict = |manc_target: &str, chosen: &str, reason: &str| TargetConflict {
+        let conflict = |manc_target: &str, chosen: &str, rule: &str, reason: &str| TargetConflict {
             peripheral_target: pt.into(),
             manc_cell_type: manc.into(),
             manc_target: manc_target.into(),
             chosen: chosen.into(),
+            rule: rule.into(),
             reason: reason.into(),
         };
         if let Some(mt) = curated.filter(|mt| *mt != pt.trim()) {
-            return (
-                Some(mt.into()),
-                "manc_cell_type",
-                Some(conflict(mt, mt, MANC_PRECEDENCE)),
-            );
+            return match rule {
+                MancRule::Consensus => (
+                    Some(mt.into()),
+                    "manc_cell_type",
+                    Some(conflict(mt, mt, "bilateral_consensus", MANC_CONSENSUS)),
+                ),
+                MancRule::KeepBanc => (
+                    Some(pt.into()),
+                    "peripheral_target",
+                    Some(conflict(mt, pt, "one_sided", BANC_ONE_SIDED)),
+                ),
+            };
         }
         let kept = auto
             .and_then(manc_type_target)
             .filter(|mt| *mt != pt.trim())
-            .map(|mt| conflict(mt, pt, MANC_AUTO_KEPT));
+            .map(|mt| conflict(mt, pt, "automated_match", MANC_AUTO_KEPT));
         return (Some(pt.into()), "peripheral_target", kept);
     }
     if let Some(mt) = curated {
@@ -137,6 +173,47 @@ fn resolve_target(
         Some(x) => (Some(x.into()), "cross_reference", None),
         None => (None, "", None),
     }
+}
+
+/// The key of a curated one-sided conflict: (BANC target, neuromere, MANC
+/// target). None for any other MN or an MN without a leg.
+pub fn consensus_key(m: &MnMap) -> Option<(String, &'static str, String)> {
+    let c = m
+        .target_conflict
+        .as_ref()
+        .filter(|c| c.rule == "one_sided")?;
+    let neuromere = match m.leg.as_bytes().get(1) {
+        Some(b'f') => "T1",
+        Some(b'm') => "T2",
+        Some(b'h') => "T3",
+        _ => return None,
+    };
+    Some((
+        c.peripheral_target.clone(),
+        neuromere,
+        c.manc_target.clone(),
+    ))
+}
+
+/// The importer's second pass: the conflict keys found on both the left
+/// and the right side. Their MNs are mapped again with `MancRule::Consensus`.
+pub fn consensus_keys(maps: &[MnMap]) -> HashSet<(String, &'static str, String)> {
+    let mut sides: HashMap<(String, &'static str, String), (bool, bool)> = HashMap::new();
+    for m in maps {
+        if let Some(k) = consensus_key(m) {
+            let e = sides.entry(k).or_default();
+            match m.leg.as_bytes().first() {
+                Some(b'l') => e.0 = true,
+                Some(b'r') => e.1 = true,
+                _ => {}
+            }
+        }
+    }
+    sides
+        .into_iter()
+        .filter(|(_, (l, r))| *l && *r)
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// Muscle side of an MN and how it was found.
@@ -521,14 +598,28 @@ fn proboscis_dofs(class: &str) -> (&'static [&'static str], &'static str) {
 
 /// Resolve an MN. `xref_target`/`xref_type` come from the other release
 /// when the MN's own release lacks the muscle (male CNS proboscis MNs).
+/// BANC's peripheral target is kept where a curated MANC type disagrees;
+/// the importer maps those MNs again with `map_mn_rule` when the
+/// disagreement is bilateral (`consensus_keys`).
 pub fn map_mn(
     n: &Neuron,
     xref_target: Option<&str>,
     xref_type: Option<&str>,
     side: &MuscleSide,
 ) -> MnMap {
+    map_mn_rule(n, xref_target, xref_type, side, MancRule::KeepBanc)
+}
+
+/// `map_mn` with the rule for a BANC target / MANC type disagreement.
+pub fn map_mn_rule(
+    n: &Neuron,
+    xref_target: Option<&str>,
+    xref_type: Option<&str>,
+    side: &MuscleSide,
+    rule: MancRule,
+) -> MnMap {
     let effector = n.body_part_effector.as_deref().unwrap_or("");
-    let (target, target_basis, target_conflict) = resolve_target(n, xref_target);
+    let (target, target_basis, target_conflict) = resolve_target(n, xref_target, rule);
     let mut m = MnMap {
         target: target.clone().unwrap_or_default(),
         side: side.side.unwrap_or_default().into(),
@@ -791,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn a_curated_manc_type_wins_over_a_disagreeing_banc_target() {
+    fn a_manc_type_wins_only_where_both_sides_disagree() {
         // Agreement: the peripheral target, no conflict.
         let a = map_mn(
             &banc_mn(
@@ -808,30 +899,78 @@ mod tests {
         assert_eq!(a.target, "tibia_extensor_muscle");
         assert_eq!(a.target_basis, "peripheral_target");
         assert!(a.target_conflict.is_none());
-        // Antagonists: BANC says accessory tibia flexor, MANC says Ti extensor.
-        let x = map_mn(
-            &banc_mn(
-                "hind_leg",
-                "left",
-                "accessory_tibia_flexor_muscle",
-                "accessory_tibia_flexor_B",
-                "Ti extensor MN",
-            ),
-            None,
-            None,
-            &sided("left"),
+        // One side only (BANC v888 rf tergotrochanter_extensor MNs matched to
+        // "Ti extensor MN", while lf's are "Tergotr. MN"): BANC kept.
+        let rf = banc_mn(
+            "front_leg",
+            "right",
+            "tergotrochanter_extensor_muscle",
+            "tergotrochanter_extensor",
+            "Ti extensor MN",
         );
-        assert_eq!(x.target, "tibia_extensor_muscle");
-        assert_eq!(x.target_basis, "manc_cell_type");
-        assert_eq!(x.action, "FTi extension");
-        let c = x.target_conflict.expect("conflict recorded");
-        assert_eq!(c.peripheral_target, "accessory_tibia_flexor_muscle");
+        let lf = banc_mn(
+            "front_leg",
+            "left",
+            "tergotrochanter_extensor_muscle",
+            "tergotrochanter_extensor",
+            "Tergotr. MN",
+        );
+        let one = [
+            map_mn(&rf, None, None, &sided("right")),
+            map_mn(&lf, None, None, &sided("left")),
+        ];
+        assert_eq!(one[0].target, "tergotrochanter_extensor_muscle");
+        let c = one[0].target_conflict.clone().expect("conflict recorded");
         assert_eq!(c.manc_cell_type, "Ti extensor MN");
-        assert_eq!(c.chosen, "tibia_extensor_muscle");
-        assert_eq!(c.reason, MANC_PRECEDENCE);
-        // An automated match (here to an interneuron type, or to an MN type)
+        assert_eq!(c.manc_target, "tibia_extensor_muscle");
+        assert_eq!(c.chosen, "tergotrochanter_extensor_muscle");
+        assert_eq!(
+            (c.rule.as_str(), c.reason.as_str()),
+            ("one_sided", BANC_ONE_SIDED)
+        );
+        assert!(one[1].target_conflict.is_none());
+        assert!(consensus_keys(&one).is_empty());
+        // Both sides, same neuromere: the MANC type wins on the second pass.
+        let lm = banc_mn(
+            "middle_leg",
+            "left",
+            "femur_reductor_muscle",
+            "femur_reductor",
+            "Pleural remotor/abductor MN",
+        );
+        let rm = Neuron {
+            side: Some("right".into()),
+            ..lm.clone()
+        };
+        let lh = Neuron {
+            body_part_effector: Some("hind_leg".into()),
+            ..lm.clone()
+        };
+        let two = [
+            map_mn(&lm, None, None, &sided("left")),
+            map_mn(&rm, None, None, &sided("right")),
+            map_mn(&lh, None, None, &sided("left")),
+        ];
+        let keys = consensus_keys(&two);
+        assert_eq!(keys.len(), 1, "T2 both sides; T3 left only");
+        assert!(keys.contains(&(
+            "femur_reductor_muscle".to_string(),
+            "T2",
+            "pleural_remotor_and_abductor_muscle".to_string()
+        )));
+        assert!(!keys.contains(&consensus_key(&two[2]).expect("T3 key")));
+        let x = map_mn_rule(&lm, None, None, &sided("left"), MancRule::Consensus);
+        assert_eq!(x.target, "pleural_remotor_and_abductor_muscle");
+        assert_eq!(x.target_basis, "manc_cell_type");
+        let xc = x.target_conflict.expect("conflict recorded");
+        assert_eq!(xc.peripheral_target, "femur_reductor_muscle");
+        assert_eq!(
+            (xc.rule.as_str(), xc.reason.as_str()),
+            ("bilateral_consensus", MANC_CONSENSUS)
+        );
+        // An automated match (to an interneuron type, or to an MN type)
         // never overrides the peripheral target; the MN-type case is recorded.
-        let i = map_mn(
+        let i = map_mn_rule(
             &banc_mn(
                 "middle_leg",
                 "right",
@@ -842,10 +981,11 @@ mod tests {
             None,
             None,
             &sided("right"),
+            MancRule::Consensus,
         );
         assert_eq!(i.target, "femur_reductor_muscle");
         assert!(i.target_conflict.is_none());
-        let p = map_mn(
+        let p = map_mn_rule(
             &banc_mn(
                 "hind_leg",
                 "right",
@@ -856,12 +996,20 @@ mod tests {
             None,
             None,
             &sided("right"),
+            MancRule::Consensus,
         );
         assert_eq!(p.target, "sternotrochanter_extensor_muscle");
         assert_eq!(p.target_basis, "peripheral_target");
-        let pc = p.target_conflict.expect("automated disagreement recorded");
+        let pc = p
+            .target_conflict
+            .clone()
+            .expect("automated disagreement recorded");
         assert_eq!(pc.chosen, "sternotrochanter_extensor_muscle");
-        assert_eq!(pc.reason, MANC_AUTO_KEPT);
+        assert_eq!(
+            (pc.rule.as_str(), pc.reason.as_str()),
+            ("automated_match", MANC_AUTO_KEPT)
+        );
+        assert_eq!(consensus_key(&p), None);
         // A MANC type the table does not name (MNhl68) leaves the target alone.
         let u = map_mn(
             &banc_mn(
@@ -895,21 +1043,29 @@ mod tests {
     #[test]
     fn a_female_middle_leg_pleural_remotor_moves_thc_yaw() {
         // BANC v888 rm MN 720575941513362252: cell type and peripheral target
-        // femur_reductor, manc_cell_type "Pleural remotor/abductor MN". The
-        // MANC identity gives the rm leg its pleural remotor/abductor, which
-        // acts on ThC pitch and yaw (the female rm thc_yaw+ had no MN).
-        let r = map_mn(
-            &banc_mn(
-                "middle_leg",
-                "right",
-                "femur_reductor_muscle",
-                "femur_reductor",
-                "Pleural remotor/abductor MN",
-            ),
-            None,
-            None,
-            &sided("right"),
+        // femur_reductor, manc_cell_type "Pleural remotor/abductor MN", as are
+        // lm's femur_reductor MNs (a bilateral disagreement). The MANC
+        // identity gives the rm leg its pleural remotor/abductor, which acts
+        // on ThC pitch and yaw (the female rm thc_yaw+ had no MN).
+        let rm = banc_mn(
+            "middle_leg",
+            "right",
+            "femur_reductor_muscle",
+            "femur_reductor",
+            "Pleural remotor/abductor MN",
         );
+        let lm = Neuron {
+            side: Some("left".into()),
+            ..rm.clone()
+        };
+        let first = [
+            map_mn(&rm, None, None, &sided("right")),
+            map_mn(&lm, None, None, &sided("left")),
+        ];
+        assert_eq!(first[0].target, "femur_reductor_muscle");
+        let key = consensus_key(&first[0]).expect("key");
+        assert!(consensus_keys(&first).contains(&key));
+        let r = map_mn_rule(&rm, None, None, &sided("right"), MancRule::Consensus);
         assert_eq!(r.target, "pleural_remotor_and_abductor_muscle");
         assert_eq!(r.leg, "rm");
         assert_eq!(
