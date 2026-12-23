@@ -5930,12 +5930,37 @@ impl Morphology {
     }
 
     /// Evolve morphology: grow towards energy, detect axon contact, and shrink inactive components.
+    /// Without a runner's context: elimination allowed, every contact
+    /// effective.
     pub fn evolve(
         &mut self,
         state: &mut EvolveState,
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
         dt: f32,
+        #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
+    ) -> EvolutionResult {
+        self.evolve_with(
+            state,
+            config,
+            is_aarnn,
+            dt,
+            &EvolveContext::default(),
+            #[cfg(feature = "opencl")]
+            _cl,
+        )
+    }
+
+    /// [`Self::evolve`] with the runner's view of the network: whether the
+    /// development stage allows elimination, and which contacts carry no
+    /// weight.
+    pub fn evolve_with(
+        &mut self,
+        state: &mut EvolveState,
+        config: &crate::config::NetworkConfig,
+        is_aarnn: bool,
+        dt: f32,
+        ctx: &EvolveContext,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
         let should_log = state.calls % 100 == 99;
@@ -6013,6 +6038,7 @@ impl Morphology {
         // Update stimuli based on quadratic energy field and decay
         let break_threshold = config.component_pruning_threshold;
         let consolidation = config.synaptic_consolidation_factor;
+        let syn_tau_ms = config.synapse_stimuli_tau_ms;
 
         // Attempt batched energy evaluation on GPU for stimuli updates
         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
@@ -6118,9 +6144,7 @@ impl Morphology {
             for syn in &mut self.synapses {
                 let e = energies[idx];
                 idx += 1;
-                let energy_factor = (0.9 + e * 0.2).min(1.05);
-                let eff_decay = decay + (1.0 - decay) * syn.stimuli * consolidation;
-                syn.stimuli = (syn.stimuli * eff_decay * energy_factor).min(1.0);
+                syn.stimuli = synapse_stimuli_after(syn.stimuli, e, dt, syn_tau_ms, consolidation);
             }
             let mut i = off_ax_s;
             for ax in &mut self.sensory_axons {
@@ -6204,11 +6228,15 @@ impl Morphology {
                 .iter()
                 .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
                 .collect();
+            // Synaptic contacts decay with their own time constant (hours,
+            // `synapse_stimuli_tau_ms`). Arbor segments and somas keep the
+            // per-ms `component_decay_rate` below: a segment that carries a
+            // contact is never pruned (synaptotropic growth: synapses
+            // stabilise the branches they sit on; Niell, Meyer & Smith 2004,
+            // Nat Neurosci 7:254, doi:10.1038/nn1191), so their decay does
+            // not remove synapses.
             for (syn, e) in self.synapses.iter_mut().zip(syn_energies) {
-                let energy_factor = (0.9 + e * 0.2).min(1.05);
-                // Consolidation: slow decay for established components
-                let eff_decay = decay + (1.0 - decay) * syn.stimuli * consolidation;
-                syn.stimuli = (syn.stimuli * eff_decay * energy_factor).min(1.0);
+                syn.stimuli = synapse_stimuli_after(syn.stimuli, e, dt, syn_tau_ms, consolidation);
             }
 
             // B. Axons (sensory, output, hidden)
@@ -6413,15 +6441,30 @@ impl Morphology {
             .record("morphology/evolve/grid_energy", phase_start.elapsed());
         phase_start = std::time::Instant::now();
 
-        // Identify broken synapses
+        // Identify broken synapses: none before the refinement stage, and
+        // never a cell's last effective afferent contact.
+        let effective_before: Vec<bool> = (0..self.synapses.len())
+            .map(|i| !ctx.ineffective.get(i).copied().unwrap_or(false))
+            .collect();
+        let breaking = synapse_elimination_mask(
+            &self.synapses,
+            &effective_before,
+            break_threshold,
+            ctx.synapse_elimination_allowed,
+        );
+        // Effectiveness of the surviving contacts, aligned with
+        // `self.synapses` after the retain (contacts added later on this call
+        // are effective: the runner gives their pairs a weight).
+        let mut synapse_effective: Vec<bool> = Vec::with_capacity(self.synapses.len());
         let mut old_idx = 0;
         let mut new_idx = 0;
         let mut old_to_new = vec![None; self.synapses.len()];
 
         self.synapses.retain(|syn| {
-            let keep = syn.stimuli >= break_threshold;
+            let keep = !breaking[old_idx];
             if keep {
                 old_to_new[old_idx] = Some(new_idx);
+                synapse_effective.push(effective_before[old_idx]);
                 new_idx += 1;
             } else {
                 if is_trace {
@@ -9615,6 +9658,21 @@ impl Morphology {
             let old_asi = self.synapses[si].axon_seg_idx();
             let old_dsi = self.synapses[si].dend_seg_idx();
 
+            // The weight moves with the contact. The origin pair loses its
+            // weight only if no other contact is left on it (reconciled at
+            // the end of the call).
+            let old_pair = (old_pre_l, old_pre_id, old_post_l, old_post_id);
+            let new_pair = (
+                mig.new_pre_l,
+                mig.new_pre_id,
+                mig.new_post_l,
+                mig.new_post_id,
+            );
+            if old_pair != new_pair {
+                res.moved_connections.push((old_pair, new_pair));
+                res.broken_connections.push(old_pair);
+            }
+
             // 1. Clear old indices
             if let Some(oasi) = old_asi {
                 if old_pre_l == -1 {
@@ -9717,29 +9775,72 @@ impl Morphology {
                 output_cap_base.max(min_required_output)
             };
 
+            // The floor counts contacts that transmit. A contact whose pair has
+            // no weight (a silent contact) is anatomy without input: the floor
+            // first gives such a contact its efficacy back (as silent synapses
+            // are unsilenced by receptor insertion; Isaac, Nicoll & Malenka
+            // 1995, Neuron 15:427, doi:10.1016/0896-6273(95)90046-2), and only
+            // then grows new contacts. Counting silent contacts left 58 of
+            // nao_0's 65 motor outputs with contacts and no input (18 Dec).
             let mut sensory_conn_counts = vec![0usize; sensory_count];
             let mut sensory_targets = vec![HashSet::<usize>::new(); sensory_count];
+            let mut sensory_silent: Vec<Vec<usize>> = vec![Vec::new(); sensory_count];
             let mut output_conn_counts = vec![0usize; output_count];
             let mut output_sources = vec![HashSet::<usize>::new(); output_count];
+            let mut output_silent: Vec<Vec<usize>> = vec![Vec::new(); output_count];
 
-            for syn in &self.synapses {
+            for (si, syn) in self.synapses.iter().enumerate() {
+                let effective = synapse_effective.get(si).copied().unwrap_or(true);
                 if syn.pre_layer() == -1
                     && syn.post_layer() == in_l as isize
                     && syn.pre_id() < sensory_count
                 {
-                    sensory_conn_counts[syn.pre_id()] += 1;
-                    sensory_targets[syn.pre_id()].insert(syn.post_id());
+                    if sensory_targets[syn.pre_id()].insert(syn.post_id()) && !effective {
+                        sensory_silent[syn.pre_id()].push(si);
+                    }
+                    if effective {
+                        sensory_conn_counts[syn.pre_id()] += 1;
+                    }
                 }
                 if syn.post_layer() == num_layers as isize
                     && syn.pre_layer() == out_l as isize
                     && syn.post_id() < output_count
                 {
-                    output_conn_counts[syn.post_id()] += 1;
-                    output_sources[syn.post_id()].insert(syn.pre_id());
+                    if output_sources[syn.post_id()].insert(syn.pre_id()) && !effective {
+                        output_silent[syn.post_id()].push(si);
+                    }
+                    if effective {
+                        output_conn_counts[syn.post_id()] += 1;
+                    }
                 }
             }
-
             for sens_id in 0..sensory_count {
+                // Give the channel's silent contacts (highest trace first)
+                // their efficacy back before growing new ones.
+                if sensory_conn_counts[sens_id] < min_required_sensory {
+                    let silent = &mut sensory_silent[sens_id];
+                    silent.sort_by(|&a, &b| {
+                        self.synapses[b]
+                            .stimuli
+                            .partial_cmp(&self.synapses[a].stimuli)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for &si in silent.iter() {
+                        if sensory_conn_counts[sens_id] >= min_required_sensory {
+                            break;
+                        }
+                        let w = (config.initial_synaptic_weight * (0.8 + 0.4 * fastrand::f64()))
+                            .max(0.01);
+                        let syn = &mut self.synapses[si];
+                        syn.stimuli = 1.0;
+                        res.new_connections
+                            .push((-1, sens_id, syn.post_layer(), syn.post_id(), w));
+                        if let Some(flag) = synapse_effective.get_mut(si) {
+                            *flag = true;
+                        }
+                        sensory_conn_counts[sens_id] += 1;
+                    }
+                }
                 let current = sensory_conn_counts[sens_id];
                 if hidden_in_count == 0 || current >= min_required_sensory || current >= sensory_cap
                 {
@@ -9831,6 +9932,35 @@ impl Morphology {
             }
 
             for out_id in 0..output_count {
+                if output_conn_counts[out_id] < min_required_output {
+                    let silent = &mut output_silent[out_id];
+                    silent.sort_by(|&a, &b| {
+                        self.synapses[b]
+                            .stimuli
+                            .partial_cmp(&self.synapses[a].stimuli)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for &si in silent.iter() {
+                        if output_conn_counts[out_id] >= min_required_output {
+                            break;
+                        }
+                        let w = (config.initial_synaptic_weight * (0.8 + 0.4 * fastrand::f64()))
+                            .max(0.01);
+                        let syn = &mut self.synapses[si];
+                        syn.stimuli = 1.0;
+                        res.new_connections.push((
+                            syn.pre_layer(),
+                            syn.pre_id(),
+                            syn.post_layer(),
+                            out_id,
+                            w,
+                        ));
+                        if let Some(flag) = synapse_effective.get_mut(si) {
+                            *flag = true;
+                        }
+                        output_conn_counts[out_id] += 1;
+                    }
+                }
                 let current = output_conn_counts[out_id];
                 if hidden_out_count == 0 || current >= min_required_output || current >= output_cap
                 {
@@ -9926,6 +10056,9 @@ impl Morphology {
             }
         }
 
+        // A pair's weight goes only with its last contact.
+        reconcile_broken_connections(&self.synapses, &mut res.broken_connections);
+
         // Apply spatial forces at the end so contact/migration are based on pre-move geometry
         crate::obs::Metrics::global().record(
             "morphology/evolve/connectivity_repair",
@@ -9938,11 +10071,158 @@ impl Morphology {
     }
 }
 
+/// A contact's cell pair: `(pre_layer, pre_id, post_layer, post_id)`, with
+/// layer -1 for a sensory cell and `num_hidden_layers` for an output cell.
+pub type ContactPair = (isize, usize, isize, usize);
+
+/// What the runner knows about a network that its morphology does not.
+#[derive(Clone, Debug)]
+pub struct EvolveContext {
+    /// The development stage admits synapse elimination. Contacts formed
+    /// during axon pathfinding, arborisation and synaptogenesis are only
+    /// competed away in the refinement stage (the stage policy's
+    /// `pruning_enabled`), as in vivo, where polyneuronal innervation is
+    /// eliminated after it forms (Brown, Jansen & Van Essen 1976, J Physiol
+    /// 261:387, doi:10.1113/jphysiol.1976.sp011565).
+    pub synapse_elimination_allowed: bool,
+    /// Per contact (indexed as `Morphology::synapses` when the context was
+    /// taken), the pair carries no weight in the runner's matrices: an
+    /// anatomical contact without transmission. Indices past the end count as
+    /// effective.
+    pub ineffective: Vec<bool>,
+}
+
+impl Default for EvolveContext {
+    /// Direct callers without a runner: elimination allowed, every contact
+    /// effective (the behaviour before the context existed).
+    fn default() -> Self {
+        Self {
+            synapse_elimination_allowed: true,
+            ineffective: Vec::new(),
+        }
+    }
+}
+
+/// A contact's maintenance trace after `dt_ms` without transmitter release.
+///
+/// The trace relaxes as `ds/dt = -s (1 - c s) / tau` (`c` the consolidation
+/// factor, which slows the loss of an established contact), scaled by the
+/// local growth-energy factor `min(0.9 + 0.2 e, 1.05)` per `tau`. Every term
+/// is raised to the elapsed time, so one call over 200 ms and twenty calls
+/// over 10 ms agree to first order in `dt/tau` (the old rule applied the
+/// energy factor once per call, whatever the interval). Computed in f64; the
+/// trace is stored as f32, whose rounding of each call's decrement averages
+/// out across calls.
+pub(crate) fn synapse_stimuli_after(
+    stimuli: f32,
+    energy: f32,
+    dt_ms: f32,
+    tau_ms: f32,
+    consolidation: f32,
+) -> f32 {
+    if !(tau_ms.is_finite() && tau_ms > 0.0) || !(dt_ms.is_finite() && dt_ms > 0.0) {
+        return stimuli.min(1.0);
+    }
+    let x = f64::from(dt_ms) / f64::from(tau_ms);
+    let s = f64::from(stimuli);
+    let decay = libm::exp(-x);
+    let eff_decay = decay + (1.0 - decay) * s * f64::from(consolidation);
+    let energy_factor = libm::pow((0.9 + f64::from(energy) * 0.2).clamp(0.0, 1.05), x);
+    (s * eff_decay * energy_factor).min(1.0) as f32
+}
+
+/// Which contacts the elimination rule removes on this call (`true` =
+/// break), before any is removed.
+///
+/// No contact breaks while the development stage does not allow it.
+/// Otherwise a contact whose maintenance trace is below `threshold` breaks,
+/// unless it is the last effective afferent contact of its postsynaptic cell:
+/// of a cell's breaking contacts, the one with the highest trace is kept when
+/// none of the cell's other effective contacts survives. Afferent input is
+/// trophic: deafferented neurons atrophy and die (25-30 % of chick nucleus
+/// magnocellularis neurons within about 2 days of cochlea removal; Born &
+/// Rubel 1985, J Comp Neurol 231:435, doi:10.1002/cne.902310403), and
+/// competitive elimination at the neuromuscular junction ends with every
+/// fibre keeping one input, never none (Brown, Jansen & Van Essen 1976,
+/// doi:10.1113/jphysiol.1976.sp011565). Elimination is competitive: a site
+/// inactive beside active ones is lost, while silencing a whole junction
+/// does not eliminate it (Balice-Gordon & Lichtman 1994, Nature 372:519,
+/// doi:10.1038/372519a0). Contacts without efficacy (`effective` false) do
+/// not count as input and are not protected.
+pub(crate) fn synapse_elimination_mask(
+    synapses: &[Synapse],
+    effective: &[bool],
+    threshold: f32,
+    allowed: bool,
+) -> Vec<bool> {
+    if !allowed {
+        return vec![false; synapses.len()];
+    }
+    let mut breaking: Vec<bool> = synapses.iter().map(|s| s.stimuli < threshold).collect();
+    let is_effective = |i: usize| effective.get(i).copied().unwrap_or(true);
+    // Postsynaptic cells that lose an effective contact on this call, with
+    // the breaking contact they would keep.
+    let mut at_risk: HashMap<(isize, usize), Option<usize>> = HashMap::new();
+    for (i, s) in synapses.iter().enumerate() {
+        if breaking[i] && is_effective(i) {
+            at_risk.insert((s.post_layer(), s.post_id()), None);
+        }
+    }
+    if at_risk.is_empty() {
+        return breaking;
+    }
+    for (i, s) in synapses.iter().enumerate() {
+        if !breaking[i] && is_effective(i) {
+            at_risk.remove(&(s.post_layer(), s.post_id()));
+            if at_risk.is_empty() {
+                return breaking;
+            }
+        }
+    }
+    for (i, s) in synapses.iter().enumerate() {
+        if breaking[i] && is_effective(i) {
+            if let Some(best) = at_risk.get_mut(&(s.post_layer(), s.post_id())) {
+                match best {
+                    Some(b) if synapses[*b].stimuli >= s.stimuli => {}
+                    _ => *best = Some(i),
+                }
+            }
+        }
+    }
+    for keep in at_risk.values().flatten() {
+        breaking[*keep] = false;
+    }
+    breaking
+}
+
+/// Keeps in `broken` only the pairs that no longer have any contact: a pair
+/// that lost one contact but keeps another (or regained one on the same call,
+/// as the I/O floor does when it re-adds the nearest pair) keeps its weight.
+pub(crate) fn reconcile_broken_connections(synapses: &[Synapse], broken: &mut Vec<ContactPair>) {
+    if broken.is_empty() {
+        return;
+    }
+    let mut pending: HashSet<ContactPair> = broken.drain(..).collect();
+    for s in synapses {
+        pending.remove(&(s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id()));
+        if pending.is_empty() {
+            break;
+        }
+    }
+    broken.extend(pending);
+    broken.sort_unstable();
+}
+
 #[derive(Debug, Default)]
 pub struct EvolutionResult {
     pub new_connections: Vec<(isize, usize, isize, usize, f64)>, // pre_l, pre_id, post_l, post_id, weight
-    pub broken_connections: Vec<(isize, usize, isize, usize)>,
+    /// Pairs that lost their last contact on this call: their weight goes.
+    pub broken_connections: Vec<ContactPair>,
     pub migrations: Vec<MigrationInfo>,
+    /// Contacts that migrated, `(from, to)`: the weight moves with the
+    /// contact (the destination takes the origin's weight when it has none).
+    /// The origin is in `broken_connections` when no contact is left on it.
+    pub moved_connections: Vec<(ContactPair, ContactPair)>,
 }
 
 #[derive(Debug)]
@@ -9961,6 +10241,142 @@ pub struct MigrationInfo {
 #[cfg(all(test, feature = "growth3d", feature = "morpho"))]
 mod tests {
     use super::*;
+
+    fn contact(pre_l: isize, pre: usize, post_l: isize, post: usize, stimuli: f32) -> Synapse {
+        Synapse::from(SynapseSpec {
+            kind: SynKind::HiddenFwd,
+            pre_layer: pre_l,
+            pre_id: pre,
+            post_layer: post_l,
+            post_id: post,
+            pre_site: Point3::default(),
+            post_site: Point3::default(),
+            axon_seg_idx: None,
+            dend_seg_idx: None,
+            bent: false,
+            stimuli,
+        })
+    }
+
+    #[test]
+    fn synapse_stimuli_decay_does_not_depend_on_the_evolve_interval() {
+        let c = 0.1;
+        for &(tau, e) in &[(1_000.0f32, 0.0f32), (1_000.0, 0.5), (1_000.0, 1.0)] {
+            let once = synapse_stimuli_after(0.8, e, 200.0, tau, c);
+            let mut many = 0.8f32;
+            for _ in 0..20 {
+                many = synapse_stimuli_after(many, e, 10.0, tau, c);
+            }
+            let drop = 0.8 - once;
+            assert!(drop > 0.05, "tau {tau} ms, energy {e}: drop {drop}");
+            // First order in dt/tau: the step sizes differ by 0.2 vs 0.01 tau.
+            assert!(
+                (once - many).abs() < 0.03 * drop.abs(),
+                "tau {tau} ms, energy {e}: one 200 ms call {once} vs twenty 10 ms calls {many}"
+            );
+        }
+        // The default time constant over the depth-1 and depth-3 intervals.
+        let tau = crate::config::NetworkConfig::default().synapse_stimuli_tau_ms;
+        let mut a = 1.0f32;
+        let mut b = 1.0f32;
+        for _ in 0..1_000 {
+            a = synapse_stimuli_after(a, 0.0, 200.0, tau, c);
+            b = synapse_stimuli_after(
+                synapse_stimuli_after(b, 0.0, 100.0, tau, c),
+                0.0,
+                100.0,
+                tau,
+                c,
+            );
+        }
+        assert!(
+            ((1.0 - a) - (1.0 - b)).abs() < 0.05 * (1.0 - a),
+            "{a} vs {b}"
+        );
+    }
+
+    /// The old rule (`0.99^dt` with the energy factor once per call) broke a
+    /// contact that released below about 40 Hz within about 0.5 s at depth 1.
+    /// An unused contact now lasts about a day, and one that releases at
+    /// 1 Hz, or once a minute, is kept.
+    #[test]
+    fn unused_contacts_last_about_a_day_and_releasing_contacts_are_kept() {
+        let cfg = crate::config::NetworkConfig::default();
+        let tau = cfg.synapse_stimuli_tau_ms;
+        let thr = cfg.component_pruning_threshold;
+        let c = cfg.synaptic_consolidation_factor;
+        // Depth-1 evolve interval in the Human axon-pathfinding stage.
+        let dt = 170.0f32;
+        // Lowest growth energy: the energy factor is at its 0.9 minimum.
+        let mut s = 1.0f32;
+        let mut t_ms = 0.0f64;
+        while s >= thr {
+            s = synapse_stimuli_after(s, 0.0, dt, tau, c);
+            t_ms += f64::from(dt);
+            assert!(t_ms < 7.0 * 86_400_000.0, "an unused contact never broke");
+        }
+        let hours = t_ms / 3_600_000.0;
+        assert!(
+            (12.0..=48.0).contains(&hours),
+            "an unused contact broke after {hours:.1} h"
+        );
+        // A release adds the stabilisation strength (scaled by the stage's
+        // boost, 0.9 at its lowest).
+        let boost = cfg.synaptic_stabilization_strength * 0.9;
+        for &period_ms in &[1_000.0f64, 500.0, 60_000.0] {
+            let mut s = 1.0f32;
+            let mut since_release = 0.0f64;
+            let mut min_s = 1.0f32;
+            for _ in 0..(6 * 3_600_000 / dt as usize) {
+                s = synapse_stimuli_after(s, 0.0, dt, tau, c);
+                since_release += f64::from(dt);
+                if since_release >= period_ms {
+                    since_release -= period_ms;
+                    s = (s + boost).min(1.0);
+                }
+                min_s = min_s.min(s);
+            }
+            assert!(
+                min_s > 0.9,
+                "a contact releasing every {period_ms} ms fell to {min_s}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_contact_breaks_while_the_stage_does_not_allow_elimination() {
+        let syns = vec![contact(0, 0, 1, 0, 0.0), contact(0, 1, 1, 0, 0.001)];
+        let mask = synapse_elimination_mask(&syns, &[true, true], 0.01, false);
+        assert_eq!(mask, vec![false, false]);
+    }
+
+    #[test]
+    fn a_cells_last_effective_afferent_contact_does_not_break() {
+        // Cell (1, 0): both afferents are below threshold; the stronger stays.
+        // Cell (1, 1): one afferent survives, so the weak one breaks.
+        // Cell (1, 2): its only other contact is silent (no weight): the
+        // effective one stays, the silent one breaks.
+        let syns = vec![
+            contact(0, 0, 1, 0, 0.002),
+            contact(0, 1, 1, 0, 0.005),
+            contact(0, 0, 1, 1, 0.5),
+            contact(0, 1, 1, 1, 0.001),
+            contact(0, 2, 1, 2, 0.003),
+            contact(0, 3, 1, 2, 0.004),
+            contact(0, 4, 1, 2, 0.9),
+        ];
+        let effective = [true, true, true, true, true, false, false];
+        let mask = synapse_elimination_mask(&syns, &effective, 0.01, true);
+        assert_eq!(mask, vec![true, false, false, true, false, true, false]);
+    }
+
+    #[test]
+    fn a_pair_keeps_its_weight_while_it_keeps_a_contact() {
+        let syns = vec![contact(0, 0, 1, 0, 1.0), contact(-1, 3, 0, 2, 1.0)];
+        let mut broken = vec![(0, 0, 1, 0), (0, 5, 1, 0), (-1, 3, 0, 2), (0, 5, 1, 0)];
+        reconcile_broken_connections(&syns, &mut broken);
+        assert_eq!(broken, vec![(0, 5, 1, 0)]);
+    }
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state

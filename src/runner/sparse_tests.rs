@@ -51,16 +51,20 @@ mod default_storage_regression {
     /// measured on `origin/main` d068d34b, 3e63242b, edc4014c, 403713ef and
     /// a69011dc, and on 403713ef with #188. Main's own changes since 5680885e moved
     /// it from 0x2c2b_4b64_f137_136f (not bisected; #166 neuron topologies
-    /// and #177 route lengths both change this morphology network).
+    /// and #177 route lengths both change this morphology network), and
+    /// synapse elimination on an hours time constant, after the refinement
+    /// stage, keeping the last afferent contact and the weights on contacts
+    /// moved it from 0x4097_b4b5_9b6b_4bff.
     #[cfg(not(feature = "superdense_executor"))]
-    const MAIN_GROWTH_HEAVY_HASH: u64 = 0x4097_b4b5_9b6b_4bff;
+    const MAIN_GROWTH_HEAVY_HASH: u64 = 0xde93_312a_81d0_2abd;
 
     /// With `superdense_executor` (`--features
     /// growth3d,morpho,superdense_executor`): measured on 403713ef with
     /// #188 (tree 0ff5fc0b) and on a69011dc. Before #188 it was 0x7645_b326_da02_75fb
-    /// (edc4014c).
+    /// (edc4014c). The synapse-elimination change moved it from
+    /// 0xe35c_f0b5_d08e_a53f.
     #[cfg(feature = "superdense_executor")]
-    const MAIN_GROWTH_HEAVY_HASH: u64 = 0xe35c_f0b5_d08e_a53f;
+    const MAIN_GROWTH_HEAVY_HASH: u64 = 0x51b6_6cbb_9621_3c87;
 
     /// The default storage ("dense") runs the code it ran before sparse
     /// storage existed: the weights after 400 steps are bit-identical. The
