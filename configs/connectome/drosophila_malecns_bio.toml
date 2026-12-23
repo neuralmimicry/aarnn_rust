@@ -474,6 +474,36 @@ threshold_offset = 3
 unitary_pn_input = 6
 why = "Kenyon cells: spike threshold about 20 mV above rest (Turner et al. 2008), several claws needed (Gruntman & Turner 2013)"
 
+# Tibia flexor motor units differ in resting potential: fast -68 mV,
+# intermediate -60 mV, slow -48 mV (class means, n = 15 / 11 / 14, p < 0.001;
+# Azevedo et al. 2020, Fig 3C, doi:10.7554/eLife.56754, PMID 32490810), and at
+# rest the fast and intermediate units are silent while the slow ones fire
+# about 30 Hz (Fig 3D). The paper reports no spike threshold per class (somatic
+# spikes are small in these unipolar cells), so an equal voltage threshold is
+# ASSUMED: a unit's rest lies further below threshold than a slow unit's by the
+# difference in resting potential, 20 mV (fast) and 12 mV (intermediate). The
+# slow units keep the default gap (15 mV at offset 0; `25 sqrt(0.36 + 0.16 x)`
+# mV at x), so 35 mV is x = 10.0 and 27 mV is x = 5.0. Their input resistances
+# (150 / 300 / 700 Mohm) are the importer's input gain already.
+# The male CNS names the tibia flexor pool (Ti flexor MN) but not its classes:
+# the largest unit of each leg's pool by input synapses (the size proxy; Lesser
+# et al. 2024, doi:10.1038/s41586-024-07600-z) takes the fast class, as BANC's
+# tibia_flexor_Fast is the largest of its leg's pool in 4 of 5 labelled legs
+# (27 of 30 units classed alike), and the others the intermediate class; the
+# accessory tibia flexor units (slow) keep the default.
+[[spiking]]
+name = "MN:tibia_flexor_fast"
+types = ["Ti flexor MN"]
+largest_per_leg = 1
+threshold_offset = 10.0
+why = "fast tibia flexor MNs rest 20 mV below the slow units' -48 mV (Azevedo et al. 2020 Fig 3C, n = 15 / 14); equal spike threshold assumed; class by size rank"
+
+[[spiking]]
+name = "MN:tibia_flexor_intermediate"
+types = ["Ti flexor MN"]
+threshold_offset = 5.0
+why = "intermediate tibia flexor MNs rest 12 mV below the slow units' -48 mV (Azevedo et al. 2020 Fig 3C, n = 11 / 14); equal spike threshold assumed"
+
 # The connectome shows a synapse's transmitter, not its receptor. Kenyon cells
 # are cholinergic, but their many axo-axonic synapses onto each other act
 # through the muscarinic mAChR-B (Gi/o): Kenyon cell axons are essentially

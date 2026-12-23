@@ -352,6 +352,14 @@ pub struct SpikingClass {
     /// PN calibration), so a unit set from them alone differs between flies.
     #[serde(default)]
     pub unitary_pn_input: Option<f64>,
+    /// Motor-unit size rank: only the `n` effector-unit MNs with the most
+    /// input synapses (the connectome's size proxy; Lesser et al. 2024,
+    /// doi:10.1038/s41586-024-07600-z) in each leg's pool of matching MNs
+    /// with the same muscle take the class; the others fall through to the
+    /// next class. For datasets that name a pool but not its motor-unit
+    /// classes (the male CNS tibia flexors).
+    #[serde(default)]
+    pub largest_per_leg: Option<usize>,
     /// The measurement the values come from.
     pub why: String,
 }
@@ -393,6 +401,9 @@ impl SpikingClass {
         }
         if self.stp_u.is_some_and(|u| !(u > 0.0 && u <= 1.0)) {
             bail!("spiking class {name}: stp_u must be in (0, 1]");
+        }
+        if self.largest_per_leg == Some(0) {
+            bail!("spiking class {name}: largest_per_leg must be at least 1");
         }
         for (k, v) in [
             ("stp_tau_rec_ms", self.stp_tau_rec_ms),
@@ -847,6 +858,9 @@ pub struct Layout {
     /// `io.afferent_inputs`: channels split into per-afferent nodes, and
     /// the nodes they became.
     pub afferent_split: Option<[u64; 2]>,
+    /// Spiking classes with `largest_per_leg`: the MNs that took each one
+    /// (id, leg, muscle, input synapses).
+    pub size_ranked: BTreeMap<String, Vec<Value>>,
 }
 
 pub struct Sources<'a> {
@@ -1200,6 +1214,37 @@ pub fn vision_plan(
     vision::plan(&vc, ds, es, &cfg.io.type_fields, &extras)
 }
 
+/// An effector-unit MN as `largest_per_pool` ranks it.
+struct RankedMn {
+    cell: u32,
+    leg: String,
+    muscle: String,
+    input_synapses: u64,
+    id: u64,
+}
+
+/// The `n` cells with the most input synapses in each (leg, muscle) pool,
+/// ties broken by the smaller id (a pool smaller than `n` keeps all).
+fn largest_per_pool(cells: &[RankedMn], n: usize) -> HashSet<u32> {
+    let mut pools: BTreeMap<(&str, &str), Vec<&RankedMn>> = BTreeMap::new();
+    for r in cells {
+        pools
+            .entry((r.leg.as_str(), r.muscle.as_str()))
+            .or_default()
+            .push(r);
+    }
+    let mut keep = HashSet::new();
+    for pool in pools.values_mut() {
+        pool.sort_by(|a, b| {
+            b.input_synapses
+                .cmp(&a.input_synapses)
+                .then(a.id.cmp(&b.id))
+        });
+        keep.extend(pool.iter().take(n).map(|r| r.cell));
+    }
+    keep
+}
+
 fn layout(
     cfg: &BioConfig,
     ds: &Dataset,
@@ -1225,6 +1270,7 @@ fn layout(
         vision: None,
         eye_labels_from_lattice: BTreeMap::new(),
         afferent_split: None,
+        size_ranked: BTreeMap::new(),
     };
     let bump = |m: &mut BTreeMap<String, u64>, k: String| *m.entry(k).or_default() += 1;
 
@@ -1312,18 +1358,63 @@ fn layout(
     }
 
     // 2. Graded (non-spiking) classes, then spiking classes with their own
-    //    parameters, over the whole dataset.
+    //    parameters, over the whole dataset. A class with `largest_per_leg`
+    //    takes only the largest MNs of each leg's pool (motor-unit size rank).
+    let mut ranked: Vec<Option<HashSet<u32>>> = vec![None; cfg.spiking.len()];
+    if cfg.spiking.iter().any(|c| c.largest_per_leg.is_some()) {
+        let mut in_syn = vec![0u64; ds.neurons.len()];
+        for e in 0..es.len() {
+            in_syn[es.post[e] as usize] += es.count[e] as u64;
+        }
+        for (ci, c) in cfg.spiking.iter().enumerate() {
+            let Some(n_keep) = c.largest_per_leg else {
+                continue;
+            };
+            let cells: Vec<RankedMn> = lay
+                .outputs
+                .iter()
+                .zip(&lay.output_map)
+                .filter(|(i, m)| {
+                    !m.leg.is_empty() && c.matches(&ds.neurons[**i as usize], &cfg.io.type_fields)
+                })
+                .map(|(&i, m)| RankedMn {
+                    cell: i,
+                    leg: m.leg.clone(),
+                    muscle: m.target.clone(),
+                    input_synapses: in_syn[i as usize],
+                    id: ds.neurons[i as usize].id,
+                })
+                .collect();
+            let keep = largest_per_pool(&cells, n_keep);
+            let taken: Vec<Value> = cells
+                .iter()
+                .filter(|r| keep.contains(&r.cell))
+                .map(|r| {
+                    json!({"id": r.id.to_string(), "leg": r.leg, "muscle": r.muscle,
+                                "input_synapses": r.input_synapses})
+                })
+                .collect();
+            eprintln!(
+                "[bio] spiking class {}: the {} largest per leg pool, {} of {} matching MNs",
+                c.name,
+                n_keep,
+                keep.len(),
+                cells.len()
+            );
+            lay.size_ranked.insert(c.name.clone(), taken);
+            ranked[ci] = Some(keep);
+        }
+    }
     for (i, n) in ds.neurons.iter().enumerate() {
         if let Some(g) = cfg
             .graded_classes()
             .find(|g| g.matches(n, &cfg.io.type_fields))
         {
             lay.type_override.insert(i as u32, g.name.clone());
-        } else if let Some(c) = cfg
-            .spiking
-            .iter()
-            .find(|c| c.matches(n, &cfg.io.type_fields))
-        {
+        } else if let Some(c) = cfg.spiking.iter().enumerate().find_map(|(ci, c)| {
+            let in_rank = ranked[ci].as_ref().is_none_or(|k| k.contains(&(i as u32)));
+            (in_rank && c.matches(n, &cfg.io.type_fields)).then_some(c)
+        }) {
             lay.type_override.insert(i as u32, c.name.clone());
         }
     }
@@ -3454,6 +3545,7 @@ fn reports(
         "vision": photo,
         "intrinsic_drive": {"tonic_by_graded_class": tonic, "apl": apl,
             "artificial_drives": no_artificial_drives()},
+        "spiking_classes_by_size_rank": lay.size_ranked,
         "checks": {
             "devices_total": device_pass.len(),
             "devices_failing": devices_failing,
@@ -3753,6 +3845,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn largest_per_pool_ranks_each_leg_and_muscle() {
+        let mn = |cell, leg: &str, muscle: &str, input_synapses, id| RankedMn {
+            cell,
+            leg: leg.into(),
+            muscle: muscle.into(),
+            input_synapses,
+            id,
+        };
+        let cells = [
+            mn(0, "lf", "tibia_flexor_muscle", 300, 10),
+            mn(1, "lf", "tibia_flexor_muscle", 900, 11),
+            mn(2, "lf", "tibia_flexor_muscle", 500, 12),
+            mn(3, "rf", "tibia_flexor_muscle", 400, 13),
+            mn(4, "rf", "tibia_flexor_muscle", 400, 9),
+            mn(5, "lf", "tibia_extensor_muscle", 50, 14),
+        ];
+        let one = largest_per_pool(&cells, 1);
+        // lf flexors: the 900; rf: a tie, the smaller id (cell 4); the lone
+        // extensor is its own pool.
+        assert_eq!(one, HashSet::from([1, 4, 5]));
+        let two = largest_per_pool(&cells, 2);
+        assert_eq!(two, HashSet::from([1, 2, 3, 4, 5]));
+    }
+
+    #[test]
     fn uniglomerular_pn_names() {
         for t in ["DA1_lPN", "VA1v_adPN", "VP1d_il2PN", "DM1_lPN", "VM7d_adPN"] {
             assert!(is_uniglomerular_pn(t), "{t}");
@@ -3969,6 +4086,7 @@ mod tests {
             vision: None,
             eye_labels_from_lattice: BTreeMap::new(),
             afferent_split: None,
+            size_ranked: BTreeMap::new(),
         };
         lay = split_afferent_inputs(lay, &ds);
         let labels: Vec<&str> = lay.channels.iter().map(|c| c.label.as_str()).collect();
