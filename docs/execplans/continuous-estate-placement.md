@@ -1397,9 +1397,10 @@ freeze switch remains.
     `NM_REALTIME_IPC` (`NM_REALTIME_MORPHO_MAX_SYNAPSES`, 200,000).
     Proposed as follow-up 7.
   - **The rate.** `ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE` = 352 bytes a
-    synapse, at morphology format 1 (`ESTIMATE_DENSE_MORPH_FORMAT`: a
-    build whose format differs does not compile until the rate is
-    measured again). Measured by the allocation test with its counting
+    synapse (384 B from the round-3 decisions, below), at morphology
+    format 1 (`ESTIMATE_DENSE_MORPH_FORMAT`: a build whose format differs
+    does not compile until the rate is measured again). Measured by the
+    allocation test with its counting
     allocator: two networks of 2 x 400 cells routed on their dense
     weights, at hidden densities 0.02 and 0.08 (about 14,000 and 52,000
     synapses, neither near a power of two, where a vector grown by
@@ -1486,7 +1487,7 @@ freeze switch remains.
     Reset for room, applied the Start and cleared the refusal, so the
     other shards were rebuilt, this one kept its old state, and nothing
     alerted. (A Repeat only rewinds a runner, so it rebuilds nothing
-    either.) Now:
+    either.) Now (round 4 narrows both stamps, D22):
     - the orchestrator keeps a second stamp per network,
       `last_rebuild_issued_ms`: the network-wide Reset (either control
       path), a New (either path), and a checkpoint sent to every node by a
@@ -1552,7 +1553,8 @@ freeze switch remains.
       (`resize_io_morphology`) when an I/O resize follows the import. The
       metadata pass does not read those per-layer counts, and only an
       incompatible legacy import writes such a file. Documented as covered
-      only by the payload floor;
+      only by the payload floor. The coordinator accepted this on 23 Dec
+      and the detection is not to be built;
     - 6: a restored morphology is charged its decoded census plus 352 B a
       record for the routing caches built on top of it, summed (was the
       larger of the two);
@@ -1604,7 +1606,8 @@ freeze switch remains.
     routing one, a restored morphology takes 339 B a record (not the 212 B
     recorded above), against 352 B charged: about 4 % margin, as for the
     build (338.6 B). The restored charge now adds the decoded census on
-    top, so its own margin is larger.
+    top, so its own margin is larger. (The round-3 decisions below raise
+    the rate to 384 B, about 13 % margin.)
   - **Results:** local commit `f9ca62c4` on `416f3f77` (not pushed).
     Targeted suites through cool-run, `--test-threads=2`:
     - check (all features, every target): clean;
@@ -1622,6 +1625,118 @@ freeze switch remains.
     - distributed, node-load, preload and placement tests: 449 passed;
     - default features: check clean, allocation test passed;
     - no new warnings on changed lines, under either feature set.
+- [x] `2026-12-23` The coordinator's round-3 decisions, and one small
+  change (SHA and results at the end of this entry):
+  - **D21 accepted** (Decision Log): an unload does not clear a refused
+    Reset.
+  - **The dense morphology rate rises from 352 B to 384 B**
+    (`ESTIMATE_DENSE_MORPH_BYTES_PER_SYNAPSE`). That one constant charges
+    a built dense morphology, a restored morphology's records and the
+    legacy configured build; there is no separate record rate. It was
+    measured at 338.6 B built and 338.9 B loaded, so 384 B is about 13 %
+    above the measurement (352 B was about 4 %). An under-charge costs an
+    OOM, and an over-charge costs a little packing. The sparse rate
+    (`ESTIMATE_MORPH_BYTES_PER_SYNAPSE`, 336 B, against 325-326 B measured
+    on BANC and the male CNS) is unchanged. No test pinned 352: the tests
+    read the constant. The change is a separate commit on top of
+    `f9ca62c4`, so the reviewer can see it.
+  - **Nit 5:** documenting it is accepted. The detection is not to be
+    built.
+  - **Follow-up 9** is added below. It is high priority and its own PR,
+    straight after this stack.
+  - **Results:** local commit `30d2f400` on `f9ca62c4` (not pushed).
+    Through cool-run, `--test-threads=2`: the allocation test (all
+    features) passed, measuring 340.7 B built and 340.8 B loaded against
+    384 B charged; the runner, refusal and estimate filters passed (296).
+- [x] `2026-12-23` Fifth review of the stack (round 4, `f9ca62c4` and
+  `30d2f400`): no blockers, and the round-3 fix is confirmed. Two
+  should-fix items of one class (a silent shard desync) and one nit were
+  fixed locally (SHA and results at the end of this entry):
+  - **1: a configuration's checkpoint counted as a rebuild that may not
+    happen.** A checkpoint that a configuration update sent every node
+    stamped `last_rebuild_issued_ms`. So `note_control_refusals` ignored
+    a Reset refused before it, and marked it seen. But the refusing node
+    may keep its shard. The same biology is a no-op there. A failed
+    import keeps the running state. A load refused for room leaves the
+    running copy as it was, and that is likely, because the Reset was
+    refused for room. Now only a later Reset or New supersedes a refused
+    Reset at the orchestrator, and the configuration path no longer
+    stamps a rebuild (D22).
+  - **2: a worker cleared a refused Reset on loads the orchestrator does
+    not count as rebuilds.** It cleared, by receipt order, on any load
+    that replaced the runner: node-local loads, placement loads, and loads
+    issued before the Reset. But for loads, arrival order is not issue
+    order:
+    - a newer load takes a queued one's place (main.rs,
+      `queue_received_worker_command`);
+    - a load that arrives while the network's load is in flight is
+      dropped and delivered again later.
+
+    Now (`ShardRebuild::supersedes`) a worker clears a refused Reset only
+    in two cases:
+    - a later Reset is applied. This goes by receipt order, as before:
+      a worker never drops, replaces or re-delivers a control;
+    - a load replaces the runner, and that load is stamped as a New
+      issued after the refused Reset.
+
+    A New's loads on the `apply_network_control` path now carry its stamp
+    (`control_issued_at_ms`, which every load left at 0 before). A New
+    sent through `update_network` is loaded by placement, and placement's
+    loads are not stamped. That New still supersedes the refusal at the
+    orchestrator, but the worker reports the refusal until its window
+    ends. A failover within that window stops the network again, with an
+    alert, as D21 accepts.
+  - **Nit 13: a worker's own admission did not charge its own
+    reconstruction budget.** `configured_load_bytes` charges only a bare
+    configuration's build. A checkpoint's import was charged the declared
+    peak, and the orchestrator estimated that peak's point-only
+    reconstruction under its own `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS`.
+    A worker set to 0 (no limit) routes the whole connectome against a
+    charge of none: BANC's 720,000 connections, about 0.7 GiB at 1 KiB
+    each. Now:
+    - a load carries `PointReconstructionDemand`
+      (`runner::PointReconstructionCharge`): the connections with no
+      limit, whether every matrix is counted, the recorded budget, and
+      the connections charged;
+    - the figure comes from a held payload's metadata, or from an owner
+      backup's catalog entry (`BackupEntry::point_reconstruction`, written
+      with the entry's peaks);
+    - the worker's `load_command_bytes` adds whatever its own budget routes
+      beyond the charge, and never subtracts.
+
+    Placement still charges each node as the orchestrator's setting
+    routes. It assumes the setting is the same on every node, and a
+    worker that routes more refuses the load rather than running out of
+    memory. Entries written before this change carry no figure, so their
+    peaks stand.
+  - **Nit: the orchestrator's own copy is controlled outside its lane.**
+    This predates the stack. It is recorded as follow-up 10.
+  - **Catalog imports default to full AARNN:** left as documented.
+  - **Tests added:**
+    - a configuration's checkpoint, first a no-op and then a load refused
+      for room, supersedes no refused Reset, and the refusal still stops
+      the network on every node;
+    - loads delivered out of issue order never clear a refused Reset:
+      one delivered again, one that replaced a queued load, a node-local
+      load, and a load after an unstamped Reset;
+    - the worker test is updated, so that only a later New's load clears
+      a refusal;
+    - the reconstruction charge under another budget, in the runner and
+      in distributed (by reference, and from a catalog entry).
+
+    The worker's command futures are boxed in these tests, because
+    several of them on the test thread's stack overflowed it.
+  - **Results:** local commit `4a35f75f` on `30d2f400` (not pushed).
+    Through cool-run, `--test-threads=2`, all features:
+    - check of every target: clean;
+    - control refusal tests: 10 passed;
+    - runner, refusal and estimate filters: 299 passed;
+    - distributed, node-load, preload and placement filters: 452 passed;
+    - allocation test: passed, at 340.1 B built and 340.1 B loaded
+      against 384 B. It ran before the last test-only and log-only edits.
+
+    Default features: the check is clean. There are no new warnings on
+    changed lines.
 - [ ] Follow-ups from the review, in this order, one small PR each,
   tests first:
   1. the #199 X64 flake: make the runner-against-runner parity tests
@@ -1652,7 +1767,21 @@ freeze switch remains.
      then chunks, no text held), so they cost the steady heap plus one
      snapshot copy. Wherever placement charges an owner the export peak it
      over-charges: for the tenant network about 25.5 GiB against about
-     7 GiB. Not changed in the M7.2 stack (check (a), 23 Dec).
+     7 GiB. Not changed in the M7.2 stack (check (a), 23 Dec);
+  9. a Reset marks the network's earlier owner backups as replaced
+     (`mark_network_replaced`, D7), as a New and a configuration update
+     already do. Today a Reset leaves those backups as restore points, so
+     a later restore from the owner-backup store (after a node is lost,
+     say) can bring back the pre-Reset state. High priority: its own PR
+     straight after the M7.2 stack. Not implemented in the stack
+     (coordinator, 23 Dec);
+  10. control the orchestrator's own copy of a network in its command
+      lane. Today the orchestrator applies a control to the copy it runs
+      directly: `apply_network_control` takes its lock with `try_write`,
+      and `update_network` applies the action once the cluster lock is
+      released. Both are outside `node_loads::run_command_lanes`, so the
+      control is not ordered with the loads queued for that copy. This
+      predates the M7.2 stack and is not changed in it (round 4, 23 Dec).
 - [ ] M1, M2, M3: one small draft PR each.
 - [ ] M1-M11.
 
@@ -2074,11 +2203,13 @@ Rollback:
     step with no alert.
   - Decision: only a rebuild supersedes one.
     - On the orchestrator, by stamp: a later Reset, New, or checkpoint sent
-      to every node (`last_rebuild_issued_ms`).
+      to every node (`last_rebuild_issued_ms`). Round 4 narrowed this to
+      a Reset or a New (D22).
     - On a worker, by receipt order: a Reset applied after the refusal, or
       a load that replaced the shard's runner. The worker never compares
       stamps, so an orchestrator whose clock is behind after a failover
-      still clears it.
+      still clears it. Round 4 narrowed the loads to a New's, by its stamp
+      (D22).
     - An unload no longer clears it: placement may move the shard that was
       not reset to another node in the same batch. The refusal is reported
       until its window ends. The cost is a second stop, with an alert, if
@@ -2089,6 +2220,41 @@ Rollback:
     the desync); stamping loads so a worker can tell a network-wide
     rebuild from a migration (not needed once clearing goes by receipt
     order).
+  - Approval: accepted by the coordinator, 23 Dec (round-3 decisions).
+    An unload that does not clear a refused Reset errs on the safe side.
+    The worst case is a second stop, with an alert.
+- **D22, 23 Dec: only a Reset or a New supersedes a refused Reset, and a
+  worker clears one on a load only by the New's stamp.**
+  - Round 4 found two ways in which D21 still let a shard drift silently:
+    - a configuration's checkpoint counted as a rebuild that the refusing
+      node may not apply;
+    - a worker cleared a refusal on any load that replaced the runner,
+      and loads do not arrive in the order they were issued.
+  - Decision:
+    - On the orchestrator: a later Reset or New (`last_rebuild_issued_ms`).
+      A checkpoint that a configuration update sends every node no longer
+      counts.
+    - On a worker, either of two:
+      - a Reset applied after the refusal, by receipt order (a worker
+        never drops, replaces or re-delivers a control);
+      - a load that replaced the runner and is stamped as a New issued
+        after the refused Reset (`ShardRebuild::supersedes`). A New's
+        loads carry its stamp.
+
+      Never a node-local, placement or configuration load, and never a
+      load when the refused Reset was not stamped.
+  - Cost: some rebuilds leave the refusal reported until its window ends.
+    One is a New sent through `update_network`, which placement loads
+    with unstamped loads. Another is any rebuild the worker cannot tell
+    apart from an ordinary load. If the orchestrator fails over within
+    the window, it stops the network again, with an alert. It is never
+    silent.
+  - Alternatives considered:
+    - comparing stamps for Resets too. Rejected: an orchestrator that
+      failed over with its clock behind would keep stopping the network
+      until the window ends;
+    - a flag on loads instead of the stamp. Rejected: the stamp also
+      orders a New's load that is delivered again.
   - Approval: pending coordinator review.
 
 ## Outcomes & Retrospective
