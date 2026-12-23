@@ -36,13 +36,17 @@ pub const LOAD_SOURCES_FILE: &str = "load-sources.json";
 pub const CATALOG_VERSION: u32 = 1;
 /// The network's last operator Reset ([`ResetMarker`]), beside its catalog.
 pub const RESET_FILE: &str = "reset.json";
-/// Current [`ResetMarker`] format.
-pub const RESET_MARKER_VERSION: u32 = 1;
-/// [`BackupCatalog::reset_issued_at_ms`] of a network whose [`RESET_FILE`]
-/// cannot be read: Reset at a time not known, so no backup of it is a
-/// restore point and every load rebuilds it as a Reset until it is Reset
-/// or replaced again (fail closed). No Reset is ever stamped with it.
-pub const RESET_UNKNOWN: u64 = u64::MAX;
+/// Current [`ResetMarker`] format: 2 adds its state (recorded, issued,
+/// lifted), the catalog position and replacement it was recorded at, and
+/// the marker it replaced.
+pub const RESET_MARKER_VERSION: u32 = 2;
+/// Reads of a catalog or Reset marker: a transient error (an NFS `EIO` or
+/// `ESTALE`) is retried this many times in all, a short pause apart,
+/// before the file counts as unreadable; even then nothing is assumed
+/// from it (its network's loads hold, see [`ResetStatus::Unknown`] and
+/// [`OwnerBackupStore::reset_held_dirs`]) and it is read again later.
+const STORE_READ_ATTEMPTS: u32 = 3;
+const STORE_READ_RETRY: std::time::Duration = std::time::Duration::from_millis(40);
 /// Generations kept per distinct layer group (besides every restore point).
 pub const DEFAULT_GENERATIONS: usize = 2;
 
@@ -115,14 +119,18 @@ pub struct BackupEntry {
     /// that applied the Reset): while a Reset is in force, only a backup of
     /// state that Reset built is a restore point
     /// ([`BackupCatalog::reset_in_force`]). An export the owner took before
-    /// it applied the Reset is not, however late it is written. 0: none (or
-    /// not recorded, in older entries and files).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub reset_lineage_ms: u64,
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
+    /// it applied the Reset is not, however late it is written. `Some(0)`:
+    /// never Reset. `None`: not recorded (a file an older release wrote, or
+    /// an entry an older release rewrote): such an entry is told by its
+    /// sequence ([`ResetLineage`]), and when that cannot tell either, no
+    /// load of its layers restores or rebuilds anything until its file is
+    /// read again ([`BackupCatalog::uncertain_entries`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_lineage_ms: Option<u64>,
+    /// Fields a newer release wrote, kept as they are when this one
+    /// rewrites the catalog.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl BackupEntry {
@@ -212,16 +220,16 @@ pub struct BackupCatalog {
     /// are no restore points, and loads issued before it are reissued.
     #[serde(default)]
     pub replaced_at_ms: u64,
-    /// The network's last operator Reset (its `control_issued_at_ms`), kept
-    /// in [`RESET_FILE`] beside this file, never in it: written before any
-    /// node is sent the Reset, and read with the catalog, so it holds on
-    /// any orchestrator that takes over. While it is newer than
-    /// `replaced_at_ms` ([`Self::reset_in_force`]), only backups of state it
-    /// built are restore points, and every load rebuilds what it loads as
-    /// it did unless that state descends from it. 0: never Reset (since the
-    /// store recorded Resets); [`RESET_UNKNOWN`]: its marker is unreadable.
+    /// The network's last operator Reset, kept in [`RESET_FILE`] beside
+    /// this file, never in it ([`ResetMarker`]): recorded before any node is
+    /// sent the Reset, and read with the catalog, so it holds on any
+    /// orchestrator that takes over. While it is in force
+    /// ([`Self::reset_in_force`]) only backups of state it built are
+    /// restore points, and every load holds what it loads to it. While it
+    /// is not known ([`Self::reset_hold`]), no load of the network restores
+    /// or rebuilds anything.
     #[serde(skip)]
-    pub reset_issued_at_ms: u64,
+    pub reset: ResetStatus,
     /// Operator forced restores already applied (`NM_OWNER_BACKUP_FORCE_RESTORE`):
     /// each (node, seq), or (node, SHA-256) for an import, is applied once,
     /// never again on a later start.
@@ -231,6 +239,118 @@ pub struct BackupCatalog {
     /// later start recognises an import without reading it again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<ImportedFile>,
+    /// Fields a newer release wrote, kept as they are when this one
+    /// rewrites the catalog.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A network's Reset as the orchestrator knows it ([`RESET_FILE`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ResetStatus {
+    /// Never Reset (since the store recorded Resets), or a Reset recorded
+    /// and withdrawn before any node was sent it.
+    #[default]
+    None,
+    /// Issued with `control_issued_at_ms` `stamp`: in force. A backup
+    /// reserved before `catalog_seq` was reserved before the Reset was
+    /// issued, so its state predates it whatever its lineage says.
+    Issued { stamp: u64, catalog_seq: u64 },
+    /// Recorded before any node was sent it by an orchestrator that
+    /// stopped before it said whether it was issued: not known. No load of
+    /// the network restores or rebuilds anything until the nodes' reports
+    /// and the backups tell (`DistributedNode::refresh_reset_state`).
+    Recorded(ResetMarker),
+    /// Lifted by a later replacement of the network (`stamp` is kept: a
+    /// later Reset is stamped above it).
+    Lifted { stamp: u64 },
+    /// Its marker cannot be read (the error): not known. No load of the
+    /// network restores or rebuilds anything, and no backup of it is
+    /// pruned, until it is read again.
+    Unknown(String),
+}
+
+impl ResetStatus {
+    /// The status a marker read from disk records, beside a catalog last
+    /// replaced at `replaced_at_ms`: a replacement since it was recorded,
+    /// written by any release, lifts it.
+    pub fn of_marker(marker: Option<ResetMarker>, replaced_at_ms: u64) -> Self {
+        let Some(marker) = marker else {
+            return Self::None;
+        };
+        let stamp = marker.reset_issued_at_ms;
+        match marker.state {
+            ResetMarkerState::Lifted => Self::Lifted { stamp },
+            _ if replaced_at_ms > marker.replaced_at_ms => Self::Lifted { stamp },
+            ResetMarkerState::Issued => Self::Issued {
+                stamp,
+                catalog_seq: marker.catalog_seq,
+            },
+            ResetMarkerState::Recorded => Self::Recorded(marker),
+        }
+    }
+
+    /// The Reset's stamp, when it is known.
+    pub fn stamp(&self) -> Option<u64> {
+        match self {
+            Self::Issued { stamp, .. } | Self::Lifted { stamp } => Some(*stamp),
+            Self::Recorded(marker) => Some(marker.reset_issued_at_ms),
+            Self::None | Self::Unknown(_) => None,
+        }
+    }
+}
+
+/// How a backup's state stands to the Reset in force
+/// ([`BackupCatalog::lineage_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetLineage {
+    /// It descends from the Reset (its lineage is the Reset's or later).
+    Built,
+    /// It predates the Reset: its lineage is an earlier one, or it was
+    /// reserved before the Reset was recorded.
+    Predates,
+    /// Reserved since, without a recorded lineage (an older release wrote
+    /// or rewrote it): not known.
+    Uncertain,
+}
+
+/// How a node holds what a load leaves it running to the Reset in force
+/// (`NetworkCommand::reset_hold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetHoldMode {
+    /// By the state's own lineage: kept when it descends from the Reset,
+    /// rebuilt as the Reset did when it positively predates it, stopped
+    /// (never rebuilt) when it records none.
+    ByLineage,
+    /// An operator's forced restore: kept and taken to descend from it.
+    Adopt,
+    /// The payload predates the Reset (the orchestrator knows it): rebuilt
+    /// as the Reset did unless the state loaded descends from it. With no
+    /// Reset in force: state that records no lineage is taken as never
+    /// Reset.
+    Predates,
+}
+
+/// What a load of a network carries for its Reset
+/// ([`OwnerBackupStore::reset_load`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResetLoad {
+    /// Send it, carrying the Reset in force (0: none) and how to hold to it.
+    Send { reset: u64, mode: ResetHoldMode },
+    /// Send nothing (why): the Reset is not known, the node cannot hold to
+    /// it, or the backups of the layers are of a lineage not known. Retried
+    /// every placement pass.
+    Hold(String),
+}
+
+/// The node a load goes to, for [`OwnerBackupStore::reset_load`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetTarget {
+    /// It holds loads to a Reset (`HeartbeatRequest.reset_lineage`).
+    pub capable: bool,
+    /// The lineage it reports for the network's state it runs (`None`: it
+    /// reports none, or runs none).
+    pub lineage: Option<u64>,
 }
 
 /// An import file as the operator placed it: its path under the store,
@@ -301,9 +421,10 @@ impl BackupCatalog {
             next_seq: 1,
             entries: Vec::new(),
             replaced_at_ms: 0,
-            reset_issued_at_ms: 0,
+            reset: ResetStatus::None,
             forced_restores: Vec::new(),
             imports: Vec::new(),
+            extra: BTreeMap::new(),
         }
     }
 
@@ -372,39 +493,180 @@ impl BackupCatalog {
     }
 
     /// Entries that can be restored: intact, newer than the last operator
-    /// replacement of the network and, while a Reset is in force, of state
-    /// that Reset built.
+    /// replacement of the network and, while a Reset is in force (or
+    /// recorded and not known to be issued), of state that Reset built.
     fn valid(&self) -> impl Iterator<Item = &BackupEntry> {
-        let reset = self.reset_in_force();
+        let basis = self.reset_basis();
         self.entries.iter().filter(move |entry| {
             !entry.invalid
                 && entry.written_at_ms > self.replaced_at_ms
-                && reset.is_none_or(|reset| entry.reset_lineage_ms == reset)
+                && basis
+                    .is_none_or(|basis| Self::lineage_under(entry, basis) == ResetLineage::Built)
         })
     }
 
-    /// The network's last Reset, unless an operator replaced the network
-    /// since (a New, a configuration update or an import lifts it). While
-    /// it is in force, a backup is a restore point only when its state
-    /// descends from it (`BackupEntry::reset_lineage_ms`): an export the
-    /// owner took before it applied the Reset is written after the Reset
-    /// was issued, so its time cannot tell. Every load issued meanwhile
-    /// carries it (`NetworkCommand::reset_issued_at_ms`).
+    /// The Reset backups are told by: the one in force, or one recorded
+    /// and not known to be issued (its stamp and catalog position).
+    fn reset_basis(&self) -> Option<(u64, u64)> {
+        match &self.reset {
+            ResetStatus::Issued { stamp, catalog_seq } => Some((*stamp, *catalog_seq)),
+            ResetStatus::Recorded(marker) => Some((marker.reset_issued_at_ms, marker.catalog_seq)),
+            _ => None,
+        }
+    }
+
+    fn lineage_under(entry: &BackupEntry, (stamp, catalog_seq): (u64, u64)) -> ResetLineage {
+        match entry.reset_lineage_ms {
+            Some(lineage) if lineage >= stamp => ResetLineage::Built,
+            Some(_) => ResetLineage::Predates,
+            None if entry.seq < catalog_seq => ResetLineage::Predates,
+            None => ResetLineage::Uncertain,
+        }
+    }
+
+    /// How `entry` stands to the Reset in force (`None`: none in force).
+    pub fn lineage_of(&self, entry: &BackupEntry) -> Option<ResetLineage> {
+        let stamp = self.reset_in_force()?;
+        self.reset_basis()
+            .filter(|(basis, _)| *basis == stamp)
+            .map(|basis| Self::lineage_under(entry, basis))
+    }
+
+    /// Intact entries since the last replacement whose state is not known
+    /// to descend from the Reset in force or recorded, nor to predate it
+    /// ([`ResetLineage::Uncertain`]): never pruned, and no load of their
+    /// layers restores or rebuilds anything while they are.
+    pub fn uncertain_entries(&self) -> impl Iterator<Item = &BackupEntry> {
+        let basis = self.reset_basis();
+        self.entries.iter().filter(move |entry| {
+            !entry.invalid
+                && entry.written_at_ms > self.replaced_at_ms
+                && basis.is_some_and(|basis| {
+                    Self::lineage_under(entry, basis) == ResetLineage::Uncertain
+                })
+        })
+    }
+
+    /// The network's last Reset, while it is in force: issued, and not
+    /// lifted by a later replacement (a New, a configuration update or an
+    /// import). While it is in force, a backup is a restore point only when
+    /// its state descends from it (`BackupEntry::reset_lineage_ms`): an
+    /// export the owner took before it applied the Reset is written after
+    /// the Reset was issued, so its time cannot tell. Every load issued
+    /// meanwhile carries it (`NetworkCommand::reset_issued_at_ms`).
     pub fn reset_in_force(&self) -> Option<u64> {
-        (self.reset_issued_at_ms > self.replaced_at_ms).then_some(self.reset_issued_at_ms)
+        match &self.reset {
+            ResetStatus::Issued { stamp, .. } => Some(*stamp),
+            _ => None,
+        }
+    }
+
+    /// Why no load of the network may restore or rebuild anything now: its
+    /// Reset is not known (its marker cannot be read, or it was recorded
+    /// and is not known to be issued). Fail closed: such a load is held and
+    /// retried, never sent stamped with a guess.
+    pub fn reset_hold(&self) -> Option<String> {
+        match &self.reset {
+            ResetStatus::Unknown(error) => Some(format!(
+                "its Reset marker cannot be read ({error}); it is read again every minute"
+            )),
+            ResetStatus::Recorded(marker) => Some(format!(
+                "its Reset at {} ms was recorded by an orchestrator that stopped before it said whether it issued it; the nodes' reports and the backups tell",
+                marker.reset_issued_at_ms
+            )),
+            _ => None,
+        }
     }
 
     /// The least stamp a new Reset of the network may carry: above its last
-    /// Reset and its last replacement, whatever the issuing orchestrator's
-    /// clock says (one that took over may run behind), so that it is in
-    /// force and its state is told from the last Reset's.
+    /// Reset (lifted or not), its last replacement and every lineage its
+    /// backups record, whatever the issuing orchestrator's clock says (one
+    /// that took over may run behind), so that it is in force and its state
+    /// is told from the earlier ones'. The caller adds the lineages the
+    /// nodes report.
     pub fn next_reset_floor(&self) -> u64 {
-        let last = if self.reset_issued_at_ms == RESET_UNKNOWN {
-            0
-        } else {
-            self.reset_issued_at_ms
+        let lineage = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.reset_lineage_ms)
+            .max()
+            .unwrap_or(0);
+        self.reset
+            .stamp()
+            .unwrap_or(0)
+            .max(self.replaced_at_ms)
+            .max(lineage)
+            .saturating_add(1)
+    }
+
+    /// What a load of `layers` from `source` (planned for `reason`) to
+    /// `target` carries for the network's Reset. Fail closed: when the
+    /// Reset, or the state the load would leave the node running, is not
+    /// known, nothing is sent ([`ResetLoad::Hold`]); a load is rebuilt as
+    /// the Reset did only when the Reset is issued and the state positively
+    /// predates it.
+    pub fn reset_load(
+        &self,
+        reason: LoadReason,
+        source: &PlannedSource,
+        layers: &[u32],
+        target: ResetTarget,
+    ) -> ResetLoad {
+        if let Some(hold) = self.reset_hold() {
+            return ResetLoad::Hold(hold);
+        }
+        let Some(reset) = self.reset_in_force() else {
+            return ResetLoad::Send {
+                reset: 0,
+                mode: match source {
+                    PlannedSource::PlacementOnly => ResetHoldMode::ByLineage,
+                    _ => ResetHoldMode::Predates,
+                },
+            };
         };
-        last.max(self.replaced_at_ms).saturating_add(1)
+        if !target.capable {
+            return ResetLoad::Hold(format!(
+                "its Reset at {reset} ms is in force and the node runs a release that does not hold loads to a Reset"
+            ));
+        }
+        let uncertain_since = |after: Option<u64>| {
+            self.uncertain_entries()
+                .filter(|entry| entry.layers.iter().any(|layer| layers.contains(layer)))
+                .filter(|entry| after.is_none_or(|seq| entry.seq > seq))
+                .map(|entry| entry.seq)
+                .max()
+        };
+        let uncertain = |seq: u64| {
+            ResetLoad::Hold(format!(
+                "owner backup {seq} of these layers was written since its Reset at {reset} ms without a recorded lineage (an older release wrote or rewrote it): it is not known to descend from that Reset or to predate it"
+            ))
+        };
+        let send = |mode| ResetLoad::Send { reset, mode };
+        if reason == LoadReason::ForcedRestore {
+            return send(ResetHoldMode::Adopt);
+        }
+        match source {
+            PlannedSource::PlacementOnly => match target.lineage {
+                Some(_) => send(ResetHoldMode::ByLineage),
+                None => ResetLoad::Hold(format!(
+                    "its Reset at {reset} ms is in force and the node reports no Reset lineage for the state it runs"
+                )),
+            },
+            PlannedSource::Backup(entry) => {
+                match self.lineage_of(entry).unwrap_or(ResetLineage::Uncertain) {
+                    ResetLineage::Uncertain => uncertain(entry.seq),
+                    lineage => match uncertain_since(Some(entry.seq)) {
+                        Some(seq) => uncertain(seq),
+                        None if lineage == ResetLineage::Built => send(ResetHoldMode::ByLineage),
+                        None => send(ResetHoldMode::Predates),
+                    },
+                }
+            }
+            PlannedSource::Held => match uncertain_since(None) {
+                Some(seq) => uncertain(seq),
+                None => send(ResetHoldMode::Predates),
+            },
+        }
     }
 
     /// Whether a load issued at `issued_at_ms` predates the last operator
@@ -564,8 +826,15 @@ impl BackupCatalog {
     /// can be deleted). Kept: every restore point, the newest `generations`
     /// valid entries of each distinct layer group, and `pinned` entries
     /// (files an in-flight load still streams).
+    /// While the network's Reset is not known nothing is dropped, and an
+    /// entry whose lineage is not known is always kept
+    /// ([`Self::uncertain_entries`]).
     pub fn prune(&mut self, generations: usize, pinned: &HashSet<u64>) -> Vec<BackupEntry> {
+        if self.reset_hold().is_some() {
+            return Vec::new();
+        }
         let mut keep = pinned.clone();
+        keep.extend(self.uncertain_entries().map(|entry| entry.seq));
         let mut layers = BTreeSet::new();
         for entry in &self.entries {
             layers.extend(entry.layers.iter().copied());
@@ -907,9 +1176,12 @@ pub fn load_catalog(root: &Path, network_id: &str) -> Result<Option<BackupCatalo
 /// [`load_catalog`], saying whether a failure was a read or a decode. The
 /// catalog carries the network's last Reset ([`RESET_FILE`]): a network
 /// Reset before it had any backup has a catalog with no entries, and a
-/// marker that cannot be read is an error. A retired network's directory
-/// (it holds [`RETIRED_FILE`], even unreadable) has no Reset: its marker is
-/// not read, as [`load_catalogs`] skips the directory.
+/// marker that cannot be read gives [`ResetStatus::Unknown`] (its loads
+/// hold), never a guess. A catalog that cannot be read is an error, never
+/// an empty catalog. A retired network's directory (it holds
+/// [`RETIRED_FILE`], even unreadable) has no Reset: its marker is not read,
+/// as [`load_catalogs`] skips the directory. Transient read errors are
+/// retried ([`STORE_READ_ATTEMPTS`]).
 pub fn read_catalog(
     root: &Path,
     network_id: &str,
@@ -918,12 +1190,135 @@ pub fn read_catalog(
     if std::fs::symlink_metadata(tombstone_path(root, network_id)).is_ok() {
         return Ok(catalog);
     }
-    let Some(reset) = read_reset_marker(&network_dir(root, network_id), Some(network_id))? else {
-        return Ok(catalog);
+    let reset = match read_reset_marker(&network_dir(root, network_id), Some(network_id)) {
+        Ok(None) => return Ok(catalog),
+        Ok(Some(marker)) => Ok(marker),
+        Err(error) => Err(error.to_string()),
     };
     let mut catalog = catalog.unwrap_or_else(|| BackupCatalog::new(network_id));
-    catalog.reset_issued_at_ms = reset.reset_issued_at_ms;
+    catalog.reset = match reset {
+        Ok(marker) => ResetStatus::of_marker(Some(marker), catalog.replaced_at_ms),
+        Err(error) => ResetStatus::Unknown(error),
+    };
     Ok(Some(catalog))
+}
+
+/// [`read_catalog`] of the network whose directory under `root` is
+/// `directory` (its catalog, or its Reset marker, names it): for a
+/// directory [`load_catalogs_holding`] held. `Ok(None)`: neither is there
+/// any more.
+pub fn read_catalog_dir(
+    root: &Path,
+    directory: &str,
+) -> Result<Option<BackupCatalog>, CatalogUnavailable> {
+    let path = root.join(directory);
+    let catalog = path.join(CATALOG_FILE);
+    let network_id = match read_store_file(&catalog) {
+        Ok(bytes) => {
+            serde_json::from_slice::<BackupCatalog>(&bytes)
+                .map_err(|error| {
+                    CatalogUnavailable::Undecodable(format!(
+                        "cannot parse {}: {error}",
+                        catalog.display()
+                    ))
+                })?
+                .network_id
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match read_reset_marker(&path, None)? {
+                Some(marker) => marker.network_id,
+                None => return Ok(None),
+            }
+        }
+        Err(error) => {
+            return Err(CatalogUnavailable::Unreadable(format!(
+                "cannot read {}: {error}",
+                catalog.display()
+            )));
+        }
+    };
+    if safe_name(&network_id) != directory {
+        return Err(CatalogUnavailable::Undecodable(format!(
+            "{} names network {network_id:?}, whose directory is not {directory}",
+            path.display()
+        )));
+    }
+    read_catalog(root, &network_id)
+}
+
+/// A store file's bytes, a transient error retried: up to
+/// [`STORE_READ_ATTEMPTS`] reads, a short pause apart (blocking). Not found
+/// is returned at once.
+fn read_store_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut attempt = 1;
+    loop {
+        match read_store_file_once(path) {
+            Err(error)
+                if error.kind() != std::io::ErrorKind::NotFound
+                    && attempt < STORE_READ_ATTEMPTS =>
+            {
+                std::thread::sleep(STORE_READ_RETRY * attempt);
+                attempt += 1;
+            }
+            read => return read,
+        }
+    }
+}
+
+fn read_store_file_once(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    if read_faults::take(path) {
+        return Err(std::io::Error::other(format!(
+            "injected EIO reading {}",
+            path.display()
+        )));
+    }
+    std::fs::read(path)
+}
+
+/// Tests: read errors injected per file ([`read_store_file`]).
+#[cfg(test)]
+pub(crate) mod read_faults {
+    use std::path::{Path, PathBuf};
+
+    static FAULTS: std::sync::Mutex<Vec<(PathBuf, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// The next `count` reads of `path` fail (`u32::MAX`: every read).
+    pub(crate) fn inject(path: &Path, count: u32) {
+        let mut faults = FAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        faults.retain(|(faulty, _)| faulty != path);
+        if count > 0 {
+            faults.push((path.to_owned(), count));
+        }
+    }
+
+    /// Reads of `path` that still fail.
+    pub(crate) fn pending(path: &Path) -> u32 {
+        FAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(faulty, _)| faulty == path)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    pub(super) fn take(path: &Path) -> bool {
+        let mut faults = FAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(index) = faults.iter().position(|(faulty, _)| faulty == path) else {
+            return false;
+        };
+        if faults[index].1 != u32::MAX {
+            faults[index].1 -= 1;
+            if faults[index].1 == 0 {
+                faults.remove(index);
+            }
+        }
+        true
+    }
 }
 
 /// The catalog file alone, without the network's [`RESET_FILE`].
@@ -932,7 +1327,7 @@ fn read_catalog_file(
     network_id: &str,
 ) -> Result<Option<BackupCatalog>, CatalogUnavailable> {
     let path = catalog_path(root, network_id);
-    let bytes = match std::fs::read(&path) {
+    let bytes = match read_store_file(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -961,19 +1356,43 @@ pub fn save_catalog(root: &Path, catalog: &BackupCatalog) -> Result<(), String> 
     atomic_write(&path, &bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// Every catalog under `root` (unreadable ones are reported, not fatal),
-/// each with its network's last Reset ([`RESET_FILE`]; a network Reset
-/// before it had any backup has a catalog with no entries). A Reset marker
-/// that cannot be read is reported and fails closed: its network is taken
-/// to be Reset at a time not known ([`RESET_UNKNOWN`]). A retired network's
-/// directory (it holds [`RETIRED_FILE`]) and the archive of retired
-/// generations ([`RETIRED_ARCHIVE_DIR`]) are skipped, Reset marker
-/// included: a retired network is never restored (see [`load_tombstones`]).
+/// Every catalog under `root` (unreadable ones are reported, not fatal):
+/// [`load_catalogs_holding`] without the directories it holds.
+#[cfg(test)]
 pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
-    let mut catalogs = Vec::new();
-    let mut errors = Vec::new();
+    let loaded = load_catalogs_holding(root);
+    (loaded.catalogs, loaded.errors)
+}
+
+/// What [`load_catalogs_holding`] read.
+#[derive(Debug, Default)]
+pub struct LoadedCatalogs {
+    pub catalogs: Vec<BackupCatalog>,
+    pub errors: Vec<String>,
+    /// Network directories (by name, [`safe_name`]) whose catalog cannot
+    /// be used now, and why: one that cannot be read, or one with a Reset
+    /// marker that does not decode. Never an empty catalog in its place (a
+    /// backup would write it over the real one): no catalog is registered,
+    /// the network's loads hold, and it is read again later.
+    pub held: BTreeMap<String, String>,
+}
+
+/// Every catalog under `root`, each with its network's last Reset
+/// ([`RESET_FILE`]; a network Reset before it had any backup has a catalog
+/// with no entries). A Reset marker that cannot be read gives
+/// [`ResetStatus::Unknown`]: its network's loads hold and nothing of it is
+/// pruned until it is read again. A catalog that cannot be read (after
+/// [`STORE_READ_ATTEMPTS`] tries) is skipped, as before Resets were
+/// recorded, and its directory held ([`LoadedCatalogs::held`]); so is one
+/// that does not decode beside a Reset marker (one without a marker is
+/// skipped and reported, as before). A retired network's directory (it
+/// holds [`RETIRED_FILE`]) and the archive of retired generations
+/// ([`RETIRED_ARCHIVE_DIR`]) are skipped, Reset marker included: a retired
+/// network is never restored (see [`load_tombstones`]).
+pub fn load_catalogs_holding(root: &Path) -> LoadedCatalogs {
+    let mut loaded = LoadedCatalogs::default();
     let Ok(directories) = std::fs::read_dir(root) else {
-        return (catalogs, errors);
+        return loaded;
     };
     for directory in directories.flatten() {
         // `symlink_metadata`: a dangling or unreadable tombstone still
@@ -983,46 +1402,64 @@ pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
         {
             continue;
         }
+        let name = directory.file_name().to_string_lossy().into_owned();
         let path = directory.path().join(CATALOG_FILE);
-        let catalog = match std::fs::read(&path) {
+        let marker = directory.path().join(RESET_FILE);
+        let has_marker = std::fs::symlink_metadata(&marker).is_ok();
+        let catalog = match read_store_file(&path) {
             Ok(bytes) => match serde_json::from_slice::<BackupCatalog>(&bytes) {
                 Ok(catalog) => Some(catalog),
                 Err(error) => {
-                    errors.push(format!("cannot parse {}: {error}", path.display()));
+                    let error = format!("cannot parse {}: {error}", path.display());
+                    if has_marker {
+                        loaded.held.insert(name, error.clone());
+                    }
+                    loaded.errors.push(error);
                     continue;
                 }
             },
-            Err(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                let error = format!(
+                    "cannot read {}: {error}; no catalog is registered in its place and the network's loads hold until it is read",
+                    path.display()
+                );
+                loaded.held.insert(name, error.clone());
+                loaded.errors.push(error);
+                continue;
+            }
         };
-        let marker = directory.path().join(RESET_FILE);
-        if std::fs::symlink_metadata(&marker).is_err() {
-            catalogs.extend(catalog);
+        if !has_marker {
+            loaded.catalogs.extend(catalog);
             continue;
         }
         let expected = catalog.as_ref().map(|catalog| catalog.network_id.clone());
         let (network_id, reset) = match read_reset_marker(&directory.path(), expected.as_deref()) {
-            Ok(Some(marker)) => (marker.network_id, marker.reset_issued_at_ms),
+            Ok(Some(marker)) => (marker.network_id.clone(), Ok(marker)),
             Ok(None) => {
-                catalogs.extend(catalog);
+                loaded.catalogs.extend(catalog);
                 continue;
             }
             Err(error) => {
-                errors.push(format!(
-                    "{error}: its network is taken to be Reset at a time not known (no backup of it is a restore point, and every load rebuilds it as a Reset) until it is Reset or replaced again"
+                loaded.errors.push(format!(
+                    "{error}: its network's Reset is not known; its loads hold (nothing is restored or rebuilt) and none of its backups is pruned until the marker is read"
                 ));
                 // No catalog names it: the directory does (as a retired
                 // network's tombstone is read).
-                let network_id = expected
-                    .unwrap_or_else(|| directory.file_name().to_string_lossy().into_owned());
-                (network_id, RESET_UNKNOWN)
+                (expected.unwrap_or(name), Err(error.to_string()))
             }
         };
         let mut catalog = catalog.unwrap_or_else(|| BackupCatalog::new(&network_id));
-        catalog.reset_issued_at_ms = reset;
-        catalogs.push(catalog);
+        catalog.reset = match reset {
+            Ok(marker) => ResetStatus::of_marker(Some(marker), catalog.replaced_at_ms),
+            Err(error) => ResetStatus::Unknown(error),
+        };
+        loaded.catalogs.push(catalog);
     }
-    catalogs.sort_by(|a, b| a.network_id.cmp(&b.network_id));
-    (catalogs, errors)
+    loaded
+        .catalogs
+        .sort_by(|a, b| a.network_id.cmp(&b.network_id));
+    loaded
 }
 
 /// A retired network's tombstone, inside its backup directory. Its
@@ -1365,10 +1802,14 @@ pub fn archive_retired_generation(
 
 /// A network's last operator Reset ([`RESET_FILE`]), written (blocking,
 /// atomically) before any node is sent the Reset, as a retired network's
-/// tombstone is before it is unloaded. It is read with the catalog
-/// ([`read_catalog`], [`load_catalogs`]), so a restarted orchestrator, or
-/// one that takes over, knows that only backups of the state the Reset
-/// built are restore points. A release that predates it does not read it.
+/// tombstone is before it is unloaded, and settled once it is: issued, or
+/// withdrawn (the marker it replaced is put back). It is read with the
+/// catalog ([`read_catalog`], [`load_catalogs`]), so a restarted
+/// orchestrator, or one that takes over, knows that only backups of the
+/// state the Reset built are restore points; one recorded and never
+/// settled (the orchestrator stopped between) holds the network's loads
+/// until the nodes' reports and the backups tell whether it was issued. A
+/// release that predates it does not read it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResetMarker {
     pub version: u32,
@@ -1379,15 +1820,80 @@ pub struct ResetMarker {
     /// The orchestrator that issued it (provenance only).
     #[serde(default)]
     pub issued_by: String,
+    /// Recorded (not known to be issued), issued, or lifted by a later
+    /// replacement. A version-1 marker has none: it is not known to be
+    /// issued.
+    #[serde(default)]
+    pub state: ResetMarkerState,
+    /// The catalog's next sequence when the Reset was issued (recorded):
+    /// a backup reserved before it was taken before the Reset, so its state
+    /// predates it whatever wrote it.
+    #[serde(default)]
+    pub catalog_seq: u64,
+    /// The catalog's `replaced_at_ms` then: a later replacement, written by
+    /// any release (one that predates this marker included), lifts it.
+    #[serde(default)]
+    pub replaced_at_ms: u64,
+    /// The marker this one replaced, while it is only recorded: put back
+    /// if it is withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<ResetMarker>>,
+}
+
+/// Where a recorded Reset stands ([`ResetMarker::state`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetMarkerState {
+    /// Recorded before any node was sent it: not known to be issued.
+    #[default]
+    Recorded,
+    /// Issued to the nodes running the network: in force.
+    Issued,
+    /// Lifted by a later replacement of the network.
+    Lifted,
 }
 
 impl ResetMarker {
-    pub fn new(network_id: &str, reset_issued_at_ms: u64, issued_by: &str) -> Self {
+    /// A Reset recorded at catalog position `catalog_seq` of a catalog last
+    /// replaced at `replaced_at_ms`, not issued yet.
+    pub fn recorded(
+        network_id: &str,
+        reset_issued_at_ms: u64,
+        issued_by: &str,
+        catalog_seq: u64,
+        replaced_at_ms: u64,
+    ) -> Self {
         Self {
             version: RESET_MARKER_VERSION,
             network_id: network_id.to_owned(),
             reset_issued_at_ms,
             issued_by: issued_by.to_owned(),
+            state: ResetMarkerState::Recorded,
+            catalog_seq,
+            replaced_at_ms,
+            previous: None,
+        }
+    }
+
+    /// This Reset, issued: in force from catalog position `catalog_seq` of
+    /// a catalog last replaced at `replaced_at_ms`.
+    pub fn issued(&self, catalog_seq: u64, replaced_at_ms: u64) -> Self {
+        Self {
+            version: RESET_MARKER_VERSION,
+            state: ResetMarkerState::Issued,
+            catalog_seq,
+            replaced_at_ms,
+            previous: None,
+            ..self.clone()
+        }
+    }
+
+    /// A Reset stamped `reset_issued_at_ms`, lifted by a replacement at
+    /// `replaced_at_ms`.
+    pub fn lifted(network_id: &str, reset_issued_at_ms: u64, replaced_at_ms: u64) -> Self {
+        Self {
+            state: ResetMarkerState::Lifted,
+            ..Self::recorded(network_id, reset_issued_at_ms, "", 0, replaced_at_ms)
         }
     }
 }
@@ -1397,9 +1903,8 @@ pub fn reset_marker_path(root: &Path, network_id: &str) -> PathBuf {
     network_dir(root, network_id).join(RESET_FILE)
 }
 
-/// Serialises this process's Reset marker writes, so a replacement's
-/// rewrite of an unreadable marker never overwrites a Reset recorded
-/// meanwhile.
+/// Serialises this process's Reset marker writes, so each conditional
+/// write reads what it replaces and nothing lands between.
 static RESET_MARKER_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn reset_marker_writes() -> std::sync::MutexGuard<'static, ()> {
@@ -1409,33 +1914,88 @@ fn reset_marker_writes() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Write a network's Reset marker (blocking, atomic). Returns its path.
+#[cfg(test)]
 pub fn write_reset_marker(root: &Path, marker: &ResetMarker) -> Result<PathBuf, String> {
     let _writes = reset_marker_writes();
     write_reset_marker_file(root, marker)
 }
 
-/// Remove a network's Reset marker (blocking): it was never Reset.
-pub fn remove_reset_marker(root: &Path, network_id: &str) -> Result<(), String> {
+/// Record a Reset ([`ResetMarker::recorded`]) before any node is sent it
+/// (blocking): the marker it replaces is kept in it, to be put back if it
+/// is withdrawn. Refused when the marker there cannot be read: what it
+/// records is not known, so it could not be put back. Returns the marker
+/// written.
+pub fn record_reset_marker(root: &Path, marker: &ResetMarker) -> Result<ResetMarker, String> {
     let _writes = reset_marker_writes();
-    let path = reset_marker_path(root, network_id);
-    match std::fs::remove_file(&path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("cannot remove {}: {error}", path.display()))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Write `marker` only over a marker that cannot be read: a
-/// readable one records a Reset this one must not lift. Returns whether it
-/// was written.
-fn replace_unreadable_reset_marker(root: &Path, marker: &ResetMarker) -> Result<bool, String> {
-    let _writes = reset_marker_writes();
-    if read_reset_marker(
+    let previous = read_reset_marker(
         &network_dir(root, &marker.network_id),
         Some(&marker.network_id),
     )
-    .is_ok()
+    .map_err(|error| error.to_string())?;
+    let mut marker = marker.clone();
+    marker.state = ResetMarkerState::Recorded;
+    marker.previous = previous.map(|mut previous| {
+        previous.previous = None;
+        Box::new(previous)
+    });
+    write_reset_marker_file(root, &marker)?;
+    Ok(marker)
+}
+
+/// How a recorded Reset is settled ([`settle_reset_marker`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResetSettlement {
+    /// It was issued: this marker (state issued) replaces it.
+    Issued(ResetMarker),
+    /// It was not: the marker it replaced is put back (none: removed).
+    Withdrawn,
+}
+
+/// Settle the Reset recorded with stamp `stamp` (blocking): only while the
+/// marker there is still that Reset, recorded; once anything else replaced
+/// it (it was settled, lifted, or a later Reset was recorded) nothing is
+/// written. Returns whether it was written; an error is retried later.
+pub fn settle_reset_marker(
+    root: &Path,
+    network_id: &str,
+    stamp: u64,
+    settlement: &ResetSettlement,
+) -> Result<bool, String> {
+    let _writes = reset_marker_writes();
+    let current = read_reset_marker(&network_dir(root, network_id), Some(network_id))
+        .map_err(|error| error.to_string())?;
+    let Some(current) = current.filter(|current| {
+        current.reset_issued_at_ms == stamp && current.state == ResetMarkerState::Recorded
+    }) else {
+        return Ok(false);
+    };
+    match settlement {
+        ResetSettlement::Issued(marker) => write_reset_marker_file(root, marker).map(|_| true),
+        ResetSettlement::Withdrawn => match current.previous {
+            Some(previous) => write_reset_marker_file(root, &previous).map(|_| true),
+            None => {
+                let path = reset_marker_path(root, network_id);
+                match std::fs::remove_file(&path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        Err(format!("cannot remove {}: {error}", path.display()))
+                    }
+                    _ => Ok(true),
+                }
+            }
+        },
+    }
+}
+
+/// Write `marker` (a lifted Reset, [`ResetMarker::lifted`]) unless the
+/// marker there records a later Reset, which it must not lift: over one
+/// that cannot be read, none, or one of the same or an earlier Reset.
+/// Returns whether it was written.
+fn lift_reset_marker(root: &Path, marker: &ResetMarker) -> Result<bool, String> {
+    let _writes = reset_marker_writes();
+    if let Ok(Some(current)) = read_reset_marker(
+        &network_dir(root, &marker.network_id),
+        Some(&marker.network_id),
+    ) && current.reset_issued_at_ms > marker.reset_issued_at_ms
     {
         return Ok(false);
     }
@@ -1451,15 +2011,15 @@ fn write_reset_marker_file(root: &Path, marker: &ResetMarker) -> Result<PathBuf,
 }
 
 /// The Reset marker in a network's directory (`Ok(None)`: never Reset).
-/// One that cannot be read, does not decode, or names another network than
-/// `network_id` (when known) is an error: the network was Reset, at a time
-/// not known.
-fn read_reset_marker(
+/// One that cannot be read (after [`STORE_READ_ATTEMPTS`] tries), does not
+/// decode, or names another network than `network_id` (when known) is an
+/// error: the network's Reset is not known.
+pub fn read_reset_marker(
     directory: &Path,
     network_id: Option<&str>,
 ) -> Result<Option<ResetMarker>, CatalogUnavailable> {
     let path = directory.join(RESET_FILE);
-    let bytes = match std::fs::read(&path) {
+    let bytes = match read_store_file(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -1474,7 +2034,6 @@ fn read_reset_marker(
     })?;
     if marker.network_id.is_empty()
         || network_id.is_some_and(|network_id| marker.network_id != network_id)
-        || marker.reset_issued_at_ms == RESET_UNKNOWN
     {
         return Err(CatalogUnavailable::Undecodable(format!(
             "{} names network {:?} Reset at {} ms",
@@ -1931,7 +2490,7 @@ pub struct CopiedSnapshot {
     load_seed: u64,
     aarnn_depth: u32,
     load_peaks: SnapshotLoadPeaks,
-    reset_lineage_ms: u64,
+    reset_lineage_ms: Option<u64>,
 }
 
 impl CopiedSnapshot {
@@ -2075,6 +2634,7 @@ impl CopiedSnapshot {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: self.reset_lineage_ms,
+            extra: BTreeMap::new(),
         };
         entry.set_load_memory(Some(self.load_peaks));
         catalog.record(entry.clone());
@@ -2545,10 +3105,9 @@ pub struct CatalogWrite {
     catalog: BackupCatalog,
     written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     io: Arc<CatalogIoLocks>,
-    /// A replacement lifted a Reset whose marker cannot be read: once the
-    /// catalog recording the replacement is written, this readable marker
-    /// (of no Reset in force) replaces it, unless a Reset was recorded
-    /// meanwhile ([`replace_unreadable_reset_marker`]).
+    /// A replacement lifted the network's Reset: once the catalog recording
+    /// the replacement is written, this marker (lifted) replaces the one
+    /// there, unless that one records a later Reset ([`lift_reset_marker`]).
     reset_marker: Option<ResetMarker>,
 }
 
@@ -2556,7 +3115,7 @@ impl CatalogWrite {
     /// Write it (blocking), unless a newer one was already written or the
     /// network was retired meanwhile: a retired network's catalog is never
     /// written again (its tombstone, even unreadable, says so). Then the
-    /// unreadable Reset marker a replacement lifted, if any, is replaced.
+    /// Reset marker a replacement lifted, if any, says so.
     pub fn write(self) -> Result<(), String> {
         let network_id = &self.catalog.network_id;
         // The directory `save_catalog` writes into.
@@ -2581,9 +3140,11 @@ impl CatalogWrite {
             *newest = (*newest).max(self.generation);
         }
         // Written, or a newer catalog was (one taken later records the
-        // replacement too): the marker may stop failing closed.
+        // replacement too). Should this marker write fail, the catalog's
+        // later replacement still lifts the Reset on any orchestrator that
+        // reads them (`ResetMarker::replaced_at_ms`).
         if let Some(marker) = &self.reset_marker {
-            replace_unreadable_reset_marker(&self.root, marker)?;
+            lift_reset_marker(&self.root, marker)?;
         }
         Ok(())
     }
@@ -2657,6 +3218,20 @@ pub struct OwnerBackupStore {
     /// backup sequences it names: never backed up again, those never
     /// pruned.
     pub retiring: BTreeMap<String, BTreeSet<u64>>,
+    /// Network directories (by name, [`safe_name`]) whose catalog could not
+    /// be used when read ([`LoadedCatalogs::held`]), and why: no catalog of
+    /// theirs is registered, their networks' loads hold, and they are read
+    /// again (`DistributedNode::refresh_reset_state`, and before a backup).
+    pub reset_held_dirs: BTreeMap<String, String>,
+    /// Loads held for a Reset not known, already alerted: (network, node).
+    pub reset_hold_alerts: HashSet<(String, String)>,
+    /// Reset markers to settle, retried until written: network -> (the
+    /// recorded Reset's stamp, how).
+    pub reset_settlements: BTreeMap<String, (u64, ResetSettlement)>,
+    /// Backups whose file was read for a lineage their entry lost (an
+    /// older release rewrote the catalog), so it is not read again:
+    /// (network, seq).
+    pub lineage_reread: HashSet<(String, u64)>,
 }
 
 /// Load-source files to write, taken from the store under its lock.
@@ -2698,7 +3273,11 @@ impl LoadSourceWrites {
 impl OwnerBackupStore {
     /// Read every catalog and load-source file under the store (blocking).
     pub fn open(config: OwnerBackupConfig) -> (Self, Vec<String>) {
-        let (mut catalogs, mut errors) = load_catalogs(&config.root);
+        let LoadedCatalogs {
+            mut catalogs,
+            mut errors,
+            held: reset_held_dirs,
+        } = load_catalogs_holding(&config.root);
         // Retired networks are never restored: their directories are
         // skipped above, and so is any other catalog naming them.
         let (retired, tombstone_errors) = load_tombstones(&config.root);
@@ -2767,6 +3346,10 @@ impl OwnerBackupStore {
                 load_sources_written: Arc::default(),
                 retired,
                 retiring: BTreeMap::new(),
+                reset_held_dirs,
+                reset_hold_alerts: HashSet::new(),
+                reset_settlements: BTreeMap::new(),
+                lineage_reread: HashSet::new(),
             },
             errors,
         )
@@ -3398,9 +3981,12 @@ impl OwnerBackupStore {
 
     /// An operator replaced the network's payload: earlier backups are no
     /// restore points and every node is sent the new payload, as before D7.
-    /// It lifts a Reset in force: the replacement is at least as late as it,
-    /// whatever this orchestrator's clock says. Returns the catalog to
-    /// write.
+    /// It lifts the network's Reset, in force or not known
+    /// ([`ResetStatus::Lifted`]), here and, once the catalog is written, in
+    /// its marker. `replaced_at_ms` is this orchestrator's clock only, never
+    /// raised to the Reset's stamp: a stamp from an orchestrator whose clock
+    /// ran ahead would make every later load look superseded
+    /// ([`BackupCatalog::superseded`]). Returns the catalog to write.
     pub fn mark_replaced(&mut self, network_id: &str, now_ms: u64) -> Option<CatalogWrite> {
         if self.load_sources.remove(network_id).is_some() {
             self.dirty_load_sources.insert(network_id.to_owned());
@@ -3410,38 +3996,95 @@ impl OwnerBackupStore {
             .entry(network_id.to_owned())
             .or_insert_with(|| BackupCatalog::new(network_id));
         catalog.replaced_at_ms = catalog.replaced_at_ms.max(now_ms);
-        let mut reset_marker = None;
-        match catalog.reset_in_force() {
-            // Not a time: lifted at the replacement, here and, once the
-            // catalog is written, in a readable marker.
-            Some(RESET_UNKNOWN) => {
-                catalog.reset_issued_at_ms = catalog.replaced_at_ms;
-                reset_marker = Some(ResetMarker::new(network_id, catalog.replaced_at_ms, ""));
-            }
-            Some(reset) => catalog.replaced_at_ms = catalog.replaced_at_ms.max(reset),
-            None => {}
+        let lifted = match &catalog.reset {
+            ResetStatus::None | ResetStatus::Lifted { .. } => None,
+            // Not a time known: the floor of the next Reset stands for it
+            // (its marker is replaced only while it cannot be read or
+            // records no later Reset).
+            ResetStatus::Unknown(_) => Some(catalog.next_reset_floor().saturating_sub(1)),
+            reset => reset.stamp(),
+        };
+        let replaced_at_ms = catalog.replaced_at_ms;
+        if let Some(stamp) = lifted {
+            catalog.reset = ResetStatus::Lifted { stamp };
         }
+        self.lineage_reread
+            .retain(|(network, _)| network != network_id);
         let mut write = self.catalog_write(network_id)?;
-        write.reset_marker = reset_marker;
+        write.reset_marker =
+            lifted.map(|stamp| ResetMarker::lifted(network_id, stamp, replaced_at_ms));
         Some(write)
     }
 
-    /// A Reset of `network_id` stamped `reset_issued_at_ms` is recorded in
-    /// its [`RESET_FILE`] ([`write_reset_marker`]): from now on it is in
-    /// force here. Call it before any node is sent the Reset.
-    pub fn note_reset(&mut self, network_id: &str, reset_issued_at_ms: u64) {
-        self.catalogs
-            .entry(network_id.to_owned())
-            .or_insert_with(|| BackupCatalog::new(network_id))
-            .reset_issued_at_ms = reset_issued_at_ms;
+    /// The Reset of `network_id` recorded as `marker`
+    /// ([`record_reset_marker`]) is issued now: in force from here. Returns
+    /// the marker that settles it (issued from the catalog's position now).
+    pub fn note_reset(&mut self, marker: &ResetMarker) -> ResetMarker {
+        let network_id = &marker.network_id;
+        let catalog = self
+            .catalogs
+            .entry(network_id.clone())
+            .or_insert_with(|| BackupCatalog::new(network_id));
+        let catalog_seq = catalog.next_seq.max(1);
+        catalog.reset = ResetStatus::Issued {
+            stamp: marker.reset_issued_at_ms,
+            catalog_seq,
+        };
+        marker.issued(catalog_seq, catalog.replaced_at_ms)
     }
 
     /// [`BackupCatalog::reset_in_force`] of `network_id`, whether or not
     /// loads restore from the backups.
+    #[cfg(test)]
     pub fn reset_in_force(&self, network_id: &str) -> Option<u64> {
         self.catalogs
             .get(network_id)
             .and_then(BackupCatalog::reset_in_force)
+    }
+
+    /// Why a Reset of `network_id` cannot be recorded or its loads sent
+    /// now: its catalog cannot be used ([`Self::reset_held_dirs`]) or its
+    /// Reset is not known ([`BackupCatalog::reset_hold`]).
+    pub fn reset_hold(&self, network_id: &str) -> Option<String> {
+        if let Some(error) = self.reset_held_dirs.get(&safe_name(network_id)) {
+            return Some(format!("its owner backup catalog cannot be used ({error})"));
+        }
+        self.catalogs
+            .get(network_id)
+            .and_then(BackupCatalog::reset_hold)
+    }
+
+    /// [`BackupCatalog::reset_load`] of `network_id`; [`Self::reset_hold`]
+    /// holds every load, and a network without a catalog has no Reset.
+    pub fn reset_load(
+        &self,
+        network_id: &str,
+        reason: LoadReason,
+        source: &PlannedSource,
+        layers: &[u32],
+        target: ResetTarget,
+    ) -> ResetLoad {
+        if let Some(error) = self.reset_held_dirs.get(&safe_name(network_id)) {
+            return ResetLoad::Hold(format!("its owner backup catalog cannot be used ({error})"));
+        }
+        match self.catalogs.get(network_id) {
+            Some(catalog) => catalog.reset_load(reason, source, layers, target),
+            None => BackupCatalog::new(network_id).reset_load(reason, source, layers, target),
+        }
+    }
+
+    /// A catalog read again ([`read_catalog_dir`]) for the held directory
+    /// `directory`: it is registered unless one is already, and the
+    /// directory is no longer held. Returns whether it was registered.
+    pub fn install_reread_catalog(&mut self, directory: &str, catalog: BackupCatalog) -> bool {
+        let network_id = catalog.network_id.clone();
+        self.reset_held_dirs.remove(directory);
+        self.reset_held_dirs.remove(&safe_name(&network_id));
+        if self.retired.contains_key(&network_id) || self.catalogs.contains_key(&network_id) {
+            return false;
+        }
+        self.catalogs.insert(network_id, catalog);
+        true
     }
 
     /// [`BackupCatalog::next_reset_floor`] of `network_id` (1 when it has
@@ -3538,13 +4181,20 @@ pub fn startup_restore_path(
             }
         }
     };
+    if let Some(hold) = catalog.reset_hold() {
+        nm_err!(
+            "[alert] network {}: {}; no node loads it (nothing is restored or rebuilt) until that is known",
+            network_id,
+            hold
+        );
+    }
     let mut chosen = choose(&mut catalog);
     if chosen.is_none()
-        && let Some(reset) = catalog.reset_in_force()
+        && let Some(reset) = catalog.reset_basis().map(|(stamp, _)| stamp)
     {
         // The configuration's source: its state is never restored.
         let mut before_reset = catalog.clone();
-        before_reset.reset_issued_at_ms = 0;
+        before_reset.reset = ResetStatus::None;
         chosen = choose(&mut before_reset);
         for entry in before_reset.entries.iter().filter(|entry| entry.invalid) {
             catalog.invalidate(entry.seq);
@@ -3597,6 +4247,21 @@ pub fn startup_restore_path(
         path.display()
     );
     Ok(Some(path))
+}
+
+/// The Reset lineage `entry`'s file records (blocking: its metadata is
+/// decoded, streamed), for an entry whose lineage an older release's
+/// rewrite of the catalog dropped. `Ok(None)`: the file records none (an
+/// older release wrote it).
+pub fn reread_entry_lineage(
+    root: &Path,
+    network_id: &str,
+    entry: &BackupEntry,
+) -> Result<Option<u64>, String> {
+    let path = entry_path(root, network_id, entry);
+    crate::runner::decode_snapshot_metadata_from_path(&path)
+        .map(|metadata| metadata.reset_lineage_ms)
+        .map_err(|error| format!("cannot read the metadata of {}: {error}", path.display()))
 }
 
 /// Where a load's payload comes from.
@@ -4312,8 +4977,20 @@ mod tests {
             current_load_memory_bytes: None,
             load_memory_model: None,
             point_reconstruction: None,
-            reset_lineage_ms: 0,
+            reset_lineage_ms: None,
+            extra: BTreeMap::new(),
         }
+    }
+
+    /// An issued Reset's marker (stamp, catalog position), as
+    /// `DistributedNode::record_reset` and the settle after the issue
+    /// write it.
+    fn issued_marker(network_id: &str, stamp: u64, catalog_seq: u64) -> ResetMarker {
+        ResetMarker::recorded(network_id, stamp, "orch", catalog_seq, 0).issued(catalog_seq, 0)
+    }
+
+    fn issued_reset(stamp: u64, catalog_seq: u64) -> ResetStatus {
+        ResetStatus::Issued { stamp, catalog_seq }
     }
 
     fn catalog(entries: Vec<BackupEntry>) -> BackupCatalog {
@@ -4485,10 +5162,14 @@ mod tests {
         const RESET: u64 = 4_500;
         let mut catalog = two_owner_catalog();
         assert_eq!(catalog.reset_in_force(), None);
-        catalog.reset_issued_at_ms = RESET;
+        catalog.reset = issued_reset(RESET, catalog.next_seq);
         assert_eq!(catalog.reset_in_force(), Some(RESET));
-        // The owner's export from before it applied the Reset.
-        catalog.record(entry(5, &[0, 1], 5_000));
+        // The owner's export from before it applied the Reset (a release
+        // that records lineage: never Reset).
+        catalog.record(BackupEntry {
+            reset_lineage_ms: Some(0),
+            ..entry(5, &[0, 1], 5_000)
+        });
         for layer in 0..3 {
             assert_eq!(catalog.latest_for_layer(layer), None, "layer {layer}");
         }
@@ -4497,21 +5178,36 @@ mod tests {
         assert_eq!(catalog.primary(3), None);
         assert!(catalog.seed_placement(3).is_empty());
         assert_eq!(catalog.worst_age_ms(3, 6_000), (None, vec![0, 1, 2]));
-        // A node without live state is loaded from the held payload (and
-        // rebuilds it as the Reset did): nothing from before the Reset.
-        let (source, ..) = issued(plan_load(&input(
-            &[0, 1],
-            &[],
-            None,
-            None,
-            Some(&catalog),
-            6_000,
-        )));
+        assert_eq!(catalog.uncertain_entries().count(), 0);
+        // A node without live state is loaded from the held payload, which
+        // it rebuilds as the Reset did: nothing from before the Reset.
+        let (source, reason, ..) = {
+            let (source, _, reason, warning) = issued(plan_load(&input(
+                &[0, 1],
+                &[],
+                None,
+                None,
+                Some(&catalog),
+                6_000,
+            )));
+            (source, reason, warning)
+        };
         assert_eq!(source, PlannedSource::Held);
+        let capable = ResetTarget {
+            capable: true,
+            lineage: None,
+        };
+        assert_eq!(
+            catalog.reset_load(reason, &source, &[0, 1], capable),
+            ResetLoad::Send {
+                reset: RESET,
+                mode: ResetHoldMode::Predates
+            }
+        );
 
         // The first backup of the state the Reset built.
         catalog.record(BackupEntry {
-            reset_lineage_ms: RESET,
+            reset_lineage_ms: Some(RESET),
             ..entry(6, &[0, 1], 6_000)
         });
         assert_eq!(catalog.latest_for_layer(0).map(|entry| entry.seq), Some(6));
@@ -4521,7 +5217,7 @@ mod tests {
         );
         assert_eq!(catalog.latest_for_layer(2), None, "layer 2 not yet");
         assert_eq!(catalog.primary(3).map(|entry| entry.seq), Some(6));
-        let (source, ..) = issued(plan_load(&input(
+        let (source, _, reason, _) = issued(plan_load(&input(
             &[0, 1],
             &[],
             None,
@@ -4530,15 +5226,84 @@ mod tests {
             7_000,
         )));
         assert_eq!(seq_of(&source), Some(6));
+        assert_eq!(
+            catalog.reset_load(reason, &source, &[0, 1], capable),
+            ResetLoad::Send {
+                reset: RESET,
+                mode: ResetHoldMode::ByLineage
+            }
+        );
+        // A forced restore is adopted; a node that cannot hold to the
+        // Reset gets nothing, nor a placement-only change to state whose
+        // lineage it does not report.
+        assert_eq!(
+            catalog.reset_load(LoadReason::ForcedRestore, &source, &[0, 1], capable),
+            ResetLoad::Send {
+                reset: RESET,
+                mode: ResetHoldMode::Adopt
+            }
+        );
+        assert!(matches!(
+            catalog.reset_load(
+                reason,
+                &source,
+                &[0, 1],
+                ResetTarget {
+                    capable: false,
+                    lineage: Some(RESET)
+                }
+            ),
+            ResetLoad::Hold(_)
+        ));
+        assert!(matches!(
+            catalog.reset_load(
+                LoadReason::KeepLiveState,
+                &PlannedSource::PlacementOnly,
+                &[0, 1],
+                capable
+            ),
+            ResetLoad::Hold(_)
+        ));
+        assert_eq!(
+            catalog.reset_load(
+                LoadReason::KeepLiveState,
+                &PlannedSource::PlacementOnly,
+                &[0, 1],
+                ResetTarget {
+                    capable: true,
+                    lineage: Some(1)
+                }
+            ),
+            ResetLoad::Send {
+                reset: RESET,
+                mode: ResetHoldMode::ByLineage
+            }
+        );
         // Backups from before it keep their generations until newer ones
         // replace them, as after a New (a forced restore may undo it).
         catalog.prune(DEFAULT_GENERATIONS, &HashSet::new());
         assert!(catalog.entry(5).is_some() && catalog.entry(4).is_some());
 
-        // A later Reset replaces that backup too.
-        catalog.reset_issued_at_ms = 8_000;
+        // A later Reset replaces that backup too, and is stamped above
+        // every lineage the backups record.
+        catalog.reset = issued_reset(8_000, catalog.next_seq);
         assert_eq!(catalog.latest_for_layer(0), None);
         assert_eq!(catalog.next_reset_floor(), 8_001);
+        catalog.reset = ResetStatus::None;
+        catalog.record(BackupEntry {
+            reset_lineage_ms: Some(9_000),
+            ..entry(7, &[0, 1], 7_000)
+        });
+        assert_eq!(catalog.next_reset_floor(), 9_001);
+        // With no Reset in force a load carries none; a payload's state
+        // that records no lineage is then taken as never Reset.
+        assert_eq!(
+            catalog.reset_load(reason, &source, &[0, 1], capable),
+            ResetLoad::Send {
+                reset: 0,
+                mode: ResetHoldMode::Predates
+            }
+        );
     }
 
     /// Follow-up 9: a warm copy is never refreshed from a backup of the
@@ -4557,8 +5322,11 @@ mod tests {
             1_000,
         )));
         let fp = Some(record.fingerprint);
-        catalog.reset_issued_at_ms = RESET;
-        catalog.record(entry(2, &[0, 1], 2_000));
+        catalog.reset = issued_reset(RESET, catalog.next_seq);
+        catalog.record(BackupEntry {
+            reset_lineage_ms: Some(0),
+            ..entry(2, &[0, 1], 2_000)
+        });
         let later = 1_000 + 1_800_000;
         assert_eq!(
             plan_load(&input(&all, &all, Some(&record), fp, Some(&catalog), later)),
@@ -4568,7 +5336,7 @@ mod tests {
             "its copy is kept"
         );
         catalog.record(BackupEntry {
-            reset_lineage_ms: RESET,
+            reset_lineage_ms: Some(RESET),
             ..entry(3, &[0, 1], 3_000)
         });
         let (source, _, reason, _) = issued(plan_load(&input(
@@ -4585,46 +5353,101 @@ mod tests {
         );
     }
 
-    /// Follow-up 9: a New, a configuration update or an import lifts the
-    /// Reset in force, even issued by an orchestrator whose clock is behind
-    /// the Reset's stamp; a later Reset is stamped above both.
+    /// Review finding 6: a New, a configuration update or an import lifts
+    /// the Reset in force without moving the replacement time to the
+    /// Reset's stamp. A stamp from an orchestrator whose clock ran ahead
+    /// would otherwise make every load a later orchestrator issues look
+    /// superseded, and be reissued every pass. A later Reset is still
+    /// stamped above both, and the lift survives a restart.
     #[test]
-    fn a_replacement_lifts_a_reset_whatever_the_clock_says() {
+    fn a_replacement_lifts_a_reset_without_moving_the_replacement_time() {
         let root = std::env::temp_dir().join(format!("nm-reset-lift-{}", fastrand::u64(..)));
-        let (mut store, errors) =
-            OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        let config = OwnerBackupConfig::with_root(root.clone());
+        let (mut store, errors) = OwnerBackupStore::open(config.clone());
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(store.next_reset_floor("net"), 1);
-        store.note_reset("net", 9_000);
-        assert_eq!(store.reset_in_force("net"), Some(9_000));
-        assert_eq!(store.next_reset_floor("net"), 9_001);
-        let _ = store.mark_replaced("net", 5_000);
+        // A Reset stamped far ahead of this orchestrator's clock.
+        let marker = record_reset_marker(
+            &root,
+            &ResetMarker::recorded("net", 9_000_000, "ahead", 1, 0),
+        )
+        .unwrap();
+        let settled = store.note_reset(&marker);
+        assert!(
+            settle_reset_marker(&root, "net", 9_000_000, &ResetSettlement::Issued(settled))
+                .unwrap()
+        );
+        assert_eq!(store.reset_in_force("net"), Some(9_000_000));
+        assert_eq!(store.next_reset_floor("net"), 9_000_001);
+        store
+            .mark_replaced("net", 5_000)
+            .expect("catalog write")
+            .write()
+            .unwrap();
         assert_eq!(store.reset_in_force("net"), None);
         let catalog = &store.catalogs["net"];
-        assert!(catalog.replaced_at_ms >= 9_000);
-        assert_eq!(catalog.next_reset_floor(), catalog.replaced_at_ms + 1);
-        // An unreadable marker's Reset is lifted too, and stamps nothing.
-        store.note_reset("other", RESET_UNKNOWN);
-        assert_eq!(store.reset_in_force("other"), Some(RESET_UNKNOWN));
-        assert_eq!(store.next_reset_floor("other"), 1);
-        let _ = store.mark_replaced("other", 5_000);
-        assert_eq!(store.reset_in_force("other"), None);
-        assert_eq!(store.catalogs["other"].replaced_at_ms, 5_000);
+        assert_eq!(catalog.replaced_at_ms, 5_000, "never raised to the stamp");
+        assert_eq!(catalog.reset, ResetStatus::Lifted { stamp: 9_000_000 });
+        // A load this orchestrator issues after the replacement is current.
+        assert!(!catalog.superseded(6_000));
+        assert!(catalog.superseded(4_000));
+        assert_eq!(catalog.next_reset_floor(), 9_000_001);
+        // The marker says it was lifted: a restarted orchestrator agrees.
+        let (store, errors) = OwnerBackupStore::open(config.clone());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(store.reset_in_force("net"), None);
+        assert_eq!(store.catalogs["net"].replaced_at_ms, 5_000);
+        assert_eq!(store.next_reset_floor("net"), 9_000_001);
+        assert!(!store.catalogs["net"].superseded(6_000));
+
+        // A replacement an older release wrote (it knows no marker) lifts
+        // it too: the catalog's replacement is later than the marker's.
+        write_reset_marker(&root, &issued_marker("old", 7_000, 1)).unwrap();
+        let mut replaced = BackupCatalog::new("old");
+        replaced.replaced_at_ms = 3_000;
+        save_catalog(&root, &replaced).unwrap();
+        let (store, _) = OwnerBackupStore::open(config.clone());
+        assert_eq!(store.reset_in_force("old"), None);
+        assert_eq!(store.next_reset_floor("old"), 7_001);
+
+        // A marker that cannot be read is lifted, and stamps a floor.
+        save_catalog(&root, &BackupCatalog::new("other")).unwrap();
+        std::fs::write(reset_marker_path(&root, "other"), "{ not json").unwrap();
+        let (mut other, _) = OwnerBackupStore::open(config.clone());
+        assert!(matches!(
+            other.catalogs["other"].reset,
+            ResetStatus::Unknown(_)
+        ));
+        other
+            .mark_replaced("other", 5_000)
+            .expect("catalog write")
+            .write()
+            .unwrap();
+        assert_eq!(other.reset_in_force("other"), None);
+        assert_eq!(other.reset_hold("other"), None);
+        assert_eq!(other.catalogs["other"].replaced_at_ms, 5_000);
+        let (other, errors) = OwnerBackupStore::open(config);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(other.reset_hold("other"), None);
+        assert_eq!(other.next_reset_floor("other"), 5_001);
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Follow-up 9: the Reset marker is written beside the catalog, never
-    /// in it, and read with it: an orchestrator that takes over from the
-    /// store knows the Reset, also of a network with no backup yet. One
-    /// that cannot be read fails closed.
+    /// Review finding 1: the Reset marker is written beside the catalog,
+    /// never in it, and read with it: an orchestrator that takes over from
+    /// the store knows the Reset, also of a network with no backup yet. A
+    /// transient read error is retried; one that persists, or a marker that
+    /// does not decode, leaves the Reset not known: every load of the
+    /// network is held (none is stamped, so none rebuilds anything),
+    /// nothing is pruned, and once it reads again it is in force.
     #[test]
-    fn a_reset_marker_survives_a_restart_and_an_unreadable_one_fails_closed() {
+    fn a_reset_marker_not_read_holds_its_loads_until_it_is_read() {
         let root = std::env::temp_dir().join(format!("nm-reset-marker-{}", fastrand::u64(..)));
         let config = OwnerBackupConfig::with_root(root.clone());
         save_catalog(&root, &catalog(vec![entry(1, &[0], 1_000)])).unwrap();
-        let path = write_reset_marker(&root, &ResetMarker::new("net", 2_000, "orch")).unwrap();
+        let path = write_reset_marker(&root, &issued_marker("net", 2_000, 2)).unwrap();
         assert_eq!(path, reset_marker_path(&root, "net"));
-        write_reset_marker(&root, &ResetMarker::new("fresh", 3_000, "orch")).unwrap();
+        write_reset_marker(&root, &issued_marker("fresh", 3_000, 1)).unwrap();
 
         let (store, errors) = OwnerBackupStore::open(config.clone());
         assert!(errors.is_empty(), "{errors:?}");
@@ -4633,13 +5456,7 @@ mod tests {
         assert_eq!(store.reset_in_force("fresh"), Some(3_000));
         assert!(store.catalogs["fresh"].entries.is_empty());
         let read = read_catalog(&root, "net").unwrap().unwrap();
-        assert_eq!(read.reset_issued_at_ms, 2_000);
-        assert_eq!(
-            read_catalog(&root, "fresh")
-                .unwrap()
-                .map(|c| c.reset_issued_at_ms),
-            Some(3_000)
-        );
+        assert_eq!(read.reset_in_force(), Some(2_000));
         // A catalog write never carries it, nor drops it.
         save_catalog(&root, &store.catalogs["net"]).unwrap();
         let text = std::fs::read_to_string(catalog_path(&root, "net")).unwrap();
@@ -4648,55 +5465,359 @@ mod tests {
             read_catalog(&root, "net")
                 .unwrap()
                 .unwrap()
-                .reset_issued_at_ms,
-            2_000
+                .reset_in_force(),
+            Some(2_000)
         );
 
-        // Unreadable: the start waits, and an open store fails closed.
+        // A transient error (an NFS EIO) is retried.
+        read_faults::inject(&path, STORE_READ_ATTEMPTS - 1);
+        let (store, errors) = OwnerBackupStore::open(config.clone());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(read_faults::pending(&path), 0);
+        assert_eq!(store.reset_in_force("net"), Some(2_000));
+
+        // One that persists: not known, never a guess.
+        read_faults::inject(&path, u32::MAX);
+        let (mut store, errors) = OwnerBackupStore::open(config.clone());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let catalog = &store.catalogs["net"];
+        assert!(matches!(catalog.reset, ResetStatus::Unknown(_)));
+        assert_eq!(catalog.reset_in_force(), None);
+        assert!(catalog.reset_hold().is_some());
+        assert!(store.reset_hold("net").is_some());
+        let target = ResetTarget {
+            capable: true,
+            lineage: Some(2_000),
+        };
+        for (reason, source) in [
+            (LoadReason::Restore, PlannedSource::Held),
+            (
+                LoadReason::Restore,
+                PlannedSource::Backup(entry(1, &[0], 1_000)),
+            ),
+            (LoadReason::KeepLiveState, PlannedSource::PlacementOnly),
+            (LoadReason::AdoptLiveState, PlannedSource::PlacementOnly),
+            (
+                LoadReason::ForcedRestore,
+                PlannedSource::Backup(entry(1, &[0], 1_000)),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    store.reset_load("net", reason, &source, &[0], target),
+                    ResetLoad::Hold(_)
+                ),
+                "{reason:?} {source:?}"
+            );
+        }
+        // Nothing of it is pruned meanwhile.
+        let catalog = store.catalogs.get_mut("net").unwrap();
+        for seq in 2..6 {
+            catalog.record(BackupEntry {
+                reset_lineage_ms: Some(2_000),
+                ..entry(seq, &[0], seq * 1_000)
+            });
+        }
+        assert!(catalog.prune(1, &HashSet::new()).is_empty());
+        // Read again once it reads: in force, nothing guessed meanwhile.
+        read_faults::inject(&path, 0);
+        let read = read_catalog(&root, "net").unwrap().unwrap();
+        assert_eq!(read.reset_in_force(), Some(2_000));
+
+        // A marker that does not decode, or names another network, is as
+        // unknown: the network's start goes on, its loads hold.
         std::fs::write(&path, "{ not json").unwrap();
         assert!(matches!(
-            read_catalog(&root, "net"),
-            Err(CatalogUnavailable::Undecodable(_))
+            read_catalog(&root, "net").unwrap().unwrap().reset,
+            ResetStatus::Unknown(_)
         ));
-        assert!(matches!(
-            startup_restore_path(&config, "net"),
-            Err(CatalogUnavailable::Undecodable(_))
-        ));
-        let (store, errors) = OwnerBackupStore::open(config.clone());
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(store.reset_in_force("net"), Some(RESET_UNKNOWN));
-        assert_eq!(store.catalogs["net"].latest_for_layer(0), None);
-        // Another network's marker is as unusable.
-        write_reset_marker(&root, &ResetMarker::new("other", 2_000, "orch")).unwrap();
+        assert!(startup_restore_path(&config, "net").is_ok());
+        write_reset_marker(&root, &issued_marker("other", 2_000, 1)).unwrap();
         std::fs::rename(
             reset_marker_path(&root, "other"),
             reset_marker_path(&root, "net"),
         )
         .unwrap();
-        assert!(read_catalog(&root, "net").is_err());
-        let (mut store, _) = OwnerBackupStore::open(config.clone());
-        assert_eq!(store.reset_in_force("net"), Some(RESET_UNKNOWN));
+        let (store, _) = OwnerBackupStore::open(config.clone());
+        assert!(store.reset_hold("net").is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
-        // A replacement lifts it, and its catalog write replaces the
-        // unreadable marker, so the orchestrator that takes over sees the
-        // Reset lifted too.
-        let write = store.mark_replaced("net", 5_000).expect("catalog write");
-        assert_eq!(store.reset_in_force("net"), None);
-        write.write().unwrap();
+    /// Review finding 3: a catalog that cannot be read is never replaced
+    /// by an empty one in the store (the first backup would write it over
+    /// the real catalog: its entries, replacement and applied forced
+    /// restores). A transient error is retried; one that persists skips
+    /// the directory, as before Resets were recorded, and holds it: the
+    /// network's loads hold until it is read again.
+    #[test]
+    fn an_unreadable_catalog_is_held_never_replaced_by_an_empty_one() {
+        let root = std::env::temp_dir().join(format!("nm-catalog-held-{}", fastrand::u64(..)));
+        let config = OwnerBackupConfig::with_root(root.clone());
+        let mut real = catalog(vec![entry(1, &[0], 1_000), entry(2, &[0], 2_000)]);
+        real.replaced_at_ms = 500;
+        real.forced_restores.push(AppliedForcedRestore {
+            node: "node-1".to_owned(),
+            seq: 1,
+            applied_at_ms: 1_500,
+            sha256: None,
+            import: None,
+        });
+        save_catalog(&root, &real).unwrap();
+        // Issued after the replacement at 500 (which it records).
+        let marker =
+            ResetMarker::recorded("net", 1_200, "orch", 2, 500).issued(2, real.replaced_at_ms);
+        write_reset_marker(&root, &marker).unwrap();
+        let path = catalog_path(&root, "net");
+
+        read_faults::inject(&path, STORE_READ_ATTEMPTS - 1);
         let (store, errors) = OwnerBackupStore::open(config.clone());
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(store.reset_in_force("net"), None);
-        assert_eq!(store.catalogs["net"].replaced_at_ms, 5_000);
-        assert_eq!(store.next_reset_floor("net"), 5_001);
-        // It replaces only an unreadable marker: a Reset recorded meanwhile
-        // is kept.
+        assert_eq!(store.catalogs["net"].entries.len(), 2, "retried");
+
+        read_faults::inject(&path, u32::MAX);
+        let (mut store, errors) = OwnerBackupStore::open(config.clone());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(!store.catalogs.contains_key("net"), "no empty catalog");
+        assert!(store.reset_held_dirs.contains_key(&safe_name("net")));
+        assert!(store.reset_hold("net").is_some());
+        assert!(matches!(
+            store.reset_load(
+                "net",
+                LoadReason::Restore,
+                &PlannedSource::Held,
+                &[0],
+                ResetTarget {
+                    capable: true,
+                    lineage: Some(0)
+                }
+            ),
+            ResetLoad::Hold(_)
+        ));
+        assert!(matches!(
+            read_catalog(&root, "net"),
+            Err(CatalogUnavailable::Unreadable(_))
+        ));
+        // Nothing is written over it meanwhile.
+        assert!(store.catalog_write("net").is_none());
+        // Read again: registered, no longer held; the real catalog intact.
+        read_faults::inject(&path, 0);
+        let read = read_catalog_dir(&root, &safe_name("net")).unwrap().unwrap();
+        assert!(store.install_reread_catalog(&safe_name("net"), read));
+        assert!(store.reset_held_dirs.is_empty());
+        assert_eq!(store.reset_hold("net"), None);
+        let catalog = &store.catalogs["net"];
+        assert_eq!(catalog.entries.len(), 2);
+        assert_eq!(catalog.replaced_at_ms, 500);
+        assert_eq!(catalog.forced_restores.len(), 1);
+        assert_eq!(catalog.reset_in_force(), Some(1_200));
+
+        // A catalog that does not decode beside a marker is held too; one
+        // without a marker is skipped and reported, as before.
         std::fs::write(&path, "{ not json").unwrap();
+        let loaded = load_catalogs_holding(&root);
+        assert!(loaded.held.contains_key(&safe_name("net")));
+        std::fs::remove_file(reset_marker_path(&root, "net")).unwrap();
+        let loaded = load_catalogs_holding(&root);
+        assert!(loaded.held.is_empty() && loaded.catalogs.is_empty());
+        assert_eq!(loaded.errors.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 4 (catalogs): a release that predates lineage drops
+    /// it when it rewrites the catalog. Rolled forward, the backups it
+    /// dropped it from (and any it wrote) are not known to descend from the
+    /// Reset or predate it: they are kept, never pruned, and no load of
+    /// their layers restores or rebuilds anything, rather than all of them
+    /// counting as older than the Reset and being wiped. The backups from
+    /// before the Reset are still told by their sequence. And fields a newer
+    /// release wrote are kept when this one rewrites the catalog.
+    #[test]
+    fn a_catalog_an_older_release_rewrote_holds_rather_than_wipes() {
+        const RESET: u64 = 3_000;
+        let root = std::env::temp_dir().join(format!("nm-catalog-older-{}", fastrand::u64(..)));
+        let config = OwnerBackupConfig::with_root(root.clone());
+        let mut written = catalog(vec![entry(1, &[0], 1_000)]);
+        write_reset_marker(&root, &issued_marker("net", RESET, written.next_seq)).unwrap();
+        for seq in 2..4 {
+            written.record(BackupEntry {
+                reset_lineage_ms: Some(RESET),
+                ..entry(seq, &[0], seq * 1_000)
+            });
+        }
+        save_catalog(&root, &written).unwrap();
+        let (store, _) = OwnerBackupStore::open(config.clone());
+        assert_eq!(
+            store.catalogs["net"].latest_for_layer(0).map(|e| e.seq),
+            Some(3)
+        );
+        // The older release's rewrite: no lineage, and its own backup.
+        let mut older: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(catalog_path(&root, "net")).unwrap()).unwrap();
+        for entry in older["entries"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("reset_lineage_ms");
+        }
+        older["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(entry(4, &[0], 4_000)).unwrap());
+        older["next_seq"] = 5.into();
+        std::fs::write(catalog_path(&root, "net"), older.to_string()).unwrap();
+
         let (mut store, _) = OwnerBackupStore::open(config.clone());
-        let write = store.mark_replaced("net", 6_000).expect("catalog write");
-        write_reset_marker(&root, &ResetMarker::new("net", 7_000, "orch")).unwrap();
-        write.write().unwrap();
-        let (store, _) = OwnerBackupStore::open(config);
-        assert_eq!(store.reset_in_force("net"), Some(7_000));
+        let catalog = store.catalogs.get_mut("net").unwrap();
+        assert_eq!(catalog.reset_in_force(), Some(RESET));
+        assert_eq!(
+            catalog
+                .uncertain_entries()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert_eq!(
+            catalog.lineage_of(catalog.entry(1).unwrap()),
+            Some(ResetLineage::Predates)
+        );
+        assert_eq!(catalog.latest_for_layer(0), None);
+        let target = ResetTarget {
+            capable: true,
+            lineage: Some(RESET),
+        };
+        assert!(matches!(
+            catalog.reset_load(LoadReason::Restore, &PlannedSource::Held, &[0], target),
+            ResetLoad::Hold(_)
+        ));
+        // A newer backup of the state the Reset built does not lift the
+        // hold over the older ones, nor do they get pruned.
+        for seq in 5..9 {
+            catalog.record(BackupEntry {
+                reset_lineage_ms: Some(RESET),
+                ..entry(seq, &[0], seq * 1_000)
+            });
+        }
+        let newest = catalog.entry(8).unwrap().clone();
+        assert_eq!(
+            catalog.reset_load(
+                LoadReason::Restore,
+                &PlannedSource::Backup(newest.clone()),
+                &[0],
+                target
+            ),
+            ResetLoad::Send {
+                reset: RESET,
+                mode: ResetHoldMode::ByLineage
+            },
+            "newer than every backup of a lineage not known"
+        );
+        let dropped = catalog.prune(1, &HashSet::new());
+        assert!(
+            dropped.iter().all(|e| ![2, 3, 4].contains(&e.seq)),
+            "{dropped:?}"
+        );
+        for seq in [2, 3, 4, 8] {
+            assert!(catalog.entry(seq).is_some(), "{seq}");
+        }
+
+        // Fields a newer release wrote are kept.
+        let mut newer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(catalog_path(&root, "net")).unwrap()).unwrap();
+        newer["future_catalog_field"] = "kept".into();
+        newer["entries"][0]["future_entry_field"] = 7.into();
+        std::fs::write(catalog_path(&root, "net"), newer.to_string()).unwrap();
+        let read = read_catalog(&root, "net").unwrap().unwrap();
+        save_catalog(&root, &read).unwrap();
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(catalog_path(&root, "net")).unwrap()).unwrap();
+        assert_eq!(rewritten["future_catalog_field"], "kept");
+        assert_eq!(rewritten["entries"][0]["future_entry_field"], 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 2 (markers): a Reset is recorded before any node is
+    /// sent it, keeping the marker it replaced, then settled exactly once:
+    /// issued, or withdrawn (the marker it replaced put back). A settle
+    /// never lands over anything that replaced the recorded marker (a
+    /// settle already made, a lift, a later Reset). One never settled holds
+    /// the network's loads on the next start until it is known.
+    #[test]
+    fn a_recorded_reset_is_settled_once_and_never_over_a_later_one() {
+        let root = std::env::temp_dir().join(format!("nm-reset-settle-{}", fastrand::u64(..)));
+        let read = || read_reset_marker(&network_dir(&root, "net"), Some("net")).unwrap();
+        // Over none: withdrawn, removed.
+        let first =
+            record_reset_marker(&root, &ResetMarker::recorded("net", 1_000, "o", 1, 0)).unwrap();
+        assert_eq!(
+            (first.state, first.previous.as_ref()),
+            (ResetMarkerState::Recorded, None)
+        );
+        assert!(settle_reset_marker(&root, "net", 1_000, &ResetSettlement::Withdrawn).unwrap());
+        assert_eq!(read(), None);
+        // Over an issued Reset: withdrawn, that one is back.
+        write_reset_marker(&root, &issued_marker("net", 2_000, 1)).unwrap();
+        let second =
+            record_reset_marker(&root, &ResetMarker::recorded("net", 3_000, "o", 4, 0)).unwrap();
+        assert_eq!(
+            second.previous.as_ref().map(|p| p.reset_issued_at_ms),
+            Some(2_000)
+        );
+        let (store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert!(matches!(
+            store.catalogs["net"].reset,
+            ResetStatus::Recorded(_)
+        ));
+        assert!(store.reset_hold("net").is_some());
+        assert!(matches!(
+            store.reset_load(
+                "net",
+                LoadReason::KeepLiveState,
+                &PlannedSource::PlacementOnly,
+                &[0],
+                ResetTarget {
+                    capable: true,
+                    lineage: Some(2_000)
+                }
+            ),
+            ResetLoad::Hold(_)
+        ));
+        assert!(settle_reset_marker(&root, "net", 3_000, &ResetSettlement::Withdrawn).unwrap());
+        assert_eq!(read(), Some(issued_marker("net", 2_000, 1)));
+        // Issued: settled once; a later withdrawal finds nothing to settle.
+        let third =
+            record_reset_marker(&root, &ResetMarker::recorded("net", 4_000, "o", 5, 0)).unwrap();
+        let issued = third.issued(6, 0);
+        assert!(
+            settle_reset_marker(
+                &root,
+                "net",
+                4_000,
+                &ResetSettlement::Issued(issued.clone())
+            )
+            .unwrap()
+        );
+        assert!(!settle_reset_marker(&root, "net", 4_000, &ResetSettlement::Withdrawn).unwrap());
+        assert_eq!(read(), Some(issued));
+        // Lifted meanwhile, or a later Reset recorded: nothing is settled.
+        let fourth =
+            record_reset_marker(&root, &ResetMarker::recorded("net", 5_000, "o", 7, 0)).unwrap();
+        assert!(lift_reset_marker(&root, &ResetMarker::lifted("net", 5_000, 9)).unwrap());
+        assert!(
+            !settle_reset_marker(
+                &root,
+                "net",
+                5_000,
+                &ResetSettlement::Issued(fourth.issued(7, 0))
+            )
+            .unwrap()
+        );
+        assert_eq!(read().map(|m| m.state), Some(ResetMarkerState::Lifted));
+        record_reset_marker(&root, &ResetMarker::recorded("net", 6_000, "o", 7, 9)).unwrap();
+        assert!(!lift_reset_marker(&root, &ResetMarker::lifted("net", 5_500, 9)).unwrap());
+        assert!(!settle_reset_marker(&root, "net", 5_000, &ResetSettlement::Withdrawn).unwrap());
+        assert_eq!(read().map(|m| m.reset_issued_at_ms), Some(6_000));
+        // Never recorded over a marker that cannot be read.
+        std::fs::write(reset_marker_path(&root, "net"), "{ not json").unwrap();
+        assert!(
+            record_reset_marker(&root, &ResetMarker::recorded("net", 7_000, "o", 7, 9)).is_err()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4709,8 +5830,8 @@ mod tests {
     fn a_retired_networks_reset_marker_is_never_read() {
         let root = std::env::temp_dir().join(format!("nm-reset-retired-{}", fastrand::u64(..)));
         save_catalog(&root, &catalog(vec![entry(1, &[0], 1_000)])).unwrap();
-        let marker = write_reset_marker(&root, &ResetMarker::new("net", 2_000, "orch")).unwrap();
-        write_reset_marker(&root, &ResetMarker::new("fresh", 3_000, "orch")).unwrap();
+        let marker = write_reset_marker(&root, &issued_marker("net", 2_000, 2)).unwrap();
+        write_reset_marker(&root, &issued_marker("fresh", 3_000, 1)).unwrap();
         assert_eq!(load_catalogs(&root).0.len(), 2);
         // Retired: the tombstone (here unreadable, which retires as well),
         // then the catalog renamed.
@@ -4719,9 +5840,10 @@ mod tests {
         }
         assert!(retire_catalog(&root, &safe_name("net")).unwrap());
         let retired = || {
-            let (catalogs, errors) = load_catalogs(&root);
-            assert!(catalogs.is_empty(), "{catalogs:?}");
-            assert!(errors.is_empty(), "{errors:?}");
+            let loaded = load_catalogs_holding(&root);
+            assert!(loaded.catalogs.is_empty(), "{:?}", loaded.catalogs);
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert!(loaded.held.is_empty(), "{:?}", loaded.held);
             assert_eq!(read_catalog(&root, "net").unwrap(), None);
             assert_eq!(read_catalog(&root, "fresh").unwrap(), None);
         };
@@ -4734,13 +5856,14 @@ mod tests {
     /// Follow-up 9: after a Reset, a restarted orchestrator holds the
     /// newest backup of the state it built; before there is one, the newest
     /// backup since the last replacement, for its configuration only (its
-    /// loads rebuild), never the configured file.
+    /// loads rebuild), never the configured file. The lineage is read from
+    /// each file; one that records none is not known.
     #[test]
     fn a_restart_after_a_reset_holds_a_backup_of_its_state_or_of_its_configuration() {
         let root = std::env::temp_dir().join(format!("nm-reset-startup-{}", fastrand::u64(..)));
         std::fs::create_dir_all(&root).unwrap();
         let config = OwnerBackupConfig::with_root(root.clone());
-        let register = |name: &str, lineage: u64, now_ms: u64| {
+        let register = |name: &str, lineage: Option<u64>, now_ms: u64| {
             let mut runner = crate::runner::Runner::new(
                 crate::config::LIFParams::default(),
                 crate::config::STDPParams::default(),
@@ -4755,25 +5878,41 @@ mod tests {
             assert_eq!(entry.reset_lineage_ms, lineage, "read from the file");
             entry
         };
-        let first = register("first", 0, 1_000);
-        let before = register("before", 0, 2_000);
-        write_reset_marker(&root, &ResetMarker::new("net", 3_000, "orch")).unwrap();
+        let first = register("first", None, 1_000);
+        let before = register("before", Some(0), 2_000);
+        write_reset_marker(&root, &issued_marker("net", 3_000, before.seq + 1)).unwrap();
         // An export from before the owner applied it: not held as state.
-        let late = register("late", 0, 4_000);
+        let late = register("late", Some(0), 4_000);
         assert!(late.seq > before.seq && first.seq < before.seq);
         assert_eq!(
             startup_restore_path(&config, "net"),
             Ok(Some(entry_path(&root, "net", &late))),
             "the newest since the last replacement, for its configuration"
         );
-        let after = register("after", 3_000, 5_000);
-        let newer_late = register("newer-late", 0, 6_000);
+        let after = register("after", Some(3_000), 5_000);
+        let newer_late = register("newer-late", Some(0), 6_000);
         assert!(newer_late.seq > after.seq);
         assert_eq!(
             startup_restore_path(&config, "net"),
             Ok(Some(entry_path(&root, "net", &after))),
             "the backup of the state the Reset built"
         );
+        // A file that records no lineage written since: not known.
+        let unknown = register("unknown", None, 7_000);
+        let catalog = read_catalog(&root, "net").unwrap().unwrap();
+        assert_eq!(
+            catalog
+                .uncertain_entries()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            vec![unknown.seq]
+        );
+        assert_eq!(
+            reread_entry_lineage(&root, "net", &unknown),
+            Ok(None),
+            "its file records none"
+        );
+        assert_eq!(reread_entry_lineage(&root, "net", &after), Ok(Some(3_000)));
         let _ = std::fs::remove_dir_all(root);
     }
 

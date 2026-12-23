@@ -1810,7 +1810,7 @@ fn unload_network_command(network_id: &str) -> NetworkCommand {
         control_issued_at_ms: 0,
         point_reconstruction: None,
         reset_issued_at_ms: 0,
-        reset_adopted: false,
+        reset_hold: 0,
     }
 }
 
@@ -2161,20 +2161,85 @@ impl PlannedBackedLoad {
     }
 }
 
-/// Follow-up 9: a load issued while a Reset of the network is in force
-/// carries it, whatever its source (the held payload, a backup, none), so
-/// the worker holds what it then runs to that Reset
-/// ([`DistributedNode::hold_shard_to_reset`]); an operator's forced restore
-/// is kept and adopted. Not part of the load fingerprint: a Reset does not
-/// change what a node reports either.
-fn hold_load_to_reset(
-    command: &mut NetworkCommand,
-    reset: Option<u64>,
+/// `NetworkCommand::reset_hold` of a [`crate::central_backup::ResetHoldMode`].
+fn proto_reset_hold(mode: crate::central_backup::ResetHoldMode) -> i32 {
+    use crate::central_backup::ResetHoldMode;
+    match mode {
+        ResetHoldMode::ByLineage => proto::ResetHold::ByLineage as i32,
+        ResetHoldMode::Adopt => proto::ResetHold::Adopt as i32,
+        ResetHoldMode::Predates => proto::ResetHold::Predates as i32,
+    }
+}
+
+/// Follow-up 9: what a load of `network_id` to `node_id` carries for the
+/// network's Reset ([`crate::central_backup::OwnerBackupStore::reset_load`]),
+/// whatever its source (the held payload, a backup, none), so the worker
+/// holds what it then runs to that Reset
+/// ([`DistributedNode::hold_shard_to_reset`]). Not part of the load
+/// fingerprint: a Reset does not change what a node reports either.
+/// `None`: the load is held, alerted once per (network, node), and the
+/// placement retries it every pass (review finding 1: a Reset not known
+/// never stamps a guess that would rebuild the shard).
+#[allow(clippy::too_many_arguments)]
+fn reset_load_for(
+    store: &mut crate::central_backup::OwnerBackupStore,
+    network_id: &str,
+    node_id: &str,
     reason: crate::central_backup::LoadReason,
-) {
-    let reset = reset.unwrap_or(0);
-    command.reset_issued_at_ms = reset;
-    command.reset_adopted = reset > 0 && reason == crate::central_backup::LoadReason::ForcedRestore;
+    source: &crate::central_backup::PlannedSource,
+    layers: &[u32],
+    target: crate::central_backup::ResetTarget,
+) -> Option<(u64, i32)> {
+    let key = (network_id.to_owned(), node_id.to_owned());
+    match store.reset_load(network_id, reason, source, layers, target) {
+        crate::central_backup::ResetLoad::Send { reset, mode } => {
+            if store.reset_hold_alerts.remove(&key) {
+                nm_log!(
+                    "[info] Network {} on {}: loads are no longer held for its Reset",
+                    network_id,
+                    node_id
+                );
+            }
+            Some((reset, proto_reset_hold(mode)))
+        }
+        crate::central_backup::ResetLoad::Hold(why) => {
+            if store.reset_hold_alerts.insert(key) {
+                nm_err!(
+                    "[alert] Network {} on {}: load held (nothing restored or rebuilt): {}",
+                    network_id,
+                    node_id,
+                    why
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Review finding 5: a load from the held payload while loads do not
+/// restore from the backups (`NM_OWNER_BACKUP_RESTORE=0`) carries the
+/// network's Reset all the same, as [`plan_backed_node_load`]'s do: a
+/// payload that predates it is rebuilt as it did. `None`: held.
+fn unbacked_reset_load(
+    store: &mut crate::central_backup::OwnerBackupStore,
+    network_id: &str,
+    node_id: &str,
+    layers: &[u32],
+    capable: bool,
+    reported: Option<&NetworkResources>,
+) -> Option<(u64, i32)> {
+    reset_load_for(
+        store,
+        network_id,
+        node_id,
+        crate::central_backup::LoadReason::Restore,
+        &crate::central_backup::PlannedSource::Held,
+        layers,
+        crate::central_backup::ResetTarget {
+            capable,
+            lineage: reported.and_then(|metrics| metrics.reset_lineage_ms),
+        },
+    )
 }
 
 /// D7: the load fingerprint a node must report for its assignment of a
@@ -2195,7 +2260,12 @@ fn plan_backed_node_load(
     queued: Option<u64>,
     copy_refresh_slot_free: bool,
     allow_placement_only: bool,
+    reset_capable: bool,
 ) -> (u64, Option<PlannedBackedLoad>) {
+    let reset_target = crate::central_backup::ResetTarget {
+        capable: reset_capable,
+        lineage: reported.and_then(|metrics| metrics.reset_lineage_ms),
+    };
     let reported_layers = reported
         .map(|metrics| {
             let mut layers = metrics
@@ -2269,6 +2339,19 @@ fn plan_backed_node_load(
         }
     };
     forget_unavailable_alert(store, network_id, node_id);
+    // Nothing is sent while the Reset, or the state this load would leave
+    // the node running, is not known; not even a forced restore's unload.
+    let Some((reset_issued_at_ms, reset_hold)) = reset_load_for(
+        store,
+        network_id,
+        node_id,
+        reason,
+        &source,
+        hosted,
+        reset_target,
+    ) else {
+        return (0, None);
+    };
     let fingerprint = record.fingerprint;
     if reason == LoadReason::ForcedRestore
         && let PlannedSource::Backup(entry) = &source
@@ -2303,7 +2386,7 @@ fn plan_backed_node_load(
                 control_issued_at_ms: 0,
                 point_reconstruction: None,
                 reset_issued_at_ms: 0,
-                reset_adopted: false,
+                reset_hold: 0,
             };
             return (fingerprint, Some(PlannedBackedLoad::plain(unload.into())));
         }
@@ -2318,7 +2401,7 @@ fn plan_backed_node_load(
             return (fingerprint, None);
         }
     }
-    let mut command = NetworkCommand {
+    let command = NetworkCommand {
         r#type: proto::network_command::CommandType::LoadNetwork as i32,
         network_id: network_id.to_owned(),
         config_json: Vec::new(),
@@ -2334,10 +2417,9 @@ fn plan_backed_node_load(
         legacy_load_memory_bytes: 0,
         control_issued_at_ms: 0,
         point_reconstruction: None,
-        reset_issued_at_ms: 0,
-        reset_adopted: false,
+        reset_issued_at_ms,
+        reset_hold,
     };
-    hold_load_to_reset(&mut command, store.reset_in_force(network_id), reason);
     let (pending, described) = match &source {
         PlannedSource::PlacementOnly => {
             let mut pending = PendingCommand::with_load_fingerprint(command, fingerprint);
@@ -8389,19 +8471,9 @@ fn next_control_stamp_above(
 }
 
 /// One Reset of a network with owner backups is recorded
-/// ([`DistributedNode::record_reset`]) and issued at a time, so they are
-/// issued in the order of their stamps.
+/// ([`DistributedNode::record_reset`]), issued and settled at a time, so
+/// they are issued in the order of their stamps.
 static RESET_ISSUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// A Reset recorded in the owner backup store before it is issued
-/// ([`DistributedNode::record_reset`]).
-#[derive(Clone, Copy, Debug)]
-struct RecordedReset {
-    /// Its `control_issued_at_ms`.
-    stamp: u64,
-    /// The network's Reset recorded before it (0: none).
-    previous: u64,
-}
 
 /// Orchestrator: [`next_control_stamp`] of a network-wide rebuild (a
 /// Reset or a New), recorded as the network's last rebuild too: only a
@@ -14400,6 +14472,12 @@ pub struct NodeState {
     /// room by the peak that node is declared ([`declared_load_model`]). A
     /// node not listed is judged as a legacy one.
     node_load_memory_models: HashMap<String, u32>,
+    /// Follow-up 9 (review finding 4): workers whose last heartbeat says
+    /// they record Reset lineage and hold loads to a Reset
+    /// (`HeartbeatRequest.reset_lineage`). While a Reset of a network is in
+    /// force no load of it goes to any other node, and no Reset of a
+    /// network another node runs is recorded.
+    node_reset_lineage: HashSet<String>,
     /// Held payloads a placement pass found to need work too heavy for the
     /// cluster lock (`DistributedNode::prepare_held_off_lock`), and the
     /// networks such work is running for.
@@ -15800,6 +15878,7 @@ fn evict_nodes(state: &mut NodeState, stale_nodes: Vec<String>, now: std::time::
         // A node that joins again declares its load path in its first
         // heartbeat; until then it is judged by the legacy one.
         state.node_load_memory_models.remove(&node_id);
+        state.node_reset_lineage.remove(&node_id);
         state.peers.remove(&node_id);
         state.clients.remove(&node_id);
         state.pending_commands.remove(&node_id);
@@ -16209,6 +16288,7 @@ fn managed_network_resource_snapshot(
             depth_reductions: network.capacity.depth_reductions,
             depth_holds: network.capacity.depth_holds,
             playing: network.playing,
+            reset_lineage_ms: network.runner.reset_lineage_ms,
             ..step_watch_resources(&network.id)
         },
         redundant_neurons,
@@ -16395,6 +16475,7 @@ impl DistributedNode {
                 unplaceable_alerts: BTreeSet::new(),
                 inline_only_nodes: HashSet::new(),
                 node_load_memory_models: HashMap::new(),
+                node_reset_lineage: HashSet::new(),
                 held_preparations_due: Vec::new(),
                 held_preparations_in_flight: HashSet::new(),
                 spread_alerts: BTreeMap::new(),
@@ -17007,7 +17088,7 @@ impl DistributedNode {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         };
         // The address is intentionally read and validated above. Keep the
         // binding in this method so a future transport adapter cannot enqueue
@@ -18795,6 +18876,9 @@ impl DistributedNode {
             let mut monitor_shutdown = shutdown.clone();
             tokio::spawn(async move {
                 loop {
+                    // Follow-up 9: Resets not known are read again, and
+                    // settled from what the nodes report.
+                    monitor.refresh_reset_state().await;
                     monitor.update_owner_backup_health().await;
                     tokio::select! {
                         _ = monitor_shutdown.changed() => {
@@ -19150,6 +19234,7 @@ impl DistributedNode {
             (!store.catalogs.contains_key(&job.network_id)).then(|| store.config.root.clone())
         };
         let mut on_disk = None;
+        let reread = unloaded_root.is_some();
         if let Some(root) = unloaded_root {
             let network_id = job.network_id.clone();
             let read = tokio::task::spawn_blocking(move || {
@@ -19182,13 +19267,22 @@ impl DistributedNode {
             return OwnerBackupStart::Done(false);
         }
         let root = store.config.root.clone();
+        if reread {
+            // Read now: no longer held, whatever it was held for.
+            let directory = crate::central_backup::safe_name(&job.network_id);
+            match on_disk {
+                Some(catalog) => {
+                    store.install_reread_catalog(&directory, catalog);
+                }
+                None => {
+                    store.reset_held_dirs.remove(&directory);
+                }
+            }
+        }
         let catalog = store
             .catalogs
             .entry(job.network_id.clone())
-            .or_insert_with(|| {
-                on_disk
-                    .unwrap_or_else(|| crate::central_backup::BackupCatalog::new(&job.network_id))
-            });
+            .or_insert_with(|| crate::central_backup::BackupCatalog::new(&job.network_id));
         let previous = catalog
             .restore_point_for(&job.layers)
             .filter(|entry| entry.source_node == job.owner)
@@ -19240,7 +19334,9 @@ impl DistributedNode {
                     let peaks = decoded.as_ref().map(|metadata| {
                         crate::central_backup::SnapshotLoadPeaks::of(metadata, bytes, build)
                     });
-                    let lineage = decoded.map_or(0, |metadata| metadata.reset_lineage_ms);
+                    // Not known when the file records none (an older
+                    // release's), or its metadata does not decode.
+                    let lineage = decoded.and_then(|metadata| metadata.reset_lineage_ms);
                     (
                         crate::central_backup::snapshot_aarnn_depth(&path),
                         peaks,
@@ -19248,9 +19344,9 @@ impl DistributedNode {
                     )
                 })
                 .await
-                .unwrap_or((None, None, 0))
+                .unwrap_or((None, None, None))
             }
-            _ => (None, None, 0),
+            _ => (None, None, None),
         };
         let written_file = matches!(transfer, Ok(Some(_))).then(|| reservation.path.clone());
         let OwnerBackupReservation {
@@ -19339,6 +19435,7 @@ impl DistributedNode {
                     load_memory_model: None,
                     point_reconstruction: None,
                     reset_lineage_ms,
+                    extra: BTreeMap::new(),
                 };
                 entry.set_load_memory(load_peaks);
                 if layers.is_empty() {
@@ -20375,7 +20472,7 @@ impl DistributedNode {
                     control_issued_at_ms,
                     point_reconstruction: None,
                     reset_issued_at_ms: 0,
-                    reset_adopted: false,
+                    reset_hold: 0,
                 };
                 match fresh_payload.as_ref() {
                     Some(fresh) => {
@@ -24174,6 +24271,12 @@ impl DistributedNode {
         let record_grace_nodes: Vec<String> = state.recently_evicted.keys().cloned().collect();
         let inline_only_nodes = state.inline_only_nodes.clone();
         let node_load_memory_models = state.node_load_memory_models.clone();
+        // Follow-up 9: nodes that hold loads to a Reset (this one does).
+        let reset_capable = {
+            let capable = state.node_reset_lineage.clone();
+            let own = state.node_id.clone();
+            move |node_id: &str| node_id == own || capable.contains(node_id)
+        };
         // The load model a node is declared its loads by.
         let declared_model_on =
             |node_id: &str| node_declared_load_model(&node_load_memory_models, node_id);
@@ -24242,8 +24345,14 @@ impl DistributedNode {
             }
         }
         // D7: with the central owner backups, each node's load is planned
-        // from the backups and the loads issued so far (plan_load).
-        let mut backed_loads = owner_backups.as_mut().filter(|store| store.restores());
+        // from the backups and the loads issued so far (plan_load). With
+        // restores off (`NM_OWNER_BACKUP_RESTORE=0`) loads come from the
+        // held payload, and still carry the network's Reset (review finding
+        // 5): `unbacked_store`.
+        let (mut backed_loads, mut unbacked_store) = match owner_backups.as_mut() {
+            Some(store) if store.restores() => (Some(store), None),
+            store => (None, store),
+        };
 
         // Protected networks first, so a large network placed in the same
         // pass knows where their primaries are (N5); then by id, so every
@@ -25183,6 +25292,7 @@ impl DistributedNode {
                         queued_load_fingerprint(pending_commands, &node_id, net_id),
                         copy_refresh_slot_free,
                         !inline_only_nodes.contains(&node_id),
+                        reset_capable(&node_id),
                     )
                 });
                 let expected_load_fingerprint = match &backed_load {
@@ -25237,7 +25347,23 @@ impl DistributedNode {
                             all_pending.push((node_id.clone(), command));
                         }
                     }
-                } else if !assignment_ready && !pending_load_exists {
+                } else if !assignment_ready
+                    && !pending_load_exists
+                    && let Some((reset_issued_at_ms, reset_hold)) =
+                        match unbacked_store.as_deref_mut() {
+                            Some(store) => unbacked_reset_load(
+                                store,
+                                net_id,
+                                &node_id,
+                                &layers,
+                                reset_capable(&node_id),
+                                runtime_metrics_snapshot
+                                    .get(net_id)
+                                    .and_then(|metrics| metrics.get(&node_id)),
+                            ),
+                            None => Some((0, 0)),
+                        }
+                {
                     let cmd = NetworkCommand {
                         r#type: proto::network_command::CommandType::LoadNetwork as i32,
                         network_id: net_id.clone(),
@@ -25254,8 +25380,8 @@ impl DistributedNode {
                         legacy_load_memory_bytes: 0,
                         control_issued_at_ms: 0,
                         point_reconstruction: None,
-                        reset_issued_at_ms: 0,
-                        reset_adopted: false,
+                        reset_issued_at_ms,
+                        reset_hold,
                     };
                     all_pending.push((
                         node_id.clone(),
@@ -25285,7 +25411,7 @@ impl DistributedNode {
                         control_issued_at_ms: 0,
                         point_reconstruction: None,
                         reset_issued_at_ms: 0,
-                        reset_adopted: false,
+                        reset_hold: 0,
                     };
                     all_pending.push((node_id_clone, stop_cmd.into()));
                 }
@@ -25579,6 +25705,7 @@ impl DistributedNode {
                             queued_load_fingerprint(pending_commands, &node_id, net_id),
                             copy_refresh_slot_free,
                             !inline_only_nodes.contains(&node_id),
+                            reset_capable(&node_id),
                         )
                     });
                     let expected_load_fingerprint = match &backed_load {
@@ -25655,7 +25782,24 @@ impl DistributedNode {
                                 all_pending.push((node_id.clone(), command));
                             }
                         }
-                    } else if !assignment_ready && !pending_load_exists && !refused_here {
+                    } else if !assignment_ready
+                        && !pending_load_exists
+                        && !refused_here
+                        && let Some((reset_issued_at_ms, reset_hold)) =
+                            match unbacked_store.as_deref_mut() {
+                                Some(store) => unbacked_reset_load(
+                                    store,
+                                    net_id,
+                                    &node_id,
+                                    &hosted_layers,
+                                    reset_capable(&node_id),
+                                    runtime_metrics_snapshot
+                                        .get(net_id)
+                                        .and_then(|metrics| metrics.get(&node_id)),
+                                ),
+                                None => Some((0, 0)),
+                            }
+                    {
                         let cmd = NetworkCommand {
                             r#type: proto::network_command::CommandType::LoadNetwork as i32,
                             network_id: net_id.clone(),
@@ -25672,8 +25816,8 @@ impl DistributedNode {
                             legacy_load_memory_bytes: 0,
                             control_issued_at_ms: 0,
                             point_reconstruction: None,
-                            reset_issued_at_ms: 0,
-                            reset_adopted: false,
+                            reset_issued_at_ms,
+                            reset_hold,
                         };
                         all_pending.push((
                             node_id.clone(),
@@ -25703,7 +25847,7 @@ impl DistributedNode {
                             control_issued_at_ms: 0,
                             point_reconstruction: None,
                             reset_issued_at_ms: 0,
-                            reset_adopted: false,
+                            reset_hold: 0,
                         };
                         all_pending.push((node_id_clone, stop_cmd.into()));
                     }
@@ -25780,7 +25924,7 @@ impl DistributedNode {
                         control_issued_at_ms: 0,
                         point_reconstruction: None,
                         reset_issued_at_ms: 0,
-                        reset_adopted: false,
+                        reset_hold: 0,
                     };
                     all_pending.push((removed_node.clone(), unload_cmd.into()));
                 }
@@ -26267,62 +26411,127 @@ impl DistributedNode {
         Some((victim, neurons))
     }
 
-    /// Records a control command this node refused, for its heartbeats
-    /// (`Resources::control_refusals`): the orchestrator stops the network
-    /// on every node, whose other shards it reset.
-    /// Orchestrator: the stamp of a Reset of `network_id` about to be
-    /// issued, recorded first in the owner backup store
-    /// ([`crate::central_backup::write_reset_marker`], blocking, off the
+    /// Orchestrator: a Reset of `network_id` about to be issued, recorded
+    /// first in the owner backup store
+    /// ([`crate::central_backup::record_reset_marker`], blocking, off the
     /// runtime and the cluster lock), as a retired network's tombstone is
-    /// before it is unloaded. From then on only backups of the state the
-    /// Reset builds are restore points, here and on any orchestrator that
-    /// takes over. `Ok(None)`: no owner backups here, nothing to record.
-    /// Refused when it cannot be written: issue nothing then. The stamp is
-    /// not the network's last rebuild until the Reset is issued with it
-    /// ([`issue_recorded_rebuild_stamp`]). Hold [`RESET_ISSUE`] from here
-    /// until it is issued.
-    async fn record_reset(&self, network_id: &str) -> Result<Option<RecordedReset>, String> {
-        let (root, marker, previous) = {
+    /// before it is unloaded, with the marker it replaces (put back should
+    /// it be withdrawn). `Ok(None)`: no owner backups here, nothing to
+    /// record. Refused, and no node is sent it, when:
+    ///
+    /// - its catalog cannot be used, or its last Reset is not known
+    ///   ([`crate::central_backup::OwnerBackupStore::reset_hold`]): the
+    ///   marker it would replace could not be put back;
+    /// - a node that runs the network does not hold loads to a Reset (an
+    ///   older release, review finding 4): it would run the state from
+    ///   before the Reset, and its backups would never count;
+    /// - it cannot be written.
+    ///
+    /// The stamp is above every Reset, replacement and lineage the backups
+    /// record and every lineage a node reports, whatever this
+    /// orchestrator's clock says. It is not the network's last rebuild until
+    /// it is issued ([`issue_recorded_rebuild_stamp`]). Hold [`RESET_ISSUE`]
+    /// from here until it is settled ([`Self::settle_reset`]).
+    async fn record_reset(
+        &self,
+        network_id: &str,
+    ) -> Result<Option<crate::central_backup::ResetMarker>, Status> {
+        let refused = |why: String| {
+            Status::failed_precondition(format!(
+                "network {network_id} is not reset: {why}; no node was sent it"
+            ))
+        };
+        let (root, marker) = {
             let mut state = self.state.write().await;
             let state = &mut *state;
             let Some(store) = state.owner_backups.as_ref() else {
                 return Ok(None);
             };
-            let stamp = next_control_stamp_above(
-                &mut state.last_control_issued_ms,
-                network_id,
-                store.next_reset_floor(network_id),
-            );
-            let previous = store
-                .catalogs
+            if let Some(hold) = store.reset_hold(network_id) {
+                return Err(refused(hold));
+            }
+            let reports = state.network_runtime_metrics.get(network_id);
+            let mut hosts = state
+                .network_registry
                 .get(network_id)
-                .map_or(0, |catalog| catalog.reset_issued_at_ms);
+                .map(|status| status.distribution.keys().cloned().collect::<BTreeSet<_>>())
+                .unwrap_or_default();
+            hosts.extend(
+                reports
+                    .into_iter()
+                    .flat_map(|reports| reports.keys().cloned()),
+            );
+            let older = hosts
+                .into_iter()
+                .filter(|node| *node != state.node_id && !state.node_reset_lineage.contains(node))
+                .collect::<Vec<_>>();
+            if !older.is_empty() {
+                return Err(refused(format!(
+                    "{older:?} run it on a release that does not hold loads to a Reset; upgrade them, or move the network off them, first"
+                )));
+            }
+            let reported = reports
+                .into_iter()
+                .flat_map(|reports| reports.values())
+                .filter_map(|report| report.reset_lineage_ms)
+                .max()
+                .unwrap_or(0);
+            let floor = store
+                .next_reset_floor(network_id)
+                .max(reported.saturating_add(1));
+            let stamp =
+                next_control_stamp_above(&mut state.last_control_issued_ms, network_id, floor);
+            let catalog = store.catalogs.get(network_id);
             (
                 store.config.root.clone(),
-                crate::central_backup::ResetMarker::new(network_id, stamp, &state.node_id),
-                previous,
+                crate::central_backup::ResetMarker::recorded(
+                    network_id,
+                    stamp,
+                    &state.node_id,
+                    catalog.map_or(1, |catalog| catalog.next_seq.max(1)),
+                    catalog.map_or(0, |catalog| catalog.replaced_at_ms),
+                ),
             )
         };
-        let stamp = marker.reset_issued_at_ms;
         tokio::task::spawn_blocking(move || {
-            crate::central_backup::write_reset_marker(&root, &marker)
+            crate::central_backup::record_reset_marker(&root, &marker)
         })
         .await
         .map_err(|error| error.to_string())
         .and_then(|written| written)
-        .map(|_| Some(RecordedReset { stamp, previous }))
+        .map(Some)
         .map_err(|error| {
-            format!(
+            Status::unavailable(format!(
                 "network {network_id} is not reset: its Reset could not be recorded in the owner backups ({error}); no node was sent it"
-            )
+            ))
         })
     }
 
-    /// A Reset [`Self::record_reset`] recorded but that was not issued: its
-    /// marker is put back as it was (none, or the previous Reset's), so it
-    /// never stands for a Reset no node was sent. An unreadable previous
-    /// marker is left replaced (it failed closed; the new one is readable).
-    async fn unrecord_reset(&self, network_id: &str, recorded: RecordedReset) {
+    /// Settle a Reset [`Self::record_reset`] recorded: `issued` (the marker
+    /// [`crate::central_backup::OwnerBackupStore::note_reset`] gave when it
+    /// was queued to the nodes), or withdrawn when it was not, so its marker
+    /// never stands for a Reset no node was sent, nor stays recorded once
+    /// it was issued. A settle that cannot be written now is retried
+    /// ([`Self::refresh_reset_state`]).
+    async fn settle_reset(
+        &self,
+        network_id: &str,
+        recorded: &crate::central_backup::ResetMarker,
+        issued: Option<crate::central_backup::ResetMarker>,
+    ) {
+        use crate::central_backup::ResetSettlement;
+        let stamp = recorded.reset_issued_at_ms;
+        let settlement = match issued {
+            Some(marker) => ResetSettlement::Issued(marker),
+            None => {
+                nm_err!(
+                    "[warn] Network {}: its Reset at {} ms was recorded and not issued: withdrawn",
+                    network_id,
+                    stamp
+                );
+                ResetSettlement::Withdrawn
+            }
+        };
         let Some(root) = self
             .state
             .read()
@@ -26333,42 +26542,440 @@ impl DistributedNode {
         else {
             return;
         };
-        if recorded.previous == crate::central_backup::RESET_UNKNOWN {
-            return;
-        }
-        let issued_by = self.state.read().await.node_id.clone();
         let network = network_id.to_owned();
-        let restored = tokio::task::spawn_blocking(move || match recorded.previous {
-            0 => crate::central_backup::remove_reset_marker(&root, &network),
-            previous => crate::central_backup::write_reset_marker(
-                &root,
-                &crate::central_backup::ResetMarker::new(&network, previous, &issued_by),
-            )
-            .map(|_| ()),
+        let write = settlement.clone();
+        let settled = tokio::task::spawn_blocking(move || {
+            crate::central_backup::settle_reset_marker(&root, &network, stamp, &write)
         })
         .await
         .map_err(|error| error.to_string())
-        .and_then(|restored| restored);
-        if let Err(error) = restored {
+        .and_then(|settled| settled);
+        if let Err(error) = settled {
             nm_err!(
-                "[alert] Network {}: a Reset recorded at {} ms was not issued and its marker could not be put back ({}): until the network is Reset or replaced, its backups from before that stamp are no restore points",
+                "[alert] Network {}: the marker of its Reset at {} ms could not be settled ({}); retried every minute (until then an orchestrator that takes over holds the network's loads until the nodes' reports tell)",
                 network_id,
-                recorded.stamp,
+                stamp,
                 error
             );
+            if let Some(store) = self.state.write().await.owner_backups.as_mut() {
+                store
+                    .reset_settlements
+                    .insert(network_id.to_owned(), (stamp, settlement));
+            }
         }
     }
 
-    /// Worker, after a load the orchestrator issued while a Reset of the
-    /// network was in force (`NetworkCommand::reset_issued_at_ms`): the
-    /// shard runs state that Reset built. State that does not descend from
-    /// it (the held payload, a node that missed or refused the Reset) is
-    /// rebuilt as the Reset did, keeping whether the network plays; a
-    /// forced restore (`adopted`) is kept as it is and taken to descend
-    /// from it. A rebuild the load budget refuses is reported as a refusal
-    /// of that Reset (the orchestrator stops the network on every node) and
-    /// the shard is stopped: it never runs state from before the Reset.
-    async fn hold_shard_to_reset(&self, network_id: &str, reset: u64, adopted: bool) {
+    /// Orchestrator, every [`OWNER_BACKUP_HEALTH_EVERY`]: what is not known
+    /// of the networks' Resets is read again, and what the nodes report
+    /// settles what it can (review findings 1 to 4). Fail closed throughout:
+    /// until a Reset is known, its network's loads hold.
+    ///
+    /// 1. Off the cluster lock: catalogs that could not be read
+    ///    ([`crate::central_backup::OwnerBackupStore::reset_held_dirs`]) and
+    ///    Reset markers that could not ([`crate::central_backup::ResetStatus::Unknown`])
+    ///    are read again; settles not yet written are written; and the
+    ///    files of backups whose lineage an older release's rewrite of the
+    ///    catalog dropped are read for it (a few a pass).
+    /// 2. A Reset recorded by an orchestrator that stopped before it
+    ///    settled it ([`crate::central_backup::ResetStatus::Recorded`]) is
+    ///    issued once any node reports state it built, or any backup is of
+    ///    it; it is withdrawn once the start's placement has run and every
+    ///    node running the network reports state from before it (none was
+    ///    sent it). Otherwise it holds.
+    /// 3. A Reset in force is delivered again to each node that reports
+    ///    state from before it and has not refused it (it missed it: an
+    ///    orchestrator restart, or an eviction, dropped its queued
+    ///    commands), with a Start when the network plays.
+    pub async fn refresh_reset_state(&self) {
+        use crate::central_backup::ResetStatus;
+        const LINEAGE_REREADS_PER_PASS: usize = 4;
+        let (root, held, unknown, settlements, rereads) = {
+            let state = self.state.read().await;
+            let Some(store) = state.owner_backups.as_ref() else {
+                return;
+            };
+            let unknown = store
+                .catalogs
+                .iter()
+                .filter(|(_, catalog)| matches!(catalog.reset, ResetStatus::Unknown(_)))
+                .map(|(network_id, _)| network_id.clone())
+                .collect::<Vec<_>>();
+            let rereads = store
+                .catalogs
+                .iter()
+                .flat_map(|(network_id, catalog)| {
+                    catalog
+                        .uncertain_entries()
+                        .filter(|entry| {
+                            !store
+                                .lineage_reread
+                                .contains(&(network_id.clone(), entry.seq))
+                        })
+                        .map(|entry| (network_id.clone(), entry.clone()))
+                })
+                .take(LINEAGE_REREADS_PER_PASS)
+                .collect::<Vec<_>>();
+            (
+                store.config.root.clone(),
+                store.reset_held_dirs.keys().cloned().collect::<Vec<_>>(),
+                unknown,
+                store.reset_settlements.clone(),
+                rereads,
+            )
+        };
+        if held.is_empty() && unknown.is_empty() && settlements.is_empty() && rereads.is_empty() {
+            self.settle_reset_state().await;
+            return;
+        }
+        let read = tokio::task::spawn_blocking(move || {
+            let held = held
+                .into_iter()
+                .map(|directory| {
+                    let read = crate::central_backup::read_catalog_dir(&root, &directory);
+                    (directory, read)
+                })
+                .collect::<Vec<_>>();
+            let unknown = unknown
+                .into_iter()
+                .map(|network_id| {
+                    let read = crate::central_backup::read_reset_marker(
+                        &crate::central_backup::network_dir(&root, &network_id),
+                        Some(&network_id),
+                    );
+                    (network_id, read)
+                })
+                .collect::<Vec<_>>();
+            let settled = settlements
+                .into_iter()
+                .map(|(network_id, (stamp, settlement))| {
+                    let written = crate::central_backup::settle_reset_marker(
+                        &root,
+                        &network_id,
+                        stamp,
+                        &settlement,
+                    );
+                    (network_id, stamp, written)
+                })
+                .collect::<Vec<_>>();
+            let rereads = rereads
+                .into_iter()
+                .map(|(network_id, entry)| {
+                    let lineage =
+                        crate::central_backup::reread_entry_lineage(&root, &network_id, &entry);
+                    (network_id, entry, lineage)
+                })
+                .collect::<Vec<_>>();
+            (held, unknown, settled, rereads)
+        })
+        .await;
+        let Ok((held, unknown, settled, rereads)) = read else {
+            return;
+        };
+        let mut writes = Vec::new();
+        {
+            let mut state = self.state.write().await;
+            let Some(store) = state.owner_backups.as_mut() else {
+                return;
+            };
+            for (directory, read) in held {
+                match read {
+                    Ok(Some(catalog)) => {
+                        let network_id = catalog.network_id.clone();
+                        if store.install_reread_catalog(&directory, catalog) {
+                            nm_log!(
+                                "[info] Owner backups of network {}: its catalog reads again and is registered",
+                                network_id
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        store.reset_held_dirs.remove(&directory);
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        if store.reset_held_dirs.get(&directory) != Some(&error) {
+                            nm_err!(
+                                "[alert] Owner backups in {}: the catalog still cannot be used ({}); its network's loads hold",
+                                directory,
+                                error
+                            );
+                            store.reset_held_dirs.insert(directory, error);
+                        }
+                    }
+                }
+            }
+            for (network_id, read) in unknown {
+                let Some(catalog) = store.catalogs.get_mut(&network_id) else {
+                    continue;
+                };
+                if !matches!(catalog.reset, ResetStatus::Unknown(_)) {
+                    continue;
+                }
+                match read {
+                    Ok(marker) => {
+                        catalog.reset = ResetStatus::of_marker(marker, catalog.replaced_at_ms);
+                        nm_log!(
+                            "[info] Network {}: its Reset marker reads again ({:?}); its loads are no longer held for it",
+                            network_id,
+                            catalog.reset
+                        );
+                    }
+                    Err(error) => catalog.reset = ResetStatus::Unknown(error.to_string()),
+                }
+            }
+            for (network_id, stamp, written) in settled {
+                match written {
+                    Ok(_) => {
+                        if store
+                            .reset_settlements
+                            .get(&network_id)
+                            .is_some_and(|(pending, _)| *pending == stamp)
+                        {
+                            store.reset_settlements.remove(&network_id);
+                        }
+                    }
+                    Err(error) => nm_err!(
+                        "[alert] Network {}: the marker of its Reset at {} ms still cannot be settled ({})",
+                        network_id,
+                        stamp,
+                        error
+                    ),
+                }
+            }
+            let mut recovered = BTreeSet::new();
+            for (network_id, read, lineage) in rereads {
+                match lineage {
+                    Ok(lineage) => {
+                        store.lineage_reread.insert((network_id.clone(), read.seq));
+                        let Some(lineage) = lineage else {
+                            continue;
+                        };
+                        let Some(entry) = store
+                            .catalogs
+                            .get_mut(&network_id)
+                            .and_then(|catalog| {
+                                catalog
+                                    .entries
+                                    .iter_mut()
+                                    .find(|entry| entry.seq == read.seq)
+                            })
+                            .filter(|entry| {
+                                entry.sha256 == read.sha256 && entry.reset_lineage_ms.is_none()
+                            })
+                        else {
+                            continue;
+                        };
+                        entry.reset_lineage_ms = Some(lineage);
+                        recovered.insert(network_id);
+                    }
+                    Err(error) => nm_err!(
+                        "[warn] Network {}: the lineage of owner backup {} cannot be read from its file ({}); retried",
+                        network_id,
+                        read.seq,
+                        error
+                    ),
+                }
+            }
+            for network_id in recovered {
+                nm_log!(
+                    "[info] Network {}: lineage its catalog had lost (an older release rewrote it) read back from its backups' files",
+                    network_id
+                );
+                writes.extend(store.catalog_write(&network_id));
+            }
+        }
+        for write in writes {
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || write.write()).await {
+                nm_err!("[alert] Owner backups: {}", error);
+            }
+        }
+        self.settle_reset_state().await;
+    }
+
+    /// Steps 2 and 3 of [`Self::refresh_reset_state`], under the cluster
+    /// lock: recorded Resets the nodes' reports settle, and Resets in force
+    /// delivered again to nodes that missed them.
+    async fn settle_reset_state(&self) {
+        use crate::central_backup::{ResetSettlement, ResetStatus};
+        let mut state = self.state.write().await;
+        let state = &mut *state;
+        let Some(store) = state.owner_backups.as_mut() else {
+            return;
+        };
+        let placed = !state.placement_hold.startup && state.placement_hold.placed;
+        let own = state.node_id.clone();
+        let capable = |node: &str| node == own || state.node_reset_lineage.contains(node);
+        let mut redeliver = Vec::new();
+        for (network_id, catalog) in store.catalogs.iter_mut() {
+            let reports = state.network_runtime_metrics.get(network_id);
+            let lineages = reports
+                .into_iter()
+                .flat_map(|reports| reports.iter())
+                .map(|(node, report)| (node.clone(), report.reset_lineage_ms))
+                .collect::<BTreeMap<_, _>>();
+            match catalog.reset.clone() {
+                ResetStatus::Recorded(marker) => {
+                    let stamp = marker.reset_issued_at_ms;
+                    let delivered = lineages
+                        .values()
+                        .any(|lineage| lineage.is_some_and(|lineage| lineage >= stamp))
+                        || catalog.entries.iter().any(|entry| {
+                            entry
+                                .reset_lineage_ms
+                                .is_some_and(|lineage| lineage >= stamp)
+                        });
+                    let hosts = state
+                        .network_registry
+                        .get(network_id)
+                        .map(|status| status.distribution.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    let not_delivered = placed
+                        && hosts.iter().all(|node| {
+                            capable(node) && lineages.get(node).is_some_and(Option::is_some)
+                        })
+                        && lineages.values().all(Option::is_some);
+                    if delivered {
+                        let issued = marker.issued(marker.catalog_seq, marker.replaced_at_ms);
+                        nm_err!(
+                            "[alert] Network {}: its Reset at {} ms, recorded by an orchestrator that stopped before it settled it, was issued (a node or backup runs its state): in force",
+                            network_id,
+                            stamp
+                        );
+                        catalog.reset = ResetStatus::Issued {
+                            stamp,
+                            catalog_seq: marker.catalog_seq,
+                        };
+                        issue_recorded_rebuild_stamp(
+                            &mut state.last_control_issued_ms,
+                            &mut state.last_rebuild_issued_ms,
+                            network_id,
+                            stamp,
+                        );
+                        store
+                            .reset_settlements
+                            .insert(network_id.clone(), (stamp, ResetSettlement::Issued(issued)));
+                    } else if not_delivered {
+                        nm_err!(
+                            "[alert] Network {}: its Reset at {} ms, recorded by an orchestrator that stopped before it settled it, was sent to no node: withdrawn",
+                            network_id,
+                            stamp
+                        );
+                        let previous = marker.previous.map(|previous| *previous);
+                        catalog.reset = ResetStatus::of_marker(previous, catalog.replaced_at_ms);
+                        store
+                            .reset_settlements
+                            .insert(network_id.clone(), (stamp, ResetSettlement::Withdrawn));
+                    }
+                }
+                ResetStatus::Issued { stamp, .. } => {
+                    let Some(status) = state.network_registry.get(network_id) else {
+                        continue;
+                    };
+                    for (node, lineage) in &lineages {
+                        let missed = lineage.is_some_and(|lineage| lineage < stamp);
+                        let refused = state
+                            .nodes
+                            .get(node)
+                            .and_then(|status| status.resources.as_ref())
+                            .is_some_and(|resources| {
+                                resources
+                                    .control_refusals
+                                    .iter()
+                                    .any(|refusal| refusal.network_id == *network_id)
+                            });
+                        let queued = state.pending_commands.get(node).is_some_and(|queue| {
+                            queue.iter().any(|pending| {
+                                let command = pending.command();
+                                command.network_id == *network_id
+                                    && command.r#type
+                                        == proto::network_command::CommandType::Reset as i32
+                                    && command.control_issued_at_ms == stamp
+                            })
+                        });
+                        if missed && !refused && !queued && capable(node) && *node != own {
+                            redeliver.push((
+                                node.clone(),
+                                network_id.clone(),
+                                stamp,
+                                status.playing,
+                                status.desired_aarnn_depth,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (node, network_id, stamp, playing, depth) in redeliver {
+            nm_err!(
+                "[warn] Network {} on {}: it reports state from before its Reset at {} ms, which it missed: sent it again",
+                network_id,
+                node,
+                stamp
+            );
+            enqueue_pending_command(
+                &mut state.pending_commands,
+                node.clone(),
+                NetworkCommand {
+                    r#type: proto::network_command::CommandType::Reset as i32,
+                    network_id: network_id.clone(),
+                    desired_aarnn_depth: depth,
+                    control_issued_at_ms: stamp,
+                    ..NetworkCommand::default()
+                },
+            );
+            if playing {
+                let issued = next_control_stamp(&mut state.last_control_issued_ms, &network_id);
+                enqueue_pending_command(
+                    &mut state.pending_commands,
+                    node,
+                    NetworkCommand {
+                        r#type: proto::network_command::CommandType::Start as i32,
+                        network_id,
+                        desired_aarnn_depth: depth,
+                        control_issued_at_ms: issued,
+                        ..NetworkCommand::default()
+                    },
+                );
+            }
+        }
+    }
+
+    /// The network's state here, as far as telling whether a load changed
+    /// it: its shard (by identity) and the load it last applied.
+    async fn loaded_state_of(&self, network_id: &str) -> (Option<usize>, Option<u64>) {
+        let state = self.state.read().await;
+        (
+            state
+                .networks
+                .get(network_id)
+                .map(|net| Arc::as_ptr(net) as usize),
+            state.network_load_fingerprints.get(network_id).copied(),
+        )
+    }
+
+    /// Worker, after a load the orchestrator issued with the network's Reset
+    /// (`NetworkCommand::reset_issued_at_ms`, `reset_hold`): the shard runs
+    /// state that Reset built, and it is rebuilt as the Reset did only when
+    /// its state positively predates it.
+    ///
+    /// - `Adopt` (an operator's forced restore): kept, and taken to descend
+    ///   from the Reset.
+    /// - `Predates` (the orchestrator knows the payload predates it): kept
+    ///   when the state loaded descends from it, otherwise rebuilt. With no
+    ///   Reset in force, state that records no lineage is taken as never
+    ///   Reset.
+    /// - `ByLineage`: kept when it descends from the Reset, rebuilt when its
+    ///   lineage is an earlier Reset's (or none ever), and stopped, never
+    ///   rebuilt, when it records no lineage (state from a snapshot an older
+    ///   release wrote): not known, so held (review finding 1).
+    ///
+    /// A rebuild keeps whether the network plays. One the load budget
+    /// refuses, and a shard held for a lineage not known, are reported as a
+    /// refusal of that Reset (the orchestrator stops the network on every
+    /// node, so the shards stay in step) and the shard is stopped: it never
+    /// runs state from before the Reset.
+    async fn hold_shard_to_reset(&self, network_id: &str, reset: u64, hold: proto::ResetHold) {
         use proto::control_update::Action;
         let Some(net_arc) = self.state.read().await.networks.get(network_id).cloned() else {
             return;
@@ -26376,47 +26983,65 @@ impl DistributedNode {
         let refused = {
             let mut net = net_arc.write().await;
             let lineage = net.runner.reset_lineage_ms;
-            if lineage == reset {
-                return;
-            }
-            if adopted {
-                nm_log!(
-                    "[info] Network {}: an operator's forced restore (state of Reset {} ms) is kept and taken as the state of its Reset at {} ms",
-                    network_id,
-                    lineage,
-                    reset
-                );
-                net.runner.reset_lineage_ms = reset;
-                return;
-            }
-            match admit_control(&net, Action::Reset) {
-                Ok(permit) => {
-                    let (playing, resource_paused) = (net.playing, net.resource_paused);
-                    apply_admitted_control(&mut net, Action::Reset, permit);
-                    net.playing = playing;
-                    net.resource_paused = resource_paused;
-                    net.runner.reset_lineage_ms = reset;
-                    lock_external_sensory_ingress(&net.external_sensory_ingress)
-                        .sync_network_metadata(&net);
-                    nm_err!(
-                        "[warn] Network {}: the state loaded here descends from Reset {} ms, not from the network's Reset at {} ms: rebuilt as that Reset did",
+            let descends = lineage.is_some_and(|lineage| lineage >= reset);
+            let rebuild = match hold {
+                _ if reset == 0 => {
+                    if hold == proto::ResetHold::Predates && lineage.is_none() {
+                        net.runner.reset_lineage_ms = Some(0);
+                    }
+                    return;
+                }
+                proto::ResetHold::Adopt => {
+                    nm_log!(
+                        "[info] Network {}: an operator's forced restore (state of Reset {:?} ms) is kept and taken as the state of its Reset at {} ms",
                         network_id,
                         lineage,
                         reset
                     );
-                    None
+                    net.runner.reset_lineage_ms = Some(reset);
+                    return;
                 }
-                Err(reason) => {
-                    net.playing = false;
-                    lock_external_sensory_ingress(&net.external_sensory_ingress)
-                        .sync_network_metadata(&net);
-                    Some(reason)
+                _ if descends => return,
+                proto::ResetHold::Predates => true,
+                proto::ResetHold::ByLineage => lineage.is_some(),
+            };
+            if !rebuild {
+                net.playing = false;
+                lock_external_sensory_ingress(&net.external_sensory_ingress)
+                    .sync_network_metadata(&net);
+                Some(format!(
+                    "the state it runs records no Reset lineage (a snapshot an older release wrote): it is not known to descend from the network's Reset at {reset} ms, so it is neither run nor rebuilt"
+                ))
+            } else {
+                match admit_control(&net, Action::Reset) {
+                    Ok(permit) => {
+                        let (playing, resource_paused) = (net.playing, net.resource_paused);
+                        apply_admitted_control(&mut net, Action::Reset, permit);
+                        net.playing = playing;
+                        net.resource_paused = resource_paused;
+                        net.runner.reset_lineage_ms = Some(reset);
+                        lock_external_sensory_ingress(&net.external_sensory_ingress)
+                            .sync_network_metadata(&net);
+                        nm_err!(
+                            "[warn] Network {}: the state loaded here descends from Reset {:?} ms, not from the network's Reset at {} ms: rebuilt as that Reset did",
+                            network_id,
+                            lineage,
+                            reset
+                        );
+                        None
+                    }
+                    Err(reason) => {
+                        net.playing = false;
+                        lock_external_sensory_ingress(&net.external_sensory_ingress)
+                            .sync_network_metadata(&net);
+                        Some(format!("it cannot be rebuilt ({reason})"))
+                    }
                 }
             }
         };
         if let Some(reason) = refused {
             nm_err!(
-                "[alert] Network {}: the state loaded here predates its Reset at {} ms and cannot be rebuilt ({}); stopped",
+                "[alert] Network {}: the state loaded here is not of its Reset at {} ms and {}; stopped",
                 network_id,
                 reset,
                 reason
@@ -26436,6 +27061,9 @@ impl DistributedNode {
         }
     }
 
+    /// Records a control command this node refused, for its heartbeats
+    /// (`Resources::control_refusals`): the orchestrator stops the network
+    /// on every node, whose other shards it reset.
     async fn note_control_refusal(
         &self,
         command: &NetworkCommand,
@@ -26806,16 +27434,32 @@ impl DistributedNode {
             );
             return;
         }
-        if cmd_type == CommandType::LoadNetwork && cmd.reset_issued_at_ms > 0 {
+        if cmd_type == CommandType::LoadNetwork
+            && (cmd.reset_issued_at_ms > 0 || cmd.reset_hold == proto::ResetHold::Predates as i32)
+        {
             // Issued while a Reset of the network is in force: whatever the
-            // load leaves this shard running, it runs state that Reset built.
+            // load leaves this shard running, it runs state that Reset built
+            // (or, with none in force, state the orchestrator knows is not
+            // of one).
             let network_id = cmd.network_id.clone();
-            let (reset, adopted) = (cmd.reset_issued_at_ms, cmd.reset_adopted);
+            let (reset, hold) = (cmd.reset_issued_at_ms, cmd.reset_hold);
+            let before = self.loaded_state_of(&network_id).await;
             let mut load = cmd;
             load.reset_issued_at_ms = 0;
-            load.reset_adopted = false;
+            load.reset_hold = proto::ResetHold::ByLineage as i32;
             Box::pin(self.handle_command(load)).await;
-            self.hold_shard_to_reset(&network_id, reset, adopted).await;
+            // A load that changed nothing here (refused, failed, or the
+            // same one again) leaves the state the orchestrator did not
+            // judge: it is held by its own lineage only.
+            let applied = self.loaded_state_of(&network_id).await != before;
+            let hold = match proto::ResetHold::try_from(hold) {
+                Ok(proto::ResetHold::Adopt) => proto::ResetHold::Adopt,
+                Ok(proto::ResetHold::Predates) if applied || reset == 0 => {
+                    proto::ResetHold::Predates
+                }
+                _ => proto::ResetHold::ByLineage,
+            };
+            self.hold_shard_to_reset(&network_id, reset, hold).await;
             return;
         }
         if cmd_type == CommandType::ActivateStableWorker {
@@ -27594,14 +28238,27 @@ impl DistributedNode {
                     let mut refused = None;
                     {
                         let mut net = net_arc.write().await;
-                        if let Some(action) = control_action_from_command(cmd_type) {
+                        // The same Reset again (the orchestrator delivers a
+                        // Reset again to a node that reports state from
+                        // before it): this shard already runs the state it
+                        // built, which is not rebuilt twice.
+                        let reset_again = cmd_type == CommandType::Reset
+                            && cmd.control_issued_at_ms > 0
+                            && net.runner.reset_lineage_ms == Some(cmd.control_issued_at_ms);
+                        if reset_again {
+                            nm_log!(
+                                "[info] Network {}: Reset at {} ms already applied here",
+                                cmd.network_id,
+                                cmd.control_issued_at_ms
+                            );
+                        } else if let Some(action) = control_action_from_command(cmd_type) {
                             if let Err(error) = apply_control_to_managed_network(&mut net, action) {
                                 nm_err!("[alert] {error}");
                                 refused = Some(error);
                             } else if cmd_type == CommandType::Reset {
                                 // The state is the Reset's: its backups are
                                 // restore points while it is in force.
-                                net.runner.reset_lineage_ms = cmd.control_issued_at_ms;
+                                net.runner.reset_lineage_ms = Some(cmd.control_issued_at_ms);
                             }
                             lock_external_sensory_ingress(&net.external_sensory_ingress)
                                 .sync_network_metadata(&net);
@@ -29320,6 +29977,11 @@ impl DistributedNeuromorphic for DistributedNode {
             state
                 .node_load_memory_models
                 .insert(req.node_id.clone(), req.load_memory_model);
+            if req.reset_lineage {
+                state.node_reset_lineage.insert(req.node_id.clone());
+            } else {
+                state.node_reset_lineage.remove(&req.node_id);
+            }
             // Every fingerprint of the live state each of this node's records
             // describes: a placement-only load is delivered while the worker
             // reports any of them (an earlier change may have applied).
@@ -29837,7 +30499,7 @@ impl DistributedNeuromorphic for DistributedNode {
                 }
             }
         }
-        let mut req = request.into_inner();
+        let req = request.into_inner();
         let network_id = req.network_id.clone();
         let retire = match req.update.as_ref() {
             Some(proto::network_update_request::Update::Control(control))
@@ -29868,434 +30530,24 @@ impl DistributedNeuromorphic for DistributedNode {
                 .await
                 .map(Response::new);
         }
-        // A Reset of a network this node runs is admitted here, before any
-        // node is sent it: refused, no shard is reset and they stay in step.
-        let mut local_reset_permit = None;
-        if let Some(proto::network_update_request::Update::Control(control)) = req.update.as_ref()
-            && control.action == proto::control_update::Action::Reset as i32
-        {
-            let local = self.state.read().await.networks.get(&network_id).cloned();
-            if let Some(net_arc) = local {
-                let net = net_arc.read().await;
-                local_reset_permit = admit_control(&net, proto::control_update::Action::Reset)
-                    .map_err(|error| {
-                        nm_err!("[alert] {error}; no node was sent the Reset");
-                        Status::resource_exhausted(error)
-                    })?;
-            }
-        }
-        // Then it is recorded, if this orchestrator keeps owner backups,
-        // before any node is sent it (`record_reset`): refused, nothing
-        // changes.
         let is_reset = matches!(
             req.update.as_ref(),
             Some(proto::network_update_request::Update::Control(control))
                 if control.action == proto::control_update::Action::Reset as i32
         );
-        let _reset_issue = match is_reset {
-            true => Some(RESET_ISSUE.lock().await),
-            false => None,
-        };
-        let recorded_reset = match is_reset {
-            true => self.record_reset(&network_id).await.map_err(|error| {
-                nm_err!("[alert] {error}");
-                Status::unavailable(error)
-            })?,
-            false => None,
-        };
-        let mut issued_reset = None;
-        // The payload is taken out of the request and prepared and validated
-        // before the cluster lock is taken: under it only cached projections
-        // are read and the prepared payload is published (see
-        // `HeldNetworkPayload`). Even freeing the request's copy of a 330 MB
-        // checkpoint under the lock took 17 ms. A payload that cannot be
-        // prepared or decoded is refused and the network keeps its state:
-        // it never falls back to a fresh network.
-        let config_update_payload = match req.update.as_mut() {
-            Some(proto::network_update_request::Update::Config(config_update))
-                if !config_update.config_json.is_empty() =>
-            {
-                let bytes = std::mem::take(&mut config_update.config_json);
-                let payload = String::from_utf8(bytes)
-                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-                let requested = HeldNetworkPayload::prepare_off_lock(payload)
-                    .await
-                    .map_err(Status::internal)?;
-                self.plan_config_update(&network_id, requested).await?
-            }
-            _ => None,
-        };
-        let mut state = self.state.write().await;
-        if let Some(planned) = config_update_payload.as_ref()
-            && !held_entry_unchanged(&state, &network_id, planned.replaces.as_ref())
-        {
-            return Err(Status::aborted(format!(
-                "the held state of network '{network_id}' changed while this update was prepared; nothing was changed, send it again"
-            )));
+        if is_reset {
+            // Review finding 2: a Reset runs as its own task, as a retire
+            // does: a caller that goes away (a client timeout or cancel
+            // drops the RPC handler) never leaves it recorded and neither
+            // issued nor withdrawn.
+            let node = self.clone();
+            return tokio::spawn(async move { node.reset_network_to_completion(req).await })
+                .await
+                .map_err(|error| Status::internal(format!("the Reset task failed: {error}")))?;
         }
-
-        if !state.is_orchestrator {
-            // Workers have no management authority. Commands must be
-            // authorised and recorded by the orchestrator, then delivered
-            // through the existing fenced heartbeat command queue. This
-            // closes the direct worker mutation bypass during management
-            // cutover and prevents a forged worker address from controlling a
-            // local shard.
-            return Err(Status::permission_denied(
-                "management mutations are orchestrator-only",
-            ));
-        }
-
-        let mut commands_to_send = Vec::new();
-        let mut local_control: Option<proto::control_update::Action> = None;
-        let mut local_net_arc: Option<Arc<RwLock<ManagedNetwork>>> = None;
-        let mut needs_rebalance = false;
-        let local_net_arc_candidate = state.networks.get(&network_id).cloned();
-
-        let response = {
-            let (
-                network_registry,
-                network_snapshots,
-                pending_commands,
-                last_deployment_transition,
-                owner_backups,
-                last_control_issued_ms,
-                last_rebuild_issued_ms,
-            ) = {
-                let state = &mut *state;
-                (
-                    &mut state.network_registry,
-                    &mut state.network_snapshots,
-                    &mut state.pending_commands,
-                    &mut state.last_deployment_transition,
-                    &mut state.owner_backups,
-                    &mut state.last_control_issued_ms,
-                    &mut state.last_rebuild_issued_ms,
-                )
-            };
-            if let Some(net_status) = network_registry.get_mut(&network_id) {
-                if let Some(update) = req.update {
-                    match update {
-                        proto::network_update_request::Update::Config(c) => {
-                            if let Some(planned) = config_update_payload.as_ref() {
-                                let update_payload = &planned.payload;
-                                let effective = &update_payload.held;
-                                let previous_deployment = network_status_deployment(
-                                    network_snapshots,
-                                    &network_id,
-                                    &net_status.config_json,
-                                )
-                                .unwrap_or_default();
-                                let next_deployment = effective.deployment().unwrap_or_default();
-                                let live_transition_requested =
-                                    previous_deployment != next_deployment;
-                                let network_is_live = local_net_arc_candidate.is_some()
-                                    || !net_status.distribution.is_empty();
-                                let manual_transition_allowed = previous_deployment
-                                    .allows_live_transition()
-                                    || next_deployment.allows_live_transition();
-                                if live_transition_requested
-                                    && network_is_live
-                                    && !manual_transition_allowed
-                                {
-                                    return Err(Status::failed_precondition(format!(
-                                        "live deployment transition for '{}' requires deployment.transition_policy.allow_live_transition=true",
-                                        network_id
-                                    )));
-                                }
-                                net_status.config_json = effective.status_config_json().to_owned();
-                                // Every node is sent the operator's payload,
-                                // as before D7 (owner backups older than this
-                                // are no restore points).
-                                mark_network_replaced(owner_backups, &network_id);
-                                sync_network_status_deployment(net_status, &next_deployment);
-                                if let (true, Some(net_cfg)) =
-                                    (update_payload.decodes, effective.network_config())
-                                {
-                                    net_status.num_layers =
-                                        configured_execution_layer_count(net_cfg);
-                                    network_snapshots
-                                        .insert_held(network_id.clone(), Arc::clone(effective));
-                                    // Snapshot imports should be redistributed across all active nodes.
-                                    needs_rebalance = true;
-                                    // Not a rebuild that supersedes a
-                                    // refused Reset: the refusing node may
-                                    // keep its shard (the same biology, a
-                                    // failed import, or no room for the
-                                    // load), so the refusal still stops the
-                                    // network (`note_control_refusals`).
-                                } else if let Some(net_cfg) = effective.bare_config() {
-                                    // Keep layer metadata in sync for config-only updates too.
-                                    let updated_layers = configured_execution_layer_count(net_cfg);
-                                    if updated_layers > 0 && updated_layers != net_status.num_layers
-                                    {
-                                        net_status.num_layers = updated_layers;
-                                        needs_rebalance = true;
-                                    }
-                                    // Avoid stale snapshot reuse after switching to config-only payloads.
-                                    network_snapshots.remove(&network_id);
-                                } else {
-                                    // Unknown payload shape: clear stale snapshots to avoid replaying old topology.
-                                    network_snapshots.remove(&network_id);
-                                }
-                                if live_transition_requested {
-                                    needs_rebalance = true;
-                                    let transition_record = DeploymentTransitionRecord {
-                                        observed_at: std::time::Instant::now(),
-                                        ts_ms: unix_timestamp_ms_now(),
-                                        reason: format!(
-                                            "manual deployment transition: {} -> {}",
-                                            deployment_modes_label(&previous_deployment),
-                                            deployment_modes_label(&next_deployment)
-                                        ),
-                                        source: "manual".to_string(),
-                                    };
-                                    sync_network_status_transition(
-                                        net_status,
-                                        Some(&transition_record),
-                                    );
-                                    last_deployment_transition
-                                        .insert(network_id.clone(), transition_record);
-                                }
-                            }
-                            if !c.neuron_model.is_empty() {
-                                net_status.neuron_model = c.neuron_model.clone();
-                            }
-                            if !c.learning_rule.is_empty() {
-                                net_status.learning_rule = c.learning_rule.clone();
-                            }
-
-                            // Prepare commands for all nodes in the distribution
-                            for (node_id, range) in &net_status.distribution {
-                                let redundant = range.backup_layers.clone();
-
-                                let cmd = NetworkCommand {
-                                    r#type: proto::network_command::CommandType::LoadNetwork as i32,
-                                    network_id: network_id.clone(),
-                                    config_json: Vec::new(),
-                                    layers: hosted_layers_for_assignment(&range.layers, &redundant),
-                                    redundant_layers: redundant,
-                                    desired_aarnn_depth: net_status.desired_aarnn_depth,
-                                    neuron_model: c.neuron_model.clone(),
-                                    learning_rule: c.learning_rule.clone(),
-                                    payload_bytes: 0,
-                                    load_fingerprint: 0,
-                                    load_memory_bytes: 0,
-                                    load_memory_model: 0,
-                                    legacy_load_memory_bytes: 0,
-                                    control_issued_at_ms: 0,
-                                    point_reconstruction: None,
-                                    reset_issued_at_ms: 0,
-                                    reset_adopted: false,
-                                };
-                                // The payload is shared with every queued
-                                // command, never copied into them.
-                                let pending = match config_update_payload.as_ref() {
-                                    Some(planned) => {
-                                        let update_payload = &planned.payload;
-                                        let fingerprint =
-                                            update_payload.held.load_command_fingerprint(
-                                                &cmd.layers,
-                                                &cmd.redundant_layers,
-                                                cmd.desired_aarnn_depth,
-                                                &cmd.neuron_model,
-                                                &cmd.learning_rule,
-                                            );
-                                        PendingCommand::with_held_payload(
-                                            cmd,
-                                            Arc::clone(&update_payload.held),
-                                            fingerprint,
-                                        )
-                                    }
-                                    None => PendingCommand::from(cmd),
-                                };
-                                commands_to_send.push((node_id.clone(), pending));
-                            }
-                        }
-                        proto::network_update_request::Update::Control(c) => {
-                            let action = proto::control_update::Action::try_from(c.action)
-                                .map_err(|_| Status::invalid_argument("invalid control action"))?;
-                            let cmd_type = command_type_from_action(action);
-
-                            match action {
-                                proto::control_update::Action::Start
-                                | proto::control_update::Action::Repeat => {
-                                    net_status.playing = true;
-                                }
-                                proto::control_update::Action::Stop
-                                | proto::control_update::Action::Reset
-                                | proto::control_update::Action::New => {
-                                    net_status.playing = false;
-                                }
-                                proto::control_update::Action::Retire => {
-                                    return Err(Status::internal(
-                                        "a retire is handled before the cluster lock is taken",
-                                    ));
-                                }
-                            }
-
-                            local_control = Some(action);
-                            local_net_arc = local_net_arc_candidate.clone();
-
-                            if matches!(action, proto::control_update::Action::New) {
-                                let model = NeuronModel::from_str(&net_status.neuron_model)
-                                    .unwrap_or(NeuronModel::Aarnn);
-                                let learning = Learning::from_str(&net_status.learning_rule)
-                                    .unwrap_or(Learning::Aarnn);
-                                let (fresh_cfg, fresh_json) = fresh_single_neuron_snapshot(
-                                    net_status.desired_aarnn_depth,
-                                    model,
-                                    learning,
-                                )
-                                .map_err(|e| {
-                                    Status::internal(format!("new network failed: {}", e))
-                                })?;
-                                // A single-neuron checkpoint: small enough
-                                // to prepare here.
-                                let fresh = Arc::new(HeldNetworkPayload::prepare(fresh_json));
-                                net_status.config_json = fresh.status_config_json().to_owned();
-                                net_status.num_layers =
-                                    configured_execution_layer_count(&fresh_cfg);
-                                // `New` replaces the biological state, so
-                                // reset its published dimension together with
-                                // the fresh snapshot. Rebalance will preserve
-                                // this value across the subsequent worker
-                                // command/heartbeat interval.
-                                net_status.total_neurons = fresh.configured_total_neurons();
-                                if net_status.neuron_model.is_empty() {
-                                    net_status.neuron_model = model.to_str().to_string();
-                                }
-                                if net_status.learning_rule.is_empty() {
-                                    net_status.learning_rule = learning.to_str().to_string();
-                                }
-                                network_snapshots.insert_held(network_id.clone(), fresh);
-                                mark_network_replaced(owner_backups, &network_id);
-                                sync_network_status_deployment(net_status, &fresh_cfg.deployment);
-                                sync_network_status_transition(net_status, None);
-                                last_deployment_transition.remove(&network_id);
-                                needs_rebalance = true;
-                                // Placement loads the fresh network on every
-                                // node: a rebuild, which supersedes a
-                                // refused Reset here. Its loads are
-                                // placement's, not stamped, so a refusing
-                                // worker keeps reporting the refusal until
-                                // its window ends (`ShardRebuild`): a
-                                // failover within it stops the network
-                                // again, with an alert.
-                                next_rebuild_stamp(
-                                    last_control_issued_ms,
-                                    last_rebuild_issued_ms,
-                                    &network_id,
-                                );
-                            } else {
-                                let recorded = recorded_reset.map(|recorded| recorded.stamp);
-                                let control_issued_at_ms = match (action, recorded) {
-                                    (proto::control_update::Action::Reset, Some(stamp)) => {
-                                        // Recorded: in force from now on.
-                                        if let Some(store) = owner_backups.as_mut() {
-                                            store.note_reset(&network_id, stamp);
-                                        }
-                                        nm_log!(
-                                            "[info] Network {} Reset at {} ms: owner backups of its earlier state are no longer restore points, and nodes hold what they load to its state",
-                                            network_id,
-                                            stamp
-                                        );
-                                        issue_recorded_rebuild_stamp(
-                                            last_control_issued_ms,
-                                            last_rebuild_issued_ms,
-                                            &network_id,
-                                            stamp,
-                                        )
-                                    }
-                                    (proto::control_update::Action::Reset, None) => {
-                                        next_rebuild_stamp(
-                                            last_control_issued_ms,
-                                            last_rebuild_issued_ms,
-                                            &network_id,
-                                        )
-                                    }
-                                    _ => next_control_stamp(last_control_issued_ms, &network_id),
-                                };
-                                if action == proto::control_update::Action::Reset {
-                                    issued_reset = Some(control_issued_at_ms);
-                                }
-                                for (node_id, _range) in &net_status.distribution {
-                                    let cmd = NetworkCommand {
-                                        r#type: cmd_type as i32,
-                                        network_id: network_id.clone(),
-                                        config_json: Vec::new(),
-                                        layers: Vec::new(),
-                                        redundant_layers: Vec::new(),
-                                        desired_aarnn_depth: net_status.desired_aarnn_depth,
-                                        neuron_model: String::new(),
-                                        learning_rule: String::new(),
-                                        payload_bytes: 0,
-                                        load_fingerprint: 0,
-                                        load_memory_bytes: 0,
-                                        load_memory_model: 0,
-                                        legacy_load_memory_bytes: 0,
-                                        control_issued_at_ms,
-                                        point_reconstruction: None,
-                                        reset_issued_at_ms: 0,
-                                        reset_adopted: false,
-                                    };
-                                    commands_to_send
-                                        .push((node_id.clone(), PendingCommand::from(cmd)));
-                                }
-                            }
-                        }
-                        _ => {
-                            nm_log!("[warn] Unsupported network update type");
-                        }
-                    }
-                }
-
-                // Apply all pending commands
-                for (node_id, cmd) in commands_to_send {
-                    enqueue_pending_command(pending_commands, node_id, cmd);
-                }
-
-                Ok(Response::new(NetworkUpdateResponse {
-                    success: true,
-                    ..Default::default()
-                }))
-            } else {
-                Err(Status::not_found("Network not found"))
-            }
-        };
-        drop(state);
-        if let Some(recorded) = recorded_reset
-            && issued_reset.is_none()
-        {
-            // Recorded but not issued (the network went meanwhile).
-            self.unrecord_reset(&network_id, recorded).await;
-        }
-
-        if let (Some(net_arc), Some(action)) = (local_net_arc, local_control) {
-            let mut net = net_arc.write().await;
-            let applied = match local_reset_permit.take() {
-                Some(permit) => {
-                    apply_admitted_control(&mut net, action, Some(permit));
-                    Ok(())
-                }
-                // Not admitted above (no local copy then, or not a Reset).
-                None => apply_control_to_managed_network(&mut net, action),
-            };
-            if let Err(error) = applied {
-                nm_err!("[alert] {error}");
-                return Err(Status::resource_exhausted(error));
-            }
-            if let Some(stamp) = issued_reset {
-                net.runner.reset_lineage_ms = stamp;
-            }
-            lock_external_sensory_ingress(&net.external_sensory_ingress)
-                .sync_network_metadata(&net);
-        }
-        if needs_rebalance {
-            self.rebalance_networks().await;
-        }
-
-        response
+        let mut issued = None;
+        self.apply_network_update(req, None, None, &mut issued)
+            .await
     }
 
     async fn get_system_status(
@@ -31245,6 +31497,452 @@ impl DistributedNeuromorphic for DistributedNode {
     }
 }
 
+impl DistributedNode {
+    /// A Reset ([`Self::update_network`]), to completion: admitted on this
+    /// node (if it runs the network), recorded in the owner backups before
+    /// any node is sent it ([`Self::record_reset`]), issued, then settled
+    /// in its marker: issued, or withdrawn when it was not issued (the
+    /// network went meanwhile, or this node is no longer the orchestrator).
+    /// A settle that cannot be written is retried
+    /// ([`Self::refresh_reset_state`]); should this orchestrator stop first,
+    /// the one that reads the store finds it recorded and holds the
+    /// network's loads until the nodes' reports tell.
+    async fn reset_network_to_completion(
+        &self,
+        req: NetworkUpdateRequest,
+    ) -> Result<Response<NetworkUpdateResponse>, Status> {
+        let network_id = req.network_id.clone();
+        // A Reset of a network this node runs is admitted here, before any
+        // node is sent it: refused, no shard is reset and they stay in step.
+        let mut local_reset_permit = None;
+        let local = self.state.read().await.networks.get(&network_id).cloned();
+        if let Some(net_arc) = local {
+            let net = net_arc.read().await;
+            local_reset_permit = admit_control(&net, proto::control_update::Action::Reset)
+                .map_err(|error| {
+                    nm_err!("[alert] {error}; no node was sent the Reset");
+                    Status::resource_exhausted(error)
+                })?;
+        }
+        // Then it is recorded, if this orchestrator keeps owner backups,
+        // before any node is sent it (`record_reset`): refused, nothing
+        // changes.
+        let _reset_issue = RESET_ISSUE.lock().await;
+        let recorded = self.record_reset(&network_id).await.inspect_err(|status| {
+            nm_err!("[alert] {}", status.message());
+        })?;
+        let mut issued = None;
+        let response = self
+            .apply_network_update(req, local_reset_permit, recorded.as_ref(), &mut issued)
+            .await;
+        if let Some(recorded) = recorded {
+            self.settle_reset(&network_id, &recorded, issued).await;
+        }
+        response
+    }
+
+    /// [`Self::update_network`] of anything but a retire, once authorised.
+    /// A Reset recorded beforehand (`recorded_reset`) is noted as issued
+    /// here, under the cluster lock that queues it to the nodes, and the
+    /// marker that settles it is left in `issued`.
+    async fn apply_network_update(
+        &self,
+        mut req: NetworkUpdateRequest,
+        mut local_reset_permit: Option<crate::node_loads::LoadPermit>,
+        recorded_reset: Option<&crate::central_backup::ResetMarker>,
+        issued: &mut Option<crate::central_backup::ResetMarker>,
+    ) -> Result<Response<NetworkUpdateResponse>, Status> {
+        let network_id = req.network_id.clone();
+        let mut issued_reset = None;
+        // The payload is taken out of the request and prepared and validated
+        // before the cluster lock is taken: under it only cached projections
+        // are read and the prepared payload is published (see
+        // `HeldNetworkPayload`). Even freeing the request's copy of a 330 MB
+        // checkpoint under the lock took 17 ms. A payload that cannot be
+        // prepared or decoded is refused and the network keeps its state:
+        // it never falls back to a fresh network.
+        let config_update_payload = match req.update.as_mut() {
+            Some(proto::network_update_request::Update::Config(config_update))
+                if !config_update.config_json.is_empty() =>
+            {
+                let bytes = std::mem::take(&mut config_update.config_json);
+                let payload = String::from_utf8(bytes)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                let requested = HeldNetworkPayload::prepare_off_lock(payload)
+                    .await
+                    .map_err(Status::internal)?;
+                self.plan_config_update(&network_id, requested).await?
+            }
+            _ => None,
+        };
+        let mut state = self.state.write().await;
+        if let Some(planned) = config_update_payload.as_ref()
+            && !held_entry_unchanged(&state, &network_id, planned.replaces.as_ref())
+        {
+            return Err(Status::aborted(format!(
+                "the held state of network '{network_id}' changed while this update was prepared; nothing was changed, send it again"
+            )));
+        }
+
+        if !state.is_orchestrator {
+            // Workers have no management authority. Commands must be
+            // authorised and recorded by the orchestrator, then delivered
+            // through the existing fenced heartbeat command queue. This
+            // closes the direct worker mutation bypass during management
+            // cutover and prevents a forged worker address from controlling a
+            // local shard.
+            return Err(Status::permission_denied(
+                "management mutations are orchestrator-only",
+            ));
+        }
+
+        let mut commands_to_send = Vec::new();
+        let mut local_control: Option<proto::control_update::Action> = None;
+        let mut local_net_arc: Option<Arc<RwLock<ManagedNetwork>>> = None;
+        let mut needs_rebalance = false;
+        let local_net_arc_candidate = state.networks.get(&network_id).cloned();
+
+        let response = {
+            let (
+                network_registry,
+                network_snapshots,
+                pending_commands,
+                last_deployment_transition,
+                owner_backups,
+                last_control_issued_ms,
+                last_rebuild_issued_ms,
+            ) = {
+                let state = &mut *state;
+                (
+                    &mut state.network_registry,
+                    &mut state.network_snapshots,
+                    &mut state.pending_commands,
+                    &mut state.last_deployment_transition,
+                    &mut state.owner_backups,
+                    &mut state.last_control_issued_ms,
+                    &mut state.last_rebuild_issued_ms,
+                )
+            };
+            if let Some(net_status) = network_registry.get_mut(&network_id) {
+                if let Some(update) = req.update {
+                    match update {
+                        proto::network_update_request::Update::Config(c) => {
+                            if let Some(planned) = config_update_payload.as_ref() {
+                                let update_payload = &planned.payload;
+                                let effective = &update_payload.held;
+                                let previous_deployment = network_status_deployment(
+                                    network_snapshots,
+                                    &network_id,
+                                    &net_status.config_json,
+                                )
+                                .unwrap_or_default();
+                                let next_deployment = effective.deployment().unwrap_or_default();
+                                let live_transition_requested =
+                                    previous_deployment != next_deployment;
+                                let network_is_live = local_net_arc_candidate.is_some()
+                                    || !net_status.distribution.is_empty();
+                                let manual_transition_allowed = previous_deployment
+                                    .allows_live_transition()
+                                    || next_deployment.allows_live_transition();
+                                if live_transition_requested
+                                    && network_is_live
+                                    && !manual_transition_allowed
+                                {
+                                    return Err(Status::failed_precondition(format!(
+                                        "live deployment transition for '{}' requires deployment.transition_policy.allow_live_transition=true",
+                                        network_id
+                                    )));
+                                }
+                                net_status.config_json = effective.status_config_json().to_owned();
+                                // Every node is sent the operator's payload,
+                                // as before D7 (owner backups older than this
+                                // are no restore points).
+                                mark_network_replaced(owner_backups, &network_id);
+                                sync_network_status_deployment(net_status, &next_deployment);
+                                if let (true, Some(net_cfg)) =
+                                    (update_payload.decodes, effective.network_config())
+                                {
+                                    net_status.num_layers =
+                                        configured_execution_layer_count(net_cfg);
+                                    network_snapshots
+                                        .insert_held(network_id.clone(), Arc::clone(effective));
+                                    // Snapshot imports should be redistributed across all active nodes.
+                                    needs_rebalance = true;
+                                    // Not a rebuild that supersedes a
+                                    // refused Reset: the refusing node may
+                                    // keep its shard (the same biology, a
+                                    // failed import, or no room for the
+                                    // load), so the refusal still stops the
+                                    // network (`note_control_refusals`).
+                                } else if let Some(net_cfg) = effective.bare_config() {
+                                    // Keep layer metadata in sync for config-only updates too.
+                                    let updated_layers = configured_execution_layer_count(net_cfg);
+                                    if updated_layers > 0 && updated_layers != net_status.num_layers
+                                    {
+                                        net_status.num_layers = updated_layers;
+                                        needs_rebalance = true;
+                                    }
+                                    // Avoid stale snapshot reuse after switching to config-only payloads.
+                                    network_snapshots.remove(&network_id);
+                                } else {
+                                    // Unknown payload shape: clear stale snapshots to avoid replaying old topology.
+                                    network_snapshots.remove(&network_id);
+                                }
+                                if live_transition_requested {
+                                    needs_rebalance = true;
+                                    let transition_record = DeploymentTransitionRecord {
+                                        observed_at: std::time::Instant::now(),
+                                        ts_ms: unix_timestamp_ms_now(),
+                                        reason: format!(
+                                            "manual deployment transition: {} -> {}",
+                                            deployment_modes_label(&previous_deployment),
+                                            deployment_modes_label(&next_deployment)
+                                        ),
+                                        source: "manual".to_string(),
+                                    };
+                                    sync_network_status_transition(
+                                        net_status,
+                                        Some(&transition_record),
+                                    );
+                                    last_deployment_transition
+                                        .insert(network_id.clone(), transition_record);
+                                }
+                            }
+                            if !c.neuron_model.is_empty() {
+                                net_status.neuron_model = c.neuron_model.clone();
+                            }
+                            if !c.learning_rule.is_empty() {
+                                net_status.learning_rule = c.learning_rule.clone();
+                            }
+
+                            // Prepare commands for all nodes in the distribution
+                            for (node_id, range) in &net_status.distribution {
+                                let redundant = range.backup_layers.clone();
+
+                                let cmd = NetworkCommand {
+                                    r#type: proto::network_command::CommandType::LoadNetwork as i32,
+                                    network_id: network_id.clone(),
+                                    config_json: Vec::new(),
+                                    layers: hosted_layers_for_assignment(&range.layers, &redundant),
+                                    redundant_layers: redundant,
+                                    desired_aarnn_depth: net_status.desired_aarnn_depth,
+                                    neuron_model: c.neuron_model.clone(),
+                                    learning_rule: c.learning_rule.clone(),
+                                    payload_bytes: 0,
+                                    load_fingerprint: 0,
+                                    load_memory_bytes: 0,
+                                    load_memory_model: 0,
+                                    legacy_load_memory_bytes: 0,
+                                    control_issued_at_ms: 0,
+                                    point_reconstruction: None,
+                                    reset_issued_at_ms: 0,
+                                    reset_hold: 0,
+                                };
+                                // The payload is shared with every queued
+                                // command, never copied into them.
+                                let pending = match config_update_payload.as_ref() {
+                                    Some(planned) => {
+                                        let update_payload = &planned.payload;
+                                        let fingerprint =
+                                            update_payload.held.load_command_fingerprint(
+                                                &cmd.layers,
+                                                &cmd.redundant_layers,
+                                                cmd.desired_aarnn_depth,
+                                                &cmd.neuron_model,
+                                                &cmd.learning_rule,
+                                            );
+                                        PendingCommand::with_held_payload(
+                                            cmd,
+                                            Arc::clone(&update_payload.held),
+                                            fingerprint,
+                                        )
+                                    }
+                                    None => PendingCommand::from(cmd),
+                                };
+                                commands_to_send.push((node_id.clone(), pending));
+                            }
+                        }
+                        proto::network_update_request::Update::Control(c) => {
+                            let action = proto::control_update::Action::try_from(c.action)
+                                .map_err(|_| Status::invalid_argument("invalid control action"))?;
+                            let cmd_type = command_type_from_action(action);
+
+                            match action {
+                                proto::control_update::Action::Start
+                                | proto::control_update::Action::Repeat => {
+                                    net_status.playing = true;
+                                }
+                                proto::control_update::Action::Stop
+                                | proto::control_update::Action::Reset
+                                | proto::control_update::Action::New => {
+                                    net_status.playing = false;
+                                }
+                                proto::control_update::Action::Retire => {
+                                    return Err(Status::internal(
+                                        "a retire is handled before the cluster lock is taken",
+                                    ));
+                                }
+                            }
+
+                            local_control = Some(action);
+                            local_net_arc = local_net_arc_candidate.clone();
+
+                            if matches!(action, proto::control_update::Action::New) {
+                                let model = NeuronModel::from_str(&net_status.neuron_model)
+                                    .unwrap_or(NeuronModel::Aarnn);
+                                let learning = Learning::from_str(&net_status.learning_rule)
+                                    .unwrap_or(Learning::Aarnn);
+                                let (fresh_cfg, fresh_json) = fresh_single_neuron_snapshot(
+                                    net_status.desired_aarnn_depth,
+                                    model,
+                                    learning,
+                                )
+                                .map_err(|e| {
+                                    Status::internal(format!("new network failed: {}", e))
+                                })?;
+                                // A single-neuron checkpoint: small enough
+                                // to prepare here.
+                                let fresh = Arc::new(HeldNetworkPayload::prepare(fresh_json));
+                                net_status.config_json = fresh.status_config_json().to_owned();
+                                net_status.num_layers =
+                                    configured_execution_layer_count(&fresh_cfg);
+                                // `New` replaces the biological state, so
+                                // reset its published dimension together with
+                                // the fresh snapshot. Rebalance will preserve
+                                // this value across the subsequent worker
+                                // command/heartbeat interval.
+                                net_status.total_neurons = fresh.configured_total_neurons();
+                                if net_status.neuron_model.is_empty() {
+                                    net_status.neuron_model = model.to_str().to_string();
+                                }
+                                if net_status.learning_rule.is_empty() {
+                                    net_status.learning_rule = learning.to_str().to_string();
+                                }
+                                network_snapshots.insert_held(network_id.clone(), fresh);
+                                mark_network_replaced(owner_backups, &network_id);
+                                sync_network_status_deployment(net_status, &fresh_cfg.deployment);
+                                sync_network_status_transition(net_status, None);
+                                last_deployment_transition.remove(&network_id);
+                                needs_rebalance = true;
+                                // Placement loads the fresh network on every
+                                // node: a rebuild, which supersedes a
+                                // refused Reset here. Its loads are
+                                // placement's, not stamped, so a refusing
+                                // worker keeps reporting the refusal until
+                                // its window ends (`ShardRebuild`): a
+                                // failover within it stops the network
+                                // again, with an alert.
+                                next_rebuild_stamp(
+                                    last_control_issued_ms,
+                                    last_rebuild_issued_ms,
+                                    &network_id,
+                                );
+                            } else {
+                                let control_issued_at_ms = match (action, recorded_reset) {
+                                    (proto::control_update::Action::Reset, Some(recorded)) => {
+                                        // Recorded: in force from now on.
+                                        let stamp = recorded.reset_issued_at_ms;
+                                        if let Some(store) = owner_backups.as_mut() {
+                                            *issued = Some(store.note_reset(recorded));
+                                        }
+                                        nm_log!(
+                                            "[info] Network {} Reset at {} ms: owner backups of its earlier state are no longer restore points, and nodes hold what they load to its state",
+                                            network_id,
+                                            stamp
+                                        );
+                                        issue_recorded_rebuild_stamp(
+                                            last_control_issued_ms,
+                                            last_rebuild_issued_ms,
+                                            &network_id,
+                                            stamp,
+                                        )
+                                    }
+                                    (proto::control_update::Action::Reset, None) => {
+                                        next_rebuild_stamp(
+                                            last_control_issued_ms,
+                                            last_rebuild_issued_ms,
+                                            &network_id,
+                                        )
+                                    }
+                                    _ => next_control_stamp(last_control_issued_ms, &network_id),
+                                };
+                                if action == proto::control_update::Action::Reset {
+                                    issued_reset = Some(control_issued_at_ms);
+                                }
+                                for (node_id, _range) in &net_status.distribution {
+                                    let cmd = NetworkCommand {
+                                        r#type: cmd_type as i32,
+                                        network_id: network_id.clone(),
+                                        config_json: Vec::new(),
+                                        layers: Vec::new(),
+                                        redundant_layers: Vec::new(),
+                                        desired_aarnn_depth: net_status.desired_aarnn_depth,
+                                        neuron_model: String::new(),
+                                        learning_rule: String::new(),
+                                        payload_bytes: 0,
+                                        load_fingerprint: 0,
+                                        load_memory_bytes: 0,
+                                        load_memory_model: 0,
+                                        legacy_load_memory_bytes: 0,
+                                        control_issued_at_ms,
+                                        point_reconstruction: None,
+                                        reset_issued_at_ms: 0,
+                                        reset_hold: 0,
+                                    };
+                                    commands_to_send
+                                        .push((node_id.clone(), PendingCommand::from(cmd)));
+                                }
+                            }
+                        }
+                        _ => {
+                            nm_log!("[warn] Unsupported network update type");
+                        }
+                    }
+                }
+
+                // Apply all pending commands
+                for (node_id, cmd) in commands_to_send {
+                    enqueue_pending_command(pending_commands, node_id, cmd);
+                }
+
+                Ok(Response::new(NetworkUpdateResponse {
+                    success: true,
+                    ..Default::default()
+                }))
+            } else {
+                Err(Status::not_found("Network not found"))
+            }
+        };
+        drop(state);
+
+        if let (Some(net_arc), Some(action)) = (local_net_arc, local_control) {
+            let mut net = net_arc.write().await;
+            let applied = match local_reset_permit.take() {
+                Some(permit) => {
+                    apply_admitted_control(&mut net, action, Some(permit));
+                    Ok(())
+                }
+                // Not admitted above (no local copy then, or not a Reset).
+                None => apply_control_to_managed_network(&mut net, action),
+            };
+            if let Err(error) = applied {
+                nm_err!("[alert] {error}");
+                return Err(Status::resource_exhausted(error));
+            }
+            if let Some(stamp) = issued_reset {
+                net.runner.reset_lineage_ms = Some(stamp);
+            }
+            lock_external_sensory_ingress(&net.external_sensory_ingress)
+                .sync_network_metadata(&net);
+        }
+        if needs_rebalance {
+            self.rebalance_networks().await;
+        }
+
+        response
+    }
+}
+
 /// Runner sample from its wire form (display clients).
 pub fn neuromod_sample_from_proto(
     n: &NeuromodState,
@@ -31678,7 +32376,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         };
         let pending = HashMap::from([("worker-a".to_owned(), vec![command.into()])]);
         let fingerprint = |payload: &[u8]| {
@@ -31724,7 +32422,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         };
         let expected =
             network_load_command_fingerprint(b"checkpoint", &[0, 2], &[2], 4, "lif", "stdp");
@@ -31762,7 +32460,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         };
 
         // A payload carried in the command.
@@ -32060,7 +32758,8 @@ mod tests {
             current_load_memory_bytes: None,
             load_memory_model: None,
             point_reconstruction: None,
-            reset_lineage_ms: 0,
+            reset_lineage_ms: None,
+            extra: Default::default(),
         };
         entry.set_load_memory(Some(crate::central_backup::SnapshotLoadPeaks {
             legacy: 9_000 << 20,
@@ -36907,6 +37606,7 @@ mod tests {
                 load_payload_fetch: false,
                 load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
                 known_view_generation: 0,
+                reset_lineage: false,
             }))
             .await
             .expect_err("an unknown worker must rejoin");
@@ -37167,7 +37867,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
         assert!(
@@ -37205,7 +37905,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         };
         let expected_fingerprint = network_load_command_fingerprint(
             &command.config_json,
@@ -37325,7 +38025,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         };
         {
             let mut state = node.state.write().await;
@@ -37883,7 +38583,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         };
         // No client is needed: the applied fingerprint short-circuits.
         assert!(
@@ -38130,6 +38830,7 @@ mod tests {
             command_results,
             load_payload_fetch: false,
             load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
+            reset_lineage: false,
         };
 
         let first = node
@@ -38382,6 +39083,7 @@ mod tests {
             command_results: vec![result],
             load_payload_fetch: false,
             load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
+            reset_lineage: false,
         }))
         .await
         .expect("disjoint stable registration");
@@ -38605,6 +39307,7 @@ mod tests {
                 load_payload_fetch: false,
                 load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
                 known_view_generation: 0,
+                reset_lineage: false,
             }))
             .await
             .expect_err("ownership cannot change without a fenced boundary");
@@ -38623,6 +39326,7 @@ mod tests {
             load_payload_fetch: false,
             load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
             known_view_generation: 0,
+            reset_lineage: false,
         }))
         .await
         .expect("ownership telemetry update");
@@ -38659,6 +39363,7 @@ mod tests {
             command_results: Vec::new(),
             load_payload_fetch: false,
             load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
+            reset_lineage: false,
         }))
         .await
         .expect("a fenced source drain must be accepted");
@@ -38716,7 +39421,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
         {
@@ -38809,7 +39514,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -38938,7 +39643,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
         let network = node
@@ -39028,7 +39733,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -39118,7 +39823,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -39152,7 +39857,7 @@ mod tests {
                     control_issued_at_ms: 0,
                     point_reconstruction: None,
                     reset_issued_at_ms: 0,
-                    reset_adopted: false,
+                    reset_hold: 0,
                 })
                 .await;
         });
@@ -39212,7 +39917,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -39264,7 +39969,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
         {
@@ -39322,7 +40027,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
         {
@@ -40115,7 +40820,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         }
     }
 
@@ -41740,7 +42445,7 @@ mod tests {
                     control_issued_at_ms: 0,
                     point_reconstruction: None,
                     reset_issued_at_ms: 0,
-                    reset_adopted: false,
+                    reset_hold: 0,
                 })
                 .await;
             let state = worker.state.read().await;
@@ -42967,7 +43672,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -43066,7 +43771,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -43144,7 +43849,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -43231,7 +43936,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -43363,7 +44068,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
         assert!(node.state.read().await.networks.contains_key("alpha"));
@@ -43385,7 +44090,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -43464,7 +44169,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -43556,7 +44261,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
 
@@ -43606,7 +44311,7 @@ mod tests {
             control_issued_at_ms: 0,
             point_reconstruction: None,
             reset_issued_at_ms: 0,
-            reset_adopted: false,
+            reset_hold: 0,
         })
         .await;
         let network = network.read().await;
@@ -44301,7 +45006,7 @@ mod tests {
                 control_issued_at_ms: 0,
                 point_reconstruction: None,
                 reset_issued_at_ms: 0,
-                reset_adopted: false,
+                reset_hold: 0,
             })
             .await;
         {
@@ -44329,7 +45034,7 @@ mod tests {
                 control_issued_at_ms: 0,
                 point_reconstruction: None,
                 reset_issued_at_ms: 0,
-                reset_adopted: false,
+                reset_hold: 0,
             })
             .await;
         {
@@ -45945,30 +46650,37 @@ mod control_refusal_tests {
     }
 
     /// A checkpoint of the one-neuron network at step 9, of the state the
-    /// Reset stamped `lineage` built (0: none).
-    fn checkpoint_at_step_9(lineage: u64) -> String {
+    /// Reset stamped `lineage` built (`Some(0)`: never Reset; `None`: not
+    /// recorded, as an older release writes it).
+    fn checkpoint_at_step_9(lineage: Option<u64>) -> String {
         let (_, checkpoint) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp)
             .expect("fresh snapshot");
         let mut value: serde_json::Value =
             serde_json::from_str(&checkpoint).expect("checkpoint JSON");
         value["t"] = 9.into();
-        if lineage > 0 {
-            value["reset_lineage_ms"] = lineage.into();
+        match lineage {
+            Some(lineage) => value["reset_lineage_ms"] = lineage.into(),
+            None => {
+                value
+                    .as_object_mut()
+                    .expect("an object")
+                    .remove("reset_lineage_ms");
+            }
         }
         value.to_string()
     }
 
-    /// A load issued while the Reset stamped `reset` is in force.
-    fn load_in_force(checkpoint: &str, reset: u64, adopted: bool) -> NetworkCommand {
+    /// A load issued with the Reset stamped `reset` (0: none in force).
+    fn load_in_force(checkpoint: &str, reset: u64, hold: proto::ResetHold) -> NetworkCommand {
         NetworkCommand {
             reset_issued_at_ms: reset,
-            reset_adopted: adopted,
+            reset_hold: hold as i32,
             ..checkpoint_load(checkpoint, vec![0], 0)
         }
     }
 
     /// The worker's shard: its step, its reset lineage, whether it plays.
-    async fn shard(worker: &DistributedNode) -> (usize, u64, bool) {
+    async fn shard(worker: &DistributedNode) -> (usize, Option<u64>, bool) {
         let net_arc = worker
             .state
             .read()
@@ -45983,75 +46695,132 @@ mod control_refusal_tests {
 
     /// Follow-up 9: a worker that applies a Reset stamps its shard's state
     /// with it, so its exports (and the owner backups of them) are restore
-    /// points while that Reset is in force.
+    /// points while that Reset is in force. The same Reset delivered again
+    /// (the orchestrator does so to a node that reports state from before
+    /// it) rebuilds nothing more.
     #[tokio::test]
     async fn a_worker_stamps_its_shard_with_the_reset_it_applies() {
         let worker = DistributedNode::new("worker".to_owned(), false);
         apply(
             &worker,
-            checkpoint_load(&checkpoint_at_step_9(0), vec![0], 0),
+            checkpoint_load(&checkpoint_at_step_9(Some(0)), vec![0], 0),
         )
         .await;
-        assert_eq!(shard(&worker).await, (9, 0, true));
-        apply(
-            &worker,
-            NetworkCommand {
-                r#type: proto::network_command::CommandType::Reset as i32,
-                network_id: NET.to_owned(),
-                control_issued_at_ms: 5_000,
-                ..NetworkCommand::default()
-            },
-        )
-        .await;
-        assert_eq!(shard(&worker).await, (0, 5_000, false));
+        assert_eq!(shard(&worker).await, (9, Some(0), true));
+        let reset = NetworkCommand {
+            r#type: proto::network_command::CommandType::Reset as i32,
+            network_id: NET.to_owned(),
+            control_issued_at_ms: 5_000,
+            ..NetworkCommand::default()
+        };
+        apply(&worker, reset.clone()).await;
+        assert_eq!(shard(&worker).await, (0, Some(5_000), false));
         let net_arc = worker.state.read().await.networks[NET].clone();
         let export = net_arc.read().await.runner.export_network_json().unwrap();
         assert!(export.contains("\"reset_lineage_ms\": 5000"), "exported");
+        net_arc.write().await.runner.t = 3;
+        apply(&worker, reset).await;
+        assert_eq!(shard(&worker).await, (3, Some(5_000), false), "not again");
+        assert!(worker.reported_control_refusals().await.is_empty());
     }
 
-    /// Follow-up 9: whatever a load issued while a Reset is in force leaves
-    /// a worker running, it runs state that Reset built. A checkpoint from
-    /// before it (the held payload), and a shard that missed it,
-    /// are rebuilt as it did, keeping whether the network plays; state that
-    /// descends from it, and an operator's forced restore, are kept.
+    /// Follow-up 9 and review finding 1: whatever a load issued while a
+    /// Reset is in force leaves a worker running, it runs state that Reset
+    /// built, and a shard is rebuilt only when its state positively
+    /// predates the Reset. A payload the orchestrator knows predates it
+    /// (`Predates`), and state whose lineage is an earlier Reset's, are
+    /// rebuilt as it did, keeping whether the network plays; state that
+    /// descends from it, and an operator's forced restore, are kept. State
+    /// that records no lineage, loaded as the Reset's (`ByLineage`), is not
+    /// known: it is stopped and reported, never rebuilt.
     #[tokio::test]
     async fn a_worker_holds_what_it_loads_to_the_reset_in_force() {
+        use proto::ResetHold::{Adopt, ByLineage, Predates};
         const RESET: u64 = 5_000;
-        let loaded = |checkpoint: String, reset: u64, adopted: bool| async move {
+        let loaded = |checkpoint: String, reset: u64, hold: proto::ResetHold| async move {
             let worker = DistributedNode::new("worker".to_owned(), false);
-            apply(&worker, load_in_force(&checkpoint, reset, adopted)).await;
-            assert!(worker.reported_control_refusals().await.is_empty());
-            shard(&worker).await
+            apply(&worker, load_in_force(&checkpoint, reset, hold)).await;
+            (
+                shard(&worker).await,
+                worker.reported_control_refusals().await.len(),
+            )
         };
+        let cases = [
+            (
+                Some(0),
+                RESET,
+                Predates,
+                (0, Some(RESET), true),
+                "before the Reset: rebuilt",
+            ),
+            (
+                Some(1_000),
+                RESET,
+                Predates,
+                (0, Some(RESET), true),
+                "an earlier Reset's: rebuilt",
+            ),
+            (
+                None,
+                RESET,
+                Predates,
+                (0, Some(RESET), true),
+                "known to predate it: rebuilt",
+            ),
+            (
+                Some(RESET),
+                RESET,
+                Predates,
+                (9, Some(RESET), true),
+                "of its state: kept",
+            ),
+            (
+                Some(RESET),
+                RESET,
+                ByLineage,
+                (9, Some(RESET), true),
+                "of its state: kept",
+            ),
+            (
+                Some(1_000),
+                RESET,
+                ByLineage,
+                (0, Some(RESET), true),
+                "an earlier Reset's: rebuilt",
+            ),
+            (
+                Some(0),
+                RESET,
+                Adopt,
+                (9, Some(RESET), true),
+                "a forced restore: adopted",
+            ),
+            (
+                None,
+                0,
+                Predates,
+                (9, Some(0), true),
+                "no Reset: taken as never Reset",
+            ),
+            (None, 0, ByLineage, (9, None, true), "no Reset: as it is"),
+        ];
+        for (lineage, reset, hold, expected, why) in cases {
+            assert_eq!(
+                loaded(checkpoint_at_step_9(lineage), reset, hold).await,
+                (expected, 0),
+                "{why} ({lineage:?}, {hold:?})"
+            );
+        }
         assert_eq!(
-            loaded(checkpoint_at_step_9(0), RESET, false).await,
-            (0, RESET, true),
-            "from before the Reset: rebuilt"
-        );
-        assert_eq!(
-            loaded(checkpoint_at_step_9(1_000), RESET, false).await,
-            (0, RESET, true),
-            "from before it, of an earlier Reset: rebuilt"
-        );
-        assert_eq!(
-            loaded(checkpoint_at_step_9(RESET), RESET, false).await,
-            (9, RESET, true),
-            "of the state it built: kept"
-        );
-        assert_eq!(
-            loaded(checkpoint_at_step_9(0), RESET, true).await,
-            (9, RESET, true),
-            "a forced restore: kept, and adopted"
-        );
-        assert_eq!(
-            loaded(checkpoint_at_step_9(0), 0, false).await,
-            (9, 0, true),
-            "no Reset in force"
+            loaded(checkpoint_at_step_9(None), RESET, ByLineage).await,
+            ((9, None, false), 1),
+            "no lineage recorded: not known, stopped and reported, not rebuilt"
         );
 
-        // A stopped shard that missed the Reset, sent the same load again.
+        // A stopped shard that missed the Reset, sent the same load again:
+        // the load changes nothing, so the state is judged by its lineage.
         let worker = DistributedNode::new("worker".to_owned(), false);
-        let checkpoint = checkpoint_at_step_9(0);
+        let checkpoint = checkpoint_at_step_9(Some(0));
         apply(&worker, checkpoint_load(&checkpoint, vec![0], 0)).await;
         apply(
             &worker,
@@ -46062,11 +46831,11 @@ mod control_refusal_tests {
             },
         )
         .await;
-        assert_eq!(shard(&worker).await, (9, 0, false));
-        apply(&worker, load_in_force(&checkpoint, RESET, false)).await;
+        assert_eq!(shard(&worker).await, (9, Some(0), false));
+        apply(&worker, load_in_force(&checkpoint, RESET, Predates)).await;
         assert_eq!(
             shard(&worker).await,
-            (0, RESET, false),
+            (0, Some(RESET), false),
             "rebuilt, and still stopped"
         );
         // Again: nothing more to do.
@@ -46081,8 +46850,15 @@ mod control_refusal_tests {
             .await
             .runner
             .t = 3;
-        apply(&worker, load_in_force(&checkpoint, RESET, false)).await;
-        assert_eq!(shard(&worker).await, (3, RESET, false));
+        apply(&worker, load_in_force(&checkpoint, RESET, Predates)).await;
+        assert_eq!(shard(&worker).await, (3, Some(RESET), false));
+        // The same load again to a shard whose state records no lineage:
+        // the load changed nothing, so it is not taken to predate the Reset.
+        let worker = DistributedNode::new("worker".to_owned(), false);
+        let checkpoint = checkpoint_at_step_9(None);
+        apply(&worker, checkpoint_load(&checkpoint, vec![0], 0)).await;
+        apply(&worker, load_in_force(&checkpoint, RESET, Predates)).await;
+        assert_eq!(shard(&worker).await, (9, None, false), "held, not rebuilt");
     }
 
     /// Follow-up 9: a rebuild the node's load budget refuses leaves the
@@ -46104,7 +46880,7 @@ mod control_refusal_tests {
             .insert(NET.to_owned(), Arc::clone(&net_arc));
         let placement_only = NetworkCommand {
             config_json: Vec::new(),
-            ..load_in_force("", 5_000, false)
+            ..load_in_force("", 5_000, proto::ResetHold::ByLineage)
         };
         apply(&worker, placement_only).await;
         let refusals = worker.reported_control_refusals().await;
@@ -46116,64 +46892,56 @@ mod control_refusal_tests {
         let net = net_arc.read().await;
         assert_eq!(
             (net.runner.t, net.runner.reset_lineage_ms, net.playing),
-            (77, 0, false),
+            (77, Some(0), false),
             "kept, stopped"
         );
     }
 
-    #[test]
-    fn a_load_issued_while_a_reset_is_in_force_carries_it() {
-        use crate::central_backup::LoadReason;
-        let mut command = NetworkCommand::default();
-        for reason in [
-            LoadReason::Restore,
-            LoadReason::KeepLiveState,
-            LoadReason::CopyRefresh,
-            LoadReason::AdoptLiveState,
-        ] {
-            hold_load_to_reset(&mut command, Some(7), reason);
-            assert_eq!(
-                (command.reset_issued_at_ms, command.reset_adopted),
-                (7, false),
-                "{reason:?}"
-            );
-        }
-        hold_load_to_reset(&mut command, Some(7), LoadReason::ForcedRestore);
-        assert_eq!(
-            (command.reset_issued_at_ms, command.reset_adopted),
-            (7, true)
-        );
-        hold_load_to_reset(&mut command, None, LoadReason::ForcedRestore);
-        assert_eq!(
-            (command.reset_issued_at_ms, command.reset_adopted),
-            (0, false)
-        );
+    /// The Reset marker of `NET` under `root`.
+    fn reset_marker_of(root: &std::path::Path) -> crate::central_backup::ResetMarker {
+        crate::central_backup::read_reset_marker(
+            &crate::central_backup::network_dir(root, NET),
+            Some(NET),
+        )
+        .expect("readable")
+        .expect("a marker")
+    }
+
+    /// An orchestrator with owner backups under a new root, running `NET`
+    /// on `nodes`, each of which says in its heartbeat that it holds loads
+    /// to a Reset.
+    async fn reset_orchestrator(
+        label: &str,
+        nodes: &[&str],
+    ) -> (DistributedNode, std::path::PathBuf) {
+        use crate::central_backup::OwnerBackupConfig;
+        let root = std::env::temp_dir().join(format!("nm-{label}-{}", fastrand::u64(..)));
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+            .await;
+        let mut state = node.state.write().await;
+        state.network_registry.insert(NET.to_owned(), status(nodes));
+        state
+            .node_reset_lineage
+            .extend(nodes.iter().map(|node| (*node).to_owned()));
+        drop(state);
+        (node, root)
     }
 
     /// Follow-up 9: an orchestrator with owner backups records a Reset in
     /// the network's `reset.json` before it sends any node the Reset, with
-    /// the stamp the nodes are sent: from then on it is in force here and
-    /// for any orchestrator that reads the store. One that cannot be
-    /// recorded is refused, and no node is sent it; one recorded but not
-    /// issued is put back. The UI's control path issues it the same way,
-    /// off its thread.
+    /// the stamp the nodes are sent, and settles it as issued once it is:
+    /// from then on it is in force here and for any orchestrator that reads
+    /// the store. One that cannot be recorded is refused, and no node is
+    /// sent it; one recorded but not issued is withdrawn (the marker it
+    /// replaced is put back). The UI's control path issues it the same
+    /// way, off its thread.
     #[tokio::test]
     async fn a_reset_is_recorded_before_any_node_is_sent_it() {
-        use crate::central_backup::{OwnerBackupConfig, ResetMarker, reset_marker_path};
+        use crate::central_backup::{ResetMarkerState, reset_marker_path};
         use proto::control_update::Action;
         use proto::network_command::CommandType;
-        let root = std::env::temp_dir().join(format!("nm-reset-record-{}", fastrand::u64(..)));
-        let node = DistributedNode::new("orch".to_owned(), true);
-        node.enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
-            .await;
-        node.state
-            .write()
-            .await
-            .network_registry
-            .insert(NET.to_owned(), status(&["a", "b"]));
-        let marker = || -> ResetMarker {
-            serde_json::from_slice(&std::fs::read(reset_marker_path(&root, NET)).unwrap()).unwrap()
-        };
+        let (node, root) = reset_orchestrator("reset-record", &["a", "b"]).await;
         let in_force = |state: &NodeState| {
             state
                 .owner_backups
@@ -46196,9 +46964,10 @@ mod control_refusal_tests {
             assert_eq!(in_force(&state), Some(queued[0].1));
             queued[0].1
         };
+        let marker = reset_marker_of(&root);
         assert_eq!(
-            (marker().reset_issued_at_ms, marker().issued_by),
-            (stamp, "orch".to_owned())
+            (marker.reset_issued_at_ms, marker.issued_by, marker.state),
+            (stamp, "orch".to_owned(), ResetMarkerState::Issued)
         );
         assert_eq!(
             crate::central_backup::read_catalog(&root, NET)
@@ -46217,20 +46986,28 @@ mod control_refusal_tests {
             .expect("Reset issued");
         let second = node.state.read().await.last_rebuild_issued_ms[NET];
         assert!(second > stamp);
-        assert_eq!(marker().reset_issued_at_ms, second);
+        assert_eq!(reset_marker_of(&root).reset_issued_at_ms, second);
+        assert_eq!(reset_marker_of(&root).state, ResetMarkerState::Issued);
         assert_eq!(in_force(&*node.state.read().await), Some(second));
 
-        // Recorded but not issued: its marker is put back as it was.
-        let recorded = {
+        // Recorded but not issued: withdrawn, its marker put back as it was.
+        {
             let _issue = RESET_ISSUE.lock().await;
-            node.record_reset(NET)
+            let recorded = node
+                .record_reset(NET)
                 .await
                 .expect("recorded")
-                .expect("a store")
-        };
-        assert_eq!(marker().reset_issued_at_ms, recorded.stamp);
-        node.unrecord_reset(NET, recorded).await;
-        assert_eq!(marker().reset_issued_at_ms, second);
+                .expect("a store");
+            assert_eq!(reset_marker_of(&root).state, ResetMarkerState::Recorded);
+            assert_eq!(
+                reset_marker_of(&root).reset_issued_at_ms,
+                recorded.reset_issued_at_ms
+            );
+            node.settle_reset(NET, &recorded, None).await;
+        }
+        assert_eq!(reset_marker_of(&root).reset_issued_at_ms, second);
+        assert_eq!(reset_marker_of(&root).state, ResetMarkerState::Issued);
+        assert_eq!(in_force(&*node.state.read().await), Some(second));
 
         // Not recorded (a directory in its place): refused, nothing sent.
         {
@@ -46264,6 +47041,268 @@ mod control_refusal_tests {
         assert!(state.network_registry[NET].playing, "nothing changed");
         drop(state);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 4 (nodes): a Reset of a network a node runs on a
+    /// release that does not hold loads to a Reset (its heartbeat does not
+    /// say `reset_lineage`) is refused, and nothing is recorded or sent:
+    /// that node would go on running the state from before it, and none of
+    /// its backups would count.
+    #[tokio::test]
+    async fn a_reset_is_refused_while_a_node_runs_an_older_release() {
+        use proto::control_update::Action;
+        let (node, root) = reset_orchestrator("reset-older", &["a", "b"]).await;
+        node.state.write().await.node_reset_lineage.remove("b");
+        let refused = node
+            .update_network(Request::new(NetworkUpdateRequest {
+                network_id: NET.to_owned(),
+                update: Some(proto::network_update_request::Update::Control(
+                    ControlUpdate {
+                        action: Action::Reset as i32,
+                        reason: String::new(),
+                    },
+                )),
+            }))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(refused.message().contains("\"b\""), "{refused:?}");
+        assert!(
+            node.state
+                .read()
+                .await
+                .pending_commands
+                .values()
+                .all(Vec::is_empty)
+        );
+        assert!(
+            !crate::central_backup::reset_marker_path(&root, NET).exists(),
+            "nothing recorded"
+        );
+        // Its heartbeat says it now does: the Reset goes ahead.
+        node.state.write().await.nodes.insert(
+            "b".to_owned(),
+            NodeStatus {
+                node_id: "b".to_owned(),
+                address: "b:50051".to_owned(),
+                resources: Some(Resources::default()),
+                ..Default::default()
+            },
+        );
+        node.heartbeat(Request::new(HeartbeatRequest {
+            node_id: "b".to_owned(),
+            resources: Some(Resources::default()),
+            reset_lineage: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat");
+        control(&node, Action::Reset).await;
+        assert_eq!(controls_for(&*node.state.read().await, "b").len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 2: a Reset runs as its own task. A caller that goes
+    /// away before it is issued (a client timeout drops the RPC future)
+    /// leaves it neither recorded and unsettled nor issued and still marked
+    /// recorded: it is issued to every node and its marker settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_whose_caller_goes_away_is_still_issued_and_settled() {
+        use crate::central_backup::ResetMarkerState;
+        use proto::control_update::Action;
+        let (node, root) = reset_orchestrator("reset-dropped", &["a", "b"]).await;
+        let issue = RESET_ISSUE.lock().await;
+        let caller = {
+            let node = node.clone();
+            tokio::spawn(async move { control(&node, Action::Reset).await })
+        };
+        // The Reset waits for the issue lock; its caller goes away.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        caller.abort();
+        assert!(caller.await.expect_err("aborted").is_cancelled());
+        drop(issue);
+        for _ in 0..500 {
+            let settled = crate::central_backup::read_reset_marker(
+                &crate::central_backup::network_dir(&root, NET),
+                Some(NET),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|marker| marker.state == ResetMarkerState::Issued);
+            if settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let marker = reset_marker_of(&root);
+        assert_eq!(marker.state, ResetMarkerState::Issued);
+        let state = node.state.read().await;
+        for node_id in ["a", "b"] {
+            assert_eq!(
+                controls_for(&state, node_id),
+                vec![(
+                    proto::network_command::CommandType::Reset as i32,
+                    marker.reset_issued_at_ms
+                )],
+                "{node_id}"
+            );
+        }
+        assert_eq!(
+            state
+                .owner_backups
+                .as_ref()
+                .and_then(|store| store.reset_in_force(NET)),
+            Some(marker.reset_issued_at_ms)
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 2: a Reset recorded by an orchestrator that stopped
+    /// before it settled it (a crash between the record and the issue, or
+    /// before the settle was written) holds the network's loads on the
+    /// next start until the nodes' reports tell: once a node reports state
+    /// the Reset built it is issued (and in force); once the start's
+    /// placement has run and every node running the network reports state
+    /// from before it, it is withdrawn, the marker it replaced put back.
+    /// Until then it holds.
+    #[tokio::test]
+    async fn a_reset_recorded_before_a_restart_is_settled_from_what_the_nodes_report() {
+        use crate::central_backup::{
+            OwnerBackupConfig, ResetMarker, ResetMarkerState, ResetStatus, record_reset_marker,
+            write_reset_marker,
+        };
+        let report = |node: &DistributedNode, node_id: &str, lineage: u64| {
+            let node = node.clone();
+            let node_id = node_id.to_owned();
+            async move {
+                node.state
+                    .write()
+                    .await
+                    .network_runtime_metrics
+                    .entry(NET.to_owned())
+                    .or_default()
+                    .insert(
+                        node_id,
+                        NetworkResources {
+                            reset_lineage_ms: Some(lineage),
+                            ..Default::default()
+                        },
+                    );
+            }
+        };
+        let status_of = |node: &DistributedNode| {
+            let node = node.clone();
+            async move {
+                node.state
+                    .read()
+                    .await
+                    .owner_backups
+                    .as_ref()
+                    .map(|store| store.catalogs[NET].reset.clone())
+                    .expect("a store")
+            }
+        };
+        for delivered in [false, true] {
+            let root =
+                std::env::temp_dir().join(format!("nm-reset-recorded-{}", fastrand::u64(..)));
+            write_reset_marker(
+                &root,
+                &ResetMarker::recorded(NET, 2_000, "old", 1, 0).issued(1, 0),
+            )
+            .unwrap();
+            record_reset_marker(&root, &ResetMarker::recorded(NET, 9_000, "old", 1, 0)).unwrap();
+            let node = DistributedNode::new("orch".to_owned(), true);
+            node.enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+                .await;
+            {
+                let mut state = node.state.write().await;
+                state
+                    .network_registry
+                    .insert(NET.to_owned(), status(&["a", "b"]));
+                state
+                    .node_reset_lineage
+                    .extend(["a".to_owned(), "b".to_owned()]);
+            }
+            assert!(matches!(status_of(&node).await, ResetStatus::Recorded(_)));
+            assert!(
+                node.state
+                    .read()
+                    .await
+                    .owner_backups
+                    .as_ref()
+                    .and_then(|store| store.reset_hold(NET))
+                    .is_some(),
+                "its loads hold"
+            );
+            report(&node, "a", 2_000).await;
+            report(&node, "b", if delivered { 9_000 } else { 2_000 }).await;
+            // The start's placement has not run: a node may yet return.
+            node.state.write().await.placement_hold.startup = true;
+            node.refresh_reset_state().await;
+            if delivered {
+                assert_eq!(
+                    status_of(&node).await,
+                    ResetStatus::Issued {
+                        stamp: 9_000,
+                        catalog_seq: 1
+                    },
+                    "a node runs its state: issued"
+                );
+                assert_eq!(node.state.read().await.last_rebuild_issued_ms[NET], 9_000);
+            } else {
+                assert!(matches!(status_of(&node).await, ResetStatus::Recorded(_)));
+                {
+                    let mut state = node.state.write().await;
+                    state.placement_hold.startup = false;
+                    state.placement_hold.placed = true;
+                }
+                node.refresh_reset_state().await;
+                assert_eq!(
+                    status_of(&node).await,
+                    ResetStatus::Issued {
+                        stamp: 2_000,
+                        catalog_seq: 1
+                    },
+                    "sent to no node: withdrawn, the earlier Reset back in force"
+                );
+                assert!(
+                    node.state
+                        .read()
+                        .await
+                        .pending_commands
+                        .values()
+                        .all(Vec::is_empty)
+                );
+            }
+            // The settle is written on the next pass.
+            node.refresh_reset_state().await;
+            if delivered {
+                // Node "a" missed it: sent it again, with a Start; "b" runs
+                // its state.
+                let queued = controls_for(&*node.state.read().await, "a");
+                assert_eq!(queued.len(), 2, "{queued:?}");
+                assert_eq!(
+                    queued[0],
+                    (proto::network_command::CommandType::Reset as i32, 9_000)
+                );
+                assert_eq!(
+                    queued[1].0,
+                    proto::network_command::CommandType::Start as i32
+                );
+                assert!(controls_for(&*node.state.read().await, "b").is_empty());
+                // Once queued, not again.
+                node.refresh_reset_state().await;
+                assert_eq!(controls_for(&*node.state.read().await, "a").len(), 2);
+            }
+            let marker = reset_marker_of(&root);
+            assert_eq!(marker.state, ResetMarkerState::Issued);
+            assert_eq!(
+                marker.reset_issued_at_ms,
+                if delivered { 9_000 } else { 2_000 }
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// Finding 3: a Reset a worker refused stops the network on every node
@@ -46944,7 +47983,8 @@ mod control_refusal_tests {
             current_load_memory_bytes: None,
             load_memory_model: None,
             point_reconstruction: None,
-            reset_lineage_ms: 0,
+            reset_lineage_ms: None,
+            extra: Default::default(),
         };
         let peaks = |reconstruction| crate::central_backup::SnapshotLoadPeaks {
             legacy: 9 << 30,
@@ -47936,6 +48976,8 @@ mod central_backup_tests {
                 },
             );
             state.last_heartbeat.insert((*node_id).to_owned(), now);
+            // Workers of this release: they hold loads to a Reset.
+            state.node_reset_lineage.insert((*node_id).to_owned());
         }
         state.network_registry.insert(
             network_id.to_owned(),
@@ -48032,6 +49074,11 @@ mod central_backup_tests {
             Some(fingerprint),
             "{node_id} applied the load and reports the issued fingerprint"
         );
+        let net_arc = worker.state.read().await.networks.get(network_id).cloned();
+        let reset_lineage_ms = match net_arc {
+            Some(net) => net.read().await.runner.reset_lineage_ms,
+            None => None,
+        };
         let mut state = orchestrator.state.write().await;
         if let Some(queue) = state.pending_commands.get_mut(node_id) {
             queue.retain(|command| command.load_fingerprint() != Some(fingerprint));
@@ -48044,6 +49091,7 @@ mod central_backup_tests {
                 node_id.to_owned(),
                 NetworkResources {
                     load_fingerprint: fingerprint,
+                    reset_lineage_ms,
                     ..Default::default()
                 },
             );
@@ -48172,7 +49220,7 @@ mod central_backup_tests {
         value.to_string()
     }
 
-    async fn step_and_lineage(net: &Arc<RwLock<ManagedNetwork>>) -> (usize, u64) {
+    async fn step_and_lineage(net: &Arc<RwLock<ManagedNetwork>>) -> (usize, Option<u64>) {
         let net = net.read().await;
         (net.runner.t, net.runner.reset_lineage_ms)
     }
@@ -48197,7 +49245,7 @@ mod central_backup_tests {
         let owner_net = network(&owner, NET).await;
         owner_net.write().await.runner.t = 40;
         let before = backup_owner(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
-        assert_eq!((before.step, before.reset_lineage_ms), (40, 0));
+        assert_eq!((before.step, before.reset_lineage_ms), (40, Some(0)));
 
         // Recorded, then queued with the stamp it was recorded with.
         reset_network(&orchestrator, NET).await;
@@ -48215,7 +49263,7 @@ mod central_backup_tests {
         // The owner's export from before it applied the Reset.
         owner_net.write().await.runner.t = 41;
         let stale = take_owner_backup(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
-        assert_eq!((stale.step, stale.reset_lineage_ms), (41, 0));
+        assert_eq!((stale.step, stale.reset_lineage_ms), (41, Some(0)));
         assert!(stale.written_at_ms >= stamp, "written after the Reset");
         assert_eq!(
             restore_point(&orchestrator, NET, &[0, 1]).await,
@@ -48225,10 +49273,10 @@ mod central_backup_tests {
 
         // The owner applies the Reset: the next backup is the restore point.
         owner.handle_command(reset).await;
-        assert_eq!(step_and_lineage(&owner_net).await, (0, stamp));
+        assert_eq!(step_and_lineage(&owner_net).await, (0, Some(stamp)));
         owner_net.write().await.runner.t = 7;
         let after = backup_owner(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
-        assert_eq!((after.step, after.reset_lineage_ms), (7, stamp));
+        assert_eq!((after.step, after.reset_lineage_ms), (7, Some(stamp)));
 
         // An orchestrator that takes over from the store knows the Reset.
         let standby = orchestrator_with_backups(&root).await;
@@ -48254,8 +49302,8 @@ mod central_backup_tests {
         standby.rebalance_networks().await;
         let load = queued_load(&*standby.state.read().await, "qc02", NET).expect("a load");
         assert_eq!(
-            (load.command.reset_issued_at_ms, load.command.reset_adopted),
-            (stamp, false)
+            (load.command.reset_issued_at_ms, load.command.reset_hold),
+            (stamp, proto::ResetHold::ByLineage as i32)
         );
         let restarted = DistributedNode::new("qc02".to_owned(), false);
         assert_eq!(
@@ -48264,7 +49312,7 @@ mod central_backup_tests {
         );
         assert_eq!(
             step_and_lineage(&network(&restarted, NET).await).await,
-            (7, stamp)
+            (7, Some(stamp))
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -48285,14 +49333,14 @@ mod central_backup_tests {
         let owner = DistributedNode::new("qc02".to_owned(), false);
         assert_eq!(deliver_load(&orchestrator, &owner, "qc02", NET).await, None);
         let owner_net = network(&owner, NET).await;
-        assert_eq!(step_and_lineage(&owner_net).await, (40, 0));
+        assert_eq!(step_and_lineage(&owner_net).await, (40, Some(0)));
         backup_owner(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
 
         reset_network(&orchestrator, NET).await;
         let reset = queued_reset(&*orchestrator.state.read().await, "qc02", NET);
         let stamp = reset.control_issued_at_ms;
         owner.handle_command(reset).await;
-        assert_eq!(step_and_lineage(&owner_net).await, (0, stamp));
+        assert_eq!(step_and_lineage(&owner_net).await, (0, Some(stamp)));
 
         // The owner restarts before its next backup.
         orchestrator
@@ -48305,8 +49353,8 @@ mod central_backup_tests {
         let load = queued_load(&*orchestrator.state.read().await, "qc02", NET).expect("a load");
         assert_eq!(load.payload_file(), None, "the held payload");
         assert_eq!(
-            (load.command.reset_issued_at_ms, load.command.reset_adopted),
-            (stamp, false)
+            (load.command.reset_issued_at_ms, load.command.reset_hold),
+            (stamp, proto::ResetHold::Predates as i32)
         );
         let restarted = DistributedNode::new("qc02".to_owned(), false);
         assert_eq!(
@@ -48315,7 +49363,63 @@ mod central_backup_tests {
         );
         assert_eq!(
             step_and_lineage(&network(&restarted, NET).await).await,
-            (0, stamp),
+            (0, Some(stamp)),
+            "rebuilt as the Reset did, not the held payload's step 40"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 5: with restores off (`NM_OWNER_BACKUP_RESTORE=0`)
+    /// every load is the held payload, and it still carries the Reset in
+    /// force, so the node rebuilds it as the Reset did rather than running
+    /// the state from before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_load_with_restores_off_still_carries_the_reset_in_force() {
+        const NET: &str = "net";
+        let root = temp_root("reset-restore-off");
+        let json = layered_snapshot_at(2, 40);
+        let placement: [(&str, &[u32], &[u32]); 1] = [("qc02", &[0, 1], &[])];
+        let orchestrator = DistributedNode::new("orch".to_owned(), true);
+        let mut config = OwnerBackupConfig::with_root(root.clone());
+        config.restore = false;
+        orchestrator.enable_owner_backups(config).await;
+        register_network(&orchestrator, NET, &json, 2, &["qc02"], &placement).await;
+        orchestrator.rebalance_networks().await;
+        let owner = DistributedNode::new("qc02".to_owned(), false);
+        assert_eq!(deliver_load(&orchestrator, &owner, "qc02", NET).await, None);
+        let owner_net = network(&owner, NET).await;
+        assert_eq!(step_and_lineage(&owner_net).await, (40, Some(0)));
+
+        reset_network(&orchestrator, NET).await;
+        let reset = queued_reset(&*orchestrator.state.read().await, "qc02", NET);
+        let stamp = reset.control_issued_at_ms;
+        assert!(stamp > 0);
+        owner.handle_command(reset).await;
+        assert_eq!(step_and_lineage(&owner_net).await, (0, Some(stamp)));
+
+        // The owner restarts.
+        orchestrator
+            .state
+            .write()
+            .await
+            .network_runtime_metrics
+            .remove(NET);
+        orchestrator.rebalance_networks().await;
+        let load = queued_load(&*orchestrator.state.read().await, "qc02", NET).expect("a load");
+        assert_eq!(load.payload_file(), None, "the held payload");
+        assert_eq!(
+            (load.command.reset_issued_at_ms, load.command.reset_hold),
+            (stamp, proto::ResetHold::Predates as i32),
+            "the Reset in force travels with the load"
+        );
+        let restarted = DistributedNode::new("qc02".to_owned(), false);
+        assert_eq!(
+            deliver_load(&orchestrator, &restarted, "qc02", NET).await,
+            None
+        );
+        assert_eq!(
+            step_and_lineage(&network(&restarted, NET).await).await,
+            (0, Some(stamp)),
             "rebuilt as the Reset did, not the held payload's step 40"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -48374,6 +49478,7 @@ mod central_backup_tests {
                 None,
                 true,
                 queued,
+                true,
                 true,
                 true,
             )
@@ -48749,7 +49854,8 @@ mod central_backup_tests {
             current_load_memory_bytes: None,
             load_memory_model: None,
             point_reconstruction: None,
-            reset_lineage_ms: 0,
+            reset_lineage_ms: None,
+            extra: Default::default(),
         };
         let status = |orchestrator: &DistributedNode| {
             let orchestrator = orchestrator.clone();
@@ -49803,7 +50909,8 @@ mod central_backup_tests {
                 current_load_memory_bytes: None,
                 load_memory_model: None,
                 point_reconstruction: None,
-                reset_lineage_ms: 0,
+                reset_lineage_ms: None,
+                extra: Default::default(),
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -50026,7 +51133,8 @@ mod central_backup_tests {
                 current_load_memory_bytes: None,
                 load_memory_model: None,
                 point_reconstruction: None,
-                reset_lineage_ms: 0,
+                reset_lineage_ms: None,
+                extra: Default::default(),
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -51890,7 +52998,8 @@ mod central_backup_tests {
             current_load_memory_bytes: None,
             load_memory_model: None,
             point_reconstruction: None,
-            reset_lineage_ms: 0,
+            reset_lineage_ms: None,
+            extra: Default::default(),
         }
     }
 

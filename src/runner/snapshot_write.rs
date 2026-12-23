@@ -342,8 +342,8 @@ pub(crate) struct SnapshotView<'a> {
     t: usize,
     t_ms: f64,
     rng_seed: Option<u64>,
-    #[serde(skip_serializing_if = "super::is_no_reset_lineage")]
-    reset_lineage_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_lineage_ms: Option<u64>,
     #[cfg(feature = "growth3d")]
     topo: Option<&'a crate::topology::Topology3D>,
     #[cfg(feature = "growth3d")]

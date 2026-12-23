@@ -548,24 +548,35 @@ fn a_written_snapshot_re_imports_to_the_same_network() {
 }
 
 /// Follow-up 9: the Reset a state descends from travels with it. Every
-/// export writes it (only when set: a network never Reset writes what it
-/// wrote before), and the import and the metadata pass, which owner backups
+/// export of this build writes it, `0` for a network never Reset; a
+/// snapshot without it (an older build's) imports as not recorded, never as
+/// "never Reset". The import and the metadata pass, which owner backups
 /// record it from, read it back.
 #[test]
 fn the_reset_a_state_descends_from_is_written_and_read_back() {
     let mut r = dense_network(false);
     step(&mut r, 3);
+    // A runner built from a configuration descends from no Reset.
+    assert_eq!(r.reset_lineage_ms, Some(0));
+    let never = String::from_utf8(streamed(&r, SnapshotJsonStyle::Compact)).expect("UTF-8");
+    assert!(never.contains("\"reset_lineage_ms\":0"), "written as 0");
+    let metadata =
+        decode_snapshot_metadata_from_reader(never.as_bytes()).expect("metadata of the export");
+    assert_eq!(metadata.reset_lineage_ms, Some(0));
+
+    // Not recorded (an older build's snapshot): not written, read as None.
+    r.reset_lineage_ms = None;
+    assert_streams_like_memory(&r, "no reset lineage");
     let unset = String::from_utf8(streamed(&r, SnapshotJsonStyle::Compact)).expect("UTF-8");
-    assert!(
-        !unset.contains("reset_lineage_ms"),
-        "not written when unset"
-    );
+    assert!(!unset.contains("reset_lineage_ms"), "not written");
     let metadata =
         decode_snapshot_metadata_from_reader(unset.as_bytes()).expect("metadata of the export");
-    assert_eq!(metadata.reset_lineage_ms, 0);
+    assert_eq!(metadata.reset_lineage_ms, None);
+    let back = restored(&unset, WeightStorage::Dense);
+    assert_eq!(back.reset_lineage_ms, None, "imported as not recorded");
 
     const RESET: u64 = 1_766_000_000_123;
-    r.reset_lineage_ms = RESET;
+    r.reset_lineage_ms = Some(RESET);
     assert_streams_like_memory(&r, "a reset lineage");
     let text = String::from_utf8(streamed(&r, SnapshotJsonStyle::Compact)).expect("UTF-8");
     assert!(
@@ -574,12 +585,10 @@ fn the_reset_a_state_descends_from_is_written_and_read_back() {
     );
     let metadata =
         decode_snapshot_metadata_from_reader(text.as_bytes()).expect("metadata of the export");
-    assert_eq!(metadata.reset_lineage_ms, RESET);
+    assert_eq!(metadata.reset_lineage_ms, Some(RESET));
     let back = restored(&text, WeightStorage::Dense);
-    assert_eq!(back.reset_lineage_ms, RESET, "restored by the import");
+    assert_eq!(back.reset_lineage_ms, Some(RESET), "restored by the import");
     assert_eq!(back.t, r.t);
-    // A runner built from a configuration descends from no Reset until the
-    // node that applies one stamps it.
     let fresh = Runner::new(
         LIFParams::default(),
         STDPParams::default(),
@@ -587,5 +596,5 @@ fn the_reset_a_state_descends_from_is_written_and_read_back() {
         NeuronModel::Aarnn,
         Learning::Aarnn,
     );
-    assert_eq!(fresh.reset_lineage_ms, 0);
+    assert_eq!(fresh.reset_lineage_ms, Some(0));
 }

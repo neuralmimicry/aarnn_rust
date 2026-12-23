@@ -816,10 +816,11 @@ pub struct Snapshot {
     pub t: usize,
     pub t_ms: f64,
     pub rng_seed: Option<u64>,
-    /// The operator Reset this state descends from ([`Runner::reset_lineage_ms`]);
-    /// 0 (and not written): none, or a snapshot from an older build.
-    #[serde(skip_serializing_if = "is_no_reset_lineage")]
-    pub reset_lineage_ms: u64,
+    /// The operator Reset this state descends from ([`Runner::reset_lineage_ms`]):
+    /// `Some(0)` never Reset; absent (`None`, not written): not recorded,
+    /// as in a snapshot an older build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_lineage_ms: Option<u64>,
     #[cfg(feature = "growth3d")]
     pub topo: Option<crate::topology::Topology3D>,
     #[cfg(feature = "growth3d")]
@@ -886,12 +887,6 @@ pub struct Snapshot {
 /// then steps with), so every load of it builds the same network.
 const UNSEEDED_SNAPSHOT_RNG_SEED: u64 = 0x5EED_A44A_0000_0001;
 
-/// `skip_serializing_if` of [`Snapshot::reset_lineage_ms`]: a network never
-/// Reset writes what it wrote before the field existed.
-pub(crate) fn is_no_reset_lineage(lineage: &u64) -> bool {
-    *lineage == 0
-}
-
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
@@ -899,7 +894,7 @@ impl Default for Snapshot {
             t: 0,
             t_ms: 0.0,
             rng_seed: None,
-            reset_lineage_ms: 0,
+            reset_lineage_ms: None,
             #[cfg(feature = "growth3d")]
             topo: None,
             #[cfg(feature = "growth3d")]
@@ -1161,8 +1156,9 @@ pub struct SnapshotMetadata {
     pub net: crate::config::NetworkConfig,
     pub t: usize,
     pub t_ms: f64,
-    /// [`Snapshot::reset_lineage_ms`]: the Reset the state descends from.
-    pub reset_lineage_ms: u64,
+    /// [`Snapshot::reset_lineage_ms`]: the Reset the state descends from
+    /// (`None`: not recorded).
+    pub reset_lineage_ms: Option<u64>,
     pub input_rows: usize,
     pub hidden_weight_shapes: Vec<(usize, usize)>,
     pub output_rows: usize,
@@ -1789,7 +1785,7 @@ struct SnapshotMetadataRaw {
     w_gap_sparse: Option<DecodedFootprint>,
     t: usize,
     t_ms: f64,
-    reset_lineage_ms: u64,
+    reset_lineage_ms: Option<u64>,
     w_in: SnapshotMatrixMetadata,
     w_hh_fwd: Vec<SnapshotMatrixMetadata>,
     w_hh_bwd: Vec<SnapshotMatrixMetadata>,
@@ -5529,9 +5525,11 @@ pub struct Runner {
     /// it (set by the node that applies it), carried by every snapshot and
     /// restored by every import. While a Reset is in force, only owner
     /// backups of state that Reset built are restore points
-    /// (`crate::central_backup::BackupCatalog::reset_in_force`). 0: none
-    /// recorded (never Reset, or built by an older release).
-    pub reset_lineage_ms: u64,
+    /// (`crate::central_backup::BackupCatalog::reset_in_force`). `Some(0)`:
+    /// never Reset (a runner built from a configuration); `None`: not
+    /// known, as for state imported from a snapshot an older release wrote,
+    /// which no Reset ever rebuilds on that account alone.
+    pub reset_lineage_ms: Option<u64>,
     /// Cadence and bookkeeping of the amortised slow maintenance passes
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
@@ -12307,7 +12305,7 @@ impl Runner {
             hist_len,
             layer_range: None,
             connectome_labels: None,
-            reset_lineage_ms: 0,
+            reset_lineage_ms: Some(0),
             // The first step ends with a Dale pass over the built weights.
             slow_maintenance: SlowMaintenance {
                 structure_changed: true,
