@@ -763,3 +763,17 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   excuse, repeated every 10 s while it is kept. A node evicted with a
   discount, or at the cap, is logged as such, and so is one heard again.
   Peer maps and backup freshness keep their 20 s limit, undiscounted.
+
+### 8.11 Retired networks
+
+A network is retired with `--cluster-control-action retire`. The runbook
+is [retire-network.md](../runbooks/retire-network.md). The retire first
+confirms a central backup: a final backup it takes itself, or else the
+newest confirmed one. It then writes `owner-backups/<network>/retired.json`,
+unloads the network from every holder, and the orchestrator forgets it.
+The store does not load a tombstoned directory's catalog or restore its
+network. Worker reports do not re-register it. A startup spec for the same
+id is a new release only when it declares a `source_sha256` or
+`prepared_sha256` that differs from the retired generation's. In that case
+the old directory is moved to `owner-backups/_retired/<network>-<UTC>/`
+and the new release starts fresh. No file is deleted.
