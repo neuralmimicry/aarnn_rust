@@ -273,7 +273,7 @@
         </body>
       </body>
       <body name="f_abdomen" pos="-0.006865 0 6.526845e-4" quat="0.9964713 0 -0.0839345 0">
-        <joint name="f_abdomen_pitch" type="hinge" pos="0 0 0" axis="0 1 0" range="-1.05 0.7" stiffness="1.220608e-4" damping="2.792042e-6"/>
+        <joint name="f_abdomen_pitch" type="hinge" pos="0 0 0" axis="0 1 0" range="-1.05 0.7" stiffness="1.220608e-4" damping="2.113147e-4"/>
         <inertial pos="-0.0047028 4.002118e-19 2.093208e-4" quat="0.7077095 -9.168202e-17 0.7065035 1.154355e-16" mass="2.303488e-4" diaginertia="1.825604e-9 1.505585e-9 1.063373e-9"/>
         <geom name="f_abdomen_vis0" class="f_visual" mesh="f_mesh_abdomen12" material="f_mat_abdomen"/>
         <geom name="f_abdomen_vis1" class="f_visual" mesh="f_mesh_abdomen3" material="f_mat_abdomen"/>

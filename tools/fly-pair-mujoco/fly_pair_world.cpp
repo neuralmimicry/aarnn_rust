@@ -79,22 +79,37 @@
 //       is the weakest route.
 //   Chosen 2.98e-8 N m/rad. Plausible range 1.5e-8 to 6.0e-8 (where the routes agree); every
 //   variant of every route together spans 2e-9 to 1e-6.
-//   Damping: c = k x tau, with tau = c / k of the hawkmoth joint, 2 zeta / omega0 = 8.1 ms
-//     (zeta 0.267 +- 0.025, omega0 65.8 +- 9.6 rad/s, killed moths perturbed, Dyhr et al. 2013
-//     J Exp Biol, doi:10.1242/jeb.077644; these numbers come from the full text, which could
-//     not be read directly (the publisher blocks automated access): they were read through a
-//     page summariser, and they agree with each other (damped frequency 63.0 rad/s, decay
-//     17.4 s^-1)). The relaxation time is taken as a tissue property that does not change
-//     with size. -> c = 2.41e-10 N m s/rad (0.241 uN mm s/rad); with I = 2.02e-13 kg m^2 about
-//     the hinge (model) that is zeta 1.55, 61 Hz undamped, no ringing.
-//     Range: zeta 0.267 kept instead (dynamic similarity, c = 4.1e-11) up to tau = 100 ms, the
-//     scale of insect leg joints' passive time constants (c = 3.0e-9, zeta 19). Not modelled:
-//     the slow viscoelastic creep of insect joints (passive movements continuing for seconds,
-//     Ache & Matheson 2013 Curr Biol, doi:10.1016/j.cub.2013.06.024; transient passive force
-//     tens of times the steady value, von Twickel et al. 2019 Curr Biol,
-//     doi:10.1016/j.cub.2018.11.016). Bustamante et al. tabulate a damping "from Dyhr et al."
-//     (1.4e-3 N m s/rad) that implies zeta about 16 with their own stiffness and abdomen;
-//     it does not agree with Dyhr's damping ratio, so it is not used.
+//   Damping: c = k x tau, tau the relaxation time c / k of the same hawkmoth joint, taken as a
+//     tissue property that does not change with size.
+//     Central: tau = eta / kappa = 0.612 s, from Bustamante et al.'s parameter table (PMC full
+//       text checked 23 Dec 2026): kappa "23000 cm^2 g/(rad s^2)" (2.3e-3 N m/rad) and eta
+//       "14075.8 cm^2 g/s", "From Dyhr et al. (2013)" (1.41e-3 N m s/rad). The only damping
+//       figure checked against a published text. -> c = 1.82e-8 N m s/rad (18.2 uN mm s/rad);
+//       with I = 2.02e-13 kg m^2 about the hinge (model) that is zeta about 118: an overdamped
+//       return with a 0.61 s time constant, no ringing. Insect passive joints return slowly:
+//       passive extensions "usually continued at very low velocities for several seconds"
+//       (locust femur-tibia, Ache & Matheson 2013 Curr Biol, PMID 23871240,
+//       doi:10.1016/j.cub.2013.06.024); a fly's limb takes about 350 ms to reach its passive
+//       configuration after its MNs are silenced (Wang et al. 2025, active decay included);
+//       viscoelastic transient passive force tens of times the steady value (von Twickel et
+//       al. 2019 Curr Biol, PMID 30581019, doi:10.1016/j.cub.2018.11.016). Hooper et al.
+//       2009 J Neurosci (PMID 19339606, doi:10.1523/JNEUROSCI.5510-08.2009) and Zakotnik et
+//       al. 2006 J Neurosci (PMID 16687491, doi:10.1523/JNEUROSCI.0161-06.2006; "passive
+//       muscle force and viscous joint damping were sufficient and necessary") give no time
+//       constant in their abstracts and their full texts could not be read. None contradicts.
+//     Lower bound: tau = 8.1 ms (c = 2.41e-10, zeta 1.55), derived from an unverified zeta /
+//       omega0 (summariser): Dyhr et al. 2013 J Exp Biol (doi:10.1242/jeb.077644) reported,
+//       as read through a page summariser (the publisher blocks automated access, the PubMed
+//       abstract has no values), zeta 0.267 +- 0.025 and omega0 65.8 +- 9.6 rad/s for killed
+//       moths, so tau = 2 zeta / omega0. It contradicts the tabulated eta, which with
+//       Bustamante's own kappa and abdomen (1.79 g, 1.9 cm lever) gives zeta about 16: the two
+//       differ 75-fold and cannot both describe the joint.
+//     Range for the sensitivity runs: tau 8.1 ms, 100 ms (insect leg joints' scale), 0.612 s.
+//     The integrator handles it: abdomen_hinge_stability.py (thorax welded, contacts off,
+//     0.0625 ms, Euler with implicit damping) reaches 63 % of the 4.96 degree static sag in
+//     0.619 s (c / k 0.612), no overshoot, no warnings; at 8.1 ms in 9 ms, at 100 ms in 102 ms.
+//     Not modelled: the slow viscoelastic creep after a stretch, which needs a viscoelastic
+//     element rather than one damper.
 //   Before: flybody's seven joints lumped, 7.1e-10 N m/rad and 1.4e-10 N m s/rad, which would
 //   need a 208 degree sag to carry the abdomen: it rested on the surface.
 //   Sensitivity: SENSITIVITY_PENDING

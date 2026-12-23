@@ -1596,9 +1596,10 @@ fn map_range(our: V3, fb: V3, r: (f64, f64), mult: f64) -> (f64, f64, &'static s
 /// tools/fly-pair-mujoco/fly_pair_world.cpp, "Estimated: the abdomen hinge".
 const ABDOMEN_HINGE_K: f64 = 29.8;
 /// Abdomen pitch hinge, ESTIMATED passive damping (uN mm s/rad): k times the relaxation time
-/// c / k of the hawkmoth thorax-abdomen joint (2 zeta / omega0 = 8.1 ms, Dyhr et al. 2013),
-/// taken as a tissue property that does not change with size.
-const ABDOMEN_HINGE_C: f64 = 0.241;
+/// c / k = 0.612 s of the hawkmoth thorax-abdomen joint (eta / kappa as tabulated by
+/// Bustamante et al. 2022, eta "from Dyhr et al. (2013)"), taken as a tissue property that does
+/// not change with size.
+const ABDOMEN_HINGE_C: f64 = 18.24;
 
 fn param(a: &Assets, name: &str) -> (f64, f64) {
     a.fb_params.get(name).copied().unwrap_or((1.0, 0.5))
