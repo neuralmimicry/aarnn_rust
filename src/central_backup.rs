@@ -247,6 +247,11 @@ pub fn snapshot_load_memory_bytes_for(
     crate::runner::worker_load_peak_for(metadata, bytes, model)
 }
 
+/// Serde: a zero is not written (it reads back as the default).
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// All backups of one network.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BackupCatalog {
@@ -259,6 +264,14 @@ pub struct BackupCatalog {
     /// are no restore points, and loads issued before it are reissued.
     #[serde(default)]
     pub replaced_at_ms: u64,
+    /// The catalog position at the last replacement ([`Self::next_seq`]
+    /// then, round 6): every backup below it was reserved before the
+    /// replacement, so it is of the state the replacement discarded. The
+    /// withdrawal re-check leaves those out by position, never by a clock
+    /// (`DistributedNode::settle_reset_state`). Zero (a catalog written
+    /// before it, or never replaced): none is left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub replaced_at_seq: u64,
     /// The network's last operator Reset, kept in [`RESET_FILE`] beside
     /// this file, never in it ([`ResetMarker`]): recorded before any node is
     /// sent the Reset, and read with the catalog, so it holds on any
@@ -466,6 +479,7 @@ impl BackupCatalog {
             next_seq: 1,
             entries: Vec::new(),
             replaced_at_ms: 0,
+            replaced_at_seq: 0,
             reset: ResetStatus::None,
             hold_from_seq: None,
             forced_restores: Vec::new(),
@@ -587,6 +601,18 @@ impl BackupCatalog {
             .iter()
             .filter(|entry| !self.is_import(entry.seq))
             .filter_map(|entry| entry.reset_lineage_ms.map(|lineage| (lineage, entry)))
+    }
+
+    /// [`Self::lineage_evidence`] of the network's state since its last
+    /// replacement (round 6): backups at or after [`Self::replaced_at_seq`].
+    /// The withdrawal re-check uses it, so a backup of the state the
+    /// replacement discarded, which may record a Reset the store never knew
+    /// (a marker removed by hand, Resets while owner backups were off, one
+    /// an older orchestrator issued after a rollback), never has that Reset
+    /// issued over the replacement, whatever the clocks say.
+    pub fn lineage_evidence_since_replacement(&self) -> impl Iterator<Item = (u64, &BackupEntry)> {
+        self.lineage_evidence()
+            .filter(|(_, entry)| entry.seq >= self.replaced_at_seq)
     }
 
     /// Whether backup `seq` is an import (an operator's file, not a backup
@@ -4407,6 +4433,7 @@ impl OwnerBackupStore {
             .entry(network_id.to_owned())
             .or_insert_with(|| BackupCatalog::new(network_id));
         catalog.replaced_at_ms = catalog.replaced_at_ms.max(now_ms);
+        catalog.replaced_at_seq = catalog.next_seq;
         let lifted = match &catalog.reset {
             ResetStatus::None | ResetStatus::Lifted { .. } => None,
             // Not a time known: the floor of the next Reset stands for it
@@ -6562,6 +6589,47 @@ mod tests {
             "a store not created yet has no networks"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 6: a replacement records the catalog position it was made
+    /// at; the re-check's evidence leaves out backups below it, by position
+    /// alone. The position is written with the catalog (a zero is not).
+    #[test]
+    fn a_replacement_records_its_catalog_position() {
+        let mut catalog = catalog(vec![entry(1, &[0], 1_000), entry(2, &[0], 2_000)]);
+        for entry in &mut catalog.entries {
+            entry.reset_lineage_ms = Some(9_000);
+        }
+        assert!(
+            !serde_json::to_string(&catalog)
+                .unwrap()
+                .contains("replaced_at_seq")
+        );
+        assert_eq!(catalog.lineage_evidence_since_replacement().count(), 2);
+        let mut store = OwnerBackupStore::open(OwnerBackupConfig::with_root(
+            std::env::temp_dir().join(format!("nm-replaced-seq-{}", fastrand::u64(..))),
+        ))
+        .0;
+        store.catalogs.insert("net".to_owned(), catalog);
+        let _ = store.mark_replaced("net", 500);
+        let mut catalog = store.catalogs.remove("net").unwrap();
+        assert_eq!(catalog.replaced_at_seq, 3);
+        assert_eq!(catalog.lineage_evidence().count(), 2);
+        assert_eq!(catalog.lineage_evidence_since_replacement().count(), 0);
+        catalog.record(BackupEntry {
+            reset_lineage_ms: Some(9_000),
+            ..entry(3, &[0], 600)
+        });
+        assert_eq!(
+            catalog
+                .lineage_evidence_since_replacement()
+                .map(|(_, entry)| entry.seq)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        let read: BackupCatalog =
+            serde_json::from_str(&serde_json::to_string(&catalog).unwrap()).unwrap();
+        assert_eq!(read.replaced_at_seq, 3);
     }
 
     /// Round 5 (finding 4): a Reset recorded over one still recorded (its

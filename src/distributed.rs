@@ -27541,8 +27541,12 @@ impl DistributedNode {
                             lineage.map(|lineage| (lineage, node.clone()))
                         })
                         .max();
+                    // Round 6: backups of the state since the last
+                    // replacement only, by catalog position (no clock): one
+                    // of the state it discarded may record a Reset the store
+                    // never knew, which must not rebuild the replacement.
                     let backed_up = catalog
-                        .lineage_evidence()
+                        .lineage_evidence_since_replacement()
                         .map(|(lineage, entry)| (lineage, format!("owner backup {}", entry.seq)))
                         .max();
                     if let Some((top, evidence)) = reported
@@ -49173,6 +49177,108 @@ mod control_refusal_tests {
                 catalog_seq: 1
             },
             "issued again on the damaged backup of its state"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 6 (F2 re-check): a backup of the state a replacement
+    /// discarded may record a Reset the store never knew (a marker removed
+    /// by hand, Resets while owner backups were off, one an older
+    /// orchestrator issued after a rollback). Whatever the clocks say (here
+    /// its lineage and its written-at time are both above the replacement's
+    /// time), the withdrawal re-check leaves it out by catalog position, so
+    /// that Reset is never issued over the replacement. A backup since the
+    /// replacement that records one still has it issued.
+    #[tokio::test]
+    async fn a_backup_from_before_a_replacement_never_has_its_reset_issued_over_it() {
+        use crate::central_backup::{
+            BackupCatalog, BackupEntry, OwnerBackupConfig, ResetStatus, backup_file_name,
+            save_catalog,
+        };
+        let entry = |seq: u64| BackupEntry {
+            seq,
+            file: backup_file_name(seq, &[0]),
+            layers: vec![0],
+            step: 9,
+            sim_time_ms: 0.0,
+            written_at_ms: 3_000,
+            confirmed_at_ms: 0,
+            bytes: 1,
+            sha256: String::new(),
+            load_seed: 7_000 + seq,
+            source_node: "a".to_owned(),
+            invalid: false,
+            aarnn_depth: None,
+            load_memory_bytes: None,
+            current_load_memory_bytes: None,
+            load_memory_model: None,
+            point_reconstruction: None,
+            reset_lineage_ms: Some(50_000),
+            extra: Default::default(),
+        };
+        let root = std::env::temp_dir().join(format!("nm-pre-replacement-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut catalog = BackupCatalog::new(NET);
+        catalog.record(entry(1));
+        save_catalog(&root, &catalog).unwrap();
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+            .await;
+        {
+            let mut state = node.state.write().await;
+            state
+                .network_registry
+                .insert(NET.to_owned(), status(&["a"]));
+            state.placement_hold.startup = false;
+            state.placement_hold.placed = true;
+            state.node_reset_lineage.insert("a".to_owned());
+            state
+                .last_heartbeat
+                .insert("a".to_owned(), std::time::Instant::now());
+            let store = state.owner_backups.as_mut().unwrap();
+            // Replaced at 2 000 ms, by a clock behind the backup's.
+            let _ = store.mark_replaced(NET, 2_000);
+            let catalog = &store.catalogs[NET];
+            assert_eq!(
+                (catalog.replaced_at_ms, catalog.replaced_at_seq),
+                (2_000, 2)
+            );
+        }
+        report_lineage(&node, "a", Some(0)).await;
+        node.refresh_reset_state().await;
+        assert_eq!(
+            reset_status_of(&node).await,
+            ResetStatus::None,
+            "never issued over the replacement"
+        );
+        assert!(
+            node.state
+                .read()
+                .await
+                .pending_commands
+                .values()
+                .all(Vec::is_empty),
+            "nothing rebuilt"
+        );
+        // A backup since the replacement that records that Reset: issued.
+        node.state
+            .write()
+            .await
+            .owner_backups
+            .as_mut()
+            .unwrap()
+            .catalogs
+            .get_mut(NET)
+            .unwrap()
+            .record(entry(2));
+        node.refresh_reset_state().await;
+        assert!(
+            matches!(
+                reset_status_of(&node).await,
+                ResetStatus::Issued { stamp: 50_000, .. }
+            ),
+            "{:?}",
+            reset_status_of(&node).await
         );
         let _ = std::fs::remove_dir_all(root);
     }
