@@ -26,9 +26,8 @@
 // Known gap: the abdomen. The brain-to-body I/O is incomplete for the abdomen. Every abdominal
 // MN is inert (female 168, male 214: no muscle or direction is known for any of them, and
 // those of the abdominal nerve trunk have no side either, vendor/se/fly_body.hpp), so in the
-// closed loop the abdomen hangs on its passive spring (abdomen_pitch, flybody's stiffness),
-// which cannot carry its weight: the abdomen rests on the surface. No arbitrary MN-to-muscle
-// key is used. Sources (according to PubMed, full texts checked 22 Dec 2026):
+// closed loop the abdomen moves only passively, on the estimated hinge below. No arbitrary
+// MN-to-muscle key is used. Sources (according to PubMed, full texts checked 22 Dec 2026):
 //   - Cheong et al. 2026 eLife (MANC), doi:10.7554/eLife.96084: "Abdominal MNs exiting
 //     through AbN2-4 and AbNT, while reconstructed, grouped, and organized into serial sets,
 //     remain unidentified and will require future identification efforts."
@@ -47,6 +46,61 @@
 //     al. 2017, doi:10.3389/fncel.2017.00371; lateral muscles compress the abdomen, dorsal
 //     ones retract the tergites, Miller 1950 as cited there).
 // A muscle map of the abdominal MNs (the FAbG connectome, once published) would close it.
+//
+// Estimated: the abdomen hinge (ESTIMATED, 23 Dec 2026, owner decision). abdomen_pitch is a
+// passive spring and damper standing for the cuticle, the intersegmental membrane and the
+// passive muscle and tendon of the thorax-abdomen junction (flybody's seven abdominal pitch
+// joints lumped into one, tools/drosophila-body). No drive and no setpoint: it rests at
+// flybody's neutral angle. Values are real fly, female; the male's are Froude-scaled like his
+// other joints (k x 0.88^4, c x 0.88^4.5), which equals his own m g L over the same sag.
+// Generator: tools/drosophila-body/src/fly.rs ABDOMEN_HINGE_K / _C; body XMLs regenerated.
+//   Stiffness, route (i), static equilibrium: k = m g L / theta_sag.
+//     m = 0.450 mg, the model abdomen (flybody weighed 0.38 mg in a 0.983 mg female, Vaxenburg
+//       et al. 2025 Nature, doi:10.1038/s41586-025-09029-4); the male model's is 0.307 mg.
+//     L = 0.588 mm, its centre of mass from the hinge (model; male 0.518 mm); g = 9.81 m/s^2.
+//     theta_sag = 5 degrees. No standing abdomen angle has been measured for any fly (none
+//       found on PubMed). Free-flying females hold it 10.1 +- 5.3 degrees below the body axis,
+//       varying +-15 degrees (Berthe & Lehmann 2015 J Exp Biol, doi:10.1242/jeb.122408), and
+//       the one passive thorax-abdomen joint that has been measured (hawkmoth, route ii) lets
+//       its own abdomen sag 4.8 (male) to 10.2 (female) degrees under its weight.
+//     -> k = 2.98e-8 N m/rad (29.8 uN mm/rad); male 1.79e-8. Sag 2.5-10 degrees: 1.5-6.0e-8.
+//   Stiffness, route (ii), scaling a measured joint:
+//     - The same joint in Manduca sexta, dead moths: 0.0023 +- 0.00072 N m/rad (Bustamante et
+//       al. 2022 Integr Org Biol, doi:10.1093/iob/obac039; their abdomen 3.8 cm long, 1.5 cm
+//       wide, centre of mass 1.9 cm from the joint, weighing 1.0 g (male) to 2.2 g (female)).
+//       Scaled by size^3 to size^4, with size the abdomen's length, width, centre-of-mass
+//       lever or mass^(1/3): 2.1e-9 to 5.8e-7 N m/rad, median 5.0e-8. Width^4 (2.4e-8, sag
+//       6.3 degrees), mass^(4/3) (3.6e-8, 4.1 degrees) and lever^3 (6.8e-8, 2.2 degrees) fall
+//       in or at the edge of route (i)'s band.
+//     - The fly's own leg joints: 0.11-3.2 uN mm/rad (Wang et al. 2025 bioRxiv,
+//       doi:10.1101/2025.04.29.651225, Table 1). Scaled by the junction's diameter (0.85 mm
+//       against a coxa's 0.15 mm, model) to the 3rd-4th power: 1.7e-7 to 9.7e-7, stiffer
+//       (sag under 1 degree). Leg joints are muscle-dominated and built differently, so this
+//       is the weakest route.
+//   Chosen 2.98e-8 N m/rad. Plausible range 1.5e-8 to 6.0e-8 (where the routes agree); every
+//   variant of every route together spans 2e-9 to 1e-6.
+//   Damping: c = k x tau, with tau = c / k of the hawkmoth joint, 2 zeta / omega0 = 8.1 ms
+//     (zeta 0.267 +- 0.025, omega0 65.8 +- 9.6 rad/s, killed moths perturbed, Dyhr et al. 2013
+//     J Exp Biol, doi:10.1242/jeb.077644; these numbers come from the full text, which could
+//     not be read directly (the publisher blocks automated access): they were read through a
+//     page summariser, and they agree with each other (damped frequency 63.0 rad/s, decay
+//     17.4 s^-1)). The relaxation time is taken as a tissue property that does not change
+//     with size. -> c = 2.41e-10 N m s/rad (0.241 uN mm s/rad); with I = 2.02e-13 kg m^2 about
+//     the hinge (model) that is zeta 1.55, 61 Hz undamped, no ringing.
+//     Range: zeta 0.267 kept instead (dynamic similarity, c = 4.1e-11) up to tau = 100 ms, the
+//     scale of insect leg joints' passive time constants (c = 3.0e-9, zeta 19). Not modelled:
+//     the slow viscoelastic creep of insect joints (passive movements continuing for seconds,
+//     Ache & Matheson 2013 Curr Biol, doi:10.1016/j.cub.2013.06.024; transient passive force
+//     tens of times the steady value, von Twickel et al. 2019 Curr Biol,
+//     doi:10.1016/j.cub.2018.11.016). Bustamante et al. tabulate a damping "from Dyhr et al."
+//     (1.4e-3 N m s/rad) that implies zeta about 16 with their own stiffness and abdomen;
+//     it does not agree with Dyhr's damping ratio, so it is not used.
+//   Before: flybody's seven joints lumped, 7.1e-10 N m/rad and 1.4e-10 N m s/rad, which would
+//   need a 208 degree sag to carry the abdomen: it rested on the surface.
+//   Sensitivity: SENSITIVITY_PENDING
+//   Webots PROTOs and the other engines: the generator writes these values into the PROTOs'
+//   springConstant / dampingConstant at their next regeneration; the committed PROTOs still
+//   carry flybody's.
 //
 // Known gap: leg musculoskeletal coverage. The leg muscles (vendor/se/fly_muscles.hpp) are the
 // front-leg musculoskeletal model of Ozdil et al. 2026 (peak forces, tendon paths, moment

@@ -1590,6 +1590,16 @@ fn map_range(our: V3, fb: V3, r: (f64, f64), mult: f64) -> (f64, f64, &'static s
     }
 }
 
+/// Abdomen pitch hinge, ESTIMATED passive stiffness (uN mm/rad, female, real fly; the male
+/// gets it Froude-scaled like every other joint): the abdomen's weight torque over a 5 degree
+/// sag, m g L / theta = 0.450 mg x 9.81 m/s^2 x 0.588 mm / 0.0873 rad. Derivation and range:
+/// tools/fly-pair-mujoco/fly_pair_world.cpp, "Estimated: the abdomen hinge".
+const ABDOMEN_HINGE_K: f64 = 29.8;
+/// Abdomen pitch hinge, ESTIMATED passive damping (uN mm s/rad): k times the relaxation time
+/// c / k of the hawkmoth thorax-abdomen joint (2 zeta / omega0 = 8.1 ms, Dyhr et al. 2013),
+/// taken as a tissue property that does not change with size.
+const ABDOMEN_HINGE_C: f64 = 0.241;
+
 fn param(a: &Assets, name: &str) -> (f64, f64) {
     a.fb_params.get(name).copied().unwrap_or((1.0, 0.5))
 }
@@ -1867,7 +1877,10 @@ fn abdomen(a: &Assets, out: &mut Out, prov: &str, sex: Sex) -> io::Result<Part> 
         }
         None => (-0.7, 0.7, "default".to_string()),
     };
-    let (k, c) = param(a, "c_thorax-c_abdomen1-pitch");
+    // Stiffness and damping: ESTIMATED passive hinge (cuticle, intersegmental membrane,
+    // passive muscle and tendon), not flybody's 7 joints / 7 (5 / 7 = 0.71 uN mm/rad, which
+    // cannot carry the abdomen: about 2.6 uN mm of weight torque). Derivation, inputs and
+    // range: tools/fly-pair-mujoco/fly_pair_world.cpp, "Estimated: the abdomen hinge".
     let (m, s) = motor("abdomen_pitch");
     part.joint = Some(Joint::Hinge {
         anchor: b12.pos,
@@ -1877,7 +1890,7 @@ fn abdomen(a: &Assets, out: &mut Out, prov: &str, sex: Sex) -> io::Result<Part> 
             our,
             0.0,
             fit_range(lo, hi, 0.0, &src),
-            (k / 7.0, c / 7.0),
+            (ABDOMEN_HINGE_K, ABDOMEN_HINGE_C),
             "abdomen",
         ),
     });

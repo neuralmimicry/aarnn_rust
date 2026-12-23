@@ -18,12 +18,13 @@
 // on a floor; then gravity is turned to its true direction in 0.07 s of fly time. This is
 // the test in which a surface with a standing fly is tilted.
 //
-// Fixtures (test only, never in the closed loop, like the welds): abdomen_pitch is held at
-// its rest angle by a joint equality (FOOT_TEST_ABDOMEN_FREE=1 frees it), so the holds
-// measure the feet alone. Superseded: every hold result up to round 10 (22 Dec 2026) had the
-// abdomen resting on the surface and bearing about 0.6 bw (fly_pair_world.cpp, "Known gap:
-// the abdomen"); 'held' now also requires that no part of the fly but its legs bears more
-// than kBodyBearingBw, and hold.jsonl reports the abdomen's own contact force.
+// The abdomen: from round 12 (23 Dec 2026) it hangs on its ESTIMATED passive hinge, as in
+// the closed loop (fly_pair_world.cpp, "Estimated: the abdomen hinge"). Superseded: every
+// hold result up to round 10 had no hinge and the abdomen resting on the surface, bearing
+// about 0.6 bw; rounds 10-11 held it with a test fixture (FOOT_TEST_ABDOMEN_FIXTURE=1, a
+// joint equality at its rest angle) and are labelled "without the hinge". 'held' requires
+// that no part of the fly but its legs bears more than kBodyBearingBw, and hold.jsonl
+// reports the abdomen's own contact force.
 
 #define FLY_PAIR_WORLD_LIBRARY
 #include "../fly_pair_world.cpp"
@@ -396,17 +397,18 @@ struct Bench {
 
   Bench(const std::string &model, const std::string &fl, const std::string &ml) {
     w.eye_ms = 0.0;
-    // Test fixture (round 10, like the weld): the abdomen is held at its rest angle by a joint
-    // equality (time constant 0.5 ms model, 8 steps; under its weight it gives about 4e-4
-    // rad), so the tests measure the feet alone. Its MNs drive nothing yet
-    // (abdomen_direction_untabled) and flybody's passive stiffness (7.1e-10 N m/rad real)
-    // cannot carry its weight (about 2.6e-9 N m): free, it sank onto the surface in every
-    // set-down and bore about 0.6 body weights, so every hold result up to round 10 is
-    // superseded. The closed loop has no such fixture. FOOT_TEST_ABDOMEN_FREE=1 (diagnostics
-    // only): the abdomen free as before.
-    const char *af = std::getenv("FOOT_TEST_ABDOMEN_FREE");
-    const bool abdomen_free = af && std::atoi(af) != 0;
-    if (!abdomen_free)
+    // The abdomen hangs on its passive hinge, as in the closed loop: the ESTIMATED stiffness
+    // and damping of the body XMLs (fly_pair_world.cpp, "Estimated: the abdomen hinge"; its
+    // MNs still drive nothing). Up to round 11 it had flybody's 7.1e-10 N m/rad real, which
+    // cannot carry its weight (about 2.6e-9 N m): free, it sank onto the surface and bore
+    // about 0.6 body weights, so rounds 10 and 11 held it with the fixture below and are
+    // superseded (without the hinge). FOOT_TEST_ABDOMEN_FIXTURE=1 (test fixture, never in the
+    // closed loop): abdomen_pitch held at its rest angle by a joint equality (time constant
+    // 0.5 ms model, 8 steps; under its weight it gives about 4e-4 rad), the round 10-11
+    // condition.
+    const char *af = std::getenv("FOOT_TEST_ABDOMEN_FIXTURE");
+    const bool abdomen_fixture = af && std::atoi(af) != 0;
+    if (abdomen_fixture)
       w.joint_locks.push_back({"abdomen_pitch", 5e-4, 1.0});
     // FOOT_DIAG_LOCK_JOINTS (diagnostics only): more joints held, comma-separated name
     // suffixes ("_utr": the pretarsus slides, 4d chatter diagnostic 1), at the stiffest
@@ -422,9 +424,33 @@ struct Bench {
     for (const std::string &j : w.locked_joints)
       (j.find("abdomen_pitch") != std::string::npos ? abdomen_locks : other_locks)++;
     abdomen_held = abdomen_locks;
-    std::printf("test fixture: abdomen_pitch %s (%d joints); every hold result up to round 10 had the abdomen "
-                "bearing about 0.6 bw on the surface and is superseded\n",
-                abdomen_free ? "FREE (FOOT_TEST_ABDOMEN_FREE)" : "held at its rest angle", abdomen_locks);
+    // Sensitivity test only: FOOT_TEST_ABDOMEN_K_SCALE, the estimated hinge stiffness and its
+    // damping times this (the same relaxation time c / k); FOOT_TEST_ABDOMEN_C_SCALE, the
+    // damping alone times this
+    double k_scale = 1.0, c_scale = 1.0;
+    if (const char *e = std::getenv("FOOT_TEST_ABDOMEN_K_SCALE"))
+      k_scale = std::atof(e);
+    if (const char *e = std::getenv("FOOT_TEST_ABDOMEN_C_SCALE"))
+      c_scale = std::atof(e);
+    abdomen_k_scale = k_scale;
+    abdomen_c_scale = c_scale;
+    for (int j = 0; j < w.m->njnt; ++j) {
+      const char *n = mj_id2name(w.m, mjOBJ_JOINT, j);
+      if (!n || std::string(n).find("abdomen_pitch") == std::string::npos)
+        continue;
+      w.m->jnt_stiffness[j] *= k_scale;
+      w.m->dof_damping[w.m->jnt_dofadr[j]] *= k_scale * c_scale;
+      const double s4 = std::pow(nm_webots::fly::kBodyScale, 4.0);
+      std::printf("abdomen hinge %s: stiffness %.3e N m/rad, damping %.3e N m s/rad real (estimated, k x %.3g, c x "
+                  "%.3g)%s\n",
+                  n, w.m->jnt_stiffness[j] / s4,
+                  w.m->dof_damping[w.m->jnt_dofadr[j]] / (s4 * std::sqrt(nm_webots::fly::kBodyScale)), k_scale,
+                  k_scale * c_scale, abdomen_fixture ? ", held by the fixture" : "");
+    }
+    std::printf("test fixture: abdomen_pitch %s (%d joints); hold results up to round 11 had no hinge and are "
+                "superseded\n",
+                abdomen_fixture ? "held at its rest angle (FOOT_TEST_ABDOMEN_FIXTURE)" : "free on its passive hinge",
+                abdomen_locks);
     if (other_locks)
       std::printf("diag: %d more joints held (FOOT_DIAG_LOCK_JOINTS %s)\n", other_locks, std::getenv("FOOT_DIAG_LOCK_JOINTS"));
     w.setup_fly(w.fly[0], "f_", false, fl);
@@ -446,6 +472,8 @@ struct Bench {
     }
   }
   int abdomen_held = 0;
+  double abdomen_k_scale = 1.0;  // FOOT_TEST_ABDOMEN_K_SCALE
+  double abdomen_c_scale = 1.0;  // FOOT_TEST_ABDOMEN_C_SCALE
 
   // Normal force on the fly's body from anything not of the fly, body weights: every geom of
   // it that is not a leg's (head, thorax, abdomen, mouthparts). The abdomen's part goes to
@@ -911,9 +939,20 @@ void test_hold(Bench &b, const std::string &out) {
         // per foot over the hold: the mean contact area c and held shear S (body weights)
         std::array<double, 6> c_sum{}, s_sum{};
         long n_feet = 0;
+        // the abdomen's pitch on its hinge (degrees from its rest angle; negative = ventral, down
+        // for a level fly): the late mean and the range over the hold
+        int abd_dof = -1;
+        for (int i = 0; i < kDofCount; ++i)
+          if (std::string(kDofs[i].motor) == "abdomen_pitch")
+            abd_dof = i;
+        double abd_late = 0.0, abd_lo = 1e9, abd_hi = -1e9;
         const double t0 = b.w.now_ms;
         b.run(1000.0, [&] {
           each();
+          const double abd_deg =
+              abd_dof >= 0 ? b.w.d->qpos[b.fly().qadr[static_cast<std::size_t>(abd_dof)]] * 180.0 / M_PI : 0.0;
+          abd_lo = std::min(abd_lo, abd_deg);
+          abd_hi = std::max(abd_hi, abd_deg);
           {
             const auto &ff = b.fly().feet.feet();
             for (std::size_t l = 0; l < ff.size() && l < 6; ++l) {
@@ -933,9 +972,11 @@ void test_hold(Bench &b, const std::string &out) {
           const double real = (b.w.now_ms - t0) / time_stretch();
           if (real > 700.0) {
             late_speed += b.speed() * b.speed();
+            abd_late += abd_deg;
             ++late;
           }
         });
+        abd_late /= static_cast<double>(std::max(1L, late));
         if (std::getenv("FOOT_DIAG_POSTURE_DUMP"))
           b.posture_dump((std::string(sex(s)) + " " + p.name + " " + c.name + " end of hold").c_str());
         // drift in fly units: mm and mm/s (model length / 8, speed / sqrt(8))
@@ -965,7 +1006,10 @@ void test_hold(Bench &b, const std::string &out) {
           << ",\"lid_gap_mm\":" << b.lid_gap_mm << ",\"drift_mm\":" << drift
           << ",\"late_rms_mm_s\":" << rms << ",\"hold_bw\":" << b.hold() << ",\"body_bearing_max_bw\":" << body_max
           << ",\"abdomen_bearing_max_bw\":" << abdomen_max << ",\"body_bearing_geom\":\"" << body_geom
-          << "\",\"abdomen_held\":" << (b.abdomen_held ? "true" : "false") << ",\"posture\":"
+          << "\",\"abdomen_held\":" << (b.abdomen_held ? "true" : "false")
+          << ",\"abdomen_k_scale\":" << b.abdomen_k_scale << ",\"abdomen_c_scale\":" << b.abdomen_c_scale
+          << ",\"abdomen_pitch_late_deg\":" << abd_late
+          << ",\"abdomen_pitch_min_deg\":" << abd_lo << ",\"abdomen_pitch_max_deg\":" << abd_hi << ",\"posture\":"
           << (b.posture.empty() ? "null" : "\"" + b.posture + "\"") << ",\"posture_err_rms_rad\":" << b.posture_error().first
           << ",\"posture_err_max_rad\":" << b.posture_error().second << ",\"tilt_ms\":" << Bench::tilt_real_ms() << ",\"feet_hold_mean\":{\"c\":[" << [&] {
                std::string t;
