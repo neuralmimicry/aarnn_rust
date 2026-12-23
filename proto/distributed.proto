@@ -733,13 +733,18 @@ enum ResetHold {
   // An operator's forced restore: kept as it is and taken to descend from
   // the Reset, so its later backups are restore points. With no Reset known
   // in force (zero), it records none (lineage 0), whatever its file says;
-  // the orchestrator later delivers the Reset a hold resolved to (a RESET
-  // carrying it) as ADOPT. A load that did not apply is not adopted.
+  // the orchestrator later delivers a Reset issued before it (the one a
+  // hold resolved to, or a withdrawn one issued again: below the bound it
+  // recorded with the load) as a RESET carrying it, ADOPT. An operator's
+  // replacement (a configuration's checkpoint, a New) is sent as ADOPT with
+  // zero: of no Reset. A load that did not apply is not adopted.
   RESET_HOLD_ADOPT = 1;
   // The payload is known to predate the Reset (the held payload, or a
   // backup registered before it): rebuilt as the Reset did unless it
-  // records that it descends from it. With no Reset (zero), a payload that
-  // records no lineage is taken to descend from none.
+  // records that it descends from it. With no Reset (zero), the state it
+  // leaves records none (lineage 0), whatever its file says; a load that
+  // did not apply leaves the state there, only one that records no lineage
+  // taken to descend from none.
   RESET_HOLD_PREDATES = 2;
 }
 

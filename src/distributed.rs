@@ -2358,34 +2358,37 @@ fn plan_backed_node_load(
     ) else {
         return (0, None);
     };
-    // Round 4: a placement-only change of a forced restore applied during
-    // a hold carries the Reset it resolved to as Adopt, as its delivery
-    // does (`DistributedNode::settle_reset_state`): never held to it by
-    // lineage before that delivery arrives.
+    // Round 4: a placement-only change of a forced restore the Reset in
+    // force adopts carries it as Adopt, as its delivery does
+    // (`DistributedNode::settle_reset_state`): never held to it by lineage
+    // before that delivery arrives.
     let reset_hold = if reset_issued_at_ms > 0
         && matches!(source, PlannedSource::PlacementOnly)
-        && reported
-            .is_some_and(|fingerprint| store.adopts_through_hold(network_id, node_id, fingerprint))
-    {
+        && reported.is_some_and(|fingerprint| {
+            store.adopts(network_id, node_id, fingerprint, reset_issued_at_ms)
+        }) {
         proto::ResetHold::Adopt as i32
     } else {
         reset_hold
     };
-    // Round 4: a forced restore sent while the network's Reset is not known
-    // records no Reset; the state the operator chose is taken as the state
-    // of the Reset the hold resolves to, never rebuilt by it
-    // (`DistributedNode::settle_reset_state`). The same load planned again,
-    // and a placement-only change of that state, keep that.
+    // Rounds 4 and 5: a forced restore sent with no Reset known in force
+    // records none; the state the operator chose is taken as the state of
+    // any Reset below the bound recorded with it (the one a hold resolves
+    // to, a withdrawn one issued again), never rebuilt by it. The same load
+    // planned again, and a placement-only change of that state, keep the
+    // bound it was first sent with.
     let record = crate::central_backup::LoadSourceRecord {
-        forced_during_hold: record.forced_during_hold
-            || forced_during_hold(
+        forced_reset_bound: record.forced_reset_bound.or_else(|| {
+            forced_reset_bound(
                 store,
                 network_id,
                 node_id,
                 reason,
                 reset_issued_at_ms,
                 record.fingerprint,
-            ),
+                now_ms(),
+            )
+        }),
         ..record
     };
     let fingerprint = record.fingerprint;
@@ -2490,25 +2493,30 @@ fn plan_backed_node_load(
     )
 }
 
-/// Round 4: whether a load planned for `reason`, sent carrying the Reset
-/// `reset` (zero: none), is an operator's forced restore sent while the
-/// network's Reset is not known
-/// ([`crate::central_backup::LoadSourceRecord::forced_during_hold`]); the
-/// same forced load planned again (`fingerprint`) after the hold ended
-/// keeps it.
-fn forced_during_hold(
+/// Rounds 4 and 5: the bound recorded with a load planned for `reason`,
+/// sent carrying the Reset `reset` (zero: none known in force)
+/// ([`crate::central_backup::LoadSourceRecord::forced_reset_bound`]): an
+/// operator's forced restore sent with no Reset known in force (a hold, a
+/// withdrawal, or none) gets [`crate::central_backup::OwnerBackupStore::forced_reset_bound`];
+/// the same forced load planned again (`fingerprint`) keeps the bound it
+/// was first sent with, never a later one.
+fn forced_reset_bound(
     store: &crate::central_backup::OwnerBackupStore,
     network_id: &str,
     node_id: &str,
     reason: crate::central_backup::LoadReason,
     reset: u64,
     fingerprint: u64,
-) -> bool {
-    reason == crate::central_backup::LoadReason::ForcedRestore
-        && ((reset == 0 && store.reset_hold(network_id).is_some())
-            || store.record(network_id, node_id).is_some_and(|previous| {
-                previous.forced_during_hold && previous.fingerprint == fingerprint
-            }))
+    now_ms: u64,
+) -> Option<u64> {
+    if reason != crate::central_backup::LoadReason::ForcedRestore {
+        return None;
+    }
+    let previous = store
+        .record(network_id, node_id)
+        .filter(|previous| previous.fingerprint == fingerprint)
+        .and_then(|previous| previous.forced_reset_bound);
+    previous.or_else(|| (reset == 0).then(|| store.forced_reset_bound(network_id, now_ms)))
 }
 
 /// Whether `node_id` may already run the bytes of the forced backup
@@ -8527,10 +8535,72 @@ fn next_control_stamp_above(
     stamp
 }
 
+/// Why a Reset of `network_id` cannot be issued to the nodes it is placed
+/// on or that report it (`None`: all of them hold loads to a Reset): those
+/// that run a release that does not would run the state from before the
+/// Reset, and their backups would never count (review finding 4). Checked
+/// when the Reset is recorded ([`DistributedNode::record_reset`]) and
+/// again, round 5, under the cluster lock it is issued under, so a node
+/// that joins or is placed between the two is caught.
+fn reset_incapable_hosts(state: &NodeState, network_id: &str) -> Option<String> {
+    let mut hosts = state
+        .network_registry
+        .get(network_id)
+        .map(|status| status.distribution.keys().cloned().collect::<BTreeSet<_>>())
+        .unwrap_or_default();
+    hosts.extend(
+        state
+            .network_runtime_metrics
+            .get(network_id)
+            .into_iter()
+            .flat_map(|reports| reports.keys().cloned()),
+    );
+    let older = hosts
+        .into_iter()
+        .filter(|node| *node != state.node_id && !state.node_reset_lineage.contains(node))
+        .collect::<Vec<_>>();
+    (!older.is_empty()).then(|| {
+        format!(
+            "{older:?} run it on a release that does not hold loads to a Reset; upgrade them, or move the network off them, first"
+        )
+    })
+}
+
 /// One Reset of a network with owner backups is recorded
 /// ([`DistributedNode::record_reset`]), issued and settled at a time, so
 /// they are issued in the order of their stamps.
 static RESET_ISSUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How long a Reset waits for [`RESET_ISSUE`] before it is alerted (and
+/// again each time as long), still waiting: the Reset before it is stuck,
+/// most likely on a write to the owner backup store (round 5, finding 7).
+const RESET_ISSUE_WAIT_ALERT: Duration = Duration::from_secs(30);
+
+/// [`RESET_ISSUE`] for a Reset of `network_id`: waited for, with an alert
+/// every [`RESET_ISSUE_WAIT_ALERT`] it is not had. Never given up: a Reset
+/// that does not wait its turn could be issued out of the order of its
+/// stamp.
+async fn lock_reset_issue(network_id: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    lock_reset_issue_alerting(network_id, RESET_ISSUE_WAIT_ALERT).await
+}
+
+async fn lock_reset_issue_alerting(
+    network_id: &str,
+    alert_every: Duration,
+) -> tokio::sync::MutexGuard<'static, ()> {
+    let started = std::time::Instant::now();
+    let mut lock = std::pin::pin!(RESET_ISSUE.lock());
+    loop {
+        match tokio::time::timeout(alert_every, lock.as_mut()).await {
+            Ok(guard) => return guard,
+            Err(_) => nm_err!(
+                "[alert] Network {}: its Reset has waited {:?} for the Reset before it to be recorded, issued and settled (a write to the owner backup store is stuck?); still waiting. Check the store's mount",
+                network_id,
+                started.elapsed()
+            ),
+        }
+    }
+}
 
 /// Orchestrator: [`next_control_stamp`] of a network-wide rebuild (a
 /// Reset or a New), recorded as the network's last rebuild too: only a
@@ -19296,7 +19366,12 @@ impl DistributedNode {
         if let Some(root) = unloaded_root {
             let network_id = job.network_id.clone();
             let read = tokio::task::spawn_blocking(move || {
-                crate::central_backup::load_catalog(&root, &network_id)
+                crate::central_backup::load_catalog(&root, &network_id).map(|catalog| {
+                    catalog.map(|catalog| {
+                        let files = crate::central_backup::NetworkFiles::read(&root, &network_id);
+                        (catalog, files)
+                    })
+                })
             })
             .await
             .map_err(|error| error.to_string())
@@ -19329,8 +19404,8 @@ impl DistributedNode {
             // Read now: no longer held, whatever it was held for.
             let directory = crate::central_backup::safe_name(&job.network_id);
             match on_disk {
-                Some(catalog) => {
-                    store.install_reread_catalog(&directory, catalog);
+                Some((catalog, files)) => {
+                    store.install_reread_catalog(&directory, catalog, files);
                 }
                 None => {
                     store.reset_held_dirs.remove(&directory);
@@ -20412,10 +20487,16 @@ impl DistributedNode {
             .state
             .try_write()
             .map_err(|_| "Cluster state busy".to_string())?;
-        if action == proto::control_update::Action::Reset && state.owner_backups.is_some() {
-            // It is recorded before it is issued (`record_reset`), blocking
-            // I/O this thread must not wait for: the caller retries off it
-            // (`apply_network_control_with_retry`).
+        if matches!(
+            action,
+            proto::control_update::Action::Reset | proto::control_update::Action::New
+        ) && state.owner_backups.is_some()
+        {
+            // A Reset is recorded before it is issued (`record_reset`), and
+            // (round 5) a New's replacement is recorded in a catalog read
+            // first if the store's listing missed it (`ensure_catalog_read`):
+            // blocking I/O this thread must not wait for. The caller retries
+            // off it (`apply_network_control_with_retry`).
             return Err("Cluster state busy".to_string());
         }
         let mut cmd_type = command_type_from_action(action);
@@ -20570,7 +20651,12 @@ impl DistributedNode {
                     control_issued_at_ms,
                     point_reconstruction: None,
                     reset_issued_at_ms: 0,
-                    reset_hold: 0,
+                    // Round 5 (limit 4): a fresh network is of no Reset.
+                    reset_hold: if fresh_payload.is_some() {
+                        proto::ResetHold::Adopt as i32
+                    } else {
+                        0
+                    },
                 };
                 match fresh_payload.as_ref() {
                     Some(fresh) => {
@@ -20610,23 +20696,49 @@ impl DistributedNode {
         action: proto::control_update::Action,
         timeout: Duration,
     ) -> Result<(), String> {
-        if action == proto::control_update::Action::Reset
-            && self.state.read().await.owner_backups.is_some()
+        if matches!(
+            action,
+            proto::control_update::Action::Reset | proto::control_update::Action::New
+        ) && self.state.read().await.owner_backups.is_some()
         {
-            // Recorded, then issued, as `UpdateNetwork` issues it.
-            return self
-                .update_network(Request::new(NetworkUpdateRequest {
-                    network_id: network_id.to_owned(),
-                    update: Some(proto::network_update_request::Update::Control(
-                        ControlUpdate {
-                            action: action as i32,
-                            reason: String::new(),
-                        },
-                    )),
-                }))
-                .await
-                .map(|_| ())
-                .map_err(|status| status.message().to_owned());
+            // Recorded, then issued, as `UpdateNetwork` issues it. Round 5
+            // (finding 7): authorised here, by the in-process caller (the
+            // UI), so not audited as a bearer-less control; and bounded by
+            // `timeout`. A Reset goes on in its own task once that passes
+            // (`reset_network_to_completion`: recorded, issued or withdrawn,
+            // then settled), so the wait is all that ends.
+            let mut request = Request::new(NetworkUpdateRequest {
+                network_id: network_id.to_owned(),
+                update: Some(proto::network_update_request::Update::Control(
+                    ControlUpdate {
+                        action: action as i32,
+                        reason: String::new(),
+                    },
+                )),
+            });
+            request.extensions_mut().insert(AuthorisedInProcess);
+            return match tokio::time::timeout(timeout, self.update_network(request)).await {
+                Ok(result) => result
+                    .map(|_| ())
+                    .map_err(|status| status.message().to_owned()),
+                Err(_) => {
+                    let pending = if action == proto::control_update::Action::Reset {
+                        "it goes on in its own task (recorded, then issued or withdrawn); its outcome is logged"
+                    } else {
+                        "it is abandoned (nothing was changed unless it completes)"
+                    };
+                    nm_err!(
+                        "[alert] Network {}: its {:?} did not complete within {:?} (the owner backup store, or a Reset of another network, is slow): {}",
+                        network_id,
+                        action,
+                        timeout,
+                        pending
+                    );
+                    Err(format!(
+                        "timed out waiting to apply control for network {network_id}: {pending}"
+                    ))
+                }
+            };
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -26587,10 +26699,17 @@ impl DistributedNode {
     ///
     /// - its catalog cannot be used, or its last Reset is not known
     ///   ([`crate::central_backup::OwnerBackupStore::reset_hold`]): the
-    ///   marker it would replace could not be put back;
+    ///   marker it would replace could not be put back. Round 5: a catalog
+    ///   the store's listing missed is read first
+    ///   ([`Self::ensure_catalog_read`]);
+    /// - (round 5) the settle of its last Reset is not written yet
+    ///   ([`crate::central_backup::OwnerBackupStore::reset_settlements`]):
+    ///   the marker on disk is not the one this one would replace and put
+    ///   back;
     /// - a node that runs the network does not hold loads to a Reset (an
-    ///   older release, review finding 4): it would run the state from
-    ///   before the Reset, and its backups would never count;
+    ///   older release, review finding 4, [`reset_incapable_hosts`]): it
+    ///   would run the state from before the Reset, and its backups would
+    ///   never count;
     /// - it cannot be written.
     ///
     /// The stamp is above every Reset, replacement and lineage the backups
@@ -26607,6 +26726,9 @@ impl DistributedNode {
                 "network {network_id} is not reset: {why}; no node was sent it"
             ))
         };
+        self.ensure_catalog_read(network_id)
+            .await
+            .map_err(refused)?;
         let (root, marker) = {
             let mut state = self.state.write().await;
             let state = &mut *state;
@@ -26616,26 +26738,15 @@ impl DistributedNode {
             if let Some(hold) = store.reset_hold(network_id) {
                 return Err(refused(hold));
             }
-            let reports = state.network_runtime_metrics.get(network_id);
-            let mut hosts = state
-                .network_registry
-                .get(network_id)
-                .map(|status| status.distribution.keys().cloned().collect::<BTreeSet<_>>())
-                .unwrap_or_default();
-            hosts.extend(
-                reports
-                    .into_iter()
-                    .flat_map(|reports| reports.keys().cloned()),
-            );
-            let older = hosts
-                .into_iter()
-                .filter(|node| *node != state.node_id && !state.node_reset_lineage.contains(node))
-                .collect::<Vec<_>>();
-            if !older.is_empty() {
+            if let Some((stamp, _)) = store.reset_settlements.get(network_id) {
                 return Err(refused(format!(
-                    "{older:?} run it on a release that does not hold loads to a Reset; upgrade them, or move the network off them, first"
+                    "the settle of its Reset at {stamp} ms is not written to its owner backups yet (retried every minute); try again once it is"
                 )));
             }
+            if let Some(older) = reset_incapable_hosts(state, network_id) {
+                return Err(refused(older));
+            }
+            let reports = state.network_runtime_metrics.get(network_id);
             let reported = reports
                 .into_iter()
                 .flat_map(|reports| reports.values())
@@ -26671,6 +26782,59 @@ impl DistributedNode {
                 "network {network_id} is not reset: its Reset could not be recorded in the owner backups ({error}); no node was sent it"
             ))
         })
+    }
+
+    /// Round 5 (finding 3): `network_id`'s catalog read from disk
+    /// (blocking, off the runtime and the cluster lock) and registered
+    /// when the store's listing missed it
+    /// ([`crate::central_backup::OwnerBackupStore::catalog_unlisted`]), so
+    /// a Reset, replacement or new network never writes a fresh catalog
+    /// over the real one. `Err`: it is still not read (its directory is
+    /// held, or the read failed); the caller refuses. `Ok` with no owner
+    /// backups, or when nothing is unread.
+    async fn ensure_catalog_read(&self, network_id: &str) -> Result<(), String> {
+        let root = {
+            let state = self.state.read().await;
+            let Some(store) = state.owner_backups.as_ref() else {
+                return Ok(());
+            };
+            match store.catalog_unread(network_id) {
+                None => return Ok(()),
+                Some(why) if !store.catalog_unlisted(network_id) => return Err(why),
+                Some(_) => store.config.root.clone(),
+            }
+        };
+        let network = network_id.to_owned();
+        let read = tokio::task::spawn_blocking(move || {
+            crate::central_backup::read_catalog(&root, &network)
+                .map(|catalog| {
+                    let files = crate::central_backup::NetworkFiles::read(&root, &network);
+                    (catalog, files)
+                })
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|read| read)
+        .map_err(|error| {
+            format!(
+                "the owner backup store's listing missed its catalog, and it cannot be read ({error}); a fresh catalog is never written over it"
+            )
+        })?;
+        let mut state = self.state.write().await;
+        if let Some(store) = state.owner_backups.as_mut() {
+            let (catalog, files) = read;
+            if store.install_read_catalog(network_id, catalog, files) {
+                nm_err!(
+                    "[warn] Network {}: its owner backup catalog, which the store's incomplete listing missed, is read and registered",
+                    network_id
+                );
+            }
+            if let Some(why) = store.catalog_unread(network_id) {
+                return Err(why);
+            }
+        }
+        Ok(())
     }
 
     /// Settle a Reset [`Self::record_reset`] recorded: `issued` (the marker
@@ -26776,11 +26940,17 @@ impl DistributedNode {
     pub async fn refresh_reset_state(&self) {
         use crate::central_backup::ResetStatus;
         const LINEAGE_REREADS_PER_PASS: usize = 4;
-        let (root, held, unknown, settlements, rereads) = {
+        let (root, held, unknown, settlements, rereads, relist) = {
             let state = self.state.read().await;
             let Some(store) = state.owner_backups.as_ref() else {
                 return;
             };
+            // Round 5 (finding 3): while the store's listing is incomplete
+            // it is read again; the catalogs registered here are kept.
+            let relist = store
+                .listing_error
+                .is_some()
+                .then(|| store.catalogs.keys().cloned().collect::<HashSet<_>>());
             // Round 2, N1: a recorded Reset's marker is read again too, so
             // one an operator settled by hand (or removed) takes effect
             // without a restart.
@@ -26816,17 +26986,47 @@ impl DistributedNode {
                 unknown,
                 store.reset_settlements.clone(),
                 rereads,
+                relist,
             )
         };
-        if held.is_empty() && unknown.is_empty() && settlements.is_empty() && rereads.is_empty() {
+        if held.is_empty()
+            && unknown.is_empty()
+            && settlements.is_empty()
+            && rereads.is_empty()
+            && relist.is_none()
+        {
             self.settle_reset_state().await;
             return;
         }
         let read = tokio::task::spawn_blocking(move || {
+            let relist = relist.map(|known| {
+                let loaded = crate::central_backup::load_catalogs_holding(&root);
+                let files = loaded
+                    .catalogs
+                    .iter()
+                    .filter(|catalog| !known.contains(&catalog.network_id))
+                    .map(|catalog| {
+                        (
+                            catalog.network_id.clone(),
+                            crate::central_backup::NetworkFiles::read(&root, &catalog.network_id),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+                (loaded, files)
+            });
             let held = held
                 .into_iter()
                 .map(|directory| {
-                    let read = crate::central_backup::read_catalog_dir(&root, &directory);
+                    let read =
+                        crate::central_backup::read_catalog_dir(&root, &directory).map(|catalog| {
+                            catalog.map(|catalog| {
+                                let files = crate::central_backup::NetworkFiles::read(
+                                    &root,
+                                    &catalog.network_id,
+                                );
+                                (catalog, files)
+                            })
+                        });
                     (directory, read)
                 })
                 .collect::<Vec<_>>();
@@ -26860,10 +27060,10 @@ impl DistributedNode {
                     (network_id, entry, lineage)
                 })
                 .collect::<Vec<_>>();
-            (held, unknown, settled, rereads)
+            (held, unknown, settled, rereads, relist)
         })
         .await;
-        let Ok((held, unknown, settled, rereads)) = read else {
+        let Ok((held, unknown, settled, rereads, relist)) = read else {
             return;
         };
         let mut writes = Vec::new();
@@ -26872,11 +27072,30 @@ impl DistributedNode {
             let Some(store) = state.owner_backups.as_mut() else {
                 return;
             };
+            if let Some((loaded, files)) = relist {
+                let registered = store.install_listing(loaded, files);
+                match &store.listing_error {
+                    None => nm_log!(
+                        "[info] Owner backups: the store lists in full again{}",
+                        if registered.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; registered the catalogs of {registered:?}")
+                        }
+                    ),
+                    Some(_) if !registered.is_empty() => nm_log!(
+                        "[info] Owner backups: registered the catalogs of {:?}; the store still does not list in full",
+                        registered
+                    ),
+                    // Alerted again while it lasts (`settle_reset_state`).
+                    Some(_) => {}
+                }
+            }
             for (directory, read) in held {
                 match read {
-                    Ok(Some(catalog)) => {
+                    Ok(Some((catalog, files))) => {
                         let network_id = catalog.network_id.clone();
-                        if store.install_reread_catalog(&directory, catalog) {
+                        if store.install_reread_catalog(&directory, catalog, files) {
                             nm_log!(
                                 "[info] Owner backups of network {}: its catalog reads again and is registered",
                                 network_id
@@ -27019,21 +27238,24 @@ impl DistributedNode {
         let own = state.node_id.clone();
         let capable = |node: &str| node == own || state.node_reset_lineage.contains(node);
         let heartbeated = |node: &str| node == own || state.last_heartbeat.contains_key(node);
-        // Round 4: nodes whose live state is an operator's forced restore
-        // applied during a hold: the Reset the hold resolves to is delivered
-        // to them as Adopt (kept, stamped with it), never rebuilt.
-        let adopting = state
+        // Rounds 4 and 5: nodes whose live state is an operator's forced
+        // restore sent with no Reset known in force, with its bound: a Reset
+        // below it (the one a hold resolves to) is delivered to them as
+        // Adopt (kept, stamped with it), never rebuilt; one at or above it
+        // was issued after it, and is held to by lineage like any other.
+        let adopt_bounds = state
             .network_runtime_metrics
             .iter()
             .flat_map(|(network_id, reports)| {
-                reports
-                    .iter()
-                    .filter(|(node, report)| {
-                        store.adopts_through_hold(network_id, node, report.load_fingerprint)
-                    })
-                    .map(|(node, _)| (network_id.clone(), node.clone()))
+                reports.iter().filter_map(|(node, report)| {
+                    store
+                        .record(network_id, node)
+                        .filter(|record| record.runs_live_state(report.load_fingerprint))
+                        .and_then(|record| record.forced_reset_bound)
+                        .map(|bound| ((network_id.clone(), node.clone()), bound))
+                })
             })
-            .collect::<HashSet<_>>();
+            .collect::<HashMap<_, _>>();
         let mut redeliver = Vec::new();
         for (network_id, catalog) in store.catalogs.iter_mut() {
             let reports = state.network_runtime_metrics.get(network_id);
@@ -27070,11 +27292,12 @@ impl DistributedNode {
                     let delivered = lineages
                         .values()
                         .any(|lineage| lineage.is_some_and(|lineage| lineage >= stamp))
-                        || catalog.entries.iter().any(|entry| {
-                            entry
-                                .reset_lineage_ms
-                                .is_some_and(|lineage| lineage >= stamp)
-                        });
+                        // Round 5: only backups of the network's own state
+                        // since its last replacement (no import, which may
+                        // carry another network's lineage; nothing invalid).
+                        || catalog
+                            .lineage_evidence()
+                            .any(|(lineage, _)| lineage >= stamp);
                     if delivered {
                         let issued = marker.issued(marker.catalog_seq, marker.replaced_at_ms);
                         nm_err!(
@@ -27194,21 +27417,8 @@ impl DistributedNode {
                         })
                         .max();
                     let backed_up = catalog
-                        .entries
-                        .iter()
-                        .filter(|entry| {
-                            !entry.invalid
-                                && entry.written_at_ms > catalog.replaced_at_ms
-                                && !catalog
-                                    .imports
-                                    .iter()
-                                    .any(|imported| imported.seq == entry.seq)
-                        })
-                        .filter_map(|entry| {
-                            entry
-                                .reset_lineage_ms
-                                .map(|lineage| (lineage, format!("owner backup {}", entry.seq)))
-                        })
+                        .lineage_evidence()
+                        .map(|(lineage, entry)| (lineage, format!("owner backup {}", entry.seq)))
                         .max();
                     if let Some((top, evidence)) = reported
                         .map(|(lineage, node)| (lineage, format!("node {node}")))
@@ -27306,7 +27516,9 @@ impl DistributedNode {
                                 stamp,
                                 *lineage,
                                 status.desired_aarnn_depth,
-                                adopting.contains(&(network_id.clone(), node.clone())),
+                                adopt_bounds
+                                    .get(&(network_id.clone(), node.clone()))
+                                    .is_some_and(|bound| stamp < *bound),
                             ));
                         }
                     }
@@ -27329,6 +27541,14 @@ impl DistributedNode {
                     crate::central_backup::CATALOG_FILE
                 )
             });
+        }
+        // Round 5: networks the store's incomplete listing may have missed.
+        for network_id in state.network_registry.keys() {
+            if !held.contains_key(network_id)
+                && let Some(why) = store.catalog_unread(network_id)
+            {
+                held.insert(network_id.clone(), why);
+            }
         }
         store
             .reset_status_alerts
@@ -27446,10 +27666,12 @@ impl DistributedNode {
                     // known in force records none, whatever its file says
                     // (an import may carry another network's lineage); the
                     // orchestrator stamps it with the Reset a hold resolves
-                    // to, never rebuilding it.
-                    if hold == proto::ResetHold::Adopt
-                        || (hold == proto::ResetHold::Predates && lineage.is_none())
-                    {
+                    // to, never rebuilding it. Round 5 (limit 4): so does
+                    // any load with no Reset in force that the orchestrator
+                    // judged (`Predates`: an operator's replacement, the
+                    // held payload, a backup), whatever lineage its file
+                    // records: with none in force its state is of none.
+                    if matches!(hold, proto::ResetHold::Adopt | proto::ResetHold::Predates) {
                         net.runner.reset_lineage_ms = Some(0);
                     }
                     return false;
@@ -27927,8 +28149,21 @@ impl DistributedNode {
                 // orchestrator delivers the Reset in force again).
                 Ok(proto::ResetHold::Adopt) if !applied => return,
                 Ok(proto::ResetHold::Adopt) => proto::ResetHold::Adopt,
-                Ok(proto::ResetHold::Predates) if applied || reset == 0 => {
-                    proto::ResetHold::Predates
+                Ok(proto::ResetHold::Predates) if applied => proto::ResetHold::Predates,
+                Ok(proto::ResetHold::Predates) if reset == 0 => {
+                    // Round 5: with no Reset in force, a load that did not
+                    // apply leaves the state here, which the orchestrator
+                    // did not judge: one that records no lineage is taken as
+                    // never Reset (round 4); any other keeps its own (a
+                    // withdrawn Reset it shows is issued again).
+                    let net_arc = self.state.read().await.networks.get(&network_id).cloned();
+                    if let Some(net_arc) = net_arc {
+                        let mut net = net_arc.write().await;
+                        if net.runner.reset_lineage_ms.is_none() {
+                            net.runner.reset_lineage_ms = Some(0);
+                        }
+                    }
+                    return;
                 }
                 _ => proto::ResetHold::ByLineage,
             };
@@ -31035,6 +31270,26 @@ impl DistributedNeuromorphic for DistributedNode {
                 .await
                 .map_err(|error| Status::internal(format!("the Reset task failed: {error}")))?;
         }
+        // Round 5 (finding 3): a replacement is recorded in the network's
+        // catalog, read first if the store's listing missed it; refused
+        // while it cannot be.
+        let replaces = match req.update.as_ref() {
+            Some(proto::network_update_request::Update::Config(config)) => {
+                !config.config_json.is_empty()
+            }
+            Some(proto::network_update_request::Update::Control(control)) => {
+                control.action == proto::control_update::Action::New as i32
+            }
+            _ => false,
+        };
+        if replaces {
+            self.ensure_catalog_read(&network_id).await.map_err(|why| {
+                nm_err!("[alert] Network {}: not replaced: {}", network_id, why);
+                Status::failed_precondition(format!(
+                    "network {network_id} is not replaced: {why}; nothing was changed"
+                ))
+            })?;
+        }
         let mut issued = None;
         self.apply_network_update(req, None, None, &mut issued)
             .await
@@ -32017,7 +32272,7 @@ impl DistributedNode {
         // Then it is recorded, if this orchestrator keeps owner backups,
         // before any node is sent it (`record_reset`): refused, nothing
         // changes.
-        let _reset_issue = RESET_ISSUE.lock().await;
+        let _reset_issue = lock_reset_issue(&network_id).await;
         let recorded = self.record_reset(&network_id).await.inspect_err(|status| {
             nm_err!("[alert] {}", status.message());
         })?;
@@ -32084,6 +32339,44 @@ impl DistributedNode {
             return Err(Status::permission_denied(
                 "management mutations are orchestrator-only",
             ));
+        }
+        let control_action = match req.update.as_ref() {
+            Some(proto::network_update_request::Update::Control(control)) => {
+                proto::control_update::Action::try_from(control.action).ok()
+            }
+            _ => None,
+        };
+        // Round 5 (finding 3): a replacement is recorded in the owner
+        // backups (`mark_network_replaced`), never as a fresh catalog over
+        // one the store has not read (`update_network` reads it first).
+        if (config_update_payload.is_some()
+            || control_action == Some(proto::control_update::Action::New))
+            && let Some(why) = state
+                .owner_backups
+                .as_ref()
+                .and_then(|store| store.catalog_unread(&network_id))
+        {
+            nm_err!("[alert] Network {}: not replaced: {}", network_id, why);
+            return Err(Status::failed_precondition(format!(
+                "network {network_id} is not replaced: {why}; nothing was changed"
+            )));
+        }
+        // Round 5 (finding 6): checked when the Reset was recorded, and
+        // again under the lock it is issued under. Refused here, it is not
+        // issued, and its marker is withdrawn (`settle_reset`).
+        if let (Some(recorded), Some(proto::control_update::Action::Reset)) =
+            (recorded_reset, control_action)
+            && let Some(older) = reset_incapable_hosts(&state, &network_id)
+        {
+            nm_err!(
+                "[alert] Network {}: its Reset at {} ms is withdrawn, not issued: since it was recorded, {}",
+                network_id,
+                recorded.reset_issued_at_ms,
+                older
+            );
+            return Err(Status::failed_precondition(format!(
+                "network {network_id} is not reset: {older}; no node was sent it"
+            )));
         }
 
         let mut commands_to_send = Vec::new();
@@ -32226,7 +32519,16 @@ impl DistributedNode {
                                     control_issued_at_ms: 0,
                                     point_reconstruction: None,
                                     reset_issued_at_ms: 0,
-                                    reset_hold: 0,
+                                    // Round 5 (limit 4): the operator's
+                                    // replacement is of no Reset, whatever
+                                    // its file records (another cluster's
+                                    // lineage, or one a clock ahead
+                                    // stamped): the node records none.
+                                    reset_hold: if config_update_payload.is_some() {
+                                        proto::ResetHold::Adopt as i32
+                                    } else {
+                                        0
+                                    },
                                 };
                                 // The payload is shared with every queued
                                 // command, never copied into them.
@@ -48298,6 +48600,7 @@ mod control_refusal_tests {
         use proto::network_command::CommandType;
         const FORCED: u64 = 77;
         let (node, root) = recorded_reset_orchestrator("forced-hold", &["a", "w"]).await;
+        let bound;
         {
             let mut state = node.state.write().await;
             state
@@ -48307,22 +48610,22 @@ mod control_refusal_tests {
                 .last_heartbeat
                 .insert("a".to_owned(), std::time::Instant::now());
             let store = state.owner_backups.as_mut().unwrap();
-            assert!(forced_during_hold(
+            // Round 5: above the recorded Reset and the clock.
+            bound = forced_reset_bound(
                 store,
                 NET,
                 "a",
                 LoadReason::ForcedRestore,
                 0,
-                FORCED
-            ));
-            assert!(!forced_during_hold(
-                store,
-                NET,
-                "a",
-                LoadReason::Restore,
-                0,
-                FORCED
-            ));
+                FORCED,
+                50_000,
+            )
+            .expect("a forced restore with no Reset known in force");
+            assert!(bound > 50_000);
+            assert_eq!(
+                forced_reset_bound(store, NET, "a", LoadReason::Restore, 0, FORCED, 50_000),
+                None
+            );
             store.set_record(
                 NET,
                 "a",
@@ -48341,7 +48644,7 @@ mod control_refusal_tests {
                     placement_chain: Vec::new(),
                     promoted_at_ms: BTreeMap::new(),
                     forced_seq: Some(3),
-                    forced_during_hold: true,
+                    forced_reset_bound: Some(bound),
                 },
             );
             state
@@ -48388,9 +48691,18 @@ mod control_refusal_tests {
             );
             let store = state.owner_backups.as_ref().unwrap();
             assert!(store.referenced_seqs(NET).contains(&3), "never pruned");
-            assert!(
-                forced_during_hold(store, NET, "a", LoadReason::ForcedRestore, 9_000, FORCED),
-                "the same forced load planned again keeps it"
+            assert_eq!(
+                forced_reset_bound(
+                    store,
+                    NET,
+                    "a",
+                    LoadReason::ForcedRestore,
+                    9_000,
+                    FORCED,
+                    90_000
+                ),
+                Some(bound),
+                "the same forced load planned again keeps its bound"
             );
             state.pending_commands["a"][0].command.as_ref().clone()
         };
@@ -48405,6 +48717,467 @@ mod control_refusal_tests {
         assert_eq!(shard(&worker).await, (9, Some(9_000), true), "kept");
         assert!(worker.reported_control_refusals().await.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A record of `NET` on a node: the forced restore of backup 3 its
+    /// fingerprint is, with its Reset bound.
+    fn forced_record(
+        fingerprint: u64,
+        bound: Option<u64>,
+    ) -> crate::central_backup::LoadSourceRecord {
+        crate::central_backup::LoadSourceRecord {
+            hosted: vec![0],
+            redundant: Vec::new(),
+            desired_aarnn_depth: 1,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            seed: 1,
+            fingerprint,
+            backup_seq: Some(3),
+            issued_at_ms: 1,
+            placement_base: None,
+            authoritative: None,
+            placement_chain: Vec::new(),
+            promoted_at_ms: BTreeMap::new(),
+            forced_seq: Some(3),
+            forced_reset_bound: bound,
+        }
+    }
+
+    /// Round 5 (finding 5): a forced restore sent after a Reset was
+    /// withdrawn (no hold then, so it goes out as Reset zero) records a
+    /// bound above the withdrawn Reset, whatever this orchestrator's clock
+    /// says: when a node later shows that Reset's state and it is issued
+    /// again, the forced restore is adopted by it, never rebuilt.
+    #[tokio::test]
+    async fn a_forced_restore_after_a_withdrawal_is_adopted_when_the_reset_is_issued_again() {
+        use crate::central_backup::{LoadReason, ResetStatus};
+        use proto::network_command::CommandType;
+        const FORCED: u64 = 77;
+        let (node, root) = recorded_reset_orchestrator("forced-withdrawn", &["a", "w"]).await;
+        {
+            let mut state = node.state.write().await;
+            state
+                .node_reset_lineage
+                .extend(["a".to_owned(), "w".to_owned()]);
+            let now = std::time::Instant::now();
+            state.last_heartbeat.insert("a".to_owned(), now);
+            state.last_heartbeat.insert("w".to_owned(), now);
+        }
+        report_lineage(&node, "a", Some(0)).await;
+        node.refresh_reset_state().await;
+        assert_eq!(reset_status_of(&node).await, ResetStatus::None, "withdrawn");
+        {
+            let mut state = node.state.write().await;
+            let store = state.owner_backups.as_mut().unwrap();
+            assert_eq!(store.reset_hold(NET), None, "no hold: sent as Reset zero");
+            // A clock behind the withdrawn Reset's stamp.
+            let bound =
+                forced_reset_bound(store, NET, "a", LoadReason::ForcedRestore, 0, FORCED, 5_000)
+                    .expect("a forced restore with no Reset in force");
+            assert!(bound > 9_000, "above the withdrawn Reset: {bound}");
+            store.set_record(NET, "a", forced_record(FORCED, Some(bound)));
+            state
+                .network_runtime_metrics
+                .entry(NET.to_owned())
+                .or_default()
+                .insert(
+                    "a".to_owned(),
+                    NetworkResources {
+                        reset_lineage_ms: Some(0),
+                        load_fingerprint: FORCED,
+                        ..Default::default()
+                    },
+                );
+        }
+        report_lineage(&node, "w", Some(9_000)).await;
+        node.refresh_reset_state().await;
+        assert_eq!(
+            reset_status_of(&node).await,
+            ResetStatus::Issued {
+                stamp: 9_000,
+                catalog_seq: 1
+            },
+            "issued again"
+        );
+        node.refresh_reset_state().await;
+        {
+            let state = node.state.read().await;
+            assert_eq!(
+                controls_for(&state, "a"),
+                vec![(CommandType::Reset as i32, 9_000)]
+            );
+            assert_eq!(
+                held_reset_of(&state, "a"),
+                Some((9_000, proto::ResetHold::Adopt as i32)),
+                "adopted, never rebuilt"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 5 (finding 1): a Reset recorded after a forced restore (here
+    /// issued, then the orchestrator stops, and a node missed it) is at or
+    /// above the forced restore's bound: the orchestrator that takes over
+    /// holds that node to it by lineage, never sends it to adopt (which
+    /// would stamp the state from before it with it).
+    #[tokio::test]
+    async fn a_reset_issued_after_a_forced_restore_is_held_to_by_lineage_after_a_restart() {
+        use crate::central_backup::{OwnerBackupConfig, ResetMarker, write_reset_marker};
+        const FORCED: u64 = 77;
+        let root = std::env::temp_dir().join(format!("nm-forced-later-{}", fastrand::u64(..)));
+        let bound = 9_000;
+        {
+            let first = DistributedNode::new("orch".to_owned(), true);
+            first
+                .enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+                .await;
+            let mut state = first.state.write().await;
+            let store = state.owner_backups.as_mut().unwrap();
+            store.catalogs.insert(
+                NET.to_owned(),
+                crate::central_backup::BackupCatalog::new(NET),
+            );
+            store.set_record(NET, "a", forced_record(FORCED, Some(bound)));
+            let floor = store.next_reset_floor(NET);
+            assert!(floor >= bound, "R2 is stamped at or above the bound");
+            let catalog = store.catalog_write(NET).unwrap();
+            let sources = store.take_dirty_load_sources().unwrap();
+            drop(state);
+            catalog.write().unwrap();
+            assert!(sources.write().is_empty());
+            // R2 recorded and issued; the orchestrator stops.
+            write_reset_marker(
+                &root,
+                &ResetMarker::recorded(NET, floor.max(12_000), "orch", 1, 0).issued(1, 0),
+            )
+            .unwrap();
+        }
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+            .await;
+        {
+            let mut state = node.state.write().await;
+            state
+                .network_registry
+                .insert(NET.to_owned(), status(&["a"]));
+            state.placement_hold.startup = false;
+            state.placement_hold.placed = true;
+            state.node_reset_lineage.insert("a".to_owned());
+            state
+                .last_heartbeat
+                .insert("a".to_owned(), std::time::Instant::now());
+            state
+                .network_runtime_metrics
+                .entry(NET.to_owned())
+                .or_default()
+                .insert(
+                    "a".to_owned(),
+                    NetworkResources {
+                        reset_lineage_ms: Some(0),
+                        load_fingerprint: FORCED,
+                        ..Default::default()
+                    },
+                );
+        }
+        node.refresh_reset_state().await;
+        let state = node.state.read().await;
+        let (stamp, hold) = held_reset_of(&state, "a").expect("R2 delivered again");
+        assert!(stamp >= 12_000);
+        assert_eq!(
+            hold,
+            proto::ResetHold::ByLineage as i32,
+            "held to it by lineage, never adopted"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 5 (finding 2): a recorded Reset is issued by a node's report
+    /// or a backup of the network's own state only. An import (which may
+    /// carry another network's later lineage), an invalid backup and one
+    /// written before the last replacement show nothing: it is withdrawn,
+    /// and nothing is rebuilt or pruned for it.
+    #[tokio::test]
+    async fn a_recorded_reset_is_not_issued_by_an_import_or_an_invalid_or_replaced_backup() {
+        use crate::central_backup::{
+            BackupEntry, ImportSource, ImportedFile, ResetMarker, ResetStatus, backup_file_name,
+            write_reset_marker,
+        };
+        let (node, root) = recorded_reset_orchestrator("recorded-foreign", &["a"]).await;
+        // Recorded since a replacement at 2 000 ms.
+        let marker = ResetMarker::recorded(NET, 9_000, "old", 1, 2_000);
+        write_reset_marker(&root, &marker).unwrap();
+        {
+            let mut state = node.state.write().await;
+            state.node_reset_lineage.insert("a".to_owned());
+            state
+                .last_heartbeat
+                .insert("a".to_owned(), std::time::Instant::now());
+            let catalog = state
+                .owner_backups
+                .as_mut()
+                .unwrap()
+                .catalogs
+                .get_mut(NET)
+                .unwrap();
+            catalog.replaced_at_ms = 2_000;
+            catalog.reset = ResetStatus::Recorded(marker);
+            let entry = |seq: u64, written_at_ms: u64, lineage: u64| BackupEntry {
+                seq,
+                file: backup_file_name(seq, &[0]),
+                layers: vec![0],
+                step: 100,
+                sim_time_ms: 0.0,
+                written_at_ms,
+                confirmed_at_ms: 0,
+                bytes: 1,
+                sha256: String::new(),
+                load_seed: 7_000 + seq,
+                source_node: "a".to_owned(),
+                invalid: false,
+                aarnn_depth: None,
+                load_memory_bytes: None,
+                current_load_memory_bytes: None,
+                load_memory_model: None,
+                point_reconstruction: None,
+                reset_lineage_ms: Some(lineage),
+                extra: Default::default(),
+            };
+            // An import whose file records a later Reset (another
+            // network's).
+            catalog.record(entry(1, 3_000, 12_000));
+            catalog.imports.push(ImportedFile {
+                source: ImportSource {
+                    path: "elsewhere.snapshot.json".to_owned(),
+                    bytes: 1,
+                    modified_ms: 0,
+                },
+                seq: 1,
+                sha256: String::new(),
+            });
+            // An invalid backup, and one from before the replacement.
+            catalog.record(BackupEntry {
+                invalid: true,
+                ..entry(2, 3_000, 9_000)
+            });
+            catalog.record(entry(3, 1_000, 9_000));
+        }
+        report_lineage(&node, "a", Some(0)).await;
+        node.refresh_reset_state().await;
+        assert_eq!(
+            reset_status_of(&node).await,
+            ResetStatus::None,
+            "withdrawn, never issued on that evidence"
+        );
+        assert!(
+            node.state
+                .read()
+                .await
+                .pending_commands
+                .values()
+                .all(Vec::is_empty),
+            "nothing rebuilt"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 5 (finding 4): no Reset is recorded while the settle of the
+    /// last one is not written (the marker on disk is not the one it would
+    /// replace and put back).
+    #[tokio::test]
+    async fn a_reset_is_refused_while_the_last_ones_settle_is_unwritten() {
+        use crate::central_backup::{OwnerBackupConfig, ResetSettlement};
+        let root = std::env::temp_dir().join(format!("nm-unsettled-{}", fastrand::u64(..)));
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+            .await;
+        {
+            let mut state = node.state.write().await;
+            state.network_registry.insert(NET.to_owned(), status(&[]));
+            state
+                .owner_backups
+                .as_mut()
+                .unwrap()
+                .reset_settlements
+                .insert(NET.to_owned(), (9_000, ResetSettlement::Withdrawn));
+        }
+        let refused = node.record_reset(NET).await.expect_err("refused");
+        assert!(
+            refused.message().contains("settle"),
+            "{}",
+            refused.message()
+        );
+        node.state
+            .write()
+            .await
+            .owner_backups
+            .as_mut()
+            .unwrap()
+            .reset_settlements
+            .clear();
+        let recorded = node
+            .record_reset(NET)
+            .await
+            .expect("recorded")
+            .expect("a marker");
+        assert!(recorded.reset_issued_at_ms > 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 5 (finding 3): a network whose catalog the store's listing
+    /// missed is read from disk before a Reset or a New is recorded for it:
+    /// never a fresh catalog over the real one. The New goes through
+    /// `UpdateNetwork` (authorised in process) from the control path that
+    /// retries.
+    #[tokio::test]
+    async fn a_catalog_the_listing_missed_is_read_before_a_reset_or_a_new() {
+        use crate::central_backup::{
+            BackupCatalog, OwnerBackupConfig, ResetMarker, read_faults, save_catalog,
+            write_reset_marker,
+        };
+        use proto::control_update::Action;
+        let root = std::env::temp_dir().join(format!("nm-unlisted-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut catalog = BackupCatalog::new(NET);
+        catalog.next_seq = 40;
+        catalog.replaced_at_ms = 500;
+        save_catalog(&root, &catalog).unwrap();
+        write_reset_marker(
+            &root,
+            &ResetMarker::recorded(NET, 5_000, "old", 40, 500).issued(40, 500),
+        )
+        .unwrap();
+        read_faults::inject(&root, 1);
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+            .await;
+        {
+            let mut state = node.state.write().await;
+            state.network_registry.insert(NET.to_owned(), status(&[]));
+            let store = state.owner_backups.as_ref().unwrap();
+            assert!(store.listing_error.is_some(), "the listing failed");
+            assert!(store.catalogs.is_empty());
+            assert!(store.reset_hold(NET).is_some(), "its loads hold");
+        }
+        let recorded = node
+            .record_reset(NET)
+            .await
+            .expect("recorded")
+            .expect("a marker");
+        assert!(
+            recorded.reset_issued_at_ms > 5_000,
+            "above the Reset on disk"
+        );
+        assert_eq!(recorded.catalog_seq, 40, "from the catalog on disk");
+        assert_eq!(
+            recorded
+                .previous
+                .as_ref()
+                .map(|previous| previous.reset_issued_at_ms),
+            Some(5_000)
+        );
+        // Withdrawn by hand, so the New below is not held by it.
+        crate::central_backup::settle_reset_marker(
+            &root,
+            NET,
+            recorded.reset_issued_at_ms,
+            &crate::central_backup::ResetSettlement::Withdrawn,
+        )
+        .unwrap();
+        {
+            let mut state = node.state.write().await;
+            let store = state.owner_backups.as_mut().unwrap();
+            assert_eq!(store.catalogs[NET].next_seq, 40, "registered from disk");
+            // As if the listing had missed it and nothing read it since.
+            store.catalogs.clear();
+            store.catalog_absent.clear();
+        }
+        node.apply_network_control_with_retry(NET, Action::New, Duration::from_secs(5))
+            .await
+            .expect("New applied");
+        let state = node.state.read().await;
+        let catalog = &state.owner_backups.as_ref().unwrap().catalogs[NET];
+        assert_eq!(catalog.next_seq, 40, "the catalog on disk, not a fresh one");
+        assert!(catalog.replaced_at_ms > 500, "replaced");
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round 5 (limit 4): an operator's replacement is sent to adopt, as
+    /// a Reset of none; with no Reset in force, a load the orchestrator
+    /// judged (`Predates`, `Adopt`) records none, whatever lineage its file
+    /// records (another cluster's, or one a clock ahead stamped), so it
+    /// never reads as a Reset the store does not know. Only an unjudged
+    /// placement-only load keeps the lineage of what it runs.
+    #[tokio::test]
+    async fn a_replacement_and_judged_loads_with_no_reset_record_none_whatever_the_file_says() {
+        use proto::network_command::CommandType;
+        const FOREIGN: u64 = u64::MAX / 4;
+        let (_, checkpoint) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp)
+            .expect("fresh snapshot");
+        let orchestrator = DistributedNode::new("orch".to_owned(), true);
+        orchestrator
+            .state
+            .write()
+            .await
+            .network_registry
+            .insert(NET.to_owned(), status(&["a"]));
+        orchestrator
+            .update_network(Request::new(NetworkUpdateRequest {
+                network_id: NET.to_owned(),
+                update: Some(proto::network_update_request::Update::Config(
+                    proto::ConfigUpdate {
+                        config_json: checkpoint.into_bytes(),
+                        ..Default::default()
+                    },
+                )),
+            }))
+            .await
+            .expect("replaced");
+        {
+            let state = orchestrator.state.read().await;
+            let loads = state.pending_commands["a"]
+                .iter()
+                .filter(|pending| pending.command.r#type == CommandType::LoadNetwork as i32)
+                .map(|pending| {
+                    (
+                        pending.command.reset_issued_at_ms,
+                        pending.command.reset_hold,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(loads, vec![(0, proto::ResetHold::Adopt as i32)]);
+        }
+        for (hold, recorded) in [
+            (proto::ResetHold::Adopt, Some(0)),
+            (proto::ResetHold::Predates, Some(0)),
+            (proto::ResetHold::ByLineage, Some(FOREIGN)),
+        ] {
+            let worker = DistributedNode::new("a".to_owned(), false);
+            let mut load = checkpoint_load(&checkpoint_at_step_9(Some(FOREIGN)), vec![0], 0);
+            load.reset_hold = hold as i32;
+            apply(&worker, load).await;
+            assert_eq!(shard(&worker).await.1, recorded, "{hold:?}");
+        }
+    }
+
+    /// Round 5 (finding 7): a Reset that waits for the one before it to be
+    /// recorded, issued and settled is alerted while it waits, and keeps
+    /// waiting (never issued out of the order of its stamp).
+    #[tokio::test]
+    async fn a_reset_waiting_its_turn_keeps_waiting() {
+        let held = RESET_ISSUE.lock().await;
+        let waiting = tokio::spawn(async {
+            let _turn = lock_reset_issue_alerting("waiting", Duration::from_millis(5)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!waiting.is_finished(), "still waiting, alerted meanwhile");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("its turn")
+            .unwrap();
     }
 
     /// Finding 3: a Reset a worker refused stops the network on every node
@@ -51403,7 +52176,7 @@ mod central_backup_tests {
             placement_chain: Vec::new(),
             promoted_at_ms: BTreeMap::new(),
             forced_seq: None,
-            forced_during_hold: false,
+            forced_reset_bound: None,
         }
     }
 
@@ -51981,7 +52754,7 @@ mod central_backup_tests {
     /// a Reset in force, a placement-only change of that live state carries
     /// the Reset as Adopt, as its delivery does: never held to it by
     /// lineage (which would rebuild it) before that delivery arrives. The
-    /// record keeps its mark through the change.
+    /// record keeps its bound through the change (round 5).
     #[tokio::test]
     async fn a_placement_change_of_a_forced_restore_from_a_hold_adopts_the_reset() {
         const NET: &str = "net";
@@ -52006,7 +52779,9 @@ mod central_backup_tests {
                 .extend(["qc02".to_owned(), "qc03".to_owned()]);
             let store = state.owner_backups.as_mut().unwrap();
             let mut record = store.record(NET, "qc02").cloned().expect("a record");
-            record.forced_during_hold = true;
+            // Sent with no Reset known in force, bound above the Reset the
+            // hold resolves to.
+            record.forced_reset_bound = Some(10_000);
             store.set_record(NET, "qc02", record);
             state
                 .network_runtime_metrics
@@ -52025,14 +52800,16 @@ mod central_backup_tests {
             (p2.command.reset_issued_at_ms, p2.command.reset_hold),
             (9_000, proto::ResetHold::Adopt as i32)
         );
-        assert!(
+        assert_eq!(
             state
                 .owner_backups
                 .as_ref()
                 .unwrap()
                 .record(NET, "qc02")
                 .expect("a record")
-                .forced_during_hold
+                .forced_reset_bound,
+            Some(10_000),
+            "its bound is kept through the change"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(root);
