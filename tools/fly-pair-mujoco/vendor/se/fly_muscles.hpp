@@ -246,8 +246,9 @@ inline double tibia_flexor_gain(Leg leg) {
 // "not affected significantly by altering the leg angle (femur-tibia joint angle) in the
 // range of 75-120 degrees", against a take-off model of 274 uN (137 uN per leg). "The
 // measured and calculated forces agree to within 40 %" holds only for 101 uN against
-// 137 uN per leg, so 101 uN is taken per leg [M] (read from the abstract; the full text was
-// not available; range bound 50.5 uN if both legs pressed the gauge). The lever is this
+// 137 uN per leg, so 101 uN is taken per leg [M]. That reading is from the abstract: per leg
+// versus both legs is not verified from the full text (journal page abstract-only, not in
+// PMC; checked 23 Dec 2026). Range bound 50.5 uN if both legs pressed the gauge. The lever is this
 // body's (tdt_takeoff.py): in the rest pose with the pad held on the rest floor plane
 // (0.548 mm below the CTr), the femur-tibia angle swept over Zumstein's 75-120 degrees and
 // the CTr pitch solved to keep the pad down, a vertical pad force has a lever about the CTr

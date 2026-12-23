@@ -2837,6 +2837,68 @@ fn replay_probe_name(label: &str) -> String {
     }
 }
 
+/// `x0,y0,x1,y1` in window pixels (NM_UI_CAMERA_FIT_RECT).
+#[cfg(feature = "ui")]
+fn parse_fit_rect(v: &str) -> Option<egui::Rect> {
+    let f: Vec<f32> = v
+        .split(',')
+        .map(|x| x.trim().parse::<f32>().ok())
+        .collect::<Option<_>>()?;
+    let [x0, y0, x1, y1] = f[..] else {
+        return None;
+    };
+    (x1 > x0 && y1 > y0).then(|| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)))
+}
+
+/// Zoom and pan that put the robust extent (0.5th-99.5th percentile, each
+/// axis) of `points` (screen positions laid out with `zoom` and `pan`, their
+/// centroid at `centre`) into `rect`, centred, aspect kept. Positions scale
+/// about `centre` with the zoom and move with the pan. None for fewer than
+/// 16 finite points or a degenerate extent.
+#[cfg(feature = "ui")]
+fn fit_camera<'a>(
+    points: impl Iterator<Item = &'a egui::Pos2>,
+    rect: egui::Rect,
+    centre: egui::Pos2,
+    zoom: f32,
+    pan: egui::Vec2,
+) -> Option<(f32, egui::Vec2)> {
+    let (mut xs, mut ys): (Vec<f32>, Vec<f32>) = points
+        .filter(|p| p.x.is_finite() && p.y.is_finite())
+        .map(|p| (p.x, p.y))
+        .unzip();
+    if xs.len() < 16 {
+        return None;
+    }
+    let robust = |v: &mut Vec<f32>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        (at(0.005), at(0.995))
+    };
+    let (x0, x1) = robust(&mut xs);
+    let (y0, y1) = robust(&mut ys);
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !(w > 1e-3 && h > 1e-3) {
+        return None;
+    }
+    let s = (rect.width() / w).min(rect.height() / h);
+    let mid = egui::pos2(0.5 * (x0 + x1), 0.5 * (y0 + y1));
+    // the extent's middle after the zoom (scaled about the centroid)
+    let scaled = centre + (mid - centre) * s;
+    Some((zoom * s, pan + (rect.center() - scaled)))
+}
+
+/// A recorded row's time in ms, on the frame grid: the closed loop writes
+/// `time_s` in decimal (`4.014`), and `4.014 * 1000.0` is `4014.0000000000005`
+/// in f64, after the frame's `t_ms` of 4014. The replay then gave that frame
+/// the previous row's senses and skipped the row, and every brain pane after
+/// 4.014 s drifted from the closed loop (preview of 22 Dec: motor spikes equal
+/// up to 4.02 s, then not). Rounded to the microsecond the row is the frame's.
+#[cfg(feature = "ui_screenshot")]
+fn replay_row_ms(time_s: f64) -> f64 {
+    (time_s * 1e6).round() / 1e3
+}
+
 /// Recorded sensory stream for lock-step replay capture (see
 /// `App::replay_capture_tick`). Input: the JSONL of a trace or probe input
 /// (header line, then `{"time_s", "sensors"}` rows).
@@ -2954,7 +3016,7 @@ impl ReplayCapture {
                 continue;
             }
             rows.push((
-                t * 1000.0,
+                replay_row_ms(t),
                 sensors.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(),
             ));
         }
@@ -3246,6 +3308,15 @@ struct App {
     /// it to show their dorsoventral and left/right structure on screen.
     camera_stretch: f32,
     cam_pan: egui::Vec2,
+    /// NM_UI_CAMERA_FIT_RECT=x0,y0,x1,y1 (window pixels): once the 3D
+    /// topology is first laid out, zoom and pan so that the network's robust
+    /// extent (0.5th-99.5th percentile of the projected cells, both axes)
+    /// fills that rectangle, centred, aspect kept. Unattended captures of
+    /// different connectomes then frame each whole CNS by the same rule
+    /// whatever the units and centroid of its coordinates. Taken once.
+    camera_fit_rect: Option<egui::Rect>,
+    /// A fit changed the camera: lay the network out again next frame.
+    camera_fit_relayout: bool,
     // Edge highlight options/state
     show_highlights: bool,
     max_highlight_lines: usize,
@@ -6844,6 +6915,10 @@ impl App {
                     Some(egui::vec2(x.trim().parse().ok()?, y.trim().parse().ok()?))
                 })
                 .unwrap_or(egui::vec2(0.0, 0.0)),
+            camera_fit_rect: std::env::var("NM_UI_CAMERA_FIT_RECT")
+                .ok()
+                .and_then(|v| parse_fit_rect(&v)),
+            camera_fit_relayout: false,
             show_highlights: true,
             max_highlight_lines: 8,
             last_sensory_spikes: vec![0; n_s],
@@ -12529,7 +12604,69 @@ fn snap_pid_vec3(state: &mut UiPid3State, target: [f32; 3]) -> [f32; 3] {
 
 #[cfg(all(test, feature = "ui_screenshot"))]
 mod replay_probe_name_tests {
-    use super::{replay_label_matches, replay_probe_name};
+    use super::{replay_label_matches, replay_probe_name, replay_row_ms};
+
+    #[test]
+    fn camera_fit_frames_the_robust_extent() {
+        use super::{fit_camera, parse_fit_rect};
+        let rect = parse_fit_rect("300, 40, 1180, 360").unwrap();
+        // a cloud whose centroid is not its middle (most cells in the "brain")
+        let mut pts = Vec::new();
+        for i in 0..1000 {
+            let t = i as f32 / 999.0;
+            pts.push(egui::pos2(500.0 + 200.0 * t, 100.0 + 10.0 * t));
+        }
+        for i in 0..200 {
+            pts.push(egui::pos2(600.0, 100.0 + i as f32));
+        }
+        let n = pts.len() as f32;
+        let c = pts.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / n;
+        let centre = c.to_pos2();
+        let (pan0, zoom0) = (egui::vec2(-10.0, 5.0), 0.5);
+        let (zoom, pan) = fit_camera(pts.iter(), rect, centre, zoom0, pan0).unwrap();
+        let s = zoom / zoom0;
+        // positions after the fit: scaled about the centroid, moved by the pan
+        let moved: Vec<egui::Pos2> = pts
+            .iter()
+            .map(|p| centre + (*p - centre) * s + (pan - pan0))
+            .collect();
+        let robust = |mut v: Vec<f32>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+            (at(0.005), at(0.995))
+        };
+        let (x0, x1) = robust(moved.iter().map(|p| p.x).collect());
+        let (y0, y1) = robust(moved.iter().map(|p| p.y).collect());
+        // the robust extent sits in the rectangle, centred, one axis filling it
+        assert!(
+            x0 >= rect.left() - 1.0 && x1 <= rect.right() + 1.0,
+            "{x0}..{x1}"
+        );
+        assert!(
+            y0 >= rect.top() - 1.0 && y1 <= rect.bottom() + 1.0,
+            "{y0}..{y1}"
+        );
+        assert!(((y1 - y0) - rect.height()).abs() < 1.0 || ((x1 - x0) - rect.width()).abs() < 1.0);
+        assert!((0.5 * (x0 + x1) - rect.center().x).abs() < 1.0);
+        assert!((0.5 * (y0 + y1) - rect.center().y).abs() < 1.0);
+        assert!(parse_fit_rect("1,2,3").is_none() && parse_fit_rect("5,5,1,9").is_none());
+    }
+
+    #[test]
+    fn replay_rows_fall_on_their_frames() {
+        // the closed loop's 2 ms frames over 10 minutes, as fly_pair_brains
+        // writes them ({:.3} s) and as serde writes the exact product
+        for frame in 0u64..300_000 {
+            let t_ms = (frame * 2) as f64;
+            for text in [
+                format!("{:.3}", frame as f64 * 0.002),
+                serde_json::to_string(&(frame as f64 * 0.002)).unwrap(),
+            ] {
+                let t: f64 = text.parse().unwrap();
+                assert_eq!(replay_row_ms(t), t_ms, "row {text} s is not frame {frame}");
+            }
+        }
+    }
 
     #[test]
     fn named_probes_match_type_globs_and_sides() {
@@ -24073,6 +24210,7 @@ impl eframe::App for App {
             // Recompute layout when size, counts, or (in growth mode) topology sizes change
             let layout_panel_size = quantize_layout_size(panel_rect.size());
             let mut need_recompute = cam_changed
+                || std::mem::take(&mut self.camera_fit_relayout)
                 || self.last_rendered_panel_size != layout_panel_size
                 || self.sensory_positions.len() != layout_ns
                 || self.hidden_positions.len() != layout_layers
@@ -24737,6 +24875,36 @@ impl eframe::App for App {
                             );
                             sync_pid_positions(&mut self.topo_pid_output, &self.output_positions);
                             sync_pid_positions(&mut self.topo_pid_early, &self.early_positions);
+                        }
+
+                        // NM_UI_CAMERA_FIT_RECT: frame the whole network once
+                        if let Some(rect) = self.camera_fit_rect {
+                            let all = self
+                                .sensory_positions
+                                .iter()
+                                .chain(self.hidden_positions.iter().flatten())
+                                .chain(self.output_positions.iter())
+                                .chain(self.early_positions.iter());
+                            if let Some((zoom, pan)) = fit_camera(
+                                all,
+                                rect,
+                                desired_center_2d,
+                                self.camera_zoom,
+                                self.cam_pan,
+                            ) {
+                                crate::nm_log!(
+                                    "[ui] camera fit to {:?}: zoom {:.3} -> {:.3}, pan {:?} -> {:?}",
+                                    rect,
+                                    self.camera_zoom,
+                                    zoom,
+                                    self.cam_pan,
+                                    pan
+                                );
+                                self.camera_zoom = zoom;
+                                self.cam_pan = pan;
+                                self.camera_fit_rect = None;
+                                self.camera_fit_relayout = true;
+                            }
                         }
 
                         // Compute region label positions with smoothing

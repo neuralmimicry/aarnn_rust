@@ -53,7 +53,10 @@
 //            by weight: 0.53 mN of a 618 mg insect is 0.087 of its weight, taken per foot of
 //            the fly at full contact. That is conservative for a fly: pad area scales with
 //            L^2 and weight with L^3, so a smaller insect has more adhesion per unit weight
-//            (Labonte and Federle 2015, doi:10.1098/rstb.2014.0027); no fly value was found.
+//            (Labonte and Federle 2015, PMID 25533088, doi:10.1098/rstb.2014.0027); no fly
+//            value was found. The transfer is kept at x1, the lower bound: pad area
+//            scaling with L^2 from a 618 mg insect to a fly of about 1 mg would allow up to
+//            x8.5 ((618)^(1/3)), so the range is x1-8.5 and 0.087 is its conservative end.
 //            Hairy pads such as the fly's are at least as direction-dependent as smooth ones
 //            (Bullock et al. 2008). So a foot comes off when the pull on it points more than
 //            about 25 degrees (atan 0.47) from the surface, the 'critical detachment angle'

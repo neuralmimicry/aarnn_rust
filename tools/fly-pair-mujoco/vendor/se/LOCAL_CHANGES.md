@@ -322,9 +322,11 @@ forces produced by tethered flies through their mesothoracic legs". The abstract
 - Their take-off model gives 274 uN (137 uN per leg), and "the measured and calculated forces
   agree to within 40 %".
 
-The 40 % agreement holds only for 101 uN against 137 uN per leg, so 101 uN is taken per leg
-[M]. This reading is from the abstract; the full text was not available. Range bound: 50.5 uN,
-if both legs pressed the gauge.
+The 40 % agreement holds only for 101 uN against 137 uN per leg (36 % apart; 101 against 274
+would be 63 % apart), so 101 uN is taken per leg [M]. This reading is from the abstract: per leg
+versus both legs is NOT verified from the full text. The journal page shows the abstract only
+and the paper is not in PMC (checked 23 Dec 2026). Range bound: 50.5 uN, if both legs pressed
+the gauge.
 
 **Lever, from this body's geometry** (`target/flyc/scripts/tdt_takeoff.py`, the arena as
 committed):
