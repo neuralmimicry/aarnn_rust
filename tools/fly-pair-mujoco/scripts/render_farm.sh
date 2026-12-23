@@ -32,10 +32,13 @@
 #      export that is still growing, render_progressive.sh),
 #      SM01_CPU_FALLBACK (1; 0: sm01 never renders on the CPU either and waits for its GPU like
 #      sm00, e.g. while a closed loop shares flyjobs.slice's CPUs),
+#      SM01_THREADS / SM00_THREADS (4): Blender's CPU threads of a GPU frame (scene sync and the
+#      OIDN denoise; 8 on sm01 took a frame from 51 to 37 s while a closed loop ran, 23 Dec;
+#      sm00's flyrender.slice has 4 CPUs),
 #      SM01_RENDER_GIB (3): sm01 claims frames only while flyjobs.slice's anonymous memory plus
 #      this stays below the slice's MemoryHigh (a closed loop in the slice keeps its room).
 set -u
-[ $# -eq 3 ] || { sed -n 4,32p "$0"; exit 2; }
+[ $# -eq 3 ] || { sed -n 4,35p "$0"; exit 2; }
 exp=$(readlink -f "$1"); frames=$(readlink -f "$2"); out=$(readlink -f "$3")
 mkdir -p "$frames/.claim" || exit 1
 exec 9> "$frames/.farm.lock"
@@ -63,6 +66,7 @@ DEFAULT_ARGS="--gpu-kind optix --denoiser oidn --denoise-device cpu --tile 512"
 host_gpu() { [ "$1" = sm01 ] && echo "/home/pbisaacs/flyc-remote/bin/fly-gpu ${SM01_NEED_MIB:-1024}" ||
   echo "/home/pbisaacs/flyrender/bin/fly-gpu ${SM00_NEED_MIB:-1024}"; }
 host_args() { [ "$1" = sm01 ] && echo "${SM01_ARGS:-$DEFAULT_ARGS}" || echo "${SM00_ARGS:-$DEFAULT_ARGS}"; }
+host_threads() { [ "$1" = sm01 ] && echo "${SM01_THREADS:-4}" || echo "${SM00_THREADS:-4}"; }
 host_script() { [ "$1" = sm01 ] && echo "$SM01_W/tools/fly-pair-mujoco/scripts/render_cycles.py" ||
   echo "/home/pbisaacs/flyrender/work/render_cycles.py"; }
 
@@ -91,7 +95,7 @@ render_on() {  # HOST A B DEVICE: rc of the host's render of [A, B)
   cmd="$(host_blender "$h") -b --factory-startup -P $(host_script "$h") -- $d/export $d/frames"
   cmd+=" --start $a --end $b --samples $samples"
   if [ "$dev" = gpu ]; then
-    cmd="$(host_gpu "$h") $cmd --device gpu --threads 4 $(host_args "$h")"
+    cmd="$(host_gpu "$h") $cmd --device gpu --threads $(host_threads "$h") $(host_args "$h")"
   else
     cmd="/home/pbisaacs/flyc-remote/bin/fly-run $cmd --device cpu --denoiser oidn --threads 12"
   fi
