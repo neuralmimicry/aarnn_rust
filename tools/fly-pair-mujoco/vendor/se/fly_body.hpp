@@ -49,6 +49,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "fly_body_tables.hpp"
@@ -65,6 +66,11 @@ inline double torque_scale() { return std::pow(kBodyScale, 4.0); }
 enum class Leg : int { lf = 0, lm, lh, rf, rm, rh, count };
 inline constexpr const char *kLegPrefix[6] = {"lf", "lm", "lh", "rf", "rm", "rh"};
 inline bool leg_is_right(Leg leg) { return static_cast<int>(leg) >= 3; }
+// The same leg on the other side (lf <-> rf); Leg::count stays.
+inline Leg mirror_leg(Leg leg) {
+  const int i = static_cast<int>(leg);
+  return i < 3 ? static_cast<Leg>(i + 3) : (i < 6 ? static_cast<Leg>(i - 3) : Leg::count);
+}
 
 enum class Effector { none, leg_muscle, wing, proboscis };
 
@@ -666,12 +672,198 @@ inline MnSpec resolve_csv_row(int row) {
   return spec;
 }
 
+// ---------------------------------------------------------------------------------------
+// BANC label gaps (local change, LOCAL_CHANGES.md "BANC label gaps"; coordinator 24 Dec). Leg MN
+// complements are bilaterally symmetric, so a class or muscle that has MNs on one side of a leg
+// pair and none on the other is a label gap, not a biological absence. pool_audit.cpp (the static
+// L/R audit of the interface the world builds) found three in the female's BANC v888 table, each
+// of which the code turned into a per-side force difference. Each row below relabels one MN from
+// homology evidence (target/flyc/scripts/banc_label_gaps.py on the verified qc01 copy of BANC v888:
+// banc_888_meta.feather, banc_888_edgelist_simple_v3.feather; Bates et al. 2026 Nature,
+// doi:10.1038/s41586-026-10735-w, CC BY 4.0). The network's label is unchanged (the brain is
+// untouched); only the MN's body mapping changes. nullptr keeps the table's field.
+struct LabelGapFix {
+  const char *dataset;
+  const char *root_id;
+  const char *cell_type;
+  const char *peripheral_target;
+  const char *dofs;
+  const char *model_units;
+  const char *action;
+  const char *evidence;
+};
+
+inline constexpr std::array<LabelGapFix, 28> kLabelGapFixes{{
+    // 1. rm tibia flexor: BANC types one tibia_flexor_Fast in each of lf, lm, lh, rf and rh
+    //    (1 Fast + 4 plain) and none in rm (5 plain). Leg MNs are recruited small to large and the
+    //    fast flexor is the largest (Azevedo et al. 2020 eLife 9:e56754, doi:10.7554/eLife.56754);
+    //    a leg MN's input synapse count tracks its size (r = 0.94, Lesser et al. 2024 Nature
+    //    631:369, doi:10.1038/s41586-024-07600-z). In BANC the Fast-typed MN has the longest
+    //    cable and the most inputs in 4 of the 5 typed legs (lf, lm, lh, rh; rf second). In rm one
+    //    MN is the largest on every measure, by a wide margin: cable 5,496 um (next 4,453), inputs
+    //    7,381 (next 5,094), volume 43 um3 (next 23). Connectivity (input profile by presynaptic
+    //    type) does not separate fast from intermediate flexors (lm Fast vs lm plain: cosine
+    //    0.79-0.96), so it is not used. Its MANC type reads "Acc. ti flexor MN" (the other rm
+    //    flexors "Ti flexor MN"); its maleCNS type is "Ti flexor MN". Confidence: moderate (size
+    //    rule). Either way the rm pool gets lm's composition (1 Fast + 4 plain).
+    {"banc", "720575941573687049", "tibia_flexor_Fast", nullptr, nullptr, nullptr, nullptr,
+     "rm fast tibia flexor by the size rule (largest cable, inputs and volume of the rm pool)"},
+    // 2. Middle-leg MNml29 pair: BANC types the rm member sternal_adductor_MesoLN_dorsal_5 and its
+    //    lm homolog pleural_remotor_and_abductor_MesoLN_dorsal_5 (both MANC type MNml29; input
+    //    profile cosine 0.958, inputs 1,419 vs 1,556). BANC disagrees with itself, so the tie is
+    //    broken by the male CNS: there MNml29 sits in the remotor/abductor pool on both middle
+    //    legs, beside a separate "Sternal adductor MN" on each side, so MNml29 is not the
+    //    adductor. The female homologs of the male's middle sternal adductor (maleCNS NBLAST type
+    //    "Sternal adductor MN") are BANC-typed accessory_trochanter_flexor on both sides (lm
+    //    720575941537008370, rm 720575941459438224) and stay so (BANC typing wins for the female).
+    //    Result: neither female middle leg has a sternal adductor MN, symmetrically.
+    {"banc", "720575941644474312", nullptr, "pleural_remotor_and_abductor_muscle", "rm_thc_pitch rm_thc_yaw",
+     "LFC_pleural_remotor_and_abductor", "ThC remotion and abduction",
+     "rm MNml29 as its lm homolog (BANC lm typing, connectivity 0.958, male CNS MNml29 pool)"},
+    // 3. BANC wins over the importer's MANC bilateral consensus (26 MNs, 8 keys). The import
+    //    (crates/aarnn-connectome-import/src/fly_motor.rs, MancRule::Consensus, coordinator rule b)
+    //    sends an MN to its MANC type's target where the same (BANC target, neuromere) -> MANC
+    //    target disagreement is found on both sides (MANC MN types: Cheong et al. 2026 eLife 13,
+    //    doi:10.7554/eLife.96084). BANC is the female's own connectome, so its typing wins over MANC
+    //    (the male VNC) for the female (coordinator 24 Dec); each MN takes its BANC target with the
+    //    DOFs, unit and action of the other MNs of that target on its leg. Rows generated from
+    //    nets_v13_enc/banc_tables/mn_target_conflicts.csv (rule bilateral_consensus). Among them the
+    //    hind accessory_tibia_flexor_B / _C rows the consensus sent to the tibia extensor (lh 2, rh 1:
+    //    the lh / rh extensor pool asymmetry pool_audit found). Counts after (L / R): middle femur
+    //    reductor 6 / 6 and remotor 1 / 1 (was 4 / 2 and 3 / 4 before these rows and row 2), hind femur
+    //    reductor 5 / 5 and remotor 1 / 1 (was 2 / 3 and 4 / 3), hind tibia extensor 2 / 2.
+    {"banc", "720575941561977088", nullptr, "tarsus_depressor_muscle",
+     "lf_tita", "",
+     "TiTa depression (tarsus flexion)",
+     "BANC tarsus_depressor_B over MANC Acc. ti flexor MN (accessory_tibia_flexor_muscle)"},
+    {"banc", "720575941496126793", nullptr, "tarsus_depressor_muscle",
+     "rf_tita", "",
+     "TiTa depression (tarsus flexion)",
+     "BANC tarsus_depressor_B over MANC Acc. ti flexor MN (accessory_tibia_flexor_muscle)"},
+    {"banc", "720575941626654410", nullptr, "tarsus_depressor_muscle",
+     "rf_tita", "",
+     "TiTa depression (tarsus flexion)",
+     "BANC tarsus_depressor_A over MANC Acc. ti flexor MN (accessory_tibia_flexor_muscle)"},
+    {"banc", "720575941720492346", nullptr, "tarsus_depressor_muscle",
+     "lf_tita", "",
+     "TiTa depression (tarsus flexion)",
+     "BANC tarsus_depressor_B over MANC Ta levator MN (tarsus_levator_muscle)"},
+    {"banc", "720575941560573608", nullptr, "tarsus_depressor_muscle",
+     "rf_tita", "",
+     "TiTa depression (tarsus flexion)",
+     "BANC tarsus_depressor_retro_tarsus_depressor over MANC Ta levator MN (tarsus_levator_muscle)"},
+    {"banc", "720575941470371851", nullptr, "femur_reductor_muscle",
+     "lm_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941471300448", nullptr, "femur_reductor_muscle",
+     "lm_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941478307380", nullptr, "femur_reductor_muscle",
+     "rm_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941505580066", nullptr, "femur_reductor_muscle",
+     "rm_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941513362252", nullptr, "femur_reductor_muscle",
+     "rm_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941585484766", nullptr, "femur_reductor_muscle",
+     "rm_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941595151237", nullptr, "sternotrochanter_extensor_muscle",
+     "lm_ctr_pitch lm_ctr_roll", "LFF_sterno-tergo-trochanter_extensor_a LFF_sterno-tergo-trochanter_extensor_b",
+     "CTr extension (femur depression)",
+     "BANC sternotrochanter_extensor_MesoLN_dorsal_3 over MANC Tergotr. MN (tergotrochanter_extensor_muscle)"},
+    {"banc", "720575941574008502", nullptr, "sternotrochanter_extensor_muscle",
+     "rm_ctr_pitch rm_ctr_roll", "LFF_sterno-tergo-trochanter_extensor_a LFF_sterno-tergo-trochanter_extensor_b",
+     "CTr extension (femur depression)",
+     "BANC sternotrochanter_extensor_MesoLN_dorsal_3 over MANC Tergotr. MN (tergotrochanter_extensor_muscle)"},
+    {"banc", "720575941612158026", nullptr, "accessory_tibia_flexor_muscle",
+     "lh_fti", "LFTibia_flex_93434",
+     "FTi flexion (accessory flexor, distal femur)",
+     "BANC accessory_tibia_flexor_B over MANC ltm MN (long_tendon_muscle)"},
+    {"banc", "720575941532464562", nullptr, "accessory_tibia_flexor_muscle",
+     "rh_fti", "LFTibia_flex_93434",
+     "FTi flexion (accessory flexor, distal femur)",
+     "BANC accessory_tibia_flexor_B over MANC ltm MN (long_tendon_muscle)"},
+    {"banc", "720575941572076445", nullptr, "accessory_tibia_flexor_muscle",
+     "rh_fti", "LFTibia_flex_93434",
+     "FTi flexion (accessory flexor, distal femur)",
+     "BANC accessory_tibia_flexor_B over MANC ltm MN (long_tendon_muscle)"},
+    {"banc", "720575941487732432", nullptr, "accessory_tibia_flexor_muscle",
+     "lh_fti", "LFTibia_flex_93434",
+     "FTi flexion (accessory flexor, distal femur)",
+     "BANC accessory_tibia_flexor_B over MANC Ti extensor MN (tibia_extensor_muscle)"},
+    {"banc", "720575941499865211", nullptr, "accessory_tibia_flexor_muscle",
+     "lh_fti", "LFTibia_flex_93434",
+     "FTi flexion (accessory flexor, distal femur)",
+     "BANC accessory_tibia_flexor_C over MANC Ti extensor MN (tibia_extensor_muscle)"},
+    {"banc", "720575941463793552", nullptr, "accessory_tibia_flexor_muscle",
+     "rh_fti", "LFTibia_flex_93434",
+     "FTi flexion (accessory flexor, distal femur)",
+     "BANC accessory_tibia_flexor_C over MANC Ti extensor MN (tibia_extensor_muscle)"},
+    {"banc", "720575941414478484", nullptr, "femur_reductor_muscle",
+     "lh_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor_dorsomedial_ribbon over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941454495145", nullptr, "femur_reductor_muscle",
+     "lh_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor_dorsomedial_ribbon over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941595299111", nullptr, "femur_reductor_muscle",
+     "lh_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor_dorsomedial_ribbon over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941431976718", nullptr, "femur_reductor_muscle",
+     "rh_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941524856164", nullptr, "femur_reductor_muscle",
+     "rh_ctr_roll", "",
+     "trochanter-femur reduction (femur rotation about its long axis)",
+     "BANC femur_reductor over MANC Pleural remotor/abductor MN (pleural_remotor_and_abductor_muscle)"},
+    {"banc", "720575941502849623", nullptr, "trochanter_extensor_muscle",
+     "lh_ctr_pitch lh_ctr_roll", "LFF_trochanter_extensor",
+     "CTr extension (femur depression)",
+     "BANC trochanter_extensor_LinJ over MANC Sternotrochanter MN (sternotrochanter_extensor_muscle)"},
+    {"banc", "720575941543372649", nullptr, "trochanter_extensor_muscle",
+     "rh_ctr_pitch rh_ctr_roll", "LFF_trochanter_extensor",
+     "CTr extension (femur depression)",
+     "BANC trochanter_extensor_MetaLN over MANC Sternotrochanter MN (sternotrochanter_extensor_muscle)"},
+}};
+
+inline const LabelGapFix *label_gap_fix(const char *dataset, const std::string &root_id) {
+  for (const auto &fix : kLabelGapFixes)
+    if (std::strcmp(fix.dataset, dataset) == 0 && root_id == fix.root_id)
+      return &fix;
+  return nullptr;
+}
+
 // Resolve one kMnOutputs row (an M4 network's MN) from the table's own fields.
 inline MnSpec resolve_mn_output(int row) {
-  const MnOutputRow &r = kMnOutputs[row];
+  MnOutputRow r = kMnOutputs[row];
   MnSpec spec;
   spec.label = r.label;
   spec.root_id = parse_mn_label(r.label).id;
+  if (const LabelGapFix *fix = label_gap_fix(r.dataset, spec.root_id)) {
+    if (fix->cell_type)
+      r.cell_type = fix->cell_type;
+    if (fix->peripheral_target)
+      r.peripheral_target = fix->peripheral_target;
+    if (fix->dofs)
+      r.dofs = fix->dofs;
+    if (fix->model_units)
+      r.model_units = fix->model_units;
+    if (fix->action)
+      r.action = fix->action;
+    spec.flags += "LABEL_GAP_FIX;";
+  }
   spec.cell_type = r.cell_type;
   spec.side = r.side;
   spec.table_row = row;
@@ -862,6 +1054,38 @@ struct FlyMotorMap {
     return map;
   }
 
+  // Label gaps (BANC label gaps, LOCAL_CHANGES.md): every (leg pair, peripheral target, motor-unit
+  // class) with resolved leg MNs on one side only, as "<pair> <target> <class>: L n / R n". Leg MN
+  // complements are bilaterally symmetric, so each is a gap in the labels (or in a class derived
+  // from a per-side count, such as the LTM size-rank classes), not a biological absence. Call it
+  // after every class is assigned (the LTM classes: nm_fly_ltm::assign_ltm_kinetics). Empty for a
+  // gap-free map. The world logs these; pool_audit fails on them.
+  std::vector<std::string> side_gaps() const {
+    static constexpr const char *kPair[3] = {"f", "m", "h"};
+    static constexpr const char *kClass[3] = {"slow", "intermediate", "fast"};
+    std::map<std::tuple<int, std::string, int>, std::array<int, 2>> n;
+    for (const auto &spec : outputs) {
+      if (spec.effector != Effector::leg_muscle || !spec.inert.empty() || spec.leg == Leg::count)
+        continue;
+      const int l = static_cast<int>(spec.leg);
+      ++n[{l % 3, spec.peripheral_target, static_cast<int>(spec.kinetics)}][l < 3 ? 0 : 1];
+    }
+    std::vector<std::string> gaps;
+    for (const auto &[key, c] : n)
+      if ((c[0] == 0) != (c[1] == 0))
+        gaps.push_back(std::string(kPair[std::get<0>(key)]) + " " + std::get<1>(key) + " " +
+                       kClass[std::get<2>(key)] + ": L " + std::to_string(c[0]) + " / R " + std::to_string(c[1]));
+    return gaps;
+  }
+
+  // Outputs whose body mapping a kLabelGapFixes row changed.
+  std::size_t label_gap_fixes() const {
+    std::size_t k = 0;
+    for (const auto &spec : outputs)
+      k += spec.flags.find("LABEL_GAP_FIX;") != std::string::npos ? 1 : 0;
+    return k;
+  }
+
  private:
   // Population code of the M4 networks (D58). Each musculoskeletal unit on each leg is one
   // muscle: its MNs share its peak force in proportion to their motor-unit weight (9 for the
@@ -887,14 +1111,26 @@ struct FlyMotorMap {
         ++proboscis_pool[{spec.proboscis_class, spec.side == "right"}];
     }
     const auto weight = [](const MnSpec &s) { return s.kinetics == MnKinetics::fast ? 9.0 : 1.0; };
+    // Flexor classes present per (leg, unit), to tell a label gap (a class present on the
+    // contralateral leg only) from a class the dataset never annotates (absent on both legs).
+    std::map<std::pair<int, int>, std::array<int, 3>> classes_on;
+    for (const auto &[key, members] : unit_pool)
+      for (std::size_t o : members)
+        if (outputs[o].flexor_class >= 0)
+          ++classes_on[key][static_cast<std::size_t>(outputs[o].flexor_class)];
     for (const auto &[key, members] : unit_pool) {
       double total = 0.0;
       for (std::size_t o : members)
         total += weight(outputs[o]);
       // A tibia flexor pool whose MNs all have a class: each class gets its share
       // of the muscle (flexor_class_fraction), split equally among that class's MNs on the
-      // leg. A class with no MN on the leg (the male CNS has no fast annotation) passes its
-      // share to the intermediate class, or without one to the other class present.
+      // leg. A class with no MN on either leg of the pair (the male CNS has no fast annotation)
+      // passes its share to the intermediate class, or without one to the other class present.
+      // A class with MNs on the contralateral leg only is a label gap (BANC label gaps,
+      // LOCAL_CHANGES.md): its share is NOT moved onto another class (that made the female's rm
+      // flexor 3.8x its lm homolog at tonic drive); the leg loses that share and side_gaps()
+      // reports it, so the gap is fixed in the labels (kLabelGapFixes), not hidden.
+      const auto mirror = classes_on.find({static_cast<int>(mirror_leg(static_cast<Leg>(key.first))), key.second});
       bool by_class = !members.empty();
       int count[3] = {0, 0, 0};
       for (std::size_t o : members) {
@@ -910,6 +1146,10 @@ struct FlyMotorMap {
         for (int c = 0; c < 3; ++c) {
           if (count[c] > 0)
             continue;
+          if (mirror != classes_on.end() && mirror->second[static_cast<std::size_t>(c)] > 0) {
+            frac[c] = 0.0;  // label gap: the share is not moved (side_gaps() reports it)
+            continue;
+          }
           const int to = count[1] > 0 ? 1 : (count[0] > 0 ? 0 : 2);
           frac[to] += frac[c];
           frac[c] = 0.0;

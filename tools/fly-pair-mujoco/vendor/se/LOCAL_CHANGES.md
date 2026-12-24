@@ -898,3 +898,83 @@ responded to either flexion or extension, but not both"; single cells peak at di
   the sigmoid law, the hook law of fix 1, the club law.
 - Open: the population minimum is "close to 90°" (Mamiya 2018); Dallmann et al. 2025 fit the claw
   population as U-shaped around ~80 deg. 90 is used, as the primary measurement.
+
+## BANC label gaps (`fly_body.hpp`, `fly_ltm_units.hpp`, `fly_pair_world.cpp`; 24 Dec 2026)
+
+Coordinator 24 Dec, after the static L/R audit of the roll diagnosis. One rule, both flies: leg MN
+complements are bilaterally symmetric, so a class or muscle with MNs on one side of a leg pair and
+none on the other is a label gap, not a biological absence; and BANC, the female's own connectome,
+wins over MANC (the male VNC) in the female's typing. The audit (target/flyc/tools/pool_audit.cpp:
+the world's own FlyMotorMap + LTM classes + FlyLegMuscles on the nets_v13_enc labels) found three
+female interface asymmetries, each a gap or conflict in the BANC table that the code turned into a
+per-side force difference, and one derived gap in the male (the LTM size-rank classes).
+
+**What.**
+- `kLabelGapFixes` (28 rows) relabels BANC MNs from homology evidence or BANC's own typing (scripts
+  in target/flyc: banc_label_gaps.py on a verified copy of the qc01 BANC v888 archive, meta + edge
+  list v3; Bates et al. 2026 Nature, doi:10.1038/s41586-026-10735-w). `resolve_mn_output` applies a
+  row before resolving the MN and flags it `LABEL_GAP_FIX`. The network labels are unchanged: only
+  the body mapping of these MNs changes.
+  1. rm tibia flexor 720575941573687049 -> tibia_flexor_Fast. BANC types one Fast flexor on lf, lm,
+     lh, rf and rh and none on rm, and `share_pools` passed the missing fast class's share (0.697) to
+     rm's intermediates: at tonic drive the rm flexor was 3.8x the lm flexor. The fast flexor is the
+     largest MN of the pool (size principle, Azevedo et al. 2020, doi:10.7554/eLife.56754; input
+     synapses track MN size, Lesser et al. 2024, doi:10.1038/s41586-024-07600-z). In BANC the Fast
+     MN has the longest cable and most inputs in 4 of the 5 typed legs (rf second); in rm this MN is
+     the largest on every measure by a wide margin (cable 5,496 vs 4,453 um, inputs 7,381 vs 5,094,
+     volume 43 vs 23 um3). Input profiles by presynaptic type do not separate fast from
+     intermediate flexors (lm: cosine 0.79-0.96), so they are not used. Confidence moderate (size
+     rule); its MANC type reads "Acc. ti flexor MN" (maleCNS "Ti flexor MN").
+  2. rm 720575941644474312 (MANC MNml29) -> pleural remotor and abductor. BANC types it
+     sternal_adductor_MesoLN_dorsal_5 and its lm homolog (MNml29, input-profile cosine 0.958)
+     pleural_remotor_and_abductor_MesoLN_dorsal_5; the male CNS has MNml29 in the remotor pool on
+     both middle legs beside a separate "Sternal adductor MN". Before, lm had no sternal adductor
+     and calibrate_thc gave lm's two anterior rotator MNs x114 against x23 on rm. Now neither female
+     middle leg has a sternal adductor MN, and both get x114 (open data question below).
+  3. BANC wins over the importer's MANC bilateral consensus: 26 MNs, 8 keys (fly_motor.rs
+     `MancRule::Consensus` had sent each to its MANC type's target because the same disagreement
+     is found on both sides). Each takes its BANC target with the DOFs, unit and action of the other
+     MNs of that target on its leg (rows generated from nets_v13_enc/banc_tables/
+     mn_target_conflicts.csv, rule bilateral_consensus):
+
+     | neuromere | BANC type (target kept) | MANC type (target the consensus chose) | MNs L / R |
+     |---|---|---|---|
+     | T1 | tarsus_depressor_A / _B (tarsus depressor) | Acc. ti flexor MN (accessory tibia flexor) | 1 / 2 |
+     | T1 | tarsus_depressor_B, _retro_tarsus_depressor (tarsus depressor) | Ta levator MN (tarsus levator) | 1 / 1 |
+     | T2 | femur_reductor (femur reductor) | Pleural remotor/abductor MN (pleural remotor and abductor) | 2 / 4 |
+     | T2 | sternotrochanter_extensor_MesoLN_dorsal_3 (sternotrochanter extensor) | Tergotr. MN (tergotrochanter extensor) | 1 / 1 |
+     | T3 | accessory_tibia_flexor_B (accessory tibia flexor) | ltm MN (long tendon muscle) | 1 / 2 |
+     | T3 | accessory_tibia_flexor_B / _C (accessory tibia flexor) | Ti extensor MN (tibia extensor) | 2 / 1 |
+     | T3 | femur_reductor, _dorsomedial_ribbon (femur reductor) | Pleural remotor/abductor MN (pleural remotor and abductor) | 3 / 2 |
+     | T3 | trochanter_extensor_LinJ / _MetaLN (trochanter extensor) | Sternotrochanter MN (sternotrochanter extensor) | 1 / 1 |
+
+     The T3 tibia extensor rows are the lh / rh extensor pool asymmetry the audit found (lh 4
+     extensor MNs, rh 3; non-fast extensor share 0.25 vs 0.18). Counts after (L / R): hind tibia
+     extensor 2 / 2; middle femur reductor 6 / 6 and remotor 1 / 1 (was 4 / 2 and 3 / 4); hind femur
+     reductor 5 / 5 and remotor 1 / 1 (was 2 / 3 and 4 / 3).
+- `share_pools`: a flexor class with no MN on a leg passes its share to another class only when it
+  is absent on both legs of the pair (the male CNS has no fast annotation anywhere). A class present
+  on the contralateral leg only is a label gap: its share is not moved (the gap must be fixed in
+  the labels).
+- `fly_ltm_units.hpp` `class_counts_paired`: an LTM pool lacking a size-rank class its contralateral
+  pool has takes the contralateral count of that class from its slowest classes. Male rf (7 LTM MNs,
+  lf 8) was 5/2/0 slow/intermediate/fast against lf 5/2/1; now 4/2/1. No female leg changes.
+- `FlyMotorMap::side_gaps()` lists every (leg pair, peripheral target, motor-unit class) with MNs on
+  one side only, after the LTM classes are assigned; `label_gap_fixes()` counts the relabelled MNs.
+  The world logs both at set-up ("label-gap fixes applied", "LABEL GAP"), for both flies;
+  pool_audit fails (exit 1) on any gap.
+
+**Result (pool_audit, nets_v13_enc).** Female: 28 fixes, 0 gaps; male: 0 fixes, 0 gaps. PASS for
+both. No muscle-unit, direct-unit, torque-limit or calibration asymmetry above 2 % in either fly.
+
+**Open.**
+- Data question for the owner: both female middle legs now carry their ThC protraction target on
+  two sternal anterior rotator MNs at x114 (the male x23 with a sternal adductor MN). A real middle
+  leg has a sternal adductor muscle, so "no middle-leg adductor MN in BANC" is most likely a typing
+  gap. Side by side: the maleCNS-NBLAST homologs of the male's middle "Sternal adductor MN" are lm
+  720575941537008370 (BANC accessory_trochanter_flexor, MANC "Sternal adductor MN", maleCNS
+  "Sternal adductor MN", 745 input synapses; male lm adductor 874) and rm 720575941459438224 (BANC
+  accessory_trochanter_flexor, MANC "Acc. tr flexor MN", maleCNS "Sternal adductor MN", 943; male
+  rm 2,342). BANC typing wins, so they stay accessory trochanter flexors.
+- The importer itself does not check for gaps yet (a follow-up: the same side-gap list in the
+  import report).

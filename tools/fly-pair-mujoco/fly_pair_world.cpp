@@ -537,6 +537,11 @@ class World {
                 << " (derived: size-principle rank (Lesser 2024) with tibia-flexor kinetics (Azevedo 2020); no LTM twitch data)"
                 << std::endl;
     }
+    // BANC label gaps (vendor/se/fly_body.hpp kLabelGapFixes, LOCAL_CHANGES.md): the relabelled MNs, and
+    // every class still present on one side of a leg pair only (a flexor class share is not moved).
+    std::cerr << "[world] " << prefix << " label-gap fixes applied: " << f.map.label_gap_fixes() << std::endl;
+    for (const auto &gap : f.map.side_gaps())
+      std::cerr << "[world] " << prefix << " LABEL GAP (MNs on one side of the pair only): " << gap << std::endl;
     f.legs.configure(f.map, male);
     static bool capacities_logged[2] = {false, false};  // once per sex and process (test benches reset)
     if (!capacities_logged[male ? 1 : 0]) {
