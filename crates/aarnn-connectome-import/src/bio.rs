@@ -849,6 +849,11 @@ pub struct Layout {
     /// Afferents added to a contract pool by an afferent-binding table
     /// (`Sources::afferent_bindings`), by contract group named in the table.
     pub bound_by_table: BTreeMap<String, u64>,
+    /// Afferents given their field by a field-assignment table
+    /// (`Sources::field_assignments`), by field (contract group).
+    pub field_assigned: BTreeMap<String, u64>,
+    /// Channels of pools with field assignments that kept no afferent.
+    pub unfed_after_field_assignment: Vec<String>,
     /// Topology type name for cells with their own neuron type (graded and
     /// spiking classes).
     pub type_override: HashMap<u32, String>,
@@ -881,10 +886,19 @@ pub struct Sources<'a> {
     /// columns): sensory cells the contract's selectors leave out, bound by
     /// data to the pool of a contract group (`pool_members`).
     pub afferent_bindings: Option<&'a Path>,
+    /// Optional field-assignment table (CSV with `cell_id` and `group`
+    /// columns; other columns, such as the evidence, are ignored): the
+    /// field (contract group) of a pool afferent from evidence, e.g. the
+    /// direction (flexion / extension) of a FeCO claw or hook axon or the
+    /// range limit of a hair-plate cell. The cell feeds only that field's
+    /// channels (`assign_fields`); every other afferent keeps the pool's
+    /// deal. Cells stay in their pool: the group must be one of the pool's.
+    pub field_assignments: Option<&'a Path>,
 }
 
-/// Read an afferent-binding table: dataset index -> contract group. Every
-/// row must name a cell of the dataset and a group of the contract.
+/// Read a cell -> contract group table (an afferent-binding or a
+/// field-assignment table): dataset index -> contract group. Every row must
+/// name a cell of the dataset and a group of the contract.
 fn read_afferent_bindings(
     path: &Path,
     ds: &Dataset,
@@ -1015,6 +1029,77 @@ fn deal_pool<'a>(
         }
     }
     (feeds, Vec::new())
+}
+
+/// A field-assignment table (`Sources::field_assignments`) applied to one
+/// pool's deal. `feeds[j]` is what `deal_pool` gave `members[j]`. Each
+/// assigned afferent is re-dealt among the channels of its field only:
+/// the field's assigned afferents, sorted by id, round-robin over the
+/// field's channels in contract order (`deal_pool` without `one_field`),
+/// so within the field the set points are tiled as the full deal tiles
+/// them. Unassigned afferents keep their feeds. Returns the assigned count
+/// per field; an assigned group that is not one of the pool's is an error.
+///
+/// Why (fly FeCO and hair plates): the full deal hands a pool's afferents
+/// to its flexion / extension (or promotion / remotion) fields by id order,
+/// unrelated to the cell, so a reflex's sign per leg is random. The table
+/// carries the direction from evidence instead. For the FeCO claw and hook
+/// it names each leg's two output-partner halves by the match of their
+/// partner-hemilineage profile to the FANC T1L axons that Lee et al. 2025
+/// (Nat Commun, doi:10.1038/s41467-025-59302-3) labelled by light
+/// microscopy (github.com/sagrawal/Lee_2024 at commit
+/// 4328b1d5549749f1014c4d73cccc0c5241d98ae4; that repository has no
+/// licence, so it is read only as reference evidence to name the halves,
+/// and none of its data is in this repository). A leg is named when the
+/// match's bootstrap agreement is >= 0.95, a threshold stated before any
+/// wiring or motor outcome was looked at, so it is not fitted to a reflex.
+/// The 13B cross-check (13B is driven by extension-tuned claw axons:
+/// Agrawal et al. 2020, doi:10.7554/eLife.60299; Chen et al. 2021,
+/// doi:10.1016/j.cub.2021.09.035) is treated as uninformative: at
+/// hemilineage level 13B-alpha cannot be singled out, and its hook
+/// direction contradicts the FANC reference itself (hook_flx has more 13B
+/// output than hook_ext). The claw 13B conflict (our flexion-matched halves
+/// have more 13B, FANC the opposite) is unresolved. Hair plates: BANC
+/// CoHP8 cells go to the promotion-limit field, CxHP8 being the coxal
+/// anterior-limit detector (Pratt et al. 2026, Nat Commun,
+/// doi:10.1038/s41467-026-69333-z). Set points within a field stay tiled
+/// by id: the set-point map lies in the cell bodies, not the axons
+/// (Mamiya et al. 2018, doi:10.1016/j.neuron.2018.09.009).
+fn assign_fields<'a>(
+    members: &[u32],
+    id_of: impl Fn(u32) -> u64,
+    chans: &[u32],
+    group_of: impl Fn(u32) -> Option<&'a str>,
+    fields: &HashMap<u32, String>,
+    feeds: &mut [Vec<u32>],
+) -> Result<BTreeMap<String, u64>> {
+    let mut by_field: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (j, i) in members.iter().enumerate() {
+        if let Some(g) = fields.get(i) {
+            by_field.entry(g.as_str()).or_default().push(j);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (g, mut js) in by_field {
+        let fchans: Vec<u32> = chans
+            .iter()
+            .copied()
+            .filter(|&c| group_of(c) == Some(g))
+            .collect();
+        if fchans.is_empty() {
+            bail!(
+                "field assignment: cell {} is assigned to {g:?}, which is not a field of its pool",
+                id_of(members[js[0]])
+            );
+        }
+        js.sort_by_key(|&j| id_of(members[j]));
+        let (dealt, _) = deal_pool(js.len(), &fchans, |_| Some(g), None);
+        for (k, &j) in js.iter().enumerate() {
+            feeds[j] = dealt[k].clone();
+        }
+        out.insert(g.to_string(), js.len() as u64);
+    }
+    Ok(out)
 }
 
 /// Cross-references from BANC for the male CNS: male CNS type -> (BANC
@@ -1255,6 +1340,7 @@ fn layout(
     bref: &BancRef,
     groups: Vec<ChannelGroup>,
     bindings: &HashMap<u32, String>,
+    fields: &HashMap<u32, String>,
 ) -> Result<Layout> {
     let xref = &bref.xref;
     let mut lay = Layout {
@@ -1268,6 +1354,8 @@ fn layout(
         mn_without_unit: BTreeMap::new(),
         sensory_without_channel: BTreeMap::new(),
         bound_by_table: BTreeMap::new(),
+        field_assigned: BTreeMap::new(),
+        unfed_after_field_assignment: Vec::new(),
         type_override: HashMap::new(),
         r16: Vec::new(),
         vision: None,
@@ -1584,6 +1672,7 @@ fn layout(
         }
     }
     let mut bound_used: HashSet<u32> = HashSet::new();
+    let mut fields_used: HashSet<u32> = HashSet::new();
     for (p, (_, chans)) in pools.iter().enumerate() {
         let pool_groups: HashSet<String> = chans
             .iter()
@@ -1615,12 +1704,33 @@ fn layout(
                 .iter()
                 .any(|p| g.starts_with(p.as_str()))
         });
-        let (feeds, unfed) = deal_pool(
+        let (mut feeds, unfed) = deal_pool(
             members.len(),
             chans,
             group_of,
             one_field.then_some(cfg.channels.field_priority.as_slice()),
         );
+        if members.iter().any(|i| fields.contains_key(i)) {
+            let n = assign_fields(
+                &members,
+                |i| ds.neurons[i as usize].id,
+                chans,
+                group_of,
+                fields,
+                &mut feeds,
+            )?;
+            for (g, k) in n {
+                *lay.field_assigned.entry(g).or_default() += k;
+            }
+            for i in members.iter().filter(|i| fields.contains_key(i)) {
+                fields_used.insert(*i);
+            }
+            let fed: HashSet<u32> = feeds.iter().flatten().copied().collect();
+            for &c in chans.iter().filter(|c| !fed.contains(c)) {
+                lay.unfed_after_field_assignment
+                    .push(lay.channels[c as usize].label.clone());
+            }
+        }
         for f in unfed {
             lay.fields_without_afferent.insert(
                 f,
@@ -1651,6 +1761,15 @@ fn layout(
             "afferent bindings not applied (not sensory, already in a pool, or a group without \
              afferents in this dataset): {unused:?}"
         );
+    }
+    let mut unused: Vec<u64> = fields
+        .keys()
+        .filter(|i| !fields_used.contains(i))
+        .map(|&i| ds.neurons[i as usize].id)
+        .collect();
+    if !unused.is_empty() {
+        unused.sort_unstable();
+        bail!("field assignments not applied (the cell is in no contract pool): {unused:?}");
     }
 
     // 4. Type channels: every other sensory neuron, by cell type and side
@@ -2684,11 +2803,23 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
         Some(p) => read_afferent_bindings(p, &ds, &groups)?,
         None => HashMap::new(),
     };
-    let mut lay = layout(cfg, &ds, &es, &bref, groups, &bindings)?;
+    let fields = match src.field_assignments {
+        Some(p) => read_afferent_bindings(p, &ds, &groups)?,
+        None => HashMap::new(),
+    };
+    let mut lay = layout(cfg, &ds, &es, &bref, groups, &bindings, &fields)?;
     if !lay.bound_by_table.is_empty() {
         eprintln!(
             "[bio] afferent bindings: {} cells added to contract pools",
             lay.bound_by_table.values().sum::<u64>()
+        );
+    }
+    if !lay.field_assigned.is_empty() {
+        eprintln!(
+            "[bio] field assignments: {} afferents in {} fields; {} channels left without an afferent",
+            lay.field_assigned.values().sum::<u64>(),
+            lay.field_assigned.len(),
+            lay.unfed_after_field_assignment.len()
         );
     }
     if cfg.io.afferent_inputs {
@@ -3517,6 +3648,8 @@ fn reports(
                 "note": "one input node per afferent of each spiking channel; eye channels and channels without an afferent stay one node"})),
             "sensory_neurons_without_a_channel": lay.sensory_without_channel,
             "afferents_bound_by_table": lay.bound_by_table,
+            "afferents_field_assigned": lay.field_assigned,
+            "channels_unfed_after_field_assignment": lay.unfed_after_field_assignment,
             "effector_units": o, "effector_units_by_effector": by_eff,
             "effector_units_unresolved": unresolved,
             "motor_neurons_without_an_effector_unit": lay.mn_without_unit,
@@ -4084,6 +4217,8 @@ mod tests {
             mn_without_unit: BTreeMap::new(),
             sensory_without_channel: BTreeMap::new(),
             bound_by_table: BTreeMap::new(),
+            field_assigned: BTreeMap::new(),
+            unfed_after_field_assignment: Vec::new(),
             type_override: HashMap::new(),
             r16: vec![(0, 7, 3.0)],
             vision: None,
@@ -4152,6 +4287,40 @@ mod tests {
         let (rr12, _) = deal_pool(12, &chans, group_of, Some(&prio[..]));
         assert_eq!(rr12[10], vec![10]);
         assert!(rr12.iter().all(|f| f.len() == 1));
+    }
+
+    #[test]
+    fn assigned_afferents_feed_only_their_field() {
+        // a claw pool: flex channels 0..2 and ext channels 2..4 (two set
+        // points each); members 0..6 with ids 60, 10, 50, 20, 40, 30
+        let groups = ["feco_lf_claw_flex", "feco_lf_claw_ext"];
+        let chans: Vec<u32> = (0..4).collect();
+        let group_of = |c: u32| Some(groups[(c / 2) as usize]);
+        let ids = [60u64, 10, 50, 20, 40, 30];
+        let members: Vec<u32> = (0..6).collect();
+        let (mut feeds, _) = deal_pool(6, &chans, group_of, None);
+        assert_eq!(feeds, [[0], [1], [2], [3], [0], [1]]);
+        // members 1, 3, 5 extension-tuned, 0 flexion-tuned; 2 and 4 unassigned
+        let fields: HashMap<u32, String> = [(1, 1), (3, 1), (5, 1), (0, 0)]
+            .into_iter()
+            .map(|(i, g)| (i, groups[g].to_string()))
+            .collect();
+        let id_of = |i: u32| ids[i as usize];
+        let n = assign_fields(&members, id_of, &chans, group_of, &fields, &mut feeds).unwrap();
+        assert_eq!(n["feco_lf_claw_ext"], 3);
+        assert_eq!(n["feco_lf_claw_flex"], 1);
+        // ext afferents by id (10, 20, 30) tile the ext set points 2, 3, 2
+        assert_eq!(feeds[1], [2]);
+        assert_eq!(feeds[3], [3]);
+        assert_eq!(feeds[5], [2]);
+        // one flex afferent takes both flex set points
+        assert_eq!(feeds[0], [0, 1]);
+        // unassigned afferents keep the pool's deal
+        assert_eq!(feeds[2], [2]);
+        assert_eq!(feeds[4], [0]);
+        // a group outside the pool is an error
+        let bad: HashMap<u32, String> = [(2, "hp_lf_cx_pro".to_string())].into_iter().collect();
+        assert!(assign_fields(&members, id_of, &chans, group_of, &bad, &mut feeds).is_err());
     }
 
     #[test]

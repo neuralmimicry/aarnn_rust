@@ -298,6 +298,7 @@ fn run(
             edges: &edges,
             xref_banc: None,
             afferent_bindings: None,
+            field_assignments: None,
         },
         &out,
         MatrixFormat::Csr,

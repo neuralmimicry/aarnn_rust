@@ -135,6 +135,10 @@ enum Cmd {
         /// sensory cells bound by data to the pool of a contract group.
         #[arg(long)]
         afferent_bindings: Option<PathBuf>,
+        /// Field-assignment table (CSV, `cell_id` and `group` columns): the
+        /// field of a pool afferent from evidence (bio.rs `assign_fields`).
+        #[arg(long)]
+        field_assignments: Option<PathBuf>,
     },
     /// One individual's eye lattice (aarnn-ommatidia-lattice-v2) from its
     /// complete import's medulla columns: one ommatidium per cartridge
@@ -406,6 +410,7 @@ fn main() -> Result<()> {
             tables,
             matrix_format,
             afferent_bindings,
+            field_assignments,
         } => {
             let fmt = csr::MatrixFormat::parse(&matrix_format)?;
             let cfg = bio::BioConfig::parse(
@@ -427,6 +432,7 @@ fn main() -> Result<()> {
                     edges: &edges,
                     xref_banc: xref_banc.as_deref(),
                     afferent_bindings: afferent_bindings.as_deref(),
+                    field_assignments: field_assignments.as_deref(),
                 },
                 &out,
                 fmt,
@@ -605,6 +611,7 @@ fn main() -> Result<()> {
                 edges: &edges,
                 xref_banc: None,
                 afferent_bindings: None,
+                field_assignments: None,
             })?;
             let generic_path = generic.to_str().context("--generic path")?;
             let generic_eye = vision::load_lattice(&generic)?;
