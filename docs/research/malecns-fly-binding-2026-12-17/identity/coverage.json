@@ -1,0 +1,528 @@
+{
+  "circuit": "/home/srv-archive/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1/circuit_config.json",
+  "files": {
+    "binding": "OUT/identity/binding.json",
+    "circuit_config": "OUT/identity/circuit_config.json",
+    "mn_joints": "OUT/identity/mn_joints.csv",
+    "node_sets": "OUT/identity/node_sets.json"
+  },
+  "inputs": [
+    {
+      "cells": 21,
+      "label": "dros_hear_johnston_left_150Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 62,
+      "rule": "cell_sub_class=auditory & side=left",
+      "sensor": "dros_hear_johnston_left_150Hz"
+    },
+    {
+      "cells": 21,
+      "label": "dros_hear_johnston_left_300Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 62,
+      "rule": "cell_sub_class=auditory & side=left",
+      "sensor": "dros_hear_johnston_left_300Hz"
+    },
+    {
+      "cells": 20,
+      "label": "dros_hear_johnston_left_600Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 62,
+      "rule": "cell_sub_class=auditory & side=left",
+      "sensor": "dros_hear_johnston_left_600Hz"
+    },
+    {
+      "cells": 18,
+      "label": "dros_hear_johnston_right_150Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 52,
+      "rule": "cell_sub_class=auditory & side=right",
+      "sensor": "dros_hear_johnston_right_150Hz"
+    },
+    {
+      "cells": 17,
+      "label": "dros_hear_johnston_right_300Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 52,
+      "rule": "cell_sub_class=auditory & side=right",
+      "sensor": "dros_hear_johnston_right_300Hz"
+    },
+    {
+      "cells": 17,
+      "label": "dros_hear_johnston_right_600Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 52,
+      "rule": "cell_sub_class=auditory & side=right",
+      "sensor": "dros_hear_johnston_right_600Hz"
+    },
+    {
+      "cells": 300,
+      "label": "720575941521520307",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 300,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=ProLN",
+      "sensor": "dros_s_06_touch_front"
+    },
+    {
+      "cells": 242,
+      "label": "720575941435549582",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 242,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=MetaLN",
+      "sensor": "dros_s_07_touch_rear"
+    },
+    {
+      "cells": 109,
+      "label": "720575941516280922",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 109,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=MesoLN & side=left",
+      "sensor": "dros_s_08_touch_left"
+    },
+    {
+      "cells": 117,
+      "label": "720575941612297958",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 117,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=MesoLN & side=right",
+      "sensor": "dros_s_09_touch_right"
+    },
+    {
+      "cells": 69,
+      "label": "720575941574984861",
+      "note": "halteres sense body rotation (Coriolis); axes are not annotated, afferents dealt round-robin",
+      "pool": 205,
+      "rule": "cell_sub_class=haltere",
+      "sensor": "dros_s_03_gyro.x"
+    },
+    {
+      "cells": 68,
+      "label": "720575941481065635",
+      "note": "halteres sense body rotation (Coriolis); axes are not annotated, afferents dealt round-robin",
+      "pool": 205,
+      "rule": "cell_sub_class=haltere",
+      "sensor": "dros_s_03_gyro.y"
+    },
+    {
+      "cells": 68,
+      "label": "720575941393983382",
+      "note": "halteres sense body rotation (Coriolis); axes are not annotated, afferents dealt round-robin",
+      "pool": 205,
+      "rule": "cell_sub_class=haltere",
+      "sensor": "dros_s_03_gyro.z"
+    },
+    {
+      "cells": 159,
+      "label": "720575941633862331",
+      "note": "JO-C/E sense antennal deflection by gravity and wind; axes are not annotated, afferents dealt round-robin",
+      "pool": 475,
+      "rule": "cell_sub_class=wind_gravity",
+      "sensor": "dros_s_00_accel.x"
+    },
+    {
+      "cells": 158,
+      "label": "720575941539358613",
+      "note": "JO-C/E sense antennal deflection by gravity and wind; axes are not annotated, afferents dealt round-robin",
+      "pool": 475,
+      "rule": "cell_sub_class=wind_gravity",
+      "sensor": "dros_s_00_accel.y"
+    },
+    {
+      "cells": 158,
+      "label": "720575941526929485",
+      "note": "JO-C/E sense antennal deflection by gravity and wind; axes are not annotated, afferents dealt round-robin",
+      "pool": 475,
+      "rule": "cell_sub_class=wind_gravity",
+      "sensor": "dros_s_00_accel.z"
+    }
+  ],
+  "leg_mns_assigned": 302,
+  "leg_mns_unassigned": {
+    "fl [unknown]: no muscle for the type": 2,
+    "fl femur_reductor_muscle: no matching body joint axis": 10,
+    "fl sternal_adductor_muscle: no matching body joint axis": 2,
+    "hl MNhl01: no muscle for the type": 2,
+    "hl MNhl02: no muscle for the type": 2,
+    "hl MNhl29: no muscle for the type": 2,
+    "hl MNhl59: no muscle for the type": 2,
+    "hl MNhl60: no muscle for the type": 2,
+    "hl MNhl62: no muscle for the type": 2,
+    "hl MNhl64: no muscle for the type": 2,
+    "hl MNhl65: no muscle for the type": 3,
+    "hl MNhl87: no muscle for the type": 2,
+    "hl MNhl88: no muscle for the type": 2,
+    "hl [unknown]: no muscle for the type": 6,
+    "hl femur_reductor_muscle: no matching body joint axis": 4,
+    "hl sternal_adductor_muscle: no matching body joint axis": 2,
+    "ml MNml29: no muscle for the type": 2,
+    "ml MNml76: no muscle for the type": 1,
+    "ml MNml77: no muscle for the type": 2,
+    "ml MNml78: no muscle for the type": 6,
+    "ml MNml79: no muscle for the type": 2,
+    "ml MNml80: no muscle for the type": 6,
+    "ml MNml81: no muscle for the type": 2,
+    "ml MNml82: no muscle for the type": 2,
+    "ml MNml83: no muscle for the type": 1,
+    "ml femur_reductor_muscle: no matching body joint axis": 6,
+    "ml sternal_adductor_muscle: no matching body joint axis": 2
+  },
+  "nodes": 164606,
+  "output_mode": "identity",
+  "outputs": [
+    {
+      "banc_type": "DNa03",
+      "cells": 1,
+      "channel": 0,
+      "label": "720575941552142727",
+      "rule": "flywire_type=DNa03 & side=left"
+    },
+    {
+      "banc_type": "DNb05",
+      "cells": 1,
+      "channel": 1,
+      "label": "720575941527162905",
+      "rule": "flywire_type=DNb05 & side=left"
+    },
+    {
+      "banc_type": "DNb05",
+      "cells": 1,
+      "channel": 2,
+      "label": "720575941447863316",
+      "rule": "flywire_type=DNb05 & side=right"
+    },
+    {
+      "banc_type": "DNa03",
+      "cells": 1,
+      "channel": 3,
+      "label": "720575941486612034",
+      "rule": "flywire_type=DNa03 & side=right"
+    },
+    {
+      "banc_type": "DNp103",
+      "cells": 1,
+      "channel": 4,
+      "label": "720575941633206944",
+      "rule": "flywire_type=DNp103 & side=right"
+    },
+    {
+      "banc_type": "tibia_extensor_SETi",
+      "cells": 2,
+      "channel": 5,
+      "label": "720575941493231536",
+      "rule": "manc_type=Ti extensor MN & side=left & soma_neuromere=T3"
+    },
+    {
+      "banc_type": "DNg74_a",
+      "cells": 1,
+      "channel": 6,
+      "label": "720575941579876085",
+      "rule": "flywire_type=DNg74_a & side=right"
+    },
+    {
+      "banc_type": "PS1",
+      "cells": 1,
+      "channel": 7,
+      "label": "720575941643100754",
+      "rule": "manc_type=MNwm36 & side=right & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "DNp06",
+      "cells": 1,
+      "channel": 8,
+      "label": "720575941657879576",
+      "rule": "flywire_type=DNp06 & side=right"
+    },
+    {
+      "banc_type": "DNp31",
+      "cells": 1,
+      "channel": 9,
+      "label": "720575941533704067",
+      "rule": "flywire_type=DNp31 & side=left"
+    },
+    {
+      "banc_type": "DNg75",
+      "cells": 1,
+      "channel": 10,
+      "label": "720575941441623899",
+      "rule": "flywire_type=DNg75 & side=right"
+    },
+    {
+      "banc_type": "DNa02",
+      "cells": 1,
+      "channel": 11,
+      "label": "720575941456897005",
+      "rule": "flywire_type=DNa02 & side=right"
+    },
+    {
+      "banc_type": "tibia_extensor_FETi",
+      "cells": 2,
+      "channel": 12,
+      "label": "720575941488287797",
+      "rule": "manc_type=Ti extensor MN & side=right & soma_neuromere=T1"
+    },
+    {
+      "banc_type": "trochanter_extensor",
+      "cells": 0,
+      "channel": 13,
+      "label": "720575941720479034",
+      "rule": null
+    },
+    {
+      "banc_type": "tibia_extensor_FETi",
+      "cells": 2,
+      "channel": 14,
+      "label": "720575941470212471",
+      "rule": "manc_type=Ti extensor MN & side=right & soma_neuromere=T3"
+    },
+    {
+      "banc_type": "tibia_extensor_FETi",
+      "cells": 2,
+      "channel": 15,
+      "label": "720575941471839296",
+      "rule": "manc_type=Ti extensor MN & side=left & soma_neuromere=T3"
+    },
+    {
+      "banc_type": "DNg97",
+      "cells": 1,
+      "channel": 16,
+      "label": "720575941519464046",
+      "rule": "flywire_type=DNg97 & side=left"
+    },
+    {
+      "banc_type": "DNp06",
+      "cells": 1,
+      "channel": 17,
+      "label": "720575941611791590",
+      "rule": "flywire_type=DNp06 & side=left"
+    },
+    {
+      "banc_type": "DNp31",
+      "cells": 1,
+      "channel": 18,
+      "label": "720575941618366079",
+      "rule": "flywire_type=DNp31 & side=right"
+    },
+    {
+      "banc_type": "DNa02",
+      "cells": 1,
+      "channel": 19,
+      "label": "720575941510475536",
+      "rule": "flywire_type=DNa02 & side=left"
+    },
+    {
+      "banc_type": "trochanter_extensor",
+      "cells": 0,
+      "channel": 20,
+      "label": "720575941508453761",
+      "rule": null
+    },
+    {
+      "banc_type": "sternotrochanter_extensor_MesoLN_dorsal_3",
+      "cells": 2,
+      "channel": 21,
+      "label": "720575941568553330",
+      "rule": "manc_type=Tr extensor MN & side=left & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "DNg108",
+      "cells": 1,
+      "channel": 22,
+      "label": "720575941519463278",
+      "rule": "flywire_type=DNg108 & side=right"
+    },
+    {
+      "banc_type": "i2",
+      "cells": 1,
+      "channel": 23,
+      "label": "720575941475745898",
+      "rule": "manc_type=i2 MN & side=right & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "DNae002",
+      "cells": 1,
+      "channel": 24,
+      "label": "720575941652633585",
+      "rule": "flywire_type=DNae002 & side=right"
+    },
+    {
+      "banc_type": "DNbe001",
+      "cells": 1,
+      "channel": 25,
+      "label": "720575941471955264",
+      "rule": "flywire_type=DNbe001 & side=right"
+    },
+    {
+      "banc_type": "b2",
+      "cells": 1,
+      "channel": 26,
+      "label": "720575941655597785",
+      "rule": "manc_type=b2 MN & side=right & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "DNa15",
+      "cells": 1,
+      "channel": 27,
+      "label": "720575941440280767",
+      "rule": "flywire_type=DNa15 & side=right"
+    },
+    {
+      "banc_type": "DNg97",
+      "cells": 1,
+      "channel": 28,
+      "label": "720575941572713886",
+      "rule": "flywire_type=DNg97 & side=right"
+    },
+    {
+      "banc_type": "DNg16",
+      "cells": 1,
+      "channel": 29,
+      "label": "720575941551991295",
+      "rule": "flywire_type=DNg16 & side=left"
+    },
+    {
+      "banc_type": "sternotrochanter_extensor",
+      "cells": 0,
+      "channel": 30,
+      "label": "720575941593843589",
+      "rule": null
+    },
+    {
+      "banc_type": "DNg100",
+      "cells": 1,
+      "channel": 31,
+      "label": "720575941626500746",
+      "rule": "flywire_type=DNg100 & side=left"
+    },
+    {
+      "banc_type": "DNa01",
+      "cells": 1,
+      "channel": 32,
+      "label": "720575941570128498",
+      "rule": "flywire_type=DNa01 & side=right"
+    },
+    {
+      "banc_type": "PSn_u",
+      "cells": 1,
+      "channel": 33,
+      "label": "720575941569529458",
+      "rule": "manc_type=ps1 MN & side=left & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "DNg75",
+      "cells": 1,
+      "channel": 34,
+      "label": "720575941595517735",
+      "rule": "flywire_type=DNg75 & side=left"
+    },
+    {
+      "banc_type": "DNg100",
+      "cells": 1,
+      "channel": 35,
+      "label": "720575941491992807",
+      "rule": "flywire_type=DNg100 & side=right"
+    },
+    {
+      "banc_type": "i2",
+      "cells": 1,
+      "channel": 36,
+      "label": "720575941547394081",
+      "rule": "manc_type=i2 MN & side=left & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "sternal_anterior_rotator_miller_31",
+      "cells": 2,
+      "channel": 37,
+      "label": "720575941531180261",
+      "rule": "manc_type=Sternal anterior rotator MN & side=right & soma_neuromere=T1"
+    },
+    {
+      "banc_type": "DNa13",
+      "cells": 2,
+      "channel": 38,
+      "label": "720575941553670791",
+      "rule": "flywire_type=DNa13 & side=right"
+    },
+    {
+      "banc_type": "tibia_extensor_SETi",
+      "cells": 2,
+      "channel": 39,
+      "label": "720575941478187841",
+      "rule": "manc_type=Ti extensor MN & side=right & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "sternotrochanter_extensor",
+      "cells": 2,
+      "channel": 40,
+      "label": "720575941516874094",
+      "rule": "manc_type=Sternotrochanter MN & side=left & soma_neuromere=T1"
+    },
+    {
+      "banc_type": "sternal_anterior_rotator",
+      "cells": 2,
+      "channel": 41,
+      "label": "720575941455787245",
+      "rule": "manc_type=Sternal anterior rotator MN & side=left & soma_neuromere=T1"
+    },
+    {
+      "banc_type": "pleural_remotor_and_abductor_miller_29",
+      "cells": 0,
+      "channel": 42,
+      "label": "720575941593715569",
+      "rule": null
+    },
+    {
+      "banc_type": "sternal_anterior_rotator",
+      "cells": 2,
+      "channel": 43,
+      "label": "720575941553516167",
+      "rule": "manc_type=Sternal anterior rotator MN & side=left & soma_neuromere=T1"
+    },
+    {
+      "banc_type": "DNp35",
+      "cells": 1,
+      "channel": 44,
+      "label": "720575941595193558",
+      "rule": "flywire_type=DNp35 & side=right"
+    },
+    {
+      "banc_type": "DNa15",
+      "cells": 1,
+      "channel": 45,
+      "label": "720575941638407199",
+      "rule": "flywire_type=DNa15 & side=left"
+    },
+    {
+      "banc_type": "sternal_anterior_rotator_MesoLN_ventral_2",
+      "cells": 2,
+      "channel": 46,
+      "label": "720575941558861839",
+      "rule": "manc_type=Sternal anterior rotator MN & side=left & soma_neuromere=T2"
+    },
+    {
+      "banc_type": "tibia_extensor_SETi",
+      "cells": 2,
+      "channel": 47,
+      "label": "720575941525308582",
+      "rule": "manc_type=Ti extensor MN & side=right & soma_neuromere=T3"
+    }
+  ],
+  "population": "drosophila",
+  "schema": "aarnn-sonata-fly-binding-v1",
+  "subset": {
+    "bound": 1613,
+    "by_super_class": {
+      "cb_sensory": 589,
+      "descending_neuron": 28,
+      "sensory_ascending": 229,
+      "vnc_motor": 23,
+      "vnc_sensory": 744
+    },
+    "cells": 1613,
+    "edge_rows_read": 0,
+    "node_set": "fly_binding_subset",
+    "premotor": 0,
+    "premotor_candidates": 0,
+    "sensory_target_candidates": 0,
+    "sensory_targets": 0
+  }
+}

@@ -326,7 +326,8 @@ What the measurements show:
 - The snapshot gets exactly those channels, in that order, with those labels and counts, so the bridge accepts it without resizing.
 
 **Matching each label to cells**
-- An explicit selector in `map`: `node_set`, `attribute` + `values`, `nodes` (`"pop:id"`), or an intersection of these.
+- An explicit selector in `map`: `node_set`, `attribute` + `values`, `where` (attribute → accepted values, every condition must hold), `nodes` (`"pop:id"`, the circuit's node ids, also in a selection whose store renumbers them), or an intersection of these.
+- A channel listed in a `virtual_populations` entry (`name`, `reason`, `channels`, optional `targets` selector): a sensory channel with no counterpart cells in the circuit. Without `targets` it projects onto nothing; with them it reaches those real cells at `stimulus_weight`, reported as a virtual projection, not connectome data.
 - Otherwise the first `match_attributes` annotation equal to the label. The defaults are `root_id`, `body_id`, `bodyId`, `flywire_id`, `neuron_id`, `name`, `cell_type`, `mtype`, compared exactly, 64-bit ids included.
 
 **Wiring**
@@ -335,7 +336,7 @@ What the measurements show:
 - Each motor output reads its bound hidden cells at `output_weight`.
 - Unmatched channels are still created, so the counts agree, and they are listed.
 
-**Report:** `sonata_mapping.body_binding` gives matched and unmatched channels per direction, the basis of each match, and unbound virtual cells.
+**Report:** `sonata_mapping.body_binding` gives matched, virtual and unmatched channels per direction, the basis of each match, unbound virtual cells, coverage per channel group (`groups`: channels, matched, virtual, unmatched, cells) and the virtual populations with their reasons.
 
 **Tests**
 - The fixture bound to the hexapod's 34 sensory and 18 motor channels round-trips losslessly.
@@ -358,10 +359,11 @@ A binding therefore selects:
 - sensory channels by afferent `cell_class` / `receptor_type` / `entry_nerve` and side;
 - motor outputs by efferent leg motor neurons (`exit_nerve` + `cell_sub_class` + `side`).
 
-**What is missing for the fly binding**
-- The drosophila_banc and drosophila_fafb graphs name channels by BANC/FlyWire root ids, which MaleCNS does not carry. A label → selector map file is needed, which could be generated from `flywire_type` / `manc_type`.
-- MaleCNS has no muscle or actuator ids. The motor-neuron → muscle/joint assignment must come from MANC motor-neuron annotations.
-- MaleCNS has no virtual input population, and the R1–R6 photoreceptors are absent.
+**The fly binding** (`aarnn-connectome-import sonata-fly-binding`; results, tables and commands in `docs/research/malecns-fly-binding-2026-12-17/`)
+- Outputs (`--outputs joint`): each of the body's 48 output channels is bound to the leg motor neurons whose muscle turns that channel's actuator joint in its readout direction. The muscle comes from the MANC cell type (`fly_motor.rs`), the leg from `cell_sub_class` and the side from `side`. 302 leg MNs bind 44 channels; middle- and hind-leg tarsus levation has no typed MN. The body's output labels (BANC root ids of a legacy network) then name channels only. `--outputs identity` binds each label to its male CNS counterpart by type instead (44 of 48).
+- Inputs: Johnston's organ auditory afferents (acoustic), leg bristle afferents (touch), haltere afferents (gyroscope) and JO-C/E wind/gravity afferents (accelerometer), dealt so that each afferent feeds one channel. The eye (no R1–R6 in the male CNS) and the range finder are virtual sensory populations with no projection.
+- Subset: the bound cells plus premotor cells (most synapses onto the bound MNs) and sensory targets, 12,000 cells, from one streaming pass over the edges.
+- A short closed-loop MuJoCo run shows the motor output moving the joints (see the research README).
 
 ## Non-blocking and parallel
 
@@ -489,7 +491,7 @@ With `--inputs MBON` each cell gets a stimulus channel (97 sensory).
 7. **Topology heuristics.**
    - The stub threshold is 10 µm of cable and r_soma + 10 µm of reach.
    - 1 840 MaleCNS cells remain multipolar; some may be reconstruction artefacts at the soma.
-8. **Embodiment.** The MaleCNS → fly-body map file has not been written yet (see Embodiment).
+8. **Embodiment.** The MaleCNS → fly-body binding covers 44 of 48 motor channels and the 16 senses with afferents; the eye and range finder are virtual. Behaviour has not been tuned (see Embodiment).
 9. **Runner import time.**
    - `Runner::import_snapshot` rebuilds point-neuron anatomy single-threaded when a snapshot carries no reconstruction: 573 s for 300_cells, about 4 s for MBON.
    - In the web UI this runs under the network lease, so it blocks that network until the import finishes.

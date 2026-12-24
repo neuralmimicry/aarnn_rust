@@ -76,6 +76,7 @@ fn heartbeat(results: Vec<NetworkCommandResult>) -> HeartbeatRequest {
         command_results: results,
         load_payload_fetch: false,
         load_memory_model: aarnn_rust::runner::LOAD_MEMORY_MODEL_CURRENT,
+        reset_lineage: true,
         known_view_generation: 0,
     }
 }
