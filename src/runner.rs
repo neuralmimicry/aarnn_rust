@@ -27733,16 +27733,18 @@ impl Runner {
         std::thread::spawn(move || {
             fastrand::seed(rng_seed);
             let mut morph_local = morph;
-            let res = {
-                #[cfg(feature = "opencl")]
-                {
-                    morph_local.evolve(&mut evolve, &net_view, is_aarnn, dt, cl.as_ref())
-                }
-                #[cfg(not(feature = "opencl"))]
-                {
-                    morph_local.evolve(&mut evolve, &net_view, is_aarnn, dt)
-                }
-            };
+            // Evolve's parallel phases take the evolution pool's threads,
+            // not the ones this and the other networks step on.
+            let res = crate::morphology::run_on_evolve_pool(|| {
+                morph_local.evolve(
+                    &mut evolve,
+                    &net_view,
+                    is_aarnn,
+                    dt,
+                    #[cfg(feature = "opencl")]
+                    cl.as_ref(),
+                )
+            });
             let _ = tx.send(MorphoAsyncResult {
                 seq,
                 morph: morph_local,
@@ -27760,14 +27762,23 @@ impl Runner {
         }
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
         let net_view = self.build_morpho_net_view(sleep_active);
-        let res = self.morph.evolve(
-            &mut self.morpho_evolve,
-            &net_view,
-            is_aarnn,
-            dt,
-            #[cfg(feature = "opencl")]
-            self.cl.as_ref(),
-        );
+        let morph = &mut self.morph;
+        let evolve = &mut self.morpho_evolve;
+        #[cfg(feature = "opencl")]
+        let cl = self.cl.as_ref();
+        // The step waits for the pass, but other networks keep stepping:
+        // its parallel phases run on the evolution pool, and it draws from
+        // this thread's generator as before.
+        let res = crate::morphology::run_on_evolve_pool(|| {
+            morph.evolve(
+                evolve,
+                &net_view,
+                is_aarnn,
+                dt,
+                #[cfg(feature = "opencl")]
+                cl,
+            )
+        });
         self.apply_morpho_evolution_result(res);
     }
 
@@ -35800,6 +35811,45 @@ mod tests {
         drop(guard);
         worker.join().unwrap();
         assert_eq!(result, Ok(true));
+    }
+
+    /// Both evolution paths, on the stepping thread and in the background,
+    /// run `Morphology::evolve` on the evolution pool's threads: never on
+    /// the threads the networks step on.
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
+    fn morphology_evolution_runs_on_the_evolution_pool() {
+        use crate::morphology::evolve_probe;
+        let assert_on_pool = |threads: Vec<Option<String>>| {
+            assert_eq!(threads.len(), 1, "one pass: {threads:?}");
+            assert!(
+                threads[0]
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+                "evolved on {threads:?}"
+            );
+        };
+        let mut runner = mk_aarnn_growth_runner();
+        runner.net.morpho_growth_enabled = true;
+        // dt values no other test uses tag this test's passes.
+        let (sync_dt, async_dt) = (10.000_123_f32, 10.000_321_f32);
+        evolve_probe::watch(sync_dt);
+        evolve_probe::watch(async_dt);
+
+        runner.apply_morpho_evolution(sync_dt, false);
+        assert_on_pool(evolve_probe::threads(sync_dt));
+
+        assert!(runner.spawn_morpho_evolution_async(async_dt, false));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while runner.morpho_async_rx.is_some() && std::time::Instant::now() < deadline {
+            runner.apply_ready_morpho_async_result();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            runner.morpho_async_rx.is_none(),
+            "the background pass ended"
+        );
+        assert_on_pool(evolve_probe::threads(async_dt));
     }
 
     fn mk_runner_with_two_biological_areas() -> Runner {

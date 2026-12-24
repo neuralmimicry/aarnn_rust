@@ -372,6 +372,7 @@ Dale pass and the connection-presence counters. They are scheduled as follows.
 | `NM_SLOW_MAINTENANCE_INTERVAL_MS` | `5` | Simulated ms between synaptic-scaling/Dale passes. `0` (or anything at or below `dt`) runs them every step exactly as before. |
 | `NM_SIM_PAR_MATRIX_COLD` / `NM_SIM_PAR_MATRIX_HOT` | `65536` / `4096` | Smallest matrix (rows x cols) that runs its dense passes on Rayon. |
 | `NM_SIM_PAR_MAX_WORKERS`, `RAYON_NUM_THREADS` | all cores | Rayon parallelism of the step. |
+| `NM_MORPHO_THREADS` | a quarter of the cores, at least 1 | Threads of the process's morphology evolution pool, clamped to 1 up to the core count. `Morphology::evolve` runs there for every network, in the background and on the stepping thread alike, at nice 10. Its parallel phases (grid energy, growth movement, spatial forces) used to share the step's Rayon pool, and each parallel section of a step queued behind them for minutes. Fewer threads make a growth pass slower, never skipped. |
 | `NM_METRICS_REPORT_INTERVAL_MS` | `2000` | Window of the `[METRICS REPORT]` phase timings. |
 
 `Runner::step/*` metrics break the step down by phase

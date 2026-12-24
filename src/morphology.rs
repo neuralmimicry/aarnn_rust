@@ -5930,6 +5930,10 @@ impl Morphology {
     }
 
     /// Evolve morphology: grow towards energy, detect axon contact, and shrink inactive components.
+    ///
+    /// Its parallel phases run on the calling thread's rayon pool. A network
+    /// evolves through [`run_on_evolve_pool`], so they never take the
+    /// threads the networks step on.
     pub fn evolve(
         &mut self,
         state: &mut EvolveState,
@@ -5938,6 +5942,8 @@ impl Morphology {
         dt: f32,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
+        #[cfg(all(test, feature = "parallel"))]
+        evolve_probe::record(dt);
         let should_log = state.calls % 100 == 99;
         state.calls = state.calls.wrapping_add(1);
         let is_trace = std::env::var("NM_TRACE").is_ok();
@@ -9938,6 +9944,149 @@ impl Morphology {
     }
 }
 
+/// `NM_MORPHO_THREADS`: the threads of the pool morphology evolution runs
+/// on ([`run_on_evolve_pool`]). Default a quarter of the cores, at least
+/// one; any value is clamped to one up to the core count.
+pub fn evolve_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        evolve_threads_for(std::env::var("NM_MORPHO_THREADS").ok().as_deref(), cores)
+    })
+}
+
+fn evolve_threads_for(setting: Option<&str>, cores: usize) -> usize {
+    let cores = cores.max(1);
+    setting
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(cores / 4)
+        .clamp(1, cores)
+}
+
+/// CPU priority (nice value) of the evolution pool's threads, below the
+/// stepping threads; the network import threads' default too.
+#[cfg(all(feature = "parallel", target_os = "linux"))]
+const EVOLVE_NICE: i32 = 10;
+
+/// Lowers the calling thread's CPU priority to [`EVOLVE_NICE`], never
+/// raises it. A failure leaves the thread as it was and is logged once.
+#[cfg(feature = "parallel")]
+fn lower_evolve_thread_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain syscalls on the calling thread's own id; no memory
+        // is shared with the kernel.
+        let failed = unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            // -1 is also the error value; setting it then is harmless.
+            libc::getpriority(libc::PRIO_PROCESS, tid) < EVOLVE_NICE
+                && libc::setpriority(libc::PRIO_PROCESS, tid, EVOLVE_NICE) != 0
+        };
+        if failed {
+            let error = std::io::Error::last_os_error();
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                nm_err!(
+                    "[warn] Morphology evolution threads keep the step's CPU priority \
+                     (setpriority: {})",
+                    error
+                )
+            });
+        }
+    }
+}
+
+/// The process's morphology evolution pool, built on first use.
+#[cfg(feature = "parallel")]
+fn evolve_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(evolve_threads())
+            .thread_name(|index| format!("aarnn-morpho-{index}"))
+            .start_handler(|_| lower_evolve_thread_priority())
+            .build()
+        {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                nm_err!(
+                    "[warn] Morphology evolution runs on the step's threads (cannot build its \
+                     own pool: {})",
+                    error
+                );
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Runs `work`, a [`Morphology::evolve`] pass, on the process's evolution
+/// pool and blocks until it returns: `NM_MORPHO_THREADS` threads
+/// ([`evolve_threads`]) at a lower CPU priority, built once and shared by
+/// every network.
+///
+/// The networks step on the global pool (or pools of their own). Evolve's
+/// parallel phases (grid energy, growth movement, spatial forces) used to
+/// run there too, and each parallel section of a step queued behind them
+/// for the whole phase: minutes on a 12,800-neuron network. Here they only
+/// compete for cores, so a busy node slows growth, not stepping.
+///
+/// `work` draws from the calling thread's `fastrand` stream as it would
+/// inline: the stream moves to the pool thread for the pass and comes back
+/// advanced, so a pass gives the same result here as on the caller.
+/// The pool thread's own stream is put back afterwards. A pass that rayon
+/// runs nested on a thread that is waiting inside another network's pass
+/// therefore leaves that pass's draws unchanged.
+pub fn run_on_evolve_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "parallel")]
+    if let Some(pool) = evolve_pool() {
+        let seed = fastrand::get_seed();
+        let (out, advanced) = pool.install(move || {
+            let own = fastrand::get_seed();
+            fastrand::seed(seed);
+            let out = work();
+            let advanced = fastrand::get_seed();
+            fastrand::seed(own);
+            (out, advanced)
+        });
+        fastrand::seed(advanced);
+        return out;
+    }
+    work()
+}
+
+/// Test-only: the threads the evolve passes of a watched `dt` ran on.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) mod evolve_probe {
+    use std::sync::Mutex;
+
+    type Seen = Vec<(u32, Vec<Option<String>>)>;
+    static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+
+    /// Start recording the passes evolved with `dt`.
+    pub(crate) fn watch(dt: f32) {
+        SEEN.lock().unwrap().push((dt.to_bits(), Vec::new()));
+    }
+
+    pub(super) fn record(dt: f32) {
+        let mut seen = SEEN.lock().unwrap();
+        if let Some((_, threads)) = seen.iter_mut().find(|(key, _)| *key == dt.to_bits()) {
+            threads.push(std::thread::current().name().map(str::to_owned));
+        }
+    }
+
+    /// The names of the threads the passes with `dt` ran on, in order.
+    pub(crate) fn threads(dt: f32) -> Vec<Option<String>> {
+        SEEN.lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| *key == dt.to_bits())
+            .map(|(_, threads)| threads.clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EvolutionResult {
     pub new_connections: Vec<(isize, usize, isize, usize, f64)>, // pre_l, pre_id, post_l, post_id, weight
@@ -10318,6 +10467,209 @@ mod tests {
                 serde_json::to_value(parallel_pool.install(build)).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn evolve_threads_default_to_a_quarter_of_the_cores() {
+        assert_eq!(evolve_threads_for(None, 16), 4);
+        assert_eq!(evolve_threads_for(None, 3), 1);
+        assert_eq!(evolve_threads_for(None, 0), 1);
+        assert_eq!(evolve_threads_for(Some("6"), 16), 6);
+        assert_eq!(evolve_threads_for(Some(" 2 "), 16), 2);
+        assert_eq!(evolve_threads_for(Some("0"), 16), 1);
+        assert_eq!(evolve_threads_for(Some("64"), 16), 16);
+        assert_eq!(evolve_threads_for(Some("-1"), 16), 4);
+        assert_eq!(evolve_threads_for(Some("many"), 16), 4);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert!((1..=cores).contains(&evolve_threads()));
+    }
+
+    /// A pass and every parallel section inside it run on the evolution
+    /// pool's own threads, at the lower CPU priority.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_pool_runs_a_pass_and_its_parallel_sections_on_its_own_threads() {
+        let (outer, inner, threads) = run_on_evolve_pool(|| {
+            let name = || std::thread::current().name().map(str::to_owned);
+            let inner: Vec<Option<String>> = (0..256).into_par_iter().map(|_| name()).collect();
+            (name(), inner, rayon::current_num_threads())
+        });
+        assert_eq!(threads, evolve_threads());
+        for name in std::iter::once(outer).chain(inner) {
+            assert!(
+                name.as_deref()
+                    .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+                "ran on {name:?}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let nice = run_on_evolve_pool(|| {
+                // SAFETY: plain syscalls on the calling thread's own id.
+                unsafe {
+                    let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                    libc::getpriority(libc::PRIO_PROCESS, tid)
+                }
+            });
+            assert!(nice >= EVOLVE_NICE, "evolution thread at nice {nice}");
+        }
+    }
+
+    /// Two layers of 24 connected neurons: evolve draws from the generator
+    /// (sprouting) and runs its parallel phases (energy, growth, spatial
+    /// forces) on them.
+    #[cfg(feature = "parallel")]
+    fn evolve_pool_fixture() -> (Morphology, crate::config::NetworkConfig) {
+        let config = crate::config::NetworkConfig {
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 24,
+            num_sensory_neurons: 0,
+            num_output_neurons: 0,
+            dendrite_sprout_prob: 0.5,
+            enforce_unique_geometry: false,
+            ..Default::default()
+        };
+        let mut jitter = 7u64;
+        let topo: Vec<Vec<crate::topology::Node3D>> = (0..2)
+            .map(|layer| {
+                (0..24)
+                    .map(|index| crate::topology::Node3D {
+                        x: layer as f32 * 0.2 + 0.02 * lcg(&mut jitter),
+                        y: index as f32 * 0.02 - 0.24,
+                        z: 0.02 * lcg(&mut jitter),
+                        layer,
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+            .collect();
+        let morphology = Morphology::from_weights(
+            &topo,
+            &Vec::new(),
+            &Vec::new(),
+            &ndarray::Array2::zeros((24, 0)),
+            &vec![ndarray::Array2::ones((24, 24))],
+            &Vec::new(),
+            &Vec::new(),
+            &ndarray::Array2::zeros((0, 24)),
+            &config,
+            true,
+        );
+        (morphology, config)
+    }
+
+    /// Four evolve passes on the calling thread's generator; their results.
+    #[cfg(feature = "parallel")]
+    fn evolve_passes(m: &mut Morphology, config: &crate::config::NetworkConfig) -> String {
+        let mut state = EvolveState::default();
+        let mut results = String::new();
+        for _ in 0..4 {
+            let res = m.evolve(
+                &mut state,
+                config,
+                true,
+                10.0,
+                #[cfg(feature = "opencl")]
+                None,
+            );
+            results.push_str(&format!("{res:?}\n"));
+        }
+        results
+    }
+
+    /// Evolve's parallel phases are order-preserving maps of pure functions
+    /// and its draws are on the calling thread, so a pass gives the same
+    /// arbors, results and generator stream inline, through the evolution
+    /// pool and on pools of one or four threads.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_gives_the_same_result_on_the_evolution_pool_and_any_thread_count() {
+        const SEED: u64 = 0x5eed_f00d_9a55;
+        let (base, config) = evolve_pool_fixture();
+        let digest = |m: &Morphology, results: String, next: u64| {
+            (serde_json::to_value(m).unwrap(), results, next)
+        };
+
+        // On the calling thread: the step's synchronous path before the pool.
+        let mut inline_m = base.clone();
+        fastrand::seed(SEED);
+        let results = evolve_passes(&mut inline_m, &config);
+        let inline = digest(&inline_m, results, fastrand::u64(..));
+        assert_ne!(
+            serde_json::to_value(&base).unwrap(),
+            inline.0,
+            "the passes evolved the arbors"
+        );
+        fastrand::seed(SEED);
+        assert_ne!(fastrand::u64(..), inline.2, "the passes drew");
+
+        // Through the evolution pool: the caller's stream comes back advanced.
+        let mut pooled_m = base.clone();
+        fastrand::seed(SEED);
+        let results = run_on_evolve_pool(|| evolve_passes(&mut pooled_m, &config));
+        assert_eq!(inline, digest(&pooled_m, results, fastrand::u64(..)));
+
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut m = base.clone();
+            let (results, next) = pool.install(|| {
+                fastrand::seed(SEED);
+                let results = evolve_passes(&mut m, &config);
+                (results, fastrand::u64(..))
+            });
+            assert_eq!(inline, digest(&m, results, next), "{threads} threads");
+        }
+    }
+
+    /// A pass that holds every thread of the evolution pool leaves the
+    /// global pool free: a parallel section there finishes while it runs.
+    /// Evolve's phases on the global pool held each step's parallel sections
+    /// for minutes.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn global_pool_work_finishes_while_an_evolve_pass_runs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        // The held pass gives up at this point whatever happens, so a
+        // regression fails the test instead of hanging it.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let release = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let pass = {
+            let (release, entered) = (release.clone(), entered.clone());
+            std::thread::spawn(move || {
+                run_on_evolve_pool(|| {
+                    // Far more pieces than threads: on the global pool they
+                    // would take every one of its threads.
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    (0..64 * cores).into_par_iter().for_each(|_| {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                })
+            })
+        };
+        while entered.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(entered.load(Ordering::SeqCst) > 0, "the pass started");
+
+        let sum: u64 = (0..10_000u64).into_par_iter().map(|x| 2 * x).sum();
+        let pass_still_held = Instant::now() < deadline;
+        release.store(true, Ordering::SeqCst);
+        pass.join().unwrap();
+        assert_eq!(sum, 99_990_000);
+        assert!(
+            pass_still_held,
+            "the global pool's work waited for the evolution pass"
+        );
     }
 
     #[test]
