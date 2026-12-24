@@ -124,6 +124,10 @@ pub mod morphology_contract;
 pub mod multi_brain;
 /// Core neural network data structures including layers, neurons, and synapses.
 pub mod network;
+
+/// Native model library, circuit analytics, morphology viewer and
+/// single-neuron simulation shared by the desktop and web GUIs.
+pub mod neuro_explorer;
 pub(crate) mod neuron_kernels;
 pub mod nmchain;
 /// Shared mTLS/session identity checks for inter-node transport.
