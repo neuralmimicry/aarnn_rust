@@ -38199,6 +38199,12 @@ mod tests {
         let mut runner = Runner::new(LIFParams::default(), stdp, net, NeuronModel::Lif, learning);
         #[cfg(feature = "opencl")]
         runner.set_cl(None);
+        // Morphology evolves on the stepping thread, as in the other bitwise
+        // tests: a background pass (the `ui` default) lands when its thread
+        // finishes, so two runners compared bit for bit took its contacts at
+        // different steps under a loaded test run.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        runner.set_morpho_async(false);
         let fill = |m: &mut Array2<f64>, salt: usize, zero_diagonal: bool| {
             for ((r, c), w) in m.indexed_iter_mut() {
                 let k = (r * 31 + c * 17 + salt) % 23;
