@@ -671,7 +671,7 @@ fn build_cable(cell: &CellSpec, target_len_um: f64, max_comps: usize) -> Cable {
     } else {
         5.0
     };
-    let soma_area = 4.0 * std::f64::consts::PI * (r_soma * 1e-4).powi(2);
+    let soma_area = 4.0 * std::f64::consts::PI * libm::pow(r_soma * 1e-4, 2.0);
     #[allow(clippy::too_many_arguments)]
     let mk = |area: f64,
               parent: Option<usize>,
@@ -882,7 +882,7 @@ impl Stim {
                     ((*rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64
                 };
                 let (u1, u2) = (next(), next());
-                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                let z = (-2.0 * libm::log(u1)).sqrt() * libm::cos(2.0 * std::f64::consts::PI * u2);
                 let a = libm::exp(-dt / tau.max(1e-6));
                 *x = *x * a + (1.0 - a * a).sqrt() * z;
                 *mean + *sd * *x
@@ -1381,7 +1381,8 @@ fn features(run: &Run, record_sites: &[Site], delay: f64, dur: f64, amp: Option<
     if in_stim.len() >= 2 {
         let isis: Vec<f64> = in_stim.windows(2).map(|w| w[1] - w[0]).collect();
         let m = isis.iter().sum::<f64>() / isis.len() as f64;
-        let sd = (isis.iter().map(|x| (x - m).powi(2)).sum::<f64>() / isis.len() as f64).sqrt();
+        let sd =
+            (isis.iter().map(|x| libm::pow(x - m, 2.0)).sum::<f64>() / isis.len() as f64).sqrt();
         f.mean_frequency_hz = Some(1000.0 / m);
         f.isi_cv = Some(sd / m.max(1e-9));
     } else if in_stim.len() == 1 {
@@ -1582,7 +1583,7 @@ pub fn efeatures(
     let isv: &[f64] = if isis.len() > 1 { &isis[1..] } else { &[] };
     if isv.len() >= 2 {
         let m = isv.iter().sum::<f64>() / isv.len() as f64;
-        let var = isv.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (isv.len() - 1) as f64;
+        let var = isv.iter().map(|x| libm::pow(x - m, 2.0)).sum::<f64>() / (isv.len() - 1) as f64;
         if m > 0.0 {
             out.insert("ISI_CV".into(), var.sqrt() / m);
         }
@@ -1604,12 +1605,12 @@ pub fn efeatures(
             .iter()
             .enumerate()
             .filter(|(_, x)| **x > 0.0)
-            .map(|(k, x)| (((k + 1) as f64).ln(), x.ln()))
+            .map(|(k, x)| (libm::log((k + 1) as f64), libm::log(*x)))
             .collect();
         if pts.len() >= 2 {
             let mx = pts.iter().map(|p| p.0).sum::<f64>() / pts.len() as f64;
             let my = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
-            let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+            let sxx: f64 = pts.iter().map(|p| libm::pow(p.0 - mx, 2.0)).sum();
             let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
             if sxx > 0.0 {
                 out.insert("ISI_log_slope".into(), sxy / sxx);
@@ -1702,13 +1703,13 @@ pub fn efeatures(
         let pts: Vec<(f64, f64)> = (idx(stim_end + 1.0)..idx(stim_end + 10.0))
             .filter_map(|j| {
                 let d = (vf(j) - vb).abs();
-                (d > 1e-6).then(|| (j as f64 * dt, d.ln()))
+                (d > 1e-6).then(|| (j as f64 * dt, libm::log(d)))
             })
             .collect();
         if pts.len() >= 3 && peaks.iter().all(|p| (*p as f64 * dt) < stim_end) {
             let mx = pts.iter().map(|p| p.0).sum::<f64>() / pts.len() as f64;
             let my = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
-            let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+            let sxx: f64 = pts.iter().map(|p| libm::pow(p.0 - mx, 2.0)).sum();
             let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
             if sxx > 0.0 && sxy < 0.0 {
                 out.insert("decay_time_constant_after_stim".into(), -sxx / sxy);

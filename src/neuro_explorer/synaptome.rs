@@ -259,8 +259,8 @@ impl Kinetics {
     fn new(tau_rise: f64, tau_decay: f64, e_rev: f64, mg_block: bool) -> Self {
         let tr = tau_rise.max(0.01);
         let td = tau_decay.max(tr * 1.01);
-        let tp = tr * td / (td - tr) * (td / tr).ln();
-        let peak = (-tp / td).exp() - (-tp / tr).exp();
+        let tp = tr * td / (td - tr) * libm::log(td / tr);
+        let peak = libm::exp(-tp / td) - libm::exp(-tp / tr);
         Kinetics {
             tau_rise: tr,
             tau_decay: td,
@@ -273,7 +273,7 @@ impl Kinetics {
 
 /// Mg2+ block of NMDA receptors (Jahr & Stevens 1990), 1 mM.
 pub(crate) fn mg_block(v_mv: f64) -> f64 {
-    1.0 / (1.0 + (1.0 / 3.57) * (-0.062 * v_mv).exp())
+    1.0 / (1.0 + (1.0 / 3.57) * libm::exp(-0.062 * v_mv))
 }
 
 /// Receptor components of a kind with the cell's decay constants:
@@ -369,12 +369,12 @@ impl SynDrive {
             f_rise: self
                 .slots
                 .iter()
-                .map(|s| (-dt / s.kin.tau_rise).exp())
+                .map(|s| libm::exp(-dt / s.kin.tau_rise))
                 .collect(),
             f_decay: self
                 .slots
                 .iter()
-                .map(|s| (-dt / s.kin.tau_decay).exp())
+                .map(|s| libm::exp(-dt / s.kin.tau_decay))
                 .collect(),
             next: 0,
         }
@@ -421,7 +421,7 @@ fn train(drive: &Drive, total_ms: f64, rng: &mut fastrand::Rng) -> Vec<f64> {
             let mut t = start_ms.max(0.0);
             let mean_isi = 1000.0 / rate_hz;
             loop {
-                t += -mean_isi * (1.0 - rng.f64()).ln();
+                t += -mean_isi * libm::log(1.0 - rng.f64());
                 if t >= stop {
                     break;
                 }
@@ -431,8 +431,8 @@ fn train(drive: &Drive, total_ms: f64, rng: &mut fastrand::Rng) -> Vec<f64> {
         }
         Drive::Volley { time_ms, jitter_ms } => {
             // Box-Muller.
-            let z = (-2.0 * (1.0 - rng.f64()).ln()).sqrt()
-                * (2.0 * std::f64::consts::PI * rng.f64()).cos();
+            let z = (-2.0 * libm::log(1.0 - rng.f64())).sqrt()
+                * libm::cos(2.0 * std::f64::consts::PI * rng.f64());
             let t = time_ms + jitter_ms.max(0.0) * z;
             if (0.0..total_ms).contains(&t) {
                 vec![t]
@@ -454,9 +454,9 @@ fn tm_efficacy(train: &[f64], u0: f64, tau_rec: f64, tau_fac: f64) -> Vec<f64> {
     for &t in train {
         if let Some(l) = last {
             let dt = t - l;
-            r = 1.0 - (1.0 - r) * (-dt / tau_rec.max(1e-3)).exp();
+            r = 1.0 - (1.0 - r) * libm::exp(-dt / tau_rec.max(1e-3));
             u = if tau_fac > 0.0 {
-                big_u + (u - big_u) * (-dt / tau_fac).exp()
+                big_u + (u - big_u) * libm::exp(-dt / tau_fac)
             } else {
                 big_u
             };

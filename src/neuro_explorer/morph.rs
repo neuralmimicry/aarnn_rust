@@ -115,7 +115,7 @@ pub struct Morphometrics {
 }
 
 fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    (libm::pow(a[0] - b[0], 2.0) + libm::pow(a[1] - b[1], 2.0) + libm::pow(a[2] - b[2], 2.0)).sqrt()
 }
 
 fn xyz(p: &[f64; 4]) -> [f64; 3] {
@@ -244,7 +244,7 @@ pub fn morphometrics(
             let (a, b) = (xyz(&w[0]), xyz(&w[1]));
             let l = dist(a, b);
             let (r1, r2) = (w[0][3] / 2.0, w[1][3] / 2.0);
-            area += std::f64::consts::PI * (r1 + r2) * ((r1 - r2).powi(2) + l * l).sqrt();
+            area += std::f64::consts::PI * (r1 + r2) * (libm::pow(r1 - r2, 2.0) + l * l).sqrt();
             vol += std::f64::consts::PI * l / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2);
             let mid = [
                 (a[0] + b[0]) / 2.0,

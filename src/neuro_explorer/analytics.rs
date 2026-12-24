@@ -405,7 +405,10 @@ fn delay_ms(table: &NodeTable, pre: usize, post: usize) -> Option<f64> {
     let v = table.meta.velocity?;
     let a = table.nodes.get(pre)?.position?;
     let b = table.nodes.get(post)?.position?;
-    let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let d = (libm::powf(a[0] - b[0], 2.0)
+        + libm::powf(a[1] - b[1], 2.0)
+        + libm::powf(a[2] - b[2], 2.0))
+    .sqrt();
     Some(f64::from(d) / v)
 }
 
@@ -1083,7 +1086,10 @@ where
         let v = table.meta.velocity?;
         let a = table.nodes.get(pre)?.position?;
         let b = table.nodes.get(post)?.position?;
-        let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let d = (libm::powf(a[0] - b[0], 2.0)
+            + libm::powf(a[1] - b[1], 2.0)
+            + libm::powf(a[2] - b[2], 2.0))
+        .sqrt();
         Some(f64::from(d) / v)
     };
     Some(DrillDown {

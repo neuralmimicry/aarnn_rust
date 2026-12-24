@@ -64,11 +64,11 @@ pub const NEURITE_DOMAINS: [(&str, i32); 3] = [
 ];
 
 fn dist(a: &[f64; 4], b: &[f64; 4]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    (libm::pow(a[0] - b[0], 2.0) + libm::pow(a[1] - b[1], 2.0) + libm::pow(a[2] - b[2], 2.0)).sqrt()
 }
 
 fn dist3(a: &[f64; 4], c: [f64; 3]) -> f64 {
-    ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2) + (a[2] - c[2]).powi(2)).sqrt()
+    (libm::pow(a[0] - c[0], 2.0) + libm::pow(a[1] - c[1], 2.0) + libm::pow(a[2] - c[2], 2.0)).sqrt()
 }
 
 fn sub(a: &[f64; 4], b: &[f64; 4]) -> [f64; 3] {
@@ -82,7 +82,7 @@ fn angle(u: [f64; 3], v: [f64; 3]) -> Option<f64> {
         return None;
     }
     let c = ((u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (nu * nv)).clamp(-1.0, 1.0);
-    Some(c.acos())
+    Some(libm::acos(c))
 }
 
 /// `[minimum, maximum, median, mean, standard_deviation]` (population SD).
@@ -99,7 +99,7 @@ pub fn summary(values: &[f64]) -> Option<[f64; 5]> {
         (v[n / 2 - 1] + v[n / 2]) / 2.0
     };
     let mean = v.iter().sum::<f64>() / n as f64;
-    let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+    let sd = (v.iter().map(|x| libm::pow(x - mean, 2.0)).sum::<f64>() / n as f64).sqrt();
     Some([v[0], v[n - 1], median, mean, sd])
 }
 
@@ -158,7 +158,7 @@ fn section_area_volume(points: &[[f64; 4]]) -> (f64, f64) {
     for w in points.windows(2) {
         let l = dist(&w[0], &w[1]);
         let (r1, r2) = (w[0][3] / 2.0, w[1][3] / 2.0);
-        area += std::f64::consts::PI * (r1 + r2) * ((r1 - r2).powi(2) + l * l).sqrt();
+        area += std::f64::consts::PI * (r1 + r2) * (libm::pow(r1 - r2, 2.0) + l * l).sqrt();
         vol += std::f64::consts::PI * l / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2);
     }
     (area, vol)
@@ -375,7 +375,7 @@ pub fn measurements(m: &Morphology) -> Vec<MeasurementKind> {
                 }
                 let rp = bp[3] / 2.0;
                 if rp > 0.0 {
-                    power.push((r0 / rp).powf(1.5) + (r1 / rp).powf(1.5));
+                    power.push(libm::pow(r0 / rp, 1.5) + libm::pow(r1 / rp, 1.5));
                 }
             }
         }
