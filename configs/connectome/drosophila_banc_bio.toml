@@ -473,6 +473,22 @@ types = ["tibia_flexor"]
 threshold_offset = 6.24
 why = "intermediate tibia flexor MNs rest 12 mV below the slow units' -48 mV (Azevedo et al. 2020 Fig 3C, n = 11 / 14); equal spike threshold assumed"
 
+# Tibia extensor motor units by the same rule (Fix 3, 3A; female only, BANC
+# names them). No Drosophila extensor MN has been recorded. In the locust the
+# fast extensor (FETi) is the phasic unit and the slow one (SETi) the tonic
+# one (Titmus 1981, doi:10.1007/BF01262411); the stick insect's SETi is the
+# extensor MN active in non-walking animals (Gebehart et al. 2022,
+# doi:10.1016/j.cub.2022.07.005). FETi therefore takes the fast flexor's
+# measured 20 mV below the slow units by homology (ASSUMED): x = 12.0, a
+# 40 mV gap, as MN:tibia_flexor_fast. SETi keeps the default, as the slow
+# flexors do. The male CNS names no extensor classes, so the male is
+# unchanged.
+[[spiking]]
+name = "MN:tibia_extensor_fast"
+types = ["tibia_extensor_FETi"]
+threshold_offset = 12.0
+why = "FETi, the fast (phasic) tibia extensor (locust: Titmus 1981): the fast flexor's 20 mV below the slow units' rest (Azevedo et al. 2020 Fig 3C) by homology, assumed; equal spike threshold assumed"
+
 # The connectome shows a synapse's transmitter, not its receptor. Kenyon cells
 # are cholinergic, but their many axo-axonic synapses onto each other act
 # through the muscarinic mAChR-B (Gi/o): Kenyon cell axons are essentially
