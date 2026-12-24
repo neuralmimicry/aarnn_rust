@@ -5978,6 +5978,11 @@ impl Morphology {
     /// Evolve morphology: grow towards energy, detect axon contact, and shrink inactive components.
     /// Without a runner's context: elimination allowed, every contact
     /// effective.
+    ///
+    /// Its parallel phases run on the calling thread's rayon pool. A network
+    /// evolves through [`run_on_evolve_pool`] or [`spawn_on_evolve_pool`],
+    /// on a pool of the pass's own, so they never take the threads the
+    /// networks step on.
     pub fn evolve(
         &mut self,
         state: &mut EvolveState,
@@ -6009,6 +6014,8 @@ impl Morphology {
         ctx: &EvolveContext,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
+        #[cfg(all(test, feature = "parallel"))]
+        evolve_probe::record(dt);
         let should_log = state.calls % 100 == 99;
         state.calls = state.calls.wrapping_add(1);
         let is_trace = std::env::var("NM_TRACE").is_ok();
@@ -10555,6 +10562,413 @@ pub(crate) fn reconcile_broken_connections(synapses: &[Synapse], broken: &mut Ve
     broken.sort_unstable();
 }
 
+/// `NM_MORPHO_THREADS`: the most threads one morphology evolution pass
+/// runs on ([`run_on_evolve_pool`], [`spawn_on_evolve_pool`]), and the most
+/// that idle pools kept for reuse hold. Default a quarter of the process's
+/// CPUs ([`crate::affinity::process_parallelism`], the same whichever
+/// thread asks first, pinned or not), at least one; any value is clamped to
+/// one up to that CPU count.
+pub fn evolve_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        evolve_threads_for(
+            std::env::var("NM_MORPHO_THREADS").ok().as_deref(),
+            crate::affinity::process_parallelism(),
+        )
+    })
+}
+
+fn evolve_threads_for(setting: Option<&str>, cores: usize) -> usize {
+    let cores = cores.max(1);
+    setting
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(cores / 4)
+        .clamp(1, cores)
+}
+
+/// Synapses and segments per thread a pass asks for: a smaller pass gains
+/// less from another thread than it costs to start one.
+const EVOLVE_ITEMS_PER_THREAD: usize = 4096;
+
+impl Morphology {
+    /// Evolution threads a pass over this morphology asks for
+    /// ([`run_on_evolve_pool`]): one per [`EVOLVE_ITEMS_PER_THREAD`]
+    /// synapses and segments, at least one.
+    pub fn evolve_threads_wanted(&self) -> usize {
+        fn axons(axons: &[Axon]) -> usize {
+            axons.iter().map(|axon| axon.segments.len()).sum()
+        }
+        fn dendrites(dendrites: &[Dendrite]) -> usize {
+            dendrites
+                .iter()
+                .map(|dendrite| dendrite.tree.branches.len())
+                .sum()
+        }
+        let items = self.synapses.len()
+            + axons(&self.sensory_axons)
+            + axons(&self.output_axons)
+            + self.axons.iter().map(|layer| axons(layer)).sum::<usize>()
+            + dendrites(&self.sensory_dendrites)
+            + dendrites(&self.output_dendrites)
+            + self
+                .dendrites
+                .iter()
+                .map(|layer| dendrites(layer))
+                .sum::<usize>();
+        items.div_ceil(EVOLVE_ITEMS_PER_THREAD).max(1)
+    }
+}
+
+/// Evolution pools, and the threads passes have out. A pass takes a free
+/// pool with the number of threads it runs on, or builds one when none is
+/// free, and gives it back when it ends ([`EvolveLease`]).
+///
+/// - **No sharing.** A pool is only ever out to one pass at a time, so a
+///   thread waiting in a pass's parallel section only picks up that pass's
+///   jobs, and a pass never runs nested inside another.
+/// - **Threads in use.** Passes together have at most twice the cap out.
+///   A pass that would take the total past that gets one thread. It never
+///   waits, so the bound is exceeded by at most one thread for each pass
+///   that starts while it is reached.
+/// - **Idle pools.** Together they hold at most the cap's threads. Giving
+///   one back past that drops the smallest first, so a large network's
+///   pool is not rebuilt because a small one came back.
+#[cfg(feature = "parallel")]
+struct EvolvePools {
+    cap: usize,
+    state: std::sync::Mutex<EvolvePoolState>,
+}
+
+#[cfg(feature = "parallel")]
+#[derive(Default)]
+struct EvolvePoolState {
+    idle: Vec<std::sync::Arc<rayon::ThreadPool>>,
+    /// Threads of the pools out to passes.
+    in_use: usize,
+}
+
+/// A pass's pool and threads; dropping it (when the pass ends, panics
+/// included) gives both back.
+#[cfg(feature = "parallel")]
+struct EvolveLease<'a> {
+    pools: &'a EvolvePools,
+    threads: usize,
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+}
+
+#[cfg(feature = "parallel")]
+impl EvolveLease<'_> {
+    fn pool(&self) -> &std::sync::Arc<rayon::ThreadPool> {
+        self.pool
+            .as_ref()
+            .expect("a lease holds its pool until dropped")
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl Drop for EvolveLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pools.lock();
+        state.in_use = state.in_use.saturating_sub(self.threads);
+        let Some(pool) = self.pool.take() else {
+            return;
+        };
+        state.idle.push(pool);
+        let mut held: usize = state.idle.iter().map(|p| p.current_num_threads()).sum();
+        while held > self.pools.cap && state.idle.len() > 1 {
+            let smallest = state
+                .idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, pool)| pool.current_num_threads())
+                .map_or(0, |(at, _)| at);
+            held -= state.idle.remove(smallest).current_num_threads();
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl EvolvePools {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            state: std::sync::Mutex::new(EvolvePoolState::default()),
+        }
+    }
+
+    /// The process's pools: [`evolve_threads`] is the cap.
+    fn process() -> &'static Self {
+        static POOLS: std::sync::OnceLock<EvolvePools> = std::sync::OnceLock::new();
+        POOLS.get_or_init(|| Self::new(evolve_threads()))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EvolvePoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A pool for a pass that asks for `want` threads: all of them up to
+    /// the cap, whatever other passes run, unless that would take the
+    /// threads in use past twice the cap; then one. The threads run at nice
+    /// 10, so passes running together share the CPUs the steps leave free.
+    /// A split fixed when a pass starts would leave a long pass on few
+    /// threads after the others had ended.
+    fn take(&self, want: usize) -> Result<EvolveLease<'_>, rayon::ThreadPoolBuildError> {
+        let mut lease = {
+            let mut state = self.lock();
+            let mut threads = want.clamp(1, self.cap);
+            if state.in_use + threads > 2 * self.cap {
+                threads = 1;
+            }
+            state.in_use += threads;
+            let pool = state
+                .idle
+                .iter()
+                .position(|pool| pool.current_num_threads() == threads)
+                .map(|at| state.idle.remove(at));
+            EvolveLease {
+                pools: self,
+                threads,
+                pool,
+            }
+        };
+        if lease.pool.is_none() {
+            // Built outside the lock. On an error the lease, dropped, gives
+            // its threads back.
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(lease.threads)
+                .thread_name(|index| format!("aarnn-morpho-{index}"))
+                // The step threads' stack: a pass on the stepping thread had it.
+                .stack_size(crate::sim_executor::step_thread_stack_bytes())
+                .start_handler(|_| prepare_evolve_thread())
+                // A panicking background pass is caught in the pass
+                // (`spawn_on`); this keeps any other from aborting.
+                .panic_handler(|_| nm_err!("[warn] A morphology evolution job panicked"))
+                .build()?;
+            lease.pool = Some(std::sync::Arc::new(pool));
+        }
+        Ok(lease)
+    }
+
+    /// Threads out to passes.
+    #[cfg(test)]
+    fn in_use(&self) -> usize {
+        self.lock().in_use
+    }
+
+    /// Threads the idle pools hold.
+    #[cfg(test)]
+    fn idle_threads(&self) -> usize {
+        self.lock()
+            .idle
+            .iter()
+            .map(|pool| pool.current_num_threads())
+            .sum()
+    }
+}
+
+/// CPU priority (nice value) of the evolution threads, below the stepping
+/// threads; the network import threads' default too.
+#[cfg(all(feature = "parallel", target_os = "linux"))]
+const EVOLVE_NICE: i32 = 10;
+
+/// Readies an evolution thread: the process's CPU mask as it is now, not the
+/// one it inherited (a pool built from a pinned step or GA thread would put
+/// every thread on that one core), then a lower CPU priority, never a
+/// higher one. A failure leaves the thread as it was and is logged once.
+#[cfg(feature = "parallel")]
+fn prepare_evolve_thread() {
+    if let Err(error) = crate::affinity::widen_current_thread_to_process() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            nm_err!(
+                "[warn] Morphology evolution threads keep the CPU mask they inherited \
+                 (sched_setaffinity: {})",
+                error
+            )
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain syscalls on the calling thread's own id; no memory
+        // is shared with the kernel.
+        let failed = unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            // -1 is also the error value; setting it then is harmless.
+            libc::getpriority(libc::PRIO_PROCESS, tid) < EVOLVE_NICE
+                && libc::setpriority(libc::PRIO_PROCESS, tid, EVOLVE_NICE) != 0
+        };
+        if failed {
+            let error = std::io::Error::last_os_error();
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                nm_err!(
+                    "[warn] Morphology evolution threads keep the step's CPU priority \
+                     (setpriority: {})",
+                    error
+                )
+            });
+        }
+    }
+}
+
+/// A pass that cannot get a pool runs elsewhere: says so at most once a
+/// minute.
+#[cfg(feature = "parallel")]
+fn note_evolve_pool_failure(error: &rayon::ThreadPoolBuildError) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+        *last = Some(std::time::Instant::now());
+        nm_err!(
+            "[warn] A morphology evolution pass runs without a pool of its own (cannot build \
+             one: {}); the next pass tries again",
+            error
+        );
+    }
+}
+
+/// Sets the thread's `fastrand` state when dropped, on unwind too.
+#[cfg(feature = "parallel")]
+struct RestoreRng(u64);
+
+#[cfg(feature = "parallel")]
+impl Drop for RestoreRng {
+    fn drop(&mut self) {
+        fastrand::seed(self.0);
+    }
+}
+
+/// Runs `work`, a [`Morphology::evolve`] pass, and blocks until it returns:
+/// the synchronous path, a step waiting for its own pass.
+///
+/// - A small pass (`want` 1, [`Morphology::evolve_threads_wanted`]) runs on
+///   the calling thread, as before: its parallel sections take microseconds
+///   wherever they run.
+/// - A larger one runs on an evolution pool of its own ([`EvolvePools`]):
+///   `want` threads up to [`evolve_threads`], on the process's CPUs at a
+///   lower priority. The networks step on the global pool (or pools of their
+///   own). Evolve's parallel phases (grid energy, growth movement, spatial
+///   forces) used to run there too, and each parallel section of every step
+///   queued behind them for the whole phase: minutes on a 12,800-neuron
+///   network. Here they only compete for cores, and no step waits for
+///   another network's pass.
+///
+/// `work` draws from the calling thread's `fastrand` stream as it would
+/// inline. The stream moves to the pool thread for the pass and comes back
+/// advanced, so a pass gives the same result either way. The pool thread's
+/// own stream is put back, on unwind too; if the pass panics the caller's
+/// stream is left as it was. If no pool can be had, the pass runs on the
+/// calling thread and the next pass tries again.
+pub fn run_on_evolve_pool<R: Send>(want: usize, work: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "parallel")]
+    {
+        run_on(EvolvePools::process(), want, work)
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = want;
+        work()
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn run_on<R: Send>(pools: &EvolvePools, want: usize, work: impl FnOnce() -> R + Send) -> R {
+    if want > 1 {
+        match pools.take(want) {
+            Ok(lease) => {
+                let seed = fastrand::get_seed();
+                let (out, advanced) = lease.pool().install(move || {
+                    let _own = RestoreRng(fastrand::get_seed());
+                    fastrand::seed(seed);
+                    let out = work();
+                    (out, fastrand::get_seed())
+                });
+                drop(lease);
+                fastrand::seed(advanced);
+                return out;
+            }
+            Err(error) => note_evolve_pool_failure(&error),
+        }
+    }
+    work()
+}
+
+/// Starts `work`, a background [`Morphology::evolve`] pass, on an evolution
+/// pool of its own and returns at once: `want` threads up to
+/// [`evolve_threads`] ([`run_on_evolve_pool`], [`EvolvePools`]). The pass
+/// runs as a job of that pool, with no thread of its own, and every
+/// parallel section inside it stays in the pool. The pool and its threads
+/// go back when the pass ends, however it ends.
+///
+/// `work` seeds the thread's generator itself; the pool thread's own state
+/// is put back afterwards. A pass that panics is logged and ends; its
+/// result never arrives. If no pool can be had, the pass runs on a thread of
+/// its own, as before, and the next pass tries again.
+pub fn spawn_on_evolve_pool(want: usize, work: impl FnOnce() + Send + 'static) {
+    #[cfg(feature = "parallel")]
+    spawn_on(EvolvePools::process(), want, work);
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = want;
+        std::thread::spawn(work);
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn spawn_on(pools: &'static EvolvePools, want: usize, work: impl FnOnce() + Send + 'static) {
+    match pools.take(want) {
+        Ok(lease) => {
+            let pool = std::sync::Arc::clone(lease.pool());
+            pool.spawn(move || {
+                let _own = RestoreRng(fastrand::get_seed());
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                    nm_err!("[warn] A background morphology evolution pass panicked");
+                }
+                drop(lease);
+            });
+        }
+        Err(error) => {
+            note_evolve_pool_failure(&error);
+            std::thread::spawn(work);
+        }
+    }
+}
+
+/// Test-only: the threads the evolve passes of a watched `dt` ran on.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) mod evolve_probe {
+    use std::sync::Mutex;
+
+    type Seen = Vec<(u32, Vec<Option<String>>)>;
+    static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+
+    /// Start recording the passes evolved with `dt`.
+    pub(crate) fn watch(dt: f32) {
+        SEEN.lock().unwrap().push((dt.to_bits(), Vec::new()));
+    }
+
+    pub(super) fn record(dt: f32) {
+        let mut seen = SEEN.lock().unwrap();
+        if let Some((_, threads)) = seen.iter_mut().find(|(key, _)| *key == dt.to_bits()) {
+            threads.push(std::thread::current().name().map(str::to_owned));
+        }
+    }
+
+    /// The names of the threads the passes with `dt` ran on, in order.
+    pub(crate) fn threads(dt: f32) -> Vec<Option<String>> {
+        SEEN.lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| *key == dt.to_bits())
+            .map(|(_, threads)| threads.clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EvolutionResult {
     pub new_connections: Vec<(isize, usize, isize, usize, f64)>, // pre_l, pre_id, post_l, post_id, weight
@@ -11271,6 +11685,602 @@ mod tests {
                 serde_json::to_value(parallel_pool.install(build)).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn evolve_threads_default_to_a_quarter_of_the_cores() {
+        assert_eq!(evolve_threads_for(None, 16), 4);
+        assert_eq!(evolve_threads_for(None, 3), 1);
+        assert_eq!(evolve_threads_for(None, 0), 1);
+        assert_eq!(evolve_threads_for(Some("6"), 16), 6);
+        assert_eq!(evolve_threads_for(Some(" 2 "), 16), 2);
+        assert_eq!(evolve_threads_for(Some("0"), 16), 1);
+        assert_eq!(evolve_threads_for(Some("64"), 16), 16);
+        assert_eq!(evolve_threads_for(Some("-1"), 16), 4);
+        assert_eq!(evolve_threads_for(Some("many"), 16), 4);
+        // Sized from the process's CPUs, not the asking thread's mask.
+        assert_eq!(
+            evolve_threads(),
+            evolve_threads_for(
+                std::env::var("NM_MORPHO_THREADS").ok().as_deref(),
+                crate::affinity::process_parallelism()
+            )
+        );
+    }
+
+    /// A pass takes a free pool of its size or builds one, and only ever
+    /// one pass has a pool; idle pools beyond the cap's threads are dropped,
+    /// smallest first.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_pools_are_reused_never_shared_and_capped() {
+        use std::sync::Arc;
+        let pools = EvolvePools::new(5);
+        let first = pools.take(2).unwrap();
+        let second = pools.take(2).unwrap();
+        assert!(
+            !Arc::ptr_eq(first.pool(), second.pool()),
+            "a pool out is not shared"
+        );
+        assert_eq!(first.pool().current_num_threads(), 2);
+        let first_pool = Arc::clone(first.pool());
+        drop(first);
+        let again = pools.take(2).unwrap();
+        assert!(
+            Arc::ptr_eq(&first_pool, again.pool()),
+            "a free pool is reused"
+        );
+        let three = pools.take(3).unwrap();
+        assert_eq!(
+            three.pool().current_num_threads(),
+            3,
+            "none free of that size"
+        );
+        let three_pool = Arc::clone(three.pool());
+        drop(again);
+        drop(second);
+        assert_eq!(pools.idle_threads(), 4);
+        // 4 + 3 idle threads is past the cap of 5: a 2-thread pool goes,
+        // and the 3-thread one stays.
+        drop(three);
+        assert_eq!(pools.idle_threads(), 5);
+        assert_eq!(pools.in_use(), 0);
+        assert!(Arc::ptr_eq(pools.take(3).unwrap().pool(), &three_pool));
+
+        // A small pool coming back does not push out a large one.
+        let pools = EvolvePools::new(4);
+        let large = pools.take(4).unwrap();
+        let large_pool = Arc::clone(large.pool());
+        drop(large);
+        drop(pools.take(1).unwrap());
+        assert_eq!(pools.idle_threads(), 4);
+        assert!(Arc::ptr_eq(pools.take(4).unwrap().pool(), &large_pool));
+    }
+
+    /// Passes together have at most twice the cap's threads out; past that
+    /// a pass gets one. Threads come back when a lease is dropped.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn threads_in_use_stay_within_twice_the_cap() {
+        let pools = EvolvePools::new(4);
+        let a = pools.take(4).unwrap();
+        let b = pools.take(4).unwrap();
+        assert_eq!(pools.in_use(), 8);
+        let c = pools.take(4).unwrap();
+        assert_eq!(
+            c.pool().current_num_threads(),
+            1,
+            "at the bound: one thread"
+        );
+        assert_eq!(pools.in_use(), 9);
+        drop(a);
+        assert_eq!(pools.in_use(), 5);
+        let d = pools.take(4).unwrap();
+        assert_eq!(d.pool().current_num_threads(), 1, "4 more would make 9");
+        assert_eq!(pools.in_use(), 6);
+        let e = pools.take(2).unwrap();
+        assert_eq!(e.pool().current_num_threads(), 2, "2 more make 8");
+        assert_eq!(pools.in_use(), 8);
+        drop((b, c, d, e));
+        assert_eq!(pools.in_use(), 0);
+        assert_eq!(pools.take(9).unwrap().pool().current_num_threads(), 4);
+        assert_eq!(pools.take(0).unwrap().pool().current_num_threads(), 1);
+        assert_eq!(pools.in_use(), 0);
+    }
+
+    /// Several large background passes at once keep the threads in use
+    /// within the bound, and give them all back when they end, a panicking
+    /// one included.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn concurrent_large_passes_keep_the_thread_bound() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let pools: &'static EvolvePools = Box::leak(Box::new(EvolvePools::new(4)));
+        let (release, hold) = std::sync::mpsc::sync_channel::<()>(0);
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(hold));
+        let (tx, rx) = channel();
+        for _ in 0..6 {
+            let (tx, hold) = (tx.clone(), std::sync::Arc::clone(&hold));
+            spawn_on(pools, 4, move || {
+                let _ = tx.send(rayon::current_num_threads());
+                let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            });
+        }
+        let mut threads: Vec<usize> = (0..6)
+            .map(|_| rx.recv_timeout(Duration::from_secs(60)).unwrap())
+            .collect();
+        threads.sort_unstable();
+        assert_eq!(threads, [1, 1, 1, 1, 4, 4]);
+        assert_eq!(
+            pools.in_use(),
+            12,
+            "2 × 4 plus one thread for each pass past it"
+        );
+        spawn_on(pools, 4, || panic!("a background pass fails"));
+        for _ in 0..6 {
+            release.send(()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while pools.in_use() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{} threads still out",
+                pools.in_use()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pools.idle_threads() <= 4);
+    }
+
+    /// A small pass runs on the calling thread, a larger one on a pool.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn small_passes_run_on_the_caller_and_larger_ones_on_their_pool() {
+        let here = std::thread::current().id();
+        assert_eq!(run_on_evolve_pool(1, || std::thread::current().id()), here);
+        let (thread, name) = run_on_evolve_pool(2, || {
+            let thread = std::thread::current();
+            (thread.id(), thread.name().map(str::to_owned))
+        });
+        assert_ne!(thread, here);
+        assert!(name.is_some_and(|name| name.starts_with("aarnn-morpho-")));
+    }
+
+    /// A background pass runs as a job of its own pool. One that panics is
+    /// caught (a spawned rayon job's panic would abort the process) and the
+    /// next pass runs.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn background_passes_run_on_their_pool_and_survive_a_panic() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        spawn_on_evolve_pool(2, || panic!("a background pass fails"));
+        let (tx, rx) = channel();
+        spawn_on_evolve_pool(2, move || {
+            let _ = tx.send(std::thread::current().name().map(str::to_owned));
+        });
+        let name = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(
+            name.as_deref()
+                .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+            "ran on {name:?}"
+        );
+    }
+
+    /// A small pass asks for one thread; a larger one, one per 4096
+    /// synapses and segments.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_threads_wanted_follow_the_arbor_size() {
+        let (fixture, _) = evolve_pool_fixture();
+        assert_eq!(fixture.evolve_threads_wanted(), 1);
+        let mut m = Morphology::default();
+        assert_eq!(m.evolve_threads_wanted(), 1);
+        m.synapses = vec![fixture.synapses[0]; 2 * EVOLVE_ITEMS_PER_THREAD];
+        m.axons = vec![vec![fixture.axons[0][0].clone()]];
+        let segments = m.axons[0][0].segments.len();
+        assert!(segments > 0);
+        assert_eq!(m.evolve_threads_wanted(), 3);
+        m.synapses.truncate(2 * EVOLVE_ITEMS_PER_THREAD - segments);
+        assert_eq!(m.evolve_threads_wanted(), 2);
+    }
+
+    /// The process's CPU mask, the CPUs in it, and the calling thread's.
+    #[cfg(all(feature = "parallel", target_os = "linux"))]
+    fn cpu_masks() -> (libc::cpu_set_t, usize, usize) {
+        // SAFETY: plain data out of the kernel, at most the size passed.
+        unsafe {
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            let mut process: libc::cpu_set_t = std::mem::zeroed();
+            let mut thread: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(
+                libc::sched_getaffinity(libc::getpid(), size, &mut process),
+                0
+            );
+            assert_eq!(libc::sched_getaffinity(0, size, &mut thread), 0);
+            (
+                process,
+                libc::CPU_COUNT(&process) as usize,
+                libc::CPU_COUNT(&thread) as usize,
+            )
+        }
+    }
+
+    /// A pool built from a thread pinned to one CPU (a rotated step
+    /// thread, a GA worker) runs a pass, with every parallel section inside
+    /// it, on `aarnn-morpho-*` threads that use all of the process's CPUs
+    /// at the lower priority.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_pool_runs_a_pass_on_its_own_threads_across_the_process_cpus() {
+        let observed = std::thread::spawn(|| {
+            #[cfg(target_os = "linux")]
+            let process_cpus = {
+                let (process, cpus, _) = cpu_masks();
+                // Pin this thread to the process's first CPU.
+                let first = (0..libc::CPU_SETSIZE as usize)
+                    .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &process) })
+                    .unwrap();
+                // SAFETY: a valid one-CPU set of the size passed, for the
+                // calling thread.
+                unsafe {
+                    let mut one: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_SET(first, &mut one);
+                    assert_eq!(
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one),
+                        0
+                    );
+                }
+                assert_eq!(cpu_masks().2, 1, "the caller is pinned");
+                cpus
+            };
+            // A pool built from this thread now, not one an earlier pass
+            // built from an unpinned thread.
+            let pools = EvolvePools::new(4);
+            let lease = pools.take(4).unwrap();
+            let observed = lease.pool().install(|| {
+                let name = || std::thread::current().name().map(str::to_owned);
+                let inner: Vec<Option<String>> = (0..256).into_par_iter().map(|_| name()).collect();
+                #[cfg(target_os = "linux")]
+                // SAFETY: plain syscalls on the calling thread's own id.
+                let nice = unsafe {
+                    let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                    libc::getpriority(libc::PRIO_PROCESS, tid)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let nice = 0;
+                #[cfg(target_os = "linux")]
+                let cpus = cpu_masks().2;
+                #[cfg(not(target_os = "linux"))]
+                let cpus = 0;
+                (name(), inner, rayon::current_num_threads(), nice, cpus)
+            });
+            #[cfg(not(target_os = "linux"))]
+            let process_cpus = 0;
+            (observed, process_cpus)
+        })
+        .join()
+        .unwrap();
+        let ((outer, inner, threads, nice, cpus), process_cpus) = observed;
+        assert_eq!(threads, 4);
+        for name in std::iter::once(outer).chain(inner) {
+            assert!(
+                name.as_deref()
+                    .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+                "ran on {name:?}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(nice >= EVOLVE_NICE, "evolution thread at nice {nice}");
+            assert_eq!(cpus, process_cpus, "the pool thread's CPU mask");
+        }
+        let _ = (nice, cpus, process_cpus);
+    }
+
+    /// Two layers of 24 connected neurons: evolve draws from the generator
+    /// (sprouting) and runs its parallel phases (energy, growth, spatial
+    /// forces) on them.
+    #[cfg(feature = "parallel")]
+    fn evolve_pool_fixture() -> (Morphology, crate::config::NetworkConfig) {
+        let config = crate::config::NetworkConfig {
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 24,
+            num_sensory_neurons: 0,
+            num_output_neurons: 0,
+            dendrite_sprout_prob: 0.5,
+            enforce_unique_geometry: false,
+            ..Default::default()
+        };
+        let mut jitter = 7u64;
+        let topo: Vec<Vec<crate::topology::Node3D>> = (0..2)
+            .map(|layer| {
+                (0..24)
+                    .map(|index| crate::topology::Node3D {
+                        x: layer as f32 * 0.2 + 0.02 * lcg(&mut jitter),
+                        y: index as f32 * 0.02 - 0.24,
+                        z: 0.02 * lcg(&mut jitter),
+                        layer,
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+            .collect();
+        let morphology = Morphology::from_weights(
+            &topo,
+            &Vec::new(),
+            &Vec::new(),
+            &ndarray::Array2::zeros((24, 0)),
+            &vec![ndarray::Array2::ones((24, 24))],
+            &Vec::new(),
+            &Vec::new(),
+            &ndarray::Array2::zeros((0, 24)),
+            &config,
+            true,
+        );
+        (morphology, config)
+    }
+
+    /// Four evolve passes on the calling thread's generator; their results.
+    #[cfg(feature = "parallel")]
+    fn evolve_passes(m: &mut Morphology, config: &crate::config::NetworkConfig) -> String {
+        let mut state = EvolveState::default();
+        let mut results = String::new();
+        for _ in 0..4 {
+            let res = m.evolve(
+                &mut state,
+                config,
+                true,
+                10.0,
+                #[cfg(feature = "opencl")]
+                None,
+            );
+            results.push_str(&format!("{res:?}\n"));
+        }
+        results
+    }
+
+    /// Evolve's parallel phases are order-preserving maps of pure functions
+    /// and its draws are on the calling thread, so a pass gives the same
+    /// arbors, results and generator stream inline, through a pass's own
+    /// pool and on pools of one or four threads.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_gives_the_same_result_on_its_own_pool_and_any_thread_count() {
+        const SEED: u64 = 0x5eed_f00d_9a55;
+        let (base, config) = evolve_pool_fixture();
+        let digest = |m: &Morphology, results: String, next: u64| {
+            (serde_json::to_value(m).unwrap(), results, next)
+        };
+
+        // On the calling thread, as a pass ran before its own pool.
+        let mut inline_m = base.clone();
+        fastrand::seed(SEED);
+        let results = evolve_passes(&mut inline_m, &config);
+        let inline = digest(&inline_m, results, fastrand::u64(..));
+        assert_ne!(
+            serde_json::to_value(&base).unwrap(),
+            inline.0,
+            "the passes evolved the arbors"
+        );
+        fastrand::seed(SEED);
+        assert_ne!(fastrand::u64(..), inline.2, "the passes drew");
+
+        // On a pass's own pool: the caller's stream comes back advanced.
+        let mut pooled_m = base.clone();
+        fastrand::seed(SEED);
+        let results = run_on_evolve_pool(4, || evolve_passes(&mut pooled_m, &config));
+        assert_eq!(inline, digest(&pooled_m, results, fastrand::u64(..)));
+
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut m = base.clone();
+            let (results, next) = pool.install(|| {
+                fastrand::seed(SEED);
+                let results = evolve_passes(&mut m, &config);
+                (results, fastrand::u64(..))
+            });
+            assert_eq!(inline, digest(&m, results, next), "{threads} threads");
+        }
+    }
+
+    /// A pass on a pool that panics leaves the caller's generator as it was.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn a_panicking_pass_leaves_the_callers_generator_alone() {
+        fastrand::seed(0xba11_0dd5);
+        let before = fastrand::get_seed();
+        let unwound = std::panic::catch_unwind(|| {
+            run_on_evolve_pool(2, || {
+                fastrand::seed(7);
+                let _ = fastrand::u64(..);
+                panic!("a pass fails");
+            })
+        });
+        assert!(unwound.is_err());
+        assert_eq!(fastrand::get_seed(), before);
+    }
+
+    /// A pass that holds every thread of its pool leaves the global pool
+    /// free: a parallel section there finishes while the pass runs.
+    /// Evolve's phases on the global pool held each step's parallel sections
+    /// for minutes. Every wait has its own bound, so a regression fails the
+    /// test instead of hanging it.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn global_pool_work_finishes_while_an_evolve_pass_runs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        // The held pieces give up at this point whatever happens, so every
+        // thread ends even when an assertion fails first.
+        let give_up = Instant::now() + Duration::from_secs(180);
+        let release = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (pass_done, pass_finished) = channel();
+        {
+            let (release, entered) = (release.clone(), entered.clone());
+            std::thread::spawn(move || {
+                run_on_evolve_pool(4, || {
+                    // Far more pieces than threads: on the global pool they
+                    // would take every one of its threads.
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    (0..64 * cores).into_par_iter().for_each(|_| {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) && Instant::now() < give_up {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                });
+                let _ = pass_done.send(());
+            });
+        }
+        let started = Instant::now() + Duration::from_secs(30);
+        while entered.load(Ordering::SeqCst) == 0 && Instant::now() < started {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pass_started = entered.load(Ordering::SeqCst) > 0;
+
+        let (sum_done, sum) = channel();
+        std::thread::spawn(move || {
+            let _ = sum_done.send((0..10_000u64).into_par_iter().map(|x| 2 * x).sum::<u64>());
+        });
+        let sum = sum.recv_timeout(Duration::from_secs(60));
+        let still_held = pass_finished.try_recv().is_err();
+        release.store(true, Ordering::SeqCst);
+        let finished = pass_finished.recv_timeout(Duration::from_secs(60));
+
+        assert!(pass_started, "the pass started within 30 s");
+        assert_eq!(
+            sum,
+            Ok(99_990_000),
+            "the global pool's work finished within 60 s"
+        );
+        assert!(still_held, "the pass was still running");
+        assert!(finished.is_ok(), "the released pass ended within 60 s");
+    }
+
+    thread_local! {
+        /// Evolve passes running on this thread, nested ones included.
+        static PASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Two networks' passes run at once, each on threads of its own: the
+    /// second starts and ends while the first holds all of its threads, and
+    /// no pass ever runs nested inside another on one thread.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn two_passes_never_nest_or_wait_for_each_other() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        use std::sync::{Arc, Mutex};
+        use std::thread::ThreadId;
+        use std::time::{Duration, Instant};
+
+        /// Threads a pass ran on; for the thread it started on, the passes
+        /// on that thread then, this one included.
+        type Seen = Arc<Mutex<Vec<(ThreadId, Option<String>, Option<usize>)>>>;
+        fn note(seen: &Seen, depth: Option<usize>) {
+            let thread = std::thread::current();
+            seen.lock()
+                .unwrap()
+                .push((thread.id(), thread.name().map(str::to_owned), depth));
+        }
+        /// Runs `work` as one pass started on this thread.
+        fn as_pass<R>(seen: &Seen, work: impl FnOnce() -> R) -> R {
+            let depth = PASS_DEPTH.with(|depth| {
+                depth.set(depth.get() + 1);
+                depth.get()
+            });
+            note(seen, Some(depth));
+            let out = work();
+            PASS_DEPTH.with(|depth| depth.set(depth.get() - 1));
+            out
+        }
+
+        let give_up = Instant::now() + Duration::from_secs(180);
+        let (first_seen, second_seen): (Seen, Seen) = Default::default();
+        let second_done = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (first_tx, first_rx) = channel();
+        {
+            let (seen, second_done, entered) =
+                (first_seen.clone(), second_done.clone(), entered.clone());
+            std::thread::spawn(move || {
+                let held = run_on_evolve_pool(4, || {
+                    as_pass(&seen, || {
+                        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                        // Each piece waits until the second pass has ended.
+                        (0..64 * cores).into_par_iter().for_each(|_| {
+                            entered.fetch_add(1, Ordering::SeqCst);
+                            note(&seen, None);
+                            while !second_done.load(Ordering::SeqCst) && Instant::now() < give_up {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        });
+                        Instant::now() < give_up
+                    })
+                });
+                let _ = first_tx.send(held);
+            });
+        }
+        let started = Instant::now() + Duration::from_secs(30);
+        while entered.load(Ordering::SeqCst) == 0 && Instant::now() < started {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let first_started = entered.load(Ordering::SeqCst) > 0;
+
+        let (second_tx, second_rx) = channel();
+        {
+            let (seen, second_done) = (second_seen.clone(), second_done.clone());
+            std::thread::spawn(move || {
+                run_on_evolve_pool(4, || {
+                    as_pass(&seen, || {
+                        (0..256).into_par_iter().for_each(|_| note(&seen, None));
+                    })
+                });
+                second_done.store(true, Ordering::SeqCst);
+                let _ = second_tx.send(());
+            });
+        }
+        let second = second_rx.recv_timeout(Duration::from_secs(60));
+        let first = first_rx.recv_timeout(Duration::from_secs(60));
+        // Whatever happened, let the first pass's pieces go.
+        second_done.store(true, Ordering::SeqCst);
+
+        assert!(first_started, "the first pass started within 30 s");
+        assert!(second.is_ok(), "the second pass ended within 60 s");
+        assert_eq!(first, Ok(true), "the first pass ended, not at give-up");
+        let (first_seen, second_seen) = (first_seen.lock().unwrap(), second_seen.lock().unwrap());
+        for (thread, name, depth) in first_seen.iter().chain(second_seen.iter()) {
+            assert!(
+                depth.is_none_or(|depth| depth == 1),
+                "{name:?} ({thread:?}) ran passes nested"
+            );
+            assert!(
+                name.as_deref()
+                    .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+                "ran on {name:?}"
+            );
+        }
+        let starts = |seen: &[(ThreadId, Option<String>, Option<usize>)]| {
+            seen.iter().filter(|(_, _, depth)| depth.is_some()).count()
+        };
+        assert_eq!((starts(&first_seen), starts(&second_seen)), (1, 1));
+        let threads = |seen: &[(ThreadId, Option<String>, Option<usize>)]| -> HashSet<ThreadId> {
+            seen.iter().map(|(thread, _, _)| *thread).collect()
+        };
+        assert!(
+            threads(&first_seen).is_disjoint(&threads(&second_seen)),
+            "the two passes shared a thread"
+        );
     }
 
     #[test]

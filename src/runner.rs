@@ -816,6 +816,11 @@ pub struct Snapshot {
     pub t: usize,
     pub t_ms: f64,
     pub rng_seed: Option<u64>,
+    /// The operator Reset this state descends from ([`Runner::reset_lineage_ms`]):
+    /// `Some(0)` never Reset; absent (`None`, not written): not recorded,
+    /// as in a snapshot an older build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_lineage_ms: Option<u64>,
     #[cfg(feature = "growth3d")]
     pub topo: Option<crate::topology::Topology3D>,
     #[cfg(feature = "growth3d")]
@@ -889,6 +894,7 @@ impl Default for Snapshot {
             t: 0,
             t_ms: 0.0,
             rng_seed: None,
+            reset_lineage_ms: None,
             #[cfg(feature = "growth3d")]
             topo: None,
             #[cfg(feature = "growth3d")]
@@ -1150,6 +1156,9 @@ pub struct SnapshotMetadata {
     pub net: crate::config::NetworkConfig,
     pub t: usize,
     pub t_ms: f64,
+    /// [`Snapshot::reset_lineage_ms`]: the Reset the state descends from
+    /// (`None`: not recorded).
+    pub reset_lineage_ms: Option<u64>,
     pub input_rows: usize,
     pub hidden_weight_shapes: Vec<(usize, usize)>,
     pub output_rows: usize,
@@ -1776,6 +1785,7 @@ struct SnapshotMetadataRaw {
     w_gap_sparse: Option<DecodedFootprint>,
     t: usize,
     t_ms: f64,
+    reset_lineage_ms: Option<u64>,
     w_in: SnapshotMatrixMetadata,
     w_hh_fwd: Vec<SnapshotMatrixMetadata>,
     w_hh_bwd: Vec<SnapshotMatrixMetadata>,
@@ -3400,6 +3410,7 @@ fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<Snapsh
         net,
         t: raw.t,
         t_ms: raw.t_ms,
+        reset_lineage_ms: raw.reset_lineage_ms,
         input_rows: raw.w_in.rows,
         hidden_weight_shapes: raw
             .w_hh_fwd
@@ -5515,6 +5526,16 @@ pub struct Runner {
     pub layer_range: Option<std::ops::Range<usize>>,
     /// The imported network's `connectome_labels` (see [`Snapshot`]).
     pub connectome_labels: Option<serde_json::Value>,
+    /// The operator Reset this state descends from: the
+    /// `NetworkCommand::control_issued_at_ms` of the last Reset that built
+    /// it (set by the node that applies it), carried by every snapshot and
+    /// restored by every import. While a Reset is in force, only owner
+    /// backups of state that Reset built are restore points
+    /// (`crate::central_backup::BackupCatalog::reset_in_force`). `Some(0)`:
+    /// never Reset (a runner built from a configuration); `None`: not
+    /// known, as for state imported from a snapshot an older release wrote,
+    /// which no Reset ever rebuilds on that account alone.
+    pub reset_lineage_ms: Option<u64>,
     /// Cadence and bookkeeping of the amortised slow maintenance passes
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
@@ -5985,6 +6006,36 @@ struct MorphoAsyncResult {
     /// The worker's evolve state, after its call.
     evolve: crate::morphology::EvolveState,
     res: EvolutionResult,
+}
+
+/// Records `morphology/evolve/background_pass`, the time from the step that
+/// started a background pass, when dropped: when the pass ends, panics
+/// included. With the evolve phases' timings it shows whether passes wait or
+/// grow long. Each pass is then counted once more, as applied, discarded or
+/// failed, unless its network was dropped first.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+struct BackgroundPassTimer(std::time::Instant);
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl Drop for BackgroundPassTimer {
+    fn drop(&mut self) {
+        crate::obs::Metrics::global().record("morphology/evolve/background_pass", self.0.elapsed());
+    }
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+thread_local! {
+    /// Failed background passes the runners on this thread noticed.
+    static BACKGROUND_FAILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a background pass that ended without a result (it panicked):
+/// `morphology/evolve/background_failed`.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn note_background_pass_failed() {
+    crate::obs::Metrics::global().increment("morphology/evolve/background_failed");
+    #[cfg(test)]
+    BACKGROUND_FAILED.with(|failed| failed.set(failed.get() + 1));
 }
 
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -12290,6 +12341,7 @@ impl Runner {
             hist_len,
             layer_range: None,
             connectome_labels: None,
+            reset_lineage_ms: Some(0),
             // The first step ends with a Dale pass over the built weights.
             slow_maintenance: SlowMaintenance {
                 structure_changed: true,
@@ -12879,6 +12931,7 @@ impl Runner {
             t: self.t,
             t_ms: self.t_ms,
             rng_seed: Some(self.rng.get_seed()),
+            reset_lineage_ms: self.reset_lineage_ms,
             #[cfg(feature = "growth3d")]
             topo: Some(self.topo.clone()),
             #[cfg(feature = "growth3d")]
@@ -13748,6 +13801,8 @@ impl Runner {
     ) -> anyhow::Result<()> {
         observe_time!("import/total");
         sparse::check_snapshot_format(snap.format_version)?;
+        // The state comes with the Reset it descends from.
+        self.reset_lineage_ms = snap.reset_lineage_ms;
         control.enter(ImportPhase::Matrices)?;
         let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
         if self.import_shell {
@@ -27725,7 +27780,10 @@ impl Runner {
             Ok(done) => Some(done),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
+                // The pass panicked (or was dropped unrun): it is counted
+                // beside the applied and discarded ones.
                 nm_log!("[warn] morphology async worker disconnected before delivering result");
+                note_background_pass_failed();
                 self.morpho_async_rx = None;
                 None
             }
@@ -27740,15 +27798,21 @@ impl Runner {
             let mut boosts = std::mem::take(&mut self.morpho_async_boosts);
             // A result from before a topology change (its seq is stale) is
             // dropped: its cloned morphology is no longer an admissible
-            // base state.
-            if let Some(done) = done
-                && done.seq == self.morpho_async_seq
-            {
-                self.morph = done.morph;
-                self.morpho_evolve = done.evolve;
-                self.reapply_release_boosts(&done.res, &boosts);
-                self.apply_morpho_evolution_result(done.res);
-                self.morpho_async_seq = done.seq;
+            // base state. Discarded passes are counted beside the applied
+            // ones: a network whose passes are mostly thrown away is not
+            // growing.
+            if let Some(done) = done {
+                if done.seq == self.morpho_async_seq {
+                    crate::obs::Metrics::global().increment("morphology/evolve/background_applied");
+                    self.morph = done.morph;
+                    self.morpho_evolve = done.evolve;
+                    self.reapply_release_boosts(&done.res, &boosts);
+                    self.apply_morpho_evolution_result(done.res);
+                    self.morpho_async_seq = done.seq;
+                } else {
+                    crate::obs::Metrics::global()
+                        .increment("morphology/evolve/background_discarded");
+                }
             }
             boosts.clear();
             self.morpho_async_boosts = boosts;
@@ -27811,21 +27875,29 @@ impl Runner {
         // start the worker's from the step's stream, as the synchronous path
         // draws from it. When the result lands still depends on the clock.
         let rng_seed = fastrand::get_seed();
+        let threads = morph.evolve_threads_wanted();
+        let timed = BackgroundPassTimer(std::time::Instant::now());
 
-        std::thread::spawn(move || {
+        // The pass runs as a job of an evolution pool of its own, not on the
+        // threads this and the other networks step on.
+        crate::morphology::spawn_on_evolve_pool(threads, move || {
+            // Bound in this order so that, on unwind, the pass is counted
+            // before its sender goes and the runner sees it fail.
+            let sender = tx;
+            let timer = timed;
             fastrand::seed(rng_seed);
             let mut morph_local = morph;
-            let res = {
+            let res = morph_local.evolve_with(
+                &mut evolve,
+                &net_view,
+                is_aarnn,
+                dt,
+                &ctx,
                 #[cfg(feature = "opencl")]
-                {
-                    morph_local.evolve_with(&mut evolve, &net_view, is_aarnn, dt, &ctx, cl.as_ref())
-                }
-                #[cfg(not(feature = "opencl"))]
-                {
-                    morph_local.evolve_with(&mut evolve, &net_view, is_aarnn, dt, &ctx)
-                }
-            };
-            let _ = tx.send(MorphoAsyncResult {
+                cl.as_ref(),
+            );
+            drop(timer);
+            let _ = sender.send(MorphoAsyncResult {
                 seq,
                 morph: morph_local,
                 evolve,
@@ -27843,15 +27915,27 @@ impl Runner {
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
         let net_view = self.build_morpho_net_view(sleep_active);
         let ctx = self.morpho_evolve_context();
-        let res = self.morph.evolve_with(
-            &mut self.morpho_evolve,
-            &net_view,
-            is_aarnn,
-            dt,
-            &ctx,
-            #[cfg(feature = "opencl")]
-            self.cl.as_ref(),
-        );
+        let threads = self.morph.evolve_threads_wanted();
+        let morph = &mut self.morph;
+        let evolve = &mut self.morpho_evolve;
+        #[cfg(feature = "opencl")]
+        let cl = self.cl.as_ref();
+        // The step waits for its own pass only. A larger pass's parallel
+        // phases run on a pool of its own, so other networks' steps never
+        // queue behind them and this step never waits for another network's
+        // pass; a small one runs here, as before. It draws from this
+        // thread's generator as before.
+        let res = crate::morphology::run_on_evolve_pool(threads, || {
+            morph.evolve_with(
+                evolve,
+                &net_view,
+                is_aarnn,
+                dt,
+                &ctx,
+                #[cfg(feature = "opencl")]
+                cl,
+            )
+        });
         self.apply_morpho_evolution_result(res);
     }
 
@@ -35884,6 +35968,84 @@ mod tests {
         drop(guard);
         worker.join().unwrap();
         assert_eq!(result, Ok(true));
+    }
+
+    /// The background pass runs `Morphology::evolve` as a job of an
+    /// `aarnn-morpho-*` pool, never on the threads the networks step on, and
+    /// its result is applied. A small network's synchronous pass (at most
+    /// 4096 synapses and segments) runs on the stepping thread, as before.
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
+    fn morphology_evolution_runs_on_the_evolution_pool() {
+        use crate::morphology::evolve_probe;
+        let mut runner = mk_aarnn_growth_runner();
+        runner.net.morpho_growth_enabled = true;
+        assert_eq!(runner.morph.evolve_threads_wanted(), 1, "a small network");
+        // dt values no other test uses tag this test's passes.
+        let (sync_dt, async_dt) = (10.000_123_f32, 10.000_321_f32);
+        evolve_probe::watch(sync_dt);
+        evolve_probe::watch(async_dt);
+
+        let before = runner.morpho_evolve_state();
+        runner.apply_morpho_evolution(sync_dt, false);
+        let here = std::thread::current().name().map(str::to_owned);
+        assert_eq!(evolve_probe::threads(sync_dt), vec![here]);
+        assert_ne!(runner.morpho_evolve_state(), before, "the pass ran");
+
+        let before = runner.morpho_evolve_state();
+        assert!(runner.spawn_morpho_evolution_async(async_dt, false));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while runner.morpho_async_rx.is_some() && std::time::Instant::now() < deadline {
+            runner.apply_ready_morpho_async_result();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            runner.morpho_async_rx.is_none(),
+            "the background pass ended"
+        );
+        // Not a worker that died or a result that was dropped: applied.
+        assert_ne!(
+            runner.morpho_evolve_state(),
+            before,
+            "the background result was applied"
+        );
+        let threads = evolve_probe::threads(async_dt);
+        assert_eq!(threads.len(), 1, "one pass: {threads:?}");
+        assert!(
+            threads[0]
+                .as_deref()
+                .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+            "evolved on {threads:?}"
+        );
+    }
+
+    /// A background pass that panics delivers no result. The runner counts
+    /// it as failed (background_pass = applied + discarded + failed), stops
+    /// waiting for it and keeps its own state.
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn a_background_pass_that_panics_is_counted_as_failed() {
+        let mut runner = mk_aarnn_growth_runner();
+        let before = runner.morpho_evolve_state();
+        let failed = BACKGROUND_FAILED.with(std::cell::Cell::get);
+        let (tx, rx) = mpsc::sync_channel::<MorphoAsyncResult>(1);
+        runner.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        // As the pass in spawn_morpho_evolution_async holds its sender.
+        crate::morphology::spawn_on_evolve_pool(2, move || {
+            let _tx = tx;
+            panic!("a background pass fails");
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while runner.morpho_async_rx.is_some() && std::time::Instant::now() < deadline {
+            runner.apply_ready_morpho_async_result();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            runner.morpho_async_rx.is_none(),
+            "the runner stopped waiting"
+        );
+        assert_eq!(BACKGROUND_FAILED.with(std::cell::Cell::get), failed + 1);
+        assert_eq!(runner.morpho_evolve_state(), before);
     }
 
     fn mk_runner_with_two_biological_areas() -> Runner {

@@ -1,0 +1,14 @@
+{
+  "name": "aarnn",
+  "displayName": "NeuralMimicry AARNN",
+  "version": "0.1.0",
+  "description": "Plain-English experiments on AARNN neural networks: stimulate, record, scan, grow, import connectomes and embody networks in simulated or real robot bodies, with cost estimates and human approval before anything runs.",
+  "author": {
+    "name": "NeuralMimicry",
+    "url": "https://neuralmimicry.ai"
+  },
+  "homepage": "https://neuralmimicry.ai",
+  "repository": "https://github.com/neuralmimicry/aarnn_rust",
+  "license": "MIT",
+  "keywords": ["neuroscience", "neuromorphic", "simulation", "connectome", "robotics", "aarnn"]
+}

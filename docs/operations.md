@@ -81,6 +81,7 @@ invalid or out-of-range values fall back to the defaults or are clamped:
 | `NM_LOG_TOTAL_BYTES` | `536870912` | Aggregate timestamped log history budget (8 MiB–4 GiB). |
 | `NM_LOG_DISK_WARN_FREE_BYTES` | `2147483648` | Emit a disk-pressure warning at or below this free-space level. |
 | `NM_LOG_DISK_STOP_FREE_BYTES` | `536870912` | Flush and disable the file sink at or below this free-space reserve. |
+| `NM_LOG_AER_FRAMES` | `0` | `1` logs every consumed AER sensory frame (`[debug] consumed AER sensory frame network=...`). By default a worker logs each network's first frame and then one `consumed AER sensory frames` summary per 10 s, because the line is written under the network lock on every step. |
 
 Example for a constrained workstation:
 
@@ -372,6 +373,7 @@ Dale pass and the connection-presence counters. They are scheduled as follows.
 | `NM_SLOW_MAINTENANCE_INTERVAL_MS` | `5` | Simulated ms between synaptic-scaling/Dale passes. `0` (or anything at or below `dt`) runs them every step exactly as before. |
 | `NM_SIM_PAR_MATRIX_COLD` / `NM_SIM_PAR_MATRIX_HOT` | `65536` / `4096` | Smallest matrix (rows x cols) that runs its dense passes on Rayon. |
 | `NM_SIM_PAR_MAX_WORKERS`, `RAYON_NUM_THREADS` | all cores | Rayon parallelism of the step. |
+| `NM_MORPHO_THREADS` | a quarter of the process's CPUs, at least 1 | The most threads one morphology evolution pass runs on, clamped to 1 up to the process's CPUs; also the most threads that idle pools kept for reuse may hold (past that, the smallest idle pool is dropped first). A background pass runs as a job of an evolution pool that no other pass uses while it runs. A synchronous pass of more than 4096 synapses and segments is installed into such a pool. A pass gets one thread per 4096 items, up to this cap. All passes running together have at most twice this cap of threads; a pass that would go past that gets one thread instead of waiting, so the total is exceeded by at most one thread per pass started while at the bound. A pass gives its threads back when it ends, panics included. The threads cover the process's CPU mask, read when the pool is built, and run at nice 10, so passes running together share whatever CPU the steps leave. A smaller synchronous pass runs on the stepping thread, as before. Evolve's parallel phases (grid energy, growth movement, spatial forces) used to share the step's Rayon pool, and every parallel section of a step queued behind them for minutes. Fewer threads make a growth pass slower, never skipped. The `morphology/evolve/background_pass` timing and the `background_applied`, `background_discarded` and `background_failed` (the pass panicked) counters show whether growth keeps up. Over a report, `background_pass` = applied + discarded + failed, apart from passes still running at its edges or whose network was dropped. |
 | `NM_METRICS_REPORT_INTERVAL_MS` | `2000` | Window of the `[METRICS REPORT]` phase timings. |
 
 `Runner::step/*` metrics break the step down by phase

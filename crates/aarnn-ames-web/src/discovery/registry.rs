@@ -419,17 +419,23 @@ pub struct Ranked {
     pub functional_front: bool,
     /// Non-dominated among the candidates passing the biological verdict.
     pub biological_front: bool,
+    /// What the board's host path allows this design (PROPOSED).
+    pub host_budget: HostBudget,
 }
 
 /// The harnesses' order: a candidate that fails the functional verdict
-/// ranks after every one that passes; then the worst metric-to-threshold
-/// ratio over both verdicts (so biological designs come first among the
-/// functional ones), then packing (more per chip), then host traffic.
-pub fn rank_key(c: &CandidateDigest) -> (u8, u8, f64, i64, u32, String) {
+/// ranks after every one that passes, and a functional-only one after every
+/// biological one. Within a verdict, a design that runs in real time on the
+/// board's measured host path ([`HostBudget`]) ranks first: a design the
+/// host cannot feed accelerates nothing. Then the worst metric-to-threshold
+/// ratio over both verdicts, then packing (more per chip), then host traffic.
+pub fn rank_key(c: &CandidateDigest) -> (u8, u8, u8, u8, f64, i64, u32, String) {
     let v = Verdict::of(c);
     (
         u8::from(v == Verdict::Invalid),
         u8::from(!v.passes_functional()),
+        u8::from(v != Verdict::Biological),
+        u8::from(!HostBudget::of(c).runs()),
         c.worst_ratio_max,
         -i64::from(c.per_chip),
         c.host_writes_per_step + c.host_reads_per_step,
@@ -441,20 +447,99 @@ fn cmp_key(a: &CandidateDigest, b: &CandidateDigest) -> std::cmp::Ordering {
     let (ka, kb) = (rank_key(a), rank_key(b));
     ka.0.cmp(&kb.0)
         .then(ka.1.cmp(&kb.1))
-        .then(ka.2.total_cmp(&kb.2))
+        .then(ka.2.cmp(&kb.2))
         .then(ka.3.cmp(&kb.3))
-        .then(ka.4.cmp(&kb.4))
+        .then(ka.4.total_cmp(&kb.4))
         .then(ka.5.cmp(&kb.5))
+        .then(ka.6.cmp(&kb.6))
+        .then(ka.7.cmp(&kb.7))
 }
 
-/// `a` dominates `b` on (worst ratio, per chip, host traffic): no worse on
-/// all and better on one.
+/// `a` dominates `b` on (worst ratio, per chip, host traffic, instances in
+/// real time on the measured host path): no worse on all and better on one.
 fn dominates(a: &CandidateDigest, b: &CandidateDigest) -> bool {
     let io = |c: &CandidateDigest| c.host_writes_per_step + c.host_reads_per_step;
-    let no_worse =
-        a.worst_ratio_max <= b.worst_ratio_max && a.per_chip >= b.per_chip && io(a) <= io(b);
-    let better = a.worst_ratio_max < b.worst_ratio_max || a.per_chip > b.per_chip || io(a) < io(b);
+    let rt = |c: &CandidateDigest| HostBudget::of(c).instances_real_time;
+    let no_worse = a.worst_ratio_max <= b.worst_ratio_max
+        && a.per_chip >= b.per_chip
+        && io(a) <= io(b)
+        && rt(a) >= rt(b);
+    let better = a.worst_ratio_max < b.worst_ratio_max
+        || a.per_chip > b.per_chip
+        || io(a) < io(b)
+        || rt(a) > rt(b);
     no_worse && better
+}
+
+// ---------------------------------------------------------------- host budget
+
+/// Update frames per second the measured Pi.Ka host path sustains, for the
+/// whole board (one SPI bus shared by its chips; a local client on crowpi2,
+/// 5 Dec 2026; aarnn-ames `time_multiplex::HostPath::measured`).
+pub const PIKA_FRAMES_PER_S: f64 = 885.0;
+/// Frames per second per chip with the ASSUMED timed sequencer (one MCU or
+/// FPGA per chip; aarnn-ames `HostPath::sequencer`). For the hardware
+/// comparison only: it ranks nothing.
+pub const SEQUENCER_FRAMES_PER_S: f64 = 1.0e5;
+/// Engine steps per biological second: discovery runs every harness at its
+/// default 1 ms step.
+pub const STEPS_PER_BIO_S: f64 = 1000.0;
+/// AN231E04 chips on one Pi.Ka.
+pub const CHIPS_PER_PIKA: u32 = 4;
+
+/// What the host path allows a design, the measure of acceleration the
+/// harness numbers support today (PROPOSED). Every per-step host write is
+/// one update frame on the board's bus (the Pi.Ka has no DAC). Reads are
+/// comparator samples on IO5 GPIO, not bus frames, so they are not counted.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HostBudget {
+    /// Update frames one instance needs per biological second.
+    pub frames_per_bio_s: f64,
+    /// Instances one Pi.Ka runs in real time: the measured bus shared by the
+    /// board, and at most `per_chip` on each chip.
+    pub instances_real_time: u32,
+    /// Biological seconds per wall second one instance can reach on the
+    /// measured bus; `None` when the host path does not limit it.
+    pub speed_max: Option<f64>,
+    /// The same two with the ASSUMED sequencer.
+    pub instances_real_time_sequencer: u32,
+    pub speed_max_sequencer: Option<f64>,
+}
+
+impl HostBudget {
+    pub fn of(c: &CandidateDigest) -> Self {
+        let frames = f64::from(c.host_writes_per_step) * STEPS_PER_BIO_S;
+        let on_chip = c.per_chip.saturating_mul(CHIPS_PER_PIKA);
+        let fit = |budget: f64| {
+            if frames <= 0.0 {
+                on_chip
+            } else {
+                on_chip.min((budget / frames).floor().min(f64::from(u32::MAX)) as u32)
+            }
+        };
+        let speed = |budget: f64| (frames > 0.0).then(|| budget / frames);
+        Self {
+            frames_per_bio_s: frames,
+            instances_real_time: fit(PIKA_FRAMES_PER_S),
+            speed_max: speed(PIKA_FRAMES_PER_S),
+            instances_real_time_sequencer: (0..CHIPS_PER_PIKA)
+                .map(|_| {
+                    if frames <= 0.0 {
+                        c.per_chip
+                    } else {
+                        c.per_chip
+                            .min((SEQUENCER_FRAMES_PER_S / frames).floor() as u32)
+                    }
+                })
+                .sum(),
+            speed_max_sequencer: speed(SEQUENCER_FRAMES_PER_S),
+        }
+    }
+
+    /// At least one instance runs in real time on the board as built.
+    pub fn runs(&self) -> bool {
+        self.instances_real_time > 0
+    }
 }
 
 /// Ranks candidates (any number of results of one kernel, context and
@@ -485,6 +570,7 @@ pub fn rank(items: Vec<(String, u64, String, CandidateDigest)>) -> Vec<Ranked> {
                 rank: i + 1,
                 functional_front: front(&func, c),
                 biological_front: front(&bio, c),
+                host_budget: HostBudget::of(c),
             }
         })
         .collect()
@@ -592,6 +678,46 @@ mod tests {
         assert!(borderline(&cand("x", 8, 3, 1.0, 1)));
         assert!(!borderline(&cand("x", 8, 8, 1.0, 1)));
         assert!(!borderline(&cand("x", 0, 0, 1.0, 1)));
+    }
+
+    #[test]
+    fn host_budget_counts_frames_on_the_measured_bus() {
+        // One write per 1 ms step: 1000 frames per biological second, more
+        // than the board's 885, so no instance runs in real time.
+        let one = HostBudget::of(&cand("one", 8, 8, 0.5, 2));
+        assert_eq!(one.frames_per_bio_s, 1000.0);
+        assert_eq!(one.instances_real_time, 0);
+        assert!((one.speed_max.unwrap() - 0.885).abs() < 1e-12);
+        // The ASSUMED sequencer: 100 frames per write budget, capped by
+        // packing (2 per chip, 4 chips).
+        assert_eq!(one.instances_real_time_sequencer, 8);
+        assert!((one.speed_max_sequencer.unwrap() - 100.0).abs() < 1e-9);
+        // No per-step writes: only packing limits it.
+        let mut quiet = cand("quiet", 8, 8, 0.9, 3);
+        quiet.host_writes_per_step = 0;
+        let q = HostBudget::of(&quiet);
+        assert_eq!((q.instances_real_time, q.speed_max), (12, None));
+        assert!(q.runs() && !one.runs());
+        // Same verdict: the design the host can feed ranks first, even with a
+        // worse (still passing) ratio and less packing; a functional-only
+        // design that runs still ranks after both biological ones.
+        let mut func_quiet = cand("func_quiet", 8, 3, 2.0, 9);
+        func_quiet.host_writes_per_step = 0;
+        let ranked = rank(vec![
+            (
+                "r".into(),
+                1,
+                "pika-measured".into(),
+                cand("one", 8, 8, 0.5, 4),
+            ),
+            ("r".into(), 1, "pika-measured".into(), quiet),
+            ("r".into(), 1, "pika-measured".into(), func_quiet),
+        ]);
+        let names: Vec<&str> = ranked.iter().map(|r| r.candidate.name.as_str()).collect();
+        assert_eq!(names, vec!["quiet", "one", "func_quiet"]);
+        assert_eq!(ranked[0].host_budget.instances_real_time, 12);
+        // Both biological designs stay on the front: each wins one objective.
+        assert!(ranked[0].biological_front && ranked[1].biological_front);
     }
 
     #[test]

@@ -215,6 +215,23 @@ pub fn gail_load(status: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// The workflow role AMES asks Gail for. Gail keeps only the providers that
+/// declare the requested role (`candidate_supports_role`), and the estate's
+/// providers declare `general`, `planner`, `reviewer`, `researcher` and
+/// `assistant`. A design batch is planning work. An undeclared role (the
+/// earlier `designer`) leaves no candidate, and Gail answers 400.
+pub const GAIL_ROLE: &str = "planner";
+
+/// Gail's reason for refusing a request, from an OpenAI-style error body
+/// (`{"error": {"message": ...}}`) or a plain `{"error": "..."}`, bounded so
+/// it fits a decision note.
+pub fn refusal_reason(resp: &Value) -> Option<String> {
+    let e = &resp["error"];
+    let msg = e["message"].as_str().or_else(|| e.as_str())?;
+    let msg = clean(msg, 240).trim().to_string();
+    (!msg.is_empty()).then_some(msg)
+}
+
 /// Gail's stand-in answer when a provider is saturated or failing.
 pub fn degraded(resp: &Value) -> bool {
     resp["gail"]["resolved_model"].as_str() == Some("degraded_safety")
@@ -278,7 +295,7 @@ pub async fn consult(
         "response_format": {"type": "json_object"},
         // Long, low-priority batch work: Gail's solver pool, one candidate.
         "workflow": "ames_design_batch",
-        "role": "designer",
+        "role": GAIL_ROLE,
         "request_category": "ames_design",
         "metadata": {"request_profile": "ames_design"},
         "selection_mode": "fastest",
@@ -298,7 +315,10 @@ pub async fn consult(
     let code = resp.status();
     let v: Value = resp.json().await.unwrap_or(Value::Null);
     if !code.is_success() {
-        return GailOutcome::Failed(format!("Gail answered {code}"));
+        return GailOutcome::Failed(match refusal_reason(&v) {
+            Some(why) => format!("Gail answered {code}: {why}"),
+            None => format!("Gail answered {code}"),
+        });
     }
     if degraded(&v) {
         return GailOutcome::Failed("Gail answered with its degraded stand-in".into());
@@ -433,6 +453,31 @@ pub async fn memory_pressure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_for_a_role_gail_providers_declare() {
+        // swarmhpc host_vars/spirit.yml: every Gail provider declares these
+        // roles, and Gail drops the providers that lack the requested one.
+        let declared = ["general", "planner", "reviewer", "researcher", "assistant"];
+        assert!(declared.contains(&GAIL_ROLE), "{GAIL_ROLE}");
+    }
+
+    #[test]
+    fn refusals_keep_gail_s_reason() {
+        let openai = json!({"error": {"message": "no LLM providers are configured or supplied for orchestration", "type": "invalid_request_error"}});
+        assert_eq!(
+            refusal_reason(&openai).as_deref(),
+            Some("no LLM providers are configured or supplied for orchestration")
+        );
+        assert_eq!(
+            refusal_reason(&json!({"error": "  busy \u{7}"})).as_deref(),
+            Some("busy")
+        );
+        assert_eq!(refusal_reason(&Value::Null), None);
+        assert_eq!(refusal_reason(&json!({"error": {"message": ""}})), None);
+        let long = "x".repeat(1000);
+        assert_eq!(refusal_reason(&json!({"error": long})).unwrap().len(), 240);
+    }
 
     #[test]
     fn prompts_never_reach_the_trading_pool() {

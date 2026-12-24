@@ -1,0 +1,3875 @@
+{
+  "$defs": {
+    "Analysis": {
+      "description": "An analysis of the recordings.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Per-neuron and mean firing rates.",
+          "properties": {
+            "recording": {
+              "reference_types": [
+                "recordings"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "firing_rates",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "recording"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Interspike interval statistics (mean, CV).",
+          "properties": {
+            "recording": {
+              "reference_types": [
+                "recordings"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "isi_statistics",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "recording"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Peri-stimulus time histogram aligned to a timestamps block.",
+          "properties": {
+            "align_to": {
+              "reference_types": [
+                "timestamps"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "bin_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 60000.0,
+                  "minimum": 0.1,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 60000.0,
+                    "minimum": 0.1,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 10.0,
+              "ui_element": "float_input",
+              "units": "ms"
+            },
+            "recording": {
+              "reference_types": [
+                "recordings"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "psth",
+              "type": "string"
+            },
+            "window": {
+              "$ref": "#/$defs/Window",
+              "description": "Window around each timestamp."
+            }
+          },
+          "required": [
+            "type",
+            "recording",
+            "align_to",
+            "window"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A measure plotted against a scan axis (F-I or I-V curve).",
+          "properties": {
+            "axis": {
+              "default": null,
+              "description": "JSON pointer of the scan axis for x, e.g.\n`/stimuli/step/amplitude_na`. Unset uses the only axis.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "measure": {
+              "$ref": "#/$defs/CurveMeasure",
+              "ui_element": "string_selection"
+            },
+            "recording": {
+              "reference_types": [
+                "recordings"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "scan_curve",
+              "type": "string"
+            },
+            "window": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Window"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Measurement window; unset uses the whole run."
+            }
+          },
+          "required": [
+            "type",
+            "recording",
+            "measure"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Rates in a response window compared with a baseline window.",
+          "properties": {
+            "baseline": {
+              "$ref": "#/$defs/Window"
+            },
+            "recording": {
+              "reference_types": [
+                "recordings"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "response": {
+              "$ref": "#/$defs/Window"
+            },
+            "type": {
+              "const": "response_comparison",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "recording",
+            "baseline",
+            "response"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Mean, peak and time course of neuromodulator levels.",
+          "properties": {
+            "recording": {
+              "reference_types": [
+                "recordings"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "neuromodulator_summary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "recording"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BehaviourMetric": {
+      "description": "A behavioural measure of an embodied run.",
+      "oneOf": [
+        {
+          "const": "distance_travelled",
+          "description": "Path length of the body centre (m).",
+          "type": "string"
+        },
+        {
+          "const": "displacement",
+          "description": "Net displacement from the start (m).",
+          "type": "string"
+        },
+        {
+          "const": "mean_speed",
+          "description": "Mean forward speed (m/s).",
+          "type": "string"
+        },
+        {
+          "const": "gait_regularity",
+          "description": "Regularity of the stepping cycle (1 = perfectly periodic).",
+          "type": "string"
+        },
+        {
+          "const": "falls",
+          "description": "Number of falls.",
+          "type": "string"
+        },
+        {
+          "const": "food_found",
+          "description": "Food items reached (or time at food, for continuous sources).",
+          "type": "string"
+        },
+        {
+          "const": "get_up_success",
+          "description": "Recovered upright after a fall or from the start pose.",
+          "type": "string"
+        },
+        {
+          "const": "chemotaxis_index",
+          "description": "Chemotaxis index toward an attractant (-1 to 1).",
+          "type": "string"
+        },
+        {
+          "const": "collisions",
+          "description": "Collisions with obstacles or walls.",
+          "type": "string"
+        },
+        {
+          "const": "energy_used",
+          "description": "Mechanical energy used by the actuators (J).",
+          "type": "string"
+        }
+      ]
+    },
+    "CurveMeasure": {
+      "description": "What a scan curve measures in each run.",
+      "oneOf": [
+        {
+          "const": "mean_rate",
+          "description": "Mean firing rate (an F-I curve when the axis is a current).",
+          "type": "string"
+        },
+        {
+          "const": "spike_count",
+          "description": "Spike count.",
+          "type": "string"
+        },
+        {
+          "const": "steady_state_voltage",
+          "description": "Mean membrane potential in the window (an I-V curve when the axis\nis a current).",
+          "type": "string"
+        }
+      ]
+    },
+    "Delivery": {
+      "additionalProperties": false,
+      "description": "Where and when a stimulus is applied. Every stimulus carries one.",
+      "properties": {
+        "duration_ms": {
+          "anyOf": [
+            {
+              "format": "double",
+              "maximum": 3600000.0,
+              "minimum": 0.01,
+              "type": "number"
+            },
+            {
+              "items": {
+                "format": "double",
+                "maximum": 3600000.0,
+                "minimum": 0.01,
+                "type": "number"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "description": "Length of each application.",
+          "ui_element": "float_parameter_sweep",
+          "units": "ms"
+        },
+        "targeted": {
+          "description": "Neuron set the stimulus acts on.",
+          "reference_types": [
+            "neuron_sets"
+          ],
+          "type": "string",
+          "ui_element": "reference"
+        },
+        "timestamp_offset_ms": {
+          "anyOf": [
+            {
+              "format": "double",
+              "maximum": 3600000.0,
+              "minimum": -3600000.0,
+              "type": "number"
+            },
+            {
+              "items": {
+                "format": "double",
+                "maximum": 3600000.0,
+                "minimum": -3600000.0,
+                "type": "number"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "default": 0.0,
+          "description": "Shift from each timestamp.",
+          "ui_element": "float_parameter_sweep",
+          "units": "ms"
+        },
+        "timestamps": {
+          "description": "Timestamps the stimulus starts at.",
+          "reference_types": [
+            "timestamps"
+          ],
+          "type": "string",
+          "ui_element": "reference"
+        }
+      },
+      "required": [
+        "targeted",
+        "timestamps",
+        "duration_ms"
+      ],
+      "type": "object"
+    },
+    "Distribution": {
+      "description": "A random distribution, sampled once per neuron.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "constant",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": -1000000000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": -1000000000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "high": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": -1000000000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": -1000000000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "low": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": -1000000000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": -1000000000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "type": {
+              "const": "uniform",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "low",
+            "high"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mean": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": -1000000000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": -1000000000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "sd": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "type": {
+              "const": "normal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mean",
+            "sd"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Log-normal with the given mean and standard deviation of the value\nitself (not of its logarithm).",
+          "properties": {
+            "mean": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "sd": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "type": {
+              "const": "log_normal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mean",
+            "sd"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "scale": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "shape": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "type": {
+              "const": "gamma",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "shape",
+            "scale"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mean": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000000000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000000000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "value"
+            },
+            "type": {
+              "const": "exponential",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mean"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Embodiment": {
+      "additionalProperties": false,
+      "description": "Run the network in a body. Customer runs get their own body instance;\nthe shared brain's robots and the NAO link are never used.",
+      "properties": {
+        "body": {
+          "description": "Body profile id from the embodiment registry (for example\n`celegans`, `drosophila_banc`, `hexapod`, `nao`, `zebrafish`).",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string",
+          "ui_element": "body_selector"
+        },
+        "duration_ms": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 3600000.0,
+                  "minimum": 1.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 3600000.0,
+                    "minimum": 1.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Length of the embodied episode. Unset uses the run duration.",
+          "ui_element": "float_parameter_sweep",
+          "units": "ms"
+        },
+        "engine": {
+          "$ref": "#/$defs/EmbodimentEngine",
+          "ui_element": "string_selection"
+        },
+        "metrics": {
+          "default": [],
+          "description": "Behavioural measures to compute.",
+          "items": {
+            "$ref": "#/$defs/BehaviourMetric"
+          },
+          "type": "array",
+          "ui_element": "string_list_selection"
+        },
+        "mode": {
+          "$ref": "#/$defs/EmbodimentMode",
+          "default": "closed_loop",
+          "ui_element": "string_selection"
+        },
+        "real_time_factor": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": 0.01,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Simulation speed relative to real time (ignored on the real robot,\nwhich always runs at 1).",
+          "ui_element": "float_parameter_sweep",
+          "units": "x"
+        },
+        "start_pose": {
+          "$ref": "#/$defs/StartPose",
+          "default": {
+            "heading_deg": null,
+            "pitch_deg": null,
+            "roll_deg": null,
+            "x_m": null,
+            "y_m": null
+          }
+        },
+        "world": {
+          "description": "World or arena (for example `flat_ground`, `chemotaxis_plate`,\n`hexapod_neuroworld`).",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine",
+        "body",
+        "world"
+      ],
+      "type": "object"
+    },
+    "EmbodimentEngine": {
+      "description": "Where the body lives: a physics engine, or the real robot.",
+      "oneOf": [
+        {
+          "enum": [
+            "webots",
+            "mujoco",
+            "unreal",
+            "unity",
+            "isaac"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "real_hexapod",
+          "description": "The physical Freenove hexapod, through its robot bridge. Never\nautomatic: each session needs a fresh human approval, and the\nbridge's own arm/disarm and emergency stop apply on top.",
+          "type": "string"
+        }
+      ]
+    },
+    "EmbodimentMode": {
+      "description": "How network and body are coupled.",
+      "oneOf": [
+        {
+          "const": "closed_loop",
+          "description": "Sensors drive the network and motor neurons drive the actuators.",
+          "type": "string"
+        },
+        {
+          "const": "stand",
+          "description": "The body holds a supported stand; motor neurons act only within the\nstand envelope the body controller allows.",
+          "type": "string"
+        },
+        {
+          "const": "observe_only",
+          "description": "Sensors drive the network; motor output is recorded, not actuated.",
+          "type": "string"
+        }
+      ]
+    },
+    "Fidelity": {
+      "additionalProperties": false,
+      "description": "Biological detail of the run.",
+      "properties": {
+        "aarnn_depth": {
+          "default": null,
+          "description": "AARNN depth tier. Unset keeps the network's own depth; a value may\nonly keep or raise it (runs never simplify a network).",
+          "format": "uint8",
+          "maximum": 16.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "ui_element": "int_input",
+          "units": "tier"
+        },
+        "numerical_profile": {
+          "$ref": "#/$defs/NumericalProfile",
+          "default": "reference",
+          "ui_element": "string_selection"
+        }
+      },
+      "type": "object"
+    },
+    "Info": {
+      "additionalProperties": false,
+      "description": "Title and purpose, for the logbook.",
+      "properties": {
+        "description": {
+          "default": "",
+          "maxLength": 4000,
+          "type": "string",
+          "ui_element": "text_area"
+        },
+        "hypothesis": {
+          "default": null,
+          "description": "What the experiment is expected to show.",
+          "maxLength": 4000,
+          "type": [
+            "string",
+            "null"
+          ],
+          "ui_element": "text_area"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "ui_element": "string_list_input"
+        },
+        "title": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string",
+          "ui_element": "string_input"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "type": "object"
+    },
+    "Initialise": {
+      "additionalProperties": false,
+      "description": "Network, length, seed and fidelity of every run.",
+      "properties": {
+        "development_ms": {
+          "anyOf": [
+            {
+              "format": "double",
+              "maximum": 86400000.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "items": {
+                "format": "double",
+                "maximum": 86400000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "default": 0.0,
+          "description": "Development before the experiment starts: the copy runs without\nstimuli and keeps growing and pruning (growth is always on).",
+          "ui_element": "float_parameter_sweep",
+          "units": "ms"
+        },
+        "dt_ms": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.005,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.005,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Integration step. Defaults to the network's own step.",
+          "ui_element": "float_parameter_sweep",
+          "units": "ms"
+        },
+        "duration_ms": {
+          "anyOf": [
+            {
+              "format": "double",
+              "maximum": 3600000.0,
+              "minimum": 1.0,
+              "type": "number"
+            },
+            {
+              "items": {
+                "format": "double",
+                "maximum": 3600000.0,
+                "minimum": 1.0,
+                "type": "number"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "description": "Simulated time of each run.",
+          "ui_element": "float_parameter_sweep",
+          "units": "ms"
+        },
+        "fidelity": {
+          "$ref": "#/$defs/Fidelity",
+          "default": {
+            "aarnn_depth": null,
+            "numerical_profile": "reference"
+          }
+        },
+        "membrane_capacitance_pf": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 10000.0,
+                  "minimum": 1.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 10000.0,
+                    "minimum": 1.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Membrane capacitance used to turn injected current into voltage\nchange. Defaults to 100 pF (Izhikevich 2007, regular spiking).",
+          "ui_element": "float_parameter_sweep",
+          "units": "pF"
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkRef",
+          "description": "The network to run. Runs use a private copy: the source network is\nnever changed.",
+          "ui_element": "network_selector"
+        },
+        "neuromodulators": {
+          "$ref": "#/$defs/NeuromodulatorLevels",
+          "default": {
+            "acetylcholine": null,
+            "dopamine": null,
+            "noradrenaline": null,
+            "serotonin": null
+          },
+          "description": "Starting neuromodulator levels. Unset levels keep the network's own."
+        },
+        "random_seed": {
+          "anyOf": [
+            {
+              "format": "uint64",
+              "maximum": 1.8446744073709552e+19,
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            {
+              "items": {
+                "format": "uint64",
+                "maximum": 1.8446744073709552e+19,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "default": 0,
+          "description": "Seed of every random process in the run (stimulus noise, Poisson\ntrains, sampling). A list gives replicate runs.",
+          "ui_element": "int_parameter_sweep",
+          "units": "count"
+        },
+        "v_init_mv": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 0.0,
+                  "minimum": -120.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 0.0,
+                    "minimum": -120.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Starting membrane potential of every neuron. Defaults to the\nnetwork's resting state.",
+          "ui_element": "float_parameter_sweep",
+          "units": "mV"
+        }
+      },
+      "required": [
+        "network",
+        "duration_ms"
+      ],
+      "type": "object"
+    },
+    "NetworkRef": {
+      "description": "Which network a run copies.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "One of the caller's own networks (runtime workspace).",
+          "properties": {
+            "kind": {
+              "const": "workspace",
+              "type": "string"
+            },
+            "workspace_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A network built from the model library, e.g. `single_cell` or\n`celegans_connectome`.",
+          "properties": {
+            "kind": {
+              "const": "template",
+              "type": "string"
+            },
+            "template": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "variant": {
+              "default": null,
+              "description": "Template-specific neuron type or preset (for example the\nIzhikevich preset of a single-cell template).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "template"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A network the caller imported (SONATA or connectome import).",
+          "properties": {
+            "import_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "const": "imported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "import_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Neuromodulator": {
+      "description": "A neuromodulator carried by volume transmission.",
+      "enum": [
+        "dopamine",
+        "acetylcholine",
+        "serotonin",
+        "noradrenaline"
+      ],
+      "type": "string"
+    },
+    "NeuromodulatorLevels": {
+      "additionalProperties": false,
+      "description": "Starting neuromodulator levels (0 to 1).",
+      "properties": {
+        "acetylcholine": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "fraction"
+        },
+        "dopamine": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "fraction"
+        },
+        "noradrenaline": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "fraction"
+        },
+        "serotonin": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "fraction"
+        }
+      },
+      "type": "object"
+    },
+    "NeuronProperty": {
+      "description": "Which label a property set matches.",
+      "oneOf": [
+        {
+          "const": "cell_type",
+          "description": "Cell type (for example `MN9` or `L5_TPC`).",
+          "type": "string"
+        },
+        {
+          "const": "region",
+          "description": "Brain region or neuropil.",
+          "type": "string"
+        },
+        {
+          "const": "modality",
+          "description": "Sensory modality of afferents (for example `sugar`, `light`).",
+          "type": "string"
+        }
+      ]
+    },
+    "NeuronSet": {
+      "description": "A neuron set.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Every neuron of the network.",
+          "properties": {
+            "sampling": {
+              "$ref": "#/$defs/Sampling",
+              "default": {
+                "sample_percentage": null,
+                "sample_seed": null
+              }
+            },
+            "type": {
+              "const": "all",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One population, optionally one hidden layer.",
+          "properties": {
+            "layer": {
+              "default": null,
+              "description": "Hidden layer (0-based); unset means every layer.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "population": {
+              "$ref": "#/$defs/PopulationKind",
+              "ui_element": "string_selection"
+            },
+            "sampling": {
+              "$ref": "#/$defs/Sampling",
+              "default": {
+                "sample_percentage": null,
+                "sample_seed": null
+              }
+            },
+            "type": {
+              "const": "population",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "population"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Explicit neurons by index within a population.",
+          "properties": {
+            "ids": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 1000000,
+              "minItems": 1,
+              "type": "array",
+              "ui_element": "neuron_ids"
+            },
+            "layer": {
+              "default": null,
+              "description": "Hidden layer the indices count within; unset counts across all\nhidden layers in order.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "population": {
+              "$ref": "#/$defs/PopulationKind",
+              "ui_element": "string_selection"
+            },
+            "type": {
+              "const": "ids",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "population",
+            "ids"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Neurons whose label matches: cell type, brain region or sensory\nmodality (labels come from the network or its import).",
+          "properties": {
+            "property": {
+              "$ref": "#/$defs/NeuronProperty",
+              "ui_element": "string_selection"
+            },
+            "sampling": {
+              "$ref": "#/$defs/Sampling",
+              "default": {
+                "sample_percentage": null,
+                "sample_seed": null
+              }
+            },
+            "type": {
+              "const": "property",
+              "type": "string"
+            },
+            "values": {
+              "description": "Labels to match (any of them; case-insensitive).",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 256,
+              "minItems": 1,
+              "type": "array",
+              "ui_element": "string_list_input"
+            }
+          },
+          "required": [
+            "type",
+            "property",
+            "values"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Neurons of given morphological topology classes (for example the\nunipolar neurons of an insect network).",
+          "properties": {
+            "classes": {
+              "items": {
+                "$ref": "#/$defs/TopologyClass"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "sampling": {
+              "$ref": "#/$defs/Sampling",
+              "default": {
+                "sample_percentage": null,
+                "sample_seed": null
+              }
+            },
+            "type": {
+              "const": "topology_class",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "classes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A named node set defined by the network (for example a SONATA node\nset such as `sugar` or `MN9`).",
+          "properties": {
+            "node_set": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "sampling": {
+              "$ref": "#/$defs/Sampling",
+              "default": {
+                "sample_percentage": null,
+                "sample_seed": null
+              }
+            },
+            "type": {
+              "const": "predefined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "node_set"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Union, intersection or difference of other sets.",
+          "properties": {
+            "operation": {
+              "$ref": "#/$defs/SetOperation",
+              "ui_element": "string_selection"
+            },
+            "sets": {
+              "description": "Names of other neuron sets.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array",
+              "ui_element": "neuron_set_combination"
+            },
+            "type": {
+              "const": "combined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "operation",
+            "sets"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NeuronalManipulation": {
+      "description": "A change to neurons themselves.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Hold the neurons hyperpolarised so they cannot fire (as with an\ninhibitory opsin), between two times.",
+          "properties": {
+            "from_time_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 86400000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 86400000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "to_time_ms": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "format": "double",
+                      "maximum": 86400000.0,
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    {
+                      "items": {
+                        "format": "double",
+                        "maximum": 86400000.0,
+                        "minimum": 0.0,
+                        "type": "number"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "End of silencing; unset silences to the end of the run.",
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "type": {
+              "const": "silence",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "neuron_set"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Shift the firing threshold (intrinsic excitability). Homeostasis\nkeeps acting from the shifted value.",
+          "properties": {
+            "neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "offset_mv": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 50.0,
+                  "minimum": -50.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 50.0,
+                    "minimum": -50.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "mV"
+            },
+            "type": {
+              "const": "threshold_offset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "neuron_set",
+            "offset_mv"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NumericalProfile": {
+      "description": "How kernels are evaluated.",
+      "oneOf": [
+        {
+          "const": "reference",
+          "description": "CPU reference kernels (bit-exact `libm` maths).",
+          "type": "string"
+        },
+        {
+          "const": "gpu_where_certified",
+          "description": "GPU kernels where they are certified to match the reference; CPU\nelsewhere.",
+          "type": "string"
+        }
+      ]
+    },
+    "PopulationKind": {
+      "description": "The populations of an AARNN network.",
+      "oneOf": [
+        {
+          "const": "sensory",
+          "description": "Afferent (sensory) neurons; they receive spike input.",
+          "type": "string"
+        },
+        {
+          "const": "hidden",
+          "description": "Interneurons, layer by layer.",
+          "type": "string"
+        },
+        {
+          "const": "output",
+          "description": "Efferent (motor / output) neurons.",
+          "type": "string"
+        }
+      ]
+    },
+    "Receptor": {
+      "description": "Synaptic receptor classes.",
+      "enum": [
+        "all",
+        "ampa",
+        "nmda",
+        "gaba"
+      ],
+      "type": "string"
+    },
+    "Recording": {
+      "description": "What to record.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Spike times of every neuron in the set.",
+          "properties": {
+            "neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "spikes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "neuron_set"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Membrane potential traces.",
+          "properties": {
+            "dt_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.005,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.005,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 1.0,
+              "description": "Sampling interval.",
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "max_neurons": {
+              "default": 64,
+              "description": "At most this many neurons are traced (the first ones of the set).",
+              "format": "uint32",
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "voltage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "neuron_set"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Synaptic receptor state traces.",
+          "properties": {
+            "dt_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.005,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.005,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 1.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "max_neurons": {
+              "default": 64,
+              "format": "uint32",
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "receptor": {
+              "$ref": "#/$defs/Receptor",
+              "default": "all",
+              "ui_element": "string_selection"
+            },
+            "type": {
+              "const": "synaptic_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "neuron_set"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Global neuromodulator levels.",
+          "properties": {
+            "dt_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.005,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.005,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 1.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "type": {
+              "const": "neuromodulators",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Population firing rate in time bins.",
+          "properties": {
+            "bin_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 60000.0,
+                  "minimum": 0.1,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 60000.0,
+                    "minimum": 0.1,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 10.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "population_rate",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "neuron_set"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Robot sensor and actuator channels (embodied runs).",
+          "properties": {
+            "channels": {
+              "default": [],
+              "description": "Device names (for example `LFoot/Bumper/Left`); empty records all.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "ui_element": "string_list_input"
+            },
+            "dt_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.005,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.005,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 1.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "type": {
+              "const": "robot_telemetry",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ReplaySpike": {
+      "additionalProperties": false,
+      "description": "One replayed spike: the neuron's position in the targeted set's\norder, and its time after the stimulus start.",
+      "properties": {
+        "neuron": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "time_ms": {
+          "format": "double",
+          "maximum": 86400000.0,
+          "minimum": 0.0,
+          "type": "number",
+          "ui_element": "float_input",
+          "units": "ms"
+        }
+      },
+      "required": [
+        "neuron",
+        "time_ms"
+      ],
+      "type": "object"
+    },
+    "Sampling": {
+      "additionalProperties": false,
+      "description": "Random subsampling of a set.",
+      "properties": {
+        "sample_percentage": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Percentage of the set's neurons to keep.",
+          "ui_element": "float_parameter_sweep",
+          "units": "%"
+        },
+        "sample_seed": {
+          "default": null,
+          "description": "Seed of the subsample (separate from the run seed so a sample stays\nfixed across replicates).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ScanType": {
+      "description": "How axes combine.",
+      "oneOf": [
+        {
+          "const": "grid",
+          "description": "Every combination of the listed values (Cartesian product).",
+          "type": "string"
+        },
+        {
+          "const": "coupled",
+          "description": "The n-th value of every list together; all lists have one length.",
+          "type": "string"
+        }
+      ]
+    },
+    "SetOperation": {
+      "description": "How a combined set joins its members.",
+      "oneOf": [
+        {
+          "enum": [
+            "union",
+            "intersection"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "difference",
+          "description": "The first set minus all the others.",
+          "type": "string"
+        }
+      ]
+    },
+    "StartPose": {
+      "additionalProperties": false,
+      "description": "Start pose of the body, for example to test getting up from any angle.",
+      "properties": {
+        "heading_deg": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 360.0,
+                  "minimum": -360.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 360.0,
+                    "minimum": -360.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "deg"
+        },
+        "pitch_deg": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 360.0,
+                  "minimum": -360.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 360.0,
+                    "minimum": -360.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "deg"
+        },
+        "roll_deg": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 360.0,
+                  "minimum": -360.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 360.0,
+                    "minimum": -360.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Roll from upright (180 = on its back).",
+          "ui_element": "float_parameter_sweep",
+          "units": "deg"
+        },
+        "x_m": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": -1000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": -1000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "m"
+        },
+        "y_m": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": -1000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": -1000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "ui_element": "float_parameter_sweep",
+          "units": "m"
+        }
+      },
+      "type": "object"
+    },
+    "Stimulus": {
+      "description": "A stimulus. Currents are injected into the membrane (current clamp);\nspike inputs make the targeted neurons fire at generated times\n(afferents through their sensory channel, other neurons at the spike\ninitiation zone).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Step current.",
+          "properties": {
+            "amplitude_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": -100.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": -100.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "per_neuron_scale": {
+              "default": null,
+              "description": "Optional per-neuron multiplier of the amplitude (a distribution\nname).",
+              "reference_types": [
+                "distributions"
+              ],
+              "type": [
+                "string",
+                "null"
+              ],
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "constant_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "amplitude_na"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ramp from one amplitude to another.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "end_amplitude_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": -100.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": -100.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "per_neuron_scale": {
+              "default": null,
+              "reference_types": [
+                "distributions"
+              ],
+              "type": [
+                "string",
+                "null"
+              ],
+              "ui_element": "reference"
+            },
+            "start_amplitude_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": -100.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": -100.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "type": {
+              "const": "linear_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "start_amplitude_na",
+            "end_amplitude_na"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Square pulses at a frequency.",
+          "properties": {
+            "amplitude_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": -100.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": -100.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "frequency_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 10000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 10000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "per_neuron_scale": {
+              "default": null,
+              "reference_types": [
+                "distributions"
+              ],
+              "type": [
+                "string",
+                "null"
+              ],
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "pulse_current",
+              "type": "string"
+            },
+            "width_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 3600000.0,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 3600000.0,
+                    "minimum": 0.01,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "amplitude_na",
+            "width_ms",
+            "frequency_hz"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Sinusoidal current.",
+          "properties": {
+            "amplitude_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": -100.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": -100.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "frequency_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 10000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 10000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "offset_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": -100.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": -100.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "phase_deg": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 360.0,
+                  "minimum": -360.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 360.0,
+                    "minimum": -360.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "deg"
+            },
+            "type": {
+              "const": "sinusoidal_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "amplitude_na",
+            "frequency_hz"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Gaussian noise; with `tau_ms` an Ornstein-Uhlenbeck process.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "mean_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": -100.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": -100.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "sd_na": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 100.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 100.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "nA"
+            },
+            "tau_ms": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "format": "double",
+                      "maximum": 100000.0,
+                      "minimum": 0.01,
+                      "type": "number"
+                    },
+                    {
+                      "items": {
+                        "format": "double",
+                        "maximum": 100000.0,
+                        "minimum": 0.01,
+                        "type": "number"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Correlation time. Unset gives white noise held for one step.",
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "type": {
+              "const": "noise_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "mean_na",
+            "sd_na"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Step current relative to each neuron's rheobase.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "percentage_of_rheobase": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": -1000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": -1000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "description": "Amplitude as a percentage of each neuron's rheobase.",
+              "ui_element": "float_parameter_sweep",
+              "units": "% rheobase"
+            },
+            "type": {
+              "const": "relative_constant_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "percentage_of_rheobase"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ramp relative to each neuron's rheobase.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "end_percentage_of_rheobase": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": -1000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": -1000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "% rheobase"
+            },
+            "start_percentage_of_rheobase": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": -1000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": -1000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "% rheobase"
+            },
+            "type": {
+              "const": "relative_linear_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "start_percentage_of_rheobase",
+            "end_percentage_of_rheobase"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Noise relative to each neuron's rheobase.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "mean_percentage_of_rheobase": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": -1000.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": -1000.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "% rheobase"
+            },
+            "sd_percentage_of_rheobase": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "% rheobase"
+            },
+            "tau_ms": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "format": "double",
+                      "maximum": 100000.0,
+                      "minimum": 0.01,
+                      "type": "number"
+                    },
+                    {
+                      "items": {
+                        "format": "double",
+                        "maximum": 100000.0,
+                        "minimum": 0.01,
+                        "type": "number"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "type": {
+              "const": "relative_noise_current",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "mean_percentage_of_rheobase",
+            "sd_percentage_of_rheobase"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Independent Poisson spike trains.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "rate_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "description": "Mean rate of each neuron's train.",
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "type": {
+              "const": "poisson_spikes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "rate_hz"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Poisson trains whose rate follows a sine wave.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "maximum_rate_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "minimum_rate_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "modulation_frequency_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 10000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 10000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "description": "Frequency of the rate modulation.",
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "type": {
+              "const": "sinusoidal_poisson_spikes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "minimum_rate_hz",
+            "maximum_rate_hz",
+            "modulation_frequency_hz"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Regular spike trains at a fixed frequency.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "frequency_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "type": {
+              "const": "regular_spikes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "frequency_hz"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One spike in every targeted neuron at each timestamp.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "type": {
+              "const": "synchronous_spikes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Replay of given spike times.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery"
+            },
+            "spikes": {
+              "items": {
+                "$ref": "#/$defs/ReplaySpike"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array",
+              "ui_element": "spike_train_list"
+            },
+            "type": {
+              "const": "spike_replay",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "spikes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Rate-coded drive of the afferents of a sensory modality.",
+          "properties": {
+            "delivery": {
+              "$ref": "#/$defs/Delivery",
+              "description": "Targeted afferents are narrowed to this modality's afferents."
+            },
+            "intensity": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "description": "Stimulus strength, 0 (none) to 1 (saturating).",
+              "ui_element": "float_parameter_sweep",
+              "units": "fraction"
+            },
+            "max_rate_hz": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 200.0,
+              "description": "Firing rate of an afferent at intensity 1.",
+              "ui_element": "float_parameter_sweep",
+              "units": "Hz"
+            },
+            "modality": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": {
+              "const": "sensory_drive",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delivery",
+            "modality",
+            "intensity"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Raises a neuromodulator level for a while (volume transmission).",
+          "properties": {
+            "duration_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 3600000.0,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 3600000.0,
+                    "minimum": 0.01,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "level": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "description": "Level held during the pulse (0 to 1).",
+              "ui_element": "float_parameter_sweep",
+              "units": "fraction"
+            },
+            "modulator": {
+              "$ref": "#/$defs/Neuromodulator",
+              "ui_element": "string_selection"
+            },
+            "timestamps": {
+              "reference_types": [
+                "timestamps"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "neuromodulator_pulse",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "modulator",
+            "level",
+            "timestamps",
+            "duration_ms"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SynapticManipulation": {
+      "description": "A change to synapses between two sets, applied from a time on.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Multiply existing synaptic weights (plasticity keeps acting on the\nscaled weights).",
+          "properties": {
+            "factor": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 10.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 10.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "factor"
+            },
+            "from_time_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 86400000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 86400000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "source_neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "target_neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "scale_weights",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "source_neuron_set",
+            "target_neuron_set",
+            "factor"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Remove the connections (weight factor 0).",
+          "properties": {
+            "from_time_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 86400000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 86400000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "source_neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "target_neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "type": {
+              "const": "disconnect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "source_neuron_set",
+            "target_neuron_set"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Block a fraction of a receptor's conductance in the targets\n(pharmacology, e.g. APV on NMDA receptors).",
+          "properties": {
+            "fraction_blocked": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "fraction"
+            },
+            "from_time_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 86400000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 86400000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "neuron_set": {
+              "reference_types": [
+                "neuron_sets"
+              ],
+              "type": "string",
+              "ui_element": "reference"
+            },
+            "receptor": {
+              "$ref": "#/$defs/Receptor",
+              "ui_element": "string_selection"
+            },
+            "type": {
+              "const": "receptor_block",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "neuron_set",
+            "receptor",
+            "fraction_blocked"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Timestamps": {
+      "description": "When stimuli start.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "One start time.",
+          "properties": {
+            "start_time_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 86400000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 86400000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "type": {
+              "const": "single",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Repeated at a fixed interval.",
+          "properties": {
+            "interval_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 3600000.0,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 3600000.0,
+                    "minimum": 0.01,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "number_of_repetitions": {
+              "anyOf": [
+                {
+                  "format": "uint32",
+                  "maximum": 100000.0,
+                  "minimum": 1.0,
+                  "type": "integer"
+                },
+                {
+                  "items": {
+                    "format": "uint32",
+                    "maximum": 100000.0,
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "ui_element": "int_parameter_sweep",
+              "units": "count"
+            },
+            "start_time_ms": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "maximum": 86400000.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "maximum": 86400000.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": 0.0,
+              "ui_element": "float_parameter_sweep",
+              "units": "ms"
+            },
+            "type": {
+              "const": "regular",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "interval_ms",
+            "number_of_repetitions"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An explicit list.",
+          "properties": {
+            "times_ms": {
+              "items": {
+                "format": "double",
+                "maximum": 86400000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array",
+              "ui_element": "float_list_input",
+              "units": "ms"
+            },
+            "type": {
+              "const": "explicit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "times_ms"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TopologyClass": {
+      "description": "Morphological topology classes (how soma, dendrites and axon are\narranged), which differ between species.",
+      "oneOf": [
+        {
+          "const": "multipolar",
+          "description": "Several dendrites and one axon at the soma (most vertebrate neurons).",
+          "type": "string"
+        },
+        {
+          "const": "unipolar",
+          "description": "One neurite; the soma sits off the signalling path (insect neurons).",
+          "type": "string"
+        },
+        {
+          "const": "pseudo_unipolar",
+          "description": "One process splitting into peripheral and central branches (dorsal\nroot ganglion).",
+          "type": "string"
+        },
+        {
+          "const": "bipolar",
+          "description": "One dendrite and one axon on opposite poles (retinal bipolar cells).",
+          "type": "string"
+        },
+        {
+          "const": "anaxonal",
+          "description": "No distinct axon (some amacrine cells).",
+          "type": "string"
+        }
+      ]
+    },
+    "Window": {
+      "additionalProperties": false,
+      "description": "A time window within a run.",
+      "properties": {
+        "end_ms": {
+          "format": "double",
+          "maximum": 86400000.0,
+          "minimum": 0.0,
+          "type": "number",
+          "ui_element": "float_input",
+          "units": "ms"
+        },
+        "start_ms": {
+          "format": "double",
+          "maximum": 86400000.0,
+          "minimum": 0.0,
+          "type": "number",
+          "ui_element": "float_input",
+          "units": "ms"
+        }
+      },
+      "required": [
+        "start_ms",
+        "end_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://neuralmimicry.ai/schemas/aarnn/experiment/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A complete experiment (or a campaign of runs, when any value is a list).",
+  "properties": {
+    "analyses": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Analysis"
+      },
+      "default": {},
+      "description": "Analyses computed from the recordings when the runs finish.",
+      "group": "Analysis",
+      "group_order": 6,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    },
+    "distributions": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Distribution"
+      },
+      "default": {},
+      "description": "Named random distributions (per-neuron heterogeneity).",
+      "group": "Stimuli",
+      "group_order": 2,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    },
+    "embodiment": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Embodiment"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Run the network in a robot body (Webots or MuJoCo).",
+      "group": "Embodiment",
+      "group_order": 5,
+      "ui_element": "block_single"
+    },
+    "info": {
+      "$ref": "#/$defs/Info",
+      "group": "Setup",
+      "group_order": 0,
+      "ui_element": "block_info"
+    },
+    "initialise": {
+      "$ref": "#/$defs/Initialise",
+      "group": "Setup",
+      "group_order": 0,
+      "ui_element": "block_single"
+    },
+    "neuron_sets": {
+      "additionalProperties": {
+        "$ref": "#/$defs/NeuronSet"
+      },
+      "default": {},
+      "description": "Named groups of neurons that stimuli, recordings and manipulations\ntarget.",
+      "group": "Circuit",
+      "group_order": 1,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    },
+    "neuronal_manipulations": {
+      "additionalProperties": {
+        "$ref": "#/$defs/NeuronalManipulation"
+      },
+      "default": {},
+      "group": "Manipulations",
+      "group_order": 4,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    },
+    "recordings": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Recording"
+      },
+      "default": {},
+      "group": "Recordings",
+      "group_order": 3,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    },
+    "scan_type": {
+      "$ref": "#/$defs/ScanType",
+      "default": "grid",
+      "description": "`grid` runs every combination of listed values; `coupled` runs the\nn-th values together.",
+      "ui_element": "string_selection"
+    },
+    "schema_version": {
+      "default": "aarnn.experiment/v1",
+      "description": "Format version; `aarnn.experiment/v1`.",
+      "type": "string",
+      "ui_element": "constant"
+    },
+    "stimuli": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Stimulus"
+      },
+      "default": {},
+      "group": "Stimuli",
+      "group_order": 2,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    },
+    "synaptic_manipulations": {
+      "additionalProperties": {
+        "$ref": "#/$defs/SynapticManipulation"
+      },
+      "default": {},
+      "group": "Manipulations",
+      "group_order": 4,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    },
+    "timestamps": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Timestamps"
+      },
+      "default": {},
+      "description": "Named stimulus timings.",
+      "group": "Stimuli",
+      "group_order": 2,
+      "type": "object",
+      "ui_element": "block_dictionary"
+    }
+  },
+  "required": [
+    "info",
+    "initialise"
+  ],
+  "title": "AARNN experiment",
+  "type": "object"
+}
