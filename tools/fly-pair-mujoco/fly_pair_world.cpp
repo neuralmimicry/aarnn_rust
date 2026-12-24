@@ -581,6 +581,9 @@ class World {
               << lattice.count(0) << " + " << lattice.count(1) << " ommatidia" << std::endl;
     f.wings.set_song(true);  // each wing extends and vibrates from its own side's MNs
     f.senses.configure(f.sens_labels, male);
+    // FeCO afferent kind label gaps (vendor/se/fly_senses.hpp kAfferentRelabels; female only)
+    std::cerr << "[world] " << prefix << " FeCO afferent relabels applied: " << f.senses.relabelled()
+              << " of " << (male ? 0 : kAfferentRelabels.size()) << std::endl;
     if (pr_io == PhotoreceptorIo::graded)
       std::cerr << "[world] " << prefix << " photoreceptors graded: " << f.senses.graded_count()
                 << " channels carry a 0..255 depolarisation level, photon shot noise "

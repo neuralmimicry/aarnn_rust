@@ -538,6 +538,68 @@ inline std::string afferent_base(const std::string &label) {
   return label.substr(0, at);
 }
 
+// FeCO afferent kind label gaps (the input side of the BANC label-gap rule, vendor/se/LOCAL_CHANGES.md;
+// coordinator 24 Dec). The female's (BANC v888) FeCO afferents carry their kind (claw / hook / club)
+// from BANC cell_sub_class; an unspecified leg chordotonal afferent is imported as a TiTa CO channel.
+// An afferent is moved to another kind only on homology evidence that is not seeded by the label
+// under test (target/flyc/scripts/feco_homology.py): its output profile by postsynaptic cell type
+// (side-free) against the MIRROR leg's kind centroids is nearest the new kind by a cosine margin
+// >= 0.4, and a label-free k-means (k 3) on its own leg's identity-level profiles puts it in a
+// cluster of that kind. The threshold is set by the front legs, whose kind counts are symmetric:
+// at 0.4, 0 of 109 (lf) and 1 of 96 (rf) labelled afferents disagree with their label (the rf one
+// is row 6; the rule is applied the same on every leg). The direction (claw / hook flexion or
+// extension) is the nearer of the mirror leg's direction centroids (feco_relabel_plan.py; every
+// row's margin >= 0.38), and the set point the least occupied of that field's channels (ties: the
+// lowest), as the importer's id-order deal balances them. No neuron is added or dropped; the input
+// index keeps its afferent, only the encoder it hears changes. Evidence per row: kind margin,
+// cluster, direction scores. Male (maleCNS): no relabel (its labels are not tested here).
+struct AfferentRelabel {
+  const char *root_id;
+  const char *from;  // the channel base the import gave it
+  const char *to;    // the channel base it hears instead
+  const char *evidence;
+};
+inline constexpr std::array<AfferentRelabel, 10> kAfferentRelabels = {{
+    {"720575941562182695", "dros_s_co_lf_tita_flex", "dros_s_feco_lf_club_2",
+     "unspecified -> club: margin 0.534 vs rf centroids, cluster club"},
+    {"720575941428331860", "dros_s_co_rf_tita_flex", "dros_s_feco_rf_club_2",
+     "unspecified -> club: margin 0.608 vs lf centroids, cluster club"},
+    {"720575941491397833", "dros_s_co_rf_tita_ext", "dros_s_feco_rf_club_0",
+     "unspecified -> club: margin 0.408 vs lf centroids, cluster club"},
+    {"720575941533709860", "dros_s_co_rf_tita_ext", "dros_s_feco_rf_club_1",
+     "unspecified -> club: margin 0.529 vs lf centroids, cluster club"},
+    {"720575941555101850", "dros_s_co_rf_tita_ext", "dros_s_feco_rf_club_2",
+     "unspecified -> club: margin 0.576 vs lf centroids, cluster club"},
+    {"720575941663343160", "dros_s_feco_rf_hook_flex_0", "dros_s_feco_rf_claw_flex_0",
+     "hook -> claw: margin 0.513 vs lf centroids, cluster claw; flexion 0.79 vs extension 0.52"},
+    {"720575941652417236", "dros_s_feco_lh_claw_ext_2", "dros_s_feco_lh_hook_ext_1",
+     "claw -> hook: margin 0.418 vs rh centroids, cluster hook; extension 0.63 vs flexion 0.15"},
+    {"720575941611812170", "dros_s_co_rh_tita_ext", "dros_s_feco_rh_claw_flex_2",
+     "unspecified -> claw: margin 0.524 vs lh centroids, cluster claw; flexion 0.89 vs extension 0.28"},
+    {"720575941464963341", "dros_s_feco_rh_hook_ext_1", "dros_s_feco_rh_claw_flex_0",
+     "hook -> claw: margin 0.523 vs lh centroids, cluster claw; flexion 0.88 vs extension 0.33"},
+    {"720575941464986381", "dros_s_feco_rh_hook_ext_0", "dros_s_feco_rh_claw_flex_1",
+     "hook -> claw: margin 0.545 vs lh centroids, cluster claw; flexion 0.83 vs extension 0.20"},
+}};
+
+// The channel base a per-afferent label is heard on: afferent_base(), or the relabel row's `to`
+// when the female label's cell id and import channel match a kAfferentRelabels row.
+inline std::string heard_base(const std::string &label, bool male, bool *relabelled = nullptr) {
+  const std::string base = afferent_base(label);
+  if (relabelled)
+    *relabelled = false;
+  if (male || base == label)
+    return base;
+  const std::string id = label.substr(base.size() + 1);
+  for (const auto &r : kAfferentRelabels)
+    if (id == r.root_id && base == r.from) {
+      if (relabelled)
+        *relabelled = true;
+      return r.to;
+    }
+  return base;
+}
+
 // 64-bit FNV-1a of a label (the renewal trains' seeds).
 inline std::uint64_t label_hash64(const std::string &label) {
   std::uint64_t h = 1469598103934665603ull;
@@ -935,6 +997,7 @@ class FlySenses {
     unknown_.clear();
     absent_.clear();
     std::unordered_map<std::string, int> first;
+    relabelled_ = 0;
     for (const auto &label : labels) {
       channels_.push_back(resolve(label));
       auto &ch = channels_.back();
@@ -942,8 +1005,11 @@ class FlySenses {
         unknown_.push_back(label);
       else if (ch.organ == Organ::absent)
         absent_.push_back(label);
-      // per-afferent labels of one channel: the first transduces, the others follow it
-      const std::string base = afferent_base(label);
+      // per-afferent labels of one channel: the first transduces, the others follow it (a
+      // relabelled afferent follows the channel it hears, kAfferentRelabels)
+      bool moved = false;
+      const std::string base = heard_base(label, male_, &moved);
+      relabelled_ += moved ? 1 : 0;
       if (base != label && ch.organ != Organ::photoreceptor) {
         const auto [it, fresh] = first.emplace(base, static_cast<int>(channels_.size() - 1));
         if (!fresh)
@@ -1023,6 +1089,8 @@ class FlySenses {
   const std::vector<std::string> &unknown() const { return unknown_; }
   const std::vector<std::string> &absent() const { return absent_; }
   std::size_t mapped() const { return channels_.size() - unknown_.size() - absent_.size(); }
+  // Afferents heard on another channel than the import's (kAfferentRelabels), this configure().
+  std::size_t relabelled() const { return relabelled_; }
   bool male() const { return male_; }
   // Channels per modality (CSV modality column up to its ':') among the mapped ones.
   std::map<std::string, std::size_t> modality_counts() const {
@@ -1170,7 +1238,7 @@ class FlySenses {
     ch.phase = label_phase(label);
     const auto &index = sense_label_index();
     // a per-afferent label (`<channel>@<cell id>`) is its channel's afferent
-    const auto it = index.find(afferent_base(label));
+    const auto it = index.find(heard_base(label, male_));
     if (it == index.end()) {
       // an eye with more ommatidia than the compiled table (a per-individual lattice,
       // set_eye_ommatidia): dros_s_eye_{l|r}_{id}_{r16|r7|r8} with id past the table joins
@@ -1995,6 +2063,7 @@ class FlySenses {
   }
 
   bool male_ = false;
+  std::size_t relabelled_ = 0;
   PhotoreceptorIo pr_io_ = PhotoreceptorIo::spike;
   AfferentTrains trains_ = AfferentTrains::phase;
   std::uint64_t trains_seed_ = 0;

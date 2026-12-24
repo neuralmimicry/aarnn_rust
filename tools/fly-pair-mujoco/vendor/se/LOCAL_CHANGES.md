@@ -978,3 +978,30 @@ both. No muscle-unit, direct-unit, torque-limit or calibration asymmetry above 2
   rm 2,342). BANC typing wins, so they stay accessory trochanter flexors.
 - The importer itself does not check for gaps yet (a follow-up: the same side-gap list in the
   import report).
+
+## FeCO afferent kind label gaps (`fly_senses.hpp`, `fly_pair_world.cpp`; 24 Dec 2026)
+
+The input side of the BANC label-gap rule. The female's FeCO afferents take their kind (claw /
+hook / club) from BANC `cell_sub_class`; an unspecified leg chordotonal afferent is imported on a
+TiTa CO channel. `kAfferentRelabels` (10 rows) moves an afferent to another FeCO channel only on
+homology evidence that is not seeded by the label under test:
+- kind: its output profile by postsynaptic cell type (side removed) against the MIRROR leg's kind
+  centroids is nearest the new kind by a cosine margin >= 0.4, and a label-free k-means (k 3) of
+  its own leg's identity-level profiles puts it in a cluster of that kind. The threshold comes from
+  the front legs, whose kind counts are symmetric: at 0.4, 0 of 109 (lf) and 1 of 96 (rf) labelled
+  afferents disagree with their label (the rf one, a hook read as a claw, is row 6: the rule is the
+  same on every leg).
+- direction (flexion / extension, claws and hooks): the nearer of the mirror leg's direction
+  centroids (every row's margin >= 0.38); set point: the least occupied of the new field's
+  channels (ties: the lowest), as the importer's id-order deal balances them.
+- rows: lf 1 and rf 4 unspecified -> club; rf 1 hook -> claw; lh 1 claw -> hook; rh 1 unspecified
+  and 2 hooks -> claw (all flexion). Claws after: 27 / 26, 34 / 13, 37 / 28.
+- No neuron is added or dropped; the input index keeps its afferent and only the encoder it hears
+  changes (`heard_base`). The world logs "FeCO afferent relabels applied: N of 10" (female; male 0).
+Evidence: target/flyc/scripts/feco_homology.py, feco_relabel_plan.py; preview/label_gaps/
+feco_homology_m0.4.json, feco_relabel_plan_m0.4.{json,txt} (git-ignored analysis outputs).
+
+The middle-leg claw deficit (lm 34 / rm 13) is not a label gap (rm's afferents do not resemble lm's
+claws); it is reconstruction incompleteness (unrooted claw-like arbors in BANC), handled by the
+FeCO completeness compensation in the nets (target/flyc/nets_v14_feco, feco_compensation.json),
+not here.
