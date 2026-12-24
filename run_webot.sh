@@ -3221,20 +3221,24 @@ start_remote_cluster_runtime() {
 
     local web_ui_orchestrator_addr="$orchestrator_addr_public"
     local web_ui_cmd=()
+    # Lab cluster: the web UI runs without auth on the LAN on purpose, which
+    # web_ui refuses beyond loopback unless told so explicitly.
     if [ -n "$WEB_UI_DEFAULT_RUNTIME_USER" ]; then
         web_ui_cmd=(env "NM_WEB_UI_DEFAULT_RUNTIME_USER=$WEB_UI_DEFAULT_RUNTIME_USER" \
             "NM_WEB_UI_RUNTIME_ROOT=$remote_runtime_root" \
             target/release/web_ui
             --listen "0.0.0.0:$web_ui_api_port"
             --orchestrator "$web_ui_orchestrator_addr"
-            --auth-mode none)
+            --auth-mode none
+            --insecure-allow-unauthenticated)
     else
         web_ui_cmd=(env
             "NM_WEB_UI_RUNTIME_ROOT=$remote_runtime_root"
             target/release/web_ui
             --listen "0.0.0.0:$web_ui_api_port"
             --orchestrator "$web_ui_orchestrator_addr"
-            --auth-mode none)
+            --auth-mode none
+            --insecure-allow-unauthenticated)
     fi
     local web_ui_cmd_str
     web_ui_cmd_str="$(cmd_to_string "${web_ui_cmd[@]}")"
