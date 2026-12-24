@@ -1253,7 +1253,20 @@ class FlySenses {
       } else if (kind == "hook") {
         ch.organ = Organ::feco_hook;
         ch.sign = t[3] == "flex" ? 1 : -1;
-        ch.lo = (ch.k == 0 ? 100.0 : 600.0) * kDegToRad;  // real rad/s
+        // Velocity threshold (real deg/s), the half-activation of the Hill law in transduce():
+        // flexion 5, extension 50, from the hook models of Dallmann et al. 2025 (Nature
+        // 647:445-453, PMID 40963018, doi:10.1038/s41586-025-09554-2), Methods, "Computational
+        // models for predicting calcium signals in neurons": "For hook flexion neurons, we used a
+        // threshold of -5 deg/s for the dataset from ref. 21 and -50 deg/s for our dataset ... to
+        // account for a higher amount of tracking noise" (the 5 is the low-noise value; Extended
+        // Data Fig. 2h: above -50 deg/s the model predicts the measured responses to slow
+        // flexions); hook extension neurons, not tested in ref. 21, at +50 deg/s from their
+        // ref. 22. These are chosen step thresholds of a calcium model, not measured afferent
+        // thresholds; the extension value may carry the same tracking-noise allowance (open).
+        // Both range-fractionated channels take the same value: the earlier 100 / 600 deg/s
+        // pair had no source. With two channels both firing at slow speeds, the low-velocity
+        // hook drive is about twice one channel's. Unchanged: Hill n 3, 200 Hz, tau 50 ms.
+        ch.lo = (ch.sign > 0 ? 5.0 : 50.0) * kDegToRad;  // real rad/s
         ch.r_max = 200.0;
       } else {
         ch.organ = Organ::feco_club;

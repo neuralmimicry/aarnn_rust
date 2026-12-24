@@ -460,7 +460,7 @@ any gain (real Hz; r10 in-loop rates, tarsus down / up, female (male)):
 | cs_trd/trv/fe/ti joint CS | same law, threshold 0.005 / 0.03 of max torque | up to 180 | tau 100 ms | ti 77 (119), trd 69 (112), fe 43 (68), trv 15 (14) |
 | hp hair plates | none | 150 sigmoid near the range limit | none | 4 (20) / 0 |
 | feco claw | none | 120 sigmoid, tiled set points | none | 60 / 60 |
-| feco hook | 200 x velocity above 100 / 600 deg/s | none | tau 50 ms | 2.4 (4) |
+| feco hook | 200 x velocity above 100 / 600 deg/s (fix 1, 24 Dec: flexion 5, extension 50 deg/s; section below) | none | tau 50 ms | 2.4 (4) |
 | feco club | 200 x high-passed vibration | none | tau 20 ms | 8 (14) |
 
 Verifiable (according to PubMed): large stick-insect tibial CS "adapted completely (or fired
@@ -847,3 +847,27 @@ Also decided with R1 (coordinator, 23 Dec):
   firing to 10-20 Hz with the wings up (Lee, Iyengar and Wu 2019, PMID 30982417,
   doi:10.1080/01677063.2019.1581188), against sparse firing at rest (Iyengar and Wu 2021,
   PMID 34278939, doi:10.1080/01677063.2021.1950714).
+
+## Fix 1 of the roll diagnosis: FeCO hook velocity thresholds from the literature (`fly_senses.hpp`, 24 Dec 2026)
+
+Coordinator 24 Dec (approved mapping). The hook afferents' velocity threshold (the half-activation
+of the Hill law, n 3) moves from 100 / 600 deg/s (channels _0 / _1, no source) to the values of the
+hook models in Dallmann et al. 2025 (According to PubMed: Nature 647:445-453, PMID 40963018,
+doi:10.1038/s41586-025-09554-2), Methods, "Computational models for predicting calcium signals in
+neurons": "For hook flexion neurons, we used a threshold of -5 deg/s for the dataset from ref. 21
+and -50 deg/s for our dataset. We chose a different threshold for our dataset to account for a
+higher amount of tracking noise." Hook extension neurons were not tested in ref. 21; the paper
+models them at +50 deg/s from its ref. 22. Extended Data Fig. 2h: above -50 deg/s the model
+predicts the strong responses to slow flexions seen in the measured calcium signals (hook flexion
+axons, N = 14 flies, Extended Data Fig. 2d-e).
+
+- Flexion 5 deg/s, extension 50 deg/s (real), identical on every leg and in both flies.
+- These are step thresholds chosen for a calcium model, not measured afferent thresholds. Open: the
+  extension value may carry the same tracking-noise allowance, so the true threshold could be lower.
+  Not tuned to pass a test.
+- Both channels (_0, _1) take the same value. This is not purely a threshold change: at slow speeds
+  both channels now fire where neither did, about twice one channel's low-velocity drive. The
+  channel count is a model discretisation; if a source for range fractionation of hook velocity
+  tuning turns up (to check: Mamiya et al. 2023 Neuron, doi:10.1016/j.neuron.2023.07.009), restore
+  it from that source.
+- Unchanged: Hill n 3, 200 Hz maximum, adaptation tau 50 ms; the claw and club laws.
