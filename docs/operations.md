@@ -81,6 +81,7 @@ invalid or out-of-range values fall back to the defaults or are clamped:
 | `NM_LOG_TOTAL_BYTES` | `536870912` | Aggregate timestamped log history budget (8 MiB–4 GiB). |
 | `NM_LOG_DISK_WARN_FREE_BYTES` | `2147483648` | Emit a disk-pressure warning at or below this free-space level. |
 | `NM_LOG_DISK_STOP_FREE_BYTES` | `536870912` | Flush and disable the file sink at or below this free-space reserve. |
+| `NM_LOG_AER_FRAMES` | `0` | `1` logs every consumed AER sensory frame (`[debug] consumed AER sensory frame network=...`). By default a worker logs each network's first frame and then one `consumed AER sensory frames` summary per 10 s, because the line is written under the network lock on every step. |
 
 Example for a constrained workstation:
 

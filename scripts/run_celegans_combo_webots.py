@@ -915,6 +915,8 @@ def main() -> int:
                 orchestrator_addr,
                 "--auth-mode",
                 "none",
+                # Unauthenticated beyond loopback needs the explicit opt-in.
+                "--insecure-allow-unauthenticated",
             ],
             env=build_runtime_env(),
             cwd=ROOT_DIR,
