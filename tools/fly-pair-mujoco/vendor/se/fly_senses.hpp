@@ -1242,13 +1242,25 @@ class FlySenses {
       if (kind == "claw") {
         ch.organ = Organ::feco_claw;
         ch.sign = t[3] == "flex" ? 1 : -1;
-        // set points tile the joint range (Mamiya et al. 2018 Neuron 100:636-650,
-        // PMID 30293823, doi:10.1016/j.neuron.2018.09.009)
+        // Flexion- and extension-selective position tuning with no claw active near 90 deg
+        // (Mamiya et al. 2018 Neuron 100:636-650, PMID 30293823, doi:10.1016/j.neuron.2018.09.009,
+        // Results and Figure 5A, n = 10 flies: extension-tuned claw axons active between 90 and
+        // 180 deg, flexion-tuned between ~90 and 18 deg; "Neither group was active in the middle
+        // of the joint range, close to 90°"; Figure 7F-H: "Each cell responded to either flexion
+        // or extension, but not both"). 90 deg is the same angle in their convention (180 =
+        // extended) and in this one (flexion from straight). Each direction's set points tile
+        // its own half of the joint range, from 90 deg to the joint limit (flexion 90-143,
+        // extension 27-90 deg), by the same rule as before (set point k at (k + 1) / (n + 1)
+        // of the half, slope width half the spacing), so at 90 deg the most sensitive channel
+        // of each direction is at sigmoid(-2) of its maximum (14 Hz) and the others under 2 Hz.
+        // Was (fix 2 of the roll diagnosis, 24 Dec): both directions tiled the whole range, about
+        // 264 Hz summed over the 4 set points of each direction at 90 deg.
         const auto &d = kDofs[ch.dof];
-        const double span = d.max_rad - d.min_rad;
+        const double mid = 0.5 * kSensePi;
+        const double half = std::max(1e-3, ch.sign > 0 ? d.max_rad - mid : mid - d.min_rad);
         const double f = (ch.k + 1.0) / (ch.n + 1.0);
-        ch.lo = ch.sign > 0 ? d.min_rad + f * span : d.max_rad - f * span;
-        ch.hi = span / (2.0 * (ch.n + 1));
+        ch.lo = mid + ch.sign * f * half;
+        ch.hi = half / (2.0 * (ch.n + 1));
         ch.r_max = 120.0;
       } else if (kind == "hook") {
         ch.organ = Organ::feco_hook;

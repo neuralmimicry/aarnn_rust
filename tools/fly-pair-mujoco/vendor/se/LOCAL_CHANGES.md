@@ -459,7 +459,7 @@ any gain (real Hz; r10 in-loop rates, tarsus down / up, female (male)):
 | cs_ta tarsal CS (TaTa bending) | up to 420 | up to 180 at saturation | tau 100 ms, Hill n 3 | 26 / 0.2 (52 / 0.4) |
 | cs_trd/trv/fe/ti joint CS | same law, threshold 0.005 / 0.03 of max torque | up to 180 | tau 100 ms | ti 77 (119), trd 69 (112), fe 43 (68), trv 15 (14) |
 | hp hair plates | none | 150 sigmoid near the range limit | none | 4 (20) / 0 |
-| feco claw | none | 120 sigmoid, tiled set points | none | 60 / 60 |
+| feco claw | none | 120 sigmoid, tiled set points (fix 2, 24 Dec: each direction over its own half, silent near 90 deg; section below) | none | 60 / 60 |
 | feco hook | 200 x velocity above 100 / 600 deg/s (fix 1, 24 Dec: flexion 5, extension 50 deg/s; section below) | none | tau 50 ms | 2.4 (4) |
 | feco club | 200 x high-passed vibration | none | tau 20 ms | 8 (14) |
 
@@ -871,3 +871,30 @@ axons, N = 14 flies, Extended Data Fig. 2d-e).
   tuning turns up (to check: Mamiya et al. 2023 Neuron, doi:10.1016/j.neuron.2023.07.009), restore
   it from that source.
 - Unchanged: Hill n 3, 200 Hz maximum, adaptation tau 50 ms; the claw and club laws.
+
+## Fix 2 of the roll diagnosis: FeCO claw mid-range silence (`fly_senses.hpp`, 24 Dec 2026)
+
+Coordinator 24 Dec: a correctness fix in its own right, stacked on fix 1 (test tag hk1cl2). Claw
+position tuning becomes flexion- and extension-selective with no claw active near 90 deg. According
+to PubMed, Mamiya et al. 2018 (Neuron 100:636-650, PMID 30293823, doi:10.1016/j.neuron.2018.09.009),
+Results, "Claw neurons encode tibia position ...", Figure 5A (n = 10 flies): extension-tuned claw
+axons active between 90 and 180 deg, flexion-tuned between ~90 and 18 deg; "Neither group was active
+in the middle of the joint range, close to 90°." Figure 7F-H (n = 5 cells from 5 flies): "Each cell
+responded to either flexion or extension, but not both"; single cells peak at different angles
+(range fractionation). 90 deg is the same angle in their convention (180 = extended) and in ours
+(flexion from straight).
+
+- Set points: each direction tiles its own half of the joint range, from 90 deg to the joint limit
+  (flexion 90-143, extension 27-90 deg), by the existing rule (set point k at (k + 1) / (n + 1) of the
+  half, slope width half the spacing). n 4: flexion set points 100.7 / 111.3 / 122.0 / 132.7 deg,
+  slope width 5.3 deg; extension 77.5 / 65.0 / 52.5 / 40.0 deg, 6.3 deg. Was: both directions over
+  the whole 27-143 deg range (50.2 ... 119.8 deg, width 11.6 deg).
+- At 90 deg: the most sensitive channel of each direction at sigmoid(-2) of 120 Hz (14 Hz), the
+  others under 2 Hz; was about 264 Hz summed over the 4 set points of each direction.
+- Side effect, inherent in the halved range: the per-afferent slope at a set point doubles (about
+  5.7 / 4.8 Hz/deg flexion / extension, was 2.6), and each direction's population covers 0-120 Hz
+  per afferent over half the angle.
+- Identical on every leg (all six FTi ranges are 27-143 deg) and in both flies. Unchanged: 120 Hz,
+  the sigmoid law, the hook law of fix 1, the club law.
+- Open: the population minimum is "close to 90°" (Mamiya 2018); Dallmann et al. 2025 fit the claw
+  population as U-shaped around ~80 deg. 90 is used, as the primary measurement.
