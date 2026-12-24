@@ -3108,24 +3108,58 @@ where
     endpoints
 }
 
-/// Whether a worker may join an orchestrator it heard on UDP discovery.
-///
-/// Discovery rescues a worker that was given no orchestrator. Any process on
-/// the host or subnet can beacon, so a worker with configured endpoints only
-/// accepts a beacon naming one of them. Otherwise a host that also runs
-/// private test clusters captures its production worker whenever a configured
-/// join times out: on 28 Nov 2026 the sm01 shared-brain worker joined a
-/// replicate run's loopback orchestrator and left the production brain.
-/// `NM_DISCOVERY_ACCEPT_UNLISTED=1` restores the permissive behaviour.
+/// Whether a worker may join an orchestrator it heard on an unsigned UDP
+/// discovery beacon. See [`discovery_admissible`].
 pub fn discovered_orchestrator_admissible(
     configured: &[String],
     discovered: &str,
     accept_unlisted: bool,
 ) -> bool {
-    if accept_unlisted || configured.is_empty() {
+    discovery_admissible(
+        configured,
+        &crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: discovered.to_owned(),
+            authenticated: false,
+        },
+        accept_unlisted,
+        false,
+    )
+}
+
+/// Whether a worker may join an orchestrator it heard on UDP discovery.
+///
+/// Any process on the host or subnet can beacon, and joining hands the
+/// orchestrator this worker's cluster bearer, so a beacon grants no trust
+/// (APP-INV-002):
+/// - A worker with configured endpoints accepts only a beacon naming one of
+///   them. Otherwise a host that also runs private test clusters captures
+///   its production worker whenever a configured join times out: on
+///   28 Nov 2026 the sm01 shared-brain worker joined a replicate run's
+///   loopback orchestrator and left the production brain.
+/// - A worker with no configured endpoint accepts only a signed beacon that
+///   verified against its own cluster bearer (AARNN_RUST-G03; see
+///   `cluster_auth::parse_discovery_beacon`). Before this, it joined any
+///   host that beaconed.
+///
+/// `NM_DISCOVERY_ACCEPT_UNLISTED=1` (`accept_unlisted`) admits any beacon,
+/// for an isolated lab network. `NM_INSECURE_TRUSTED_NETWORK=1`
+/// (`trusted_network`) restores only the pre-G03 behaviour of a worker with
+/// no configured endpoint (any beacon); it never widens a configured list,
+/// so the same flag that keeps a rolling upgrade open cannot let a
+/// production worker drift to a private test orchestrator.
+pub fn discovery_admissible(
+    configured: &[String],
+    discovered: &crate::cluster_auth::DiscoveredOrchestrator,
+    accept_unlisted: bool,
+    trusted_network: bool,
+) -> bool {
+    if accept_unlisted {
         return true;
     }
-    merge_orchestrator_endpoints([discovered])
+    if configured.is_empty() {
+        return discovered.authenticated || trusted_network;
+    }
+    merge_orchestrator_endpoints([discovered.endpoint.as_str()])
         .first()
         .is_some_and(|endpoint| configured.contains(endpoint))
 }
@@ -13545,6 +13579,12 @@ fn layer_spike_batch(
 pub struct ConfigFingerprint {
     /// Hash of the exact payload bytes.
     pub raw: u64,
+    /// Length of the bytes hashed into `raw`, when known (`None` when not).
+    /// Equal payloads have equal lengths, so a payload of any other length
+    /// is not those bytes: a reload whose import does not fit is refused
+    /// on that alone, without fetching its payload
+    /// (`payload_cannot_be_running_copy`).
+    pub raw_len: Option<u64>,
     /// Hash of the biological `NetworkConfig` with deployment metadata reset;
     /// for a checkpoint payload, its `net`.
     pub config: u64,
@@ -13561,10 +13601,17 @@ impl ConfigFingerprint {
     /// metadata is ignored), and `snapshot_hash` is the
     /// [`snapshot_fingerprint`] of the decoded checkpoint when the
     /// orchestrator will send it in full (`None` when it sends the
-    /// configuration only).
-    pub fn preloaded(raw: u64, config: &NetworkConfig, snapshot_hash: Option<u64>) -> Self {
+    /// configuration only). `raw_len` is the length of the bytes hashed
+    /// into `raw` (`None` when the caller does not know it).
+    pub fn preloaded(
+        raw: u64,
+        raw_len: Option<u64>,
+        config: &NetworkConfig,
+        snapshot_hash: Option<u64>,
+    ) -> Self {
         Self {
             raw,
+            raw_len,
             config: network_config_fingerprint(config),
             snapshot: snapshot_hash,
         }
@@ -13590,8 +13637,36 @@ impl ConfigFingerprint {
     fn with_raw_of(self, incoming: &ConfigFingerprint) -> ConfigFingerprint {
         ConfigFingerprint {
             raw: incoming.raw,
+            raw_len: incoming.raw_len,
             ..self
         }
+    }
+}
+
+/// Whether the payload of the reload `command` cannot be the payload the
+/// running copy was built from (`recorded`), told by its length alone,
+/// before any byte of it is fetched: equal payloads have equal lengths.
+/// `false` when either length is unknown (the running copy's is not
+/// recorded, or the command carries no payload), so the payload is then
+/// fetched and hashed (`DistributedNode::payload_is_running_copy`).
+fn payload_cannot_be_running_copy(recorded: &ConfigFingerprint, command: &NetworkCommand) -> bool {
+    match (recorded.raw_len, hashed_reload_payload_len(command)) {
+        (Some(recorded), Some(incoming)) => recorded != incoming,
+        _ => false,
+    }
+}
+
+/// Length of the bytes `DistributedNode::payload_is_running_copy` hashes
+/// for `command`: its inline payload, else the payload it fetches, which
+/// is exactly `payload_bytes` long (`crate::load_payload::assemble`).
+/// `None` when it carries no payload.
+fn hashed_reload_payload_len(command: &NetworkCommand) -> Option<u64> {
+    if !command.config_json.is_empty() {
+        Some(command.config_json.len() as u64)
+    } else if command.payload_bytes > 0 {
+        Some(command.payload_bytes)
+    } else {
+        None
     }
 }
 
@@ -13683,6 +13758,7 @@ pub fn snapshot_fingerprint(snapshot: &mut crate::runner::Snapshot) -> u64 {
 /// checkpoint; the caller drops the payload before importing.
 fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
     let raw = raw_payload_hash(bytes);
+    let raw_len = Some(bytes.len() as u64);
     match crate::runner::decode_snapshot_from_reader_with_profile_backfill(
         &mut std::io::Cursor::new(bytes),
     ) {
@@ -13692,6 +13768,7 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
             (
                 ConfigFingerprint {
                     raw,
+                    raw_len,
                     config,
                     snapshot: Some(snapshot_hash),
                 },
@@ -13707,6 +13784,7 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
         Err(snapshot_error) if json_slice_names_member(bytes, "net") => (
             ConfigFingerprint {
                 raw,
+                raw_len,
                 config: raw,
                 snapshot: None,
             },
@@ -13719,6 +13797,7 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
                 Ok(config) => (
                     ConfigFingerprint {
                         raw,
+                        raw_len,
                         config: network_config_fingerprint(&config),
                         snapshot: None,
                     },
@@ -13727,6 +13806,7 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
                 Err(config_error) => (
                     ConfigFingerprint {
                         raw,
+                        raw_len,
                         // Domain-separated from every decoded config hash.
                         config: raw,
                         snapshot: None,
@@ -20881,14 +20961,30 @@ impl DistributedNode {
         let advertised = advertise_addr
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(grpc_addr);
-        let msg = format!("NEUROMORPHIC_ORCHESTRATOR:{}", advertised.trim());
+        let advertised = advertised.trim().to_owned();
+        let msg = format!("{}{}", crate::cluster_auth::BEACON_PREFIX, advertised);
         let targets = resolve_discovery_targets().await;
         anyhow::ensure!(!targets.is_empty(), "no valid UDP discovery targets");
+        // AARNN_RUST-G03: with a cluster bearer, also send a signed beacon
+        // so workers without a configured orchestrator can trust it. The
+        // legacy beacon stays for workers that predate signing.
+        let signing_token = crate::cluster_auth::cluster_bearer_token();
+        if signing_token.is_some() && !crate::cluster_auth::beacon_addr_is_signable(&advertised) {
+            nm_err!(
+                "[warn] Discovery beacon {} names no concrete host, so it is sent unsigned; set NM_ADVERTISE_ADDR so workers without a configured orchestrator can verify it",
+                advertised
+            );
+        }
 
         nm_log!(
-            "[info] Discovery beacon advertising {} to {} target(s)",
+            "[info] Discovery beacon advertising {} to {} target(s){}",
             advertised,
-            targets.len()
+            targets.len(),
+            if signing_token.is_some() {
+                " (signed)"
+            } else {
+                ""
+            }
         );
 
         tokio::spawn(async move {
@@ -20896,8 +20992,18 @@ impl DistributedNode {
                 if *shutdown.borrow() {
                     break;
                 }
+                let signed = signing_token.as_deref().and_then(|token| {
+                    crate::cluster_auth::signed_beacon(
+                        &advertised,
+                        token,
+                        crate::cluster_auth::unix_now_secs(),
+                    )
+                });
                 for &target in &targets {
                     let _ = socket.send_to(msg.as_bytes(), target).await;
+                    if let Some(signed) = signed.as_deref() {
+                        let _ = socket.send_to(signed.as_bytes(), target).await;
+                    }
                 }
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -20910,28 +21016,49 @@ impl DistributedNode {
         Ok(())
     }
 
-    pub async fn discover_orchestrator() -> anyhow::Result<String> {
+    /// Listens for discovery beacons on UDP 50050 and returns the first
+    /// orchestrator this worker may join ([`discovery_admissible`]). Beacons
+    /// that are not admissible are logged once each and ignored.
+    pub async fn discover_orchestrator(
+        configured: &[String],
+        accept_unlisted: bool,
+    ) -> anyhow::Result<String> {
         let socket = UdpSocket::bind("0.0.0.0:50050").await?;
         nm_log!("[info] Waiting for orchestrator discovery beacon...");
+        let token = crate::cluster_auth::cluster_bearer_token();
+        let trusted_network = crate::cluster_auth::insecure_trusted_network();
 
+        let mut ignored = HashSet::new();
         let mut buf = [0u8; 1024];
         loop {
             if let Ok((len, src_addr)) = socket.recv_from(&mut buf).await {
                 let msg = String::from_utf8_lossy(&buf[..len]);
-                if msg.starts_with("NEUROMORPHIC_ORCHESTRATOR:") {
-                    let mut addr = msg
-                        .trim_start_matches("NEUROMORPHIC_ORCHESTRATOR:")
-                        .to_string();
-                    if addr.starts_with("0.0.0.0") {
-                        addr = addr.replace("0.0.0.0", &src_addr.ip().to_string());
-                    }
-                    let full_addr = if addr.starts_with("http") {
-                        addr
-                    } else {
-                        format!("http://{}", addr)
-                    };
-                    nm_log!("[info] Discovered orchestrator at {}", full_addr);
-                    return Ok(full_addr);
+                let Some(discovered) = crate::cluster_auth::parse_discovery_beacon(
+                    &msg,
+                    src_addr.ip(),
+                    token.as_deref(),
+                    crate::cluster_auth::unix_now_secs(),
+                ) else {
+                    continue;
+                };
+                if discovery_admissible(configured, &discovered, accept_unlisted, trusted_network) {
+                    nm_log!(
+                        "[info] Discovered orchestrator at {}{}",
+                        discovered.endpoint,
+                        if discovered.authenticated {
+                            " (signed beacon)"
+                        } else {
+                            ""
+                        }
+                    );
+                    return Ok(discovered.endpoint);
+                }
+                if ignored.insert(discovered.endpoint.clone()) {
+                    nm_err!(
+                        "[warn] Ignoring discovered orchestrator {}: it is not a configured endpoint {:?} and its beacon is not signed with this node's cluster bearer (set NM_DISCOVERY_ACCEPT_UNLISTED=1 to allow on a trusted network)",
+                        discovered.endpoint,
+                        configured
+                    );
                 }
             }
         }
@@ -28059,21 +28186,9 @@ impl DistributedNode {
     /// payload is hashed in place, never copied: the node has no room for a
     /// second one).
     async fn payload_is_running_copy(&self, mut command: NetworkCommand) -> (NetworkCommand, bool) {
-        let network = self
-            .state
-            .read()
+        let Some(recorded_raw) = self
+            .running_copy_fingerprint(&command.network_id)
             .await
-            .networks
-            .get(&command.network_id)
-            .cloned();
-        let Some(network) = network else {
-            return (command, false);
-        };
-        let Some(recorded_raw) = network
-            .read()
-            .await
-            .last_config_fingerprint
-            .as_ref()
             .map(|recorded| recorded.raw)
         else {
             return (command, false);
@@ -28098,6 +28213,13 @@ impl DistributedNode {
         }
     }
 
+    /// The configuration fingerprint recorded for the copy of `network_id`
+    /// this node runs; `None` when it runs none or recorded none.
+    async fn running_copy_fingerprint(&self, network_id: &str) -> Option<ConfigFingerprint> {
+        let network = self.state.read().await.networks.get(network_id).cloned()?;
+        network.read().await.last_config_fingerprint
+    }
+
     /// The budget's answer for a load: no permit for one that is already
     /// applied or small; a permit; or a refusal, when its estimated peak
     /// does not fit in what the node can still allocate beside the networks
@@ -28115,7 +28237,9 @@ impl DistributedNode {
     /// - A reload of a network the node runs whose import does not fit may
     ///   still change the running copy's layers: it is admitted for its
     ///   payload alone, and goes ahead only if that payload is the running
-    ///   copy's ([`LoadAdmission::WithoutImport`]).
+    ///   copy's ([`LoadAdmission::WithoutImport`]). One whose payload length
+    ///   differs from the running copy's cannot be it, and is refused
+    ///   without fetching it ([`payload_cannot_be_running_copy`]).
     ///
     /// A load retried after a failed fetch keeps the place in line it first
     /// had.
@@ -28215,6 +28339,25 @@ impl DistributedNode {
         let permit = match admitted {
             Ok(permit) => permit,
             Err(refused) if reload => {
+                // A multi-GB fetch, only to find by its hash that it is not
+                // the running copy's payload, is saved when its length
+                // already says so.
+                if let Some(recorded) = self
+                    .running_copy_fingerprint(&command.network_id)
+                    .await
+                    .filter(|recorded| payload_cannot_be_running_copy(recorded, command))
+                {
+                    nm_log!(
+                        "[info] Network {}: its {} MB import peak does not fit beside the {} network(s) this node runs ({} MB available for loads), and its {} byte payload cannot be the running copy's ({} bytes): refused without fetching it",
+                        command.network_id,
+                        bytes >> 20,
+                        refused.networks_running,
+                        refused.available >> 20,
+                        hashed_reload_payload_len(command).unwrap_or_default(),
+                        recorded.raw_len.unwrap_or_default()
+                    );
+                    return LoadAdmission::Refused(refusal(refused));
+                }
                 let payload_bytes = command.payload_bytes.max(command.config_json.len() as u64);
                 match budget
                     .acquire_classed(load, class, payload_bytes, networks_running)
@@ -41770,6 +41913,113 @@ mod tests {
         );
     }
 
+    /// Every decode records the length of the bytes it hashed into `raw`
+    /// (a checkpoint, a configuration, a broken checkpoint, an unreadable
+    /// payload), and recording new bytes keeps the hash and its length
+    /// together.
+    #[test]
+    fn a_payload_fingerprint_records_the_length_of_the_bytes_it_hashed() {
+        let (cfg, checkpoint) =
+            fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp).unwrap();
+        let config = serde_json::to_vec(&cfg).unwrap();
+        let broken = br#"{"net": "not a network config"}"#.to_vec();
+        let unreadable = b"{\"not\": \"a network\"".to_vec();
+        for (payload, readable) in [
+            (checkpoint.into_bytes(), true),
+            (config, true),
+            (broken, false),
+            (unreadable, false),
+        ] {
+            let (fingerprint, decoded) = decode_config_payload(&payload);
+            assert_eq!(
+                !matches!(decoded, ConfigPayload::Invalid(_)),
+                readable,
+                "{}",
+                String::from_utf8_lossy(&payload[..payload.len().min(64)])
+            );
+            assert_eq!(fingerprint.raw, raw_payload_hash(&payload));
+            assert_eq!(fingerprint.raw_len, Some(payload.len() as u64));
+        }
+        let recorded = ConfigFingerprint {
+            raw: 1,
+            raw_len: Some(10),
+            config: 2,
+            snapshot: Some(3),
+        };
+        let incoming = ConfigFingerprint {
+            raw: 4,
+            raw_len: Some(20),
+            config: 5,
+            snapshot: None,
+        };
+        assert_eq!(
+            recorded.with_raw_of(&incoming),
+            ConfigFingerprint {
+                raw: 4,
+                raw_len: Some(20),
+                config: 2,
+                snapshot: Some(3),
+            }
+        );
+    }
+
+    /// A reload's payload of another length than the running copy's cannot
+    /// be the running copy's: told without fetching it. An equal length, or
+    /// an unknown one on either side, says nothing (the payload is fetched
+    /// and hashed). The length is the inline payload's when the command
+    /// carries one (those are the bytes hashed), else the one fetched.
+    #[test]
+    fn a_reload_payload_of_another_length_cannot_be_the_running_copys() {
+        let recorded = ConfigFingerprint {
+            raw: 1,
+            raw_len: Some(100),
+            config: 2,
+            snapshot: None,
+        };
+        let by_reference = |payload_bytes: u64| NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            payload_bytes,
+            load_fingerprint: 7,
+            ..NetworkCommand::default()
+        };
+        let inline = |len: usize| NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            config_json: vec![b' '; len],
+            ..NetworkCommand::default()
+        };
+        assert!(payload_cannot_be_running_copy(
+            &recorded,
+            &by_reference(101)
+        ));
+        assert!(payload_cannot_be_running_copy(&recorded, &by_reference(99)));
+        assert!(!payload_cannot_be_running_copy(
+            &recorded,
+            &by_reference(100)
+        ));
+        assert!(payload_cannot_be_running_copy(&recorded, &inline(99)));
+        assert!(!payload_cannot_be_running_copy(&recorded, &inline(100)));
+        // The inline bytes are the ones hashed, whatever `payload_bytes` says.
+        let both = |len: usize, payload_bytes: u64| NetworkCommand {
+            payload_bytes,
+            ..inline(len)
+        };
+        assert!(payload_cannot_be_running_copy(&recorded, &both(99, 100)));
+        assert!(!payload_cannot_be_running_copy(&recorded, &both(100, 99)));
+        // No payload at all: unknown.
+        assert!(!payload_cannot_be_running_copy(&recorded, &by_reference(0)));
+        // The running copy's length unknown (a startup file whose length
+        // was not passed): unknown.
+        let unknown = ConfigFingerprint {
+            raw_len: None,
+            ..recorded
+        };
+        assert!(!payload_cannot_be_running_copy(
+            &unknown,
+            &by_reference(101)
+        ));
+        assert!(!payload_cannot_be_running_copy(&unknown, &inline(99)));
+    }
+
     /// Mirror of the node preload in `main.rs`: import the startup snapshot,
     /// host every layer and record the fingerprint that the orchestrator's
     /// later `LoadNetwork` is compared with.
@@ -41807,6 +42057,7 @@ mod tests {
         network.desired_aarnn_depth = desired_depth;
         network.last_config_fingerprint = Some(ConfigFingerprint::preloaded(
             raw_payload_hash(startup_json.as_bytes()),
+            Some(startup_json.len() as u64),
             cfg,
             snapshot_hash,
         ));
@@ -42616,12 +42867,41 @@ mod tests {
             "http://127.0.0.1:46995",
             true
         ));
-        // A worker given no orchestrator still relies on discovery.
-        assert!(discovered_orchestrator_admissible(
+        // AARNN_RUST-G03: a worker given no orchestrator no longer joins
+        // whichever host beacons first; it needs a beacon signed with its
+        // cluster bearer, or the explicit opt-out.
+        assert!(!discovered_orchestrator_admissible(
             &[],
             "http://127.0.0.1:46995",
             false
         ));
+        assert!(discovered_orchestrator_admissible(
+            &[],
+            "http://127.0.0.1:46995",
+            true
+        ));
+        let signed = crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: "http://192.168.1.70:50051".to_owned(),
+            authenticated: true,
+        };
+        assert!(discovery_admissible(&[], &signed, false, false));
+        // A signature does not override a configured endpoint list.
+        assert!(!discovery_admissible(&configured, &signed, false, false));
+
+        // NM_INSECURE_TRUSTED_NETWORK=1 (the rolling-upgrade flag) admits an
+        // unsigned beacon only for a worker with no configured endpoint; a
+        // configured worker still refuses a replicate run's orchestrator.
+        let unsigned = crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: "http://127.0.0.1:46995".to_owned(),
+            authenticated: false,
+        };
+        assert!(discovery_admissible(&[], &unsigned, false, true));
+        assert!(!discovery_admissible(&configured, &unsigned, false, true));
+        let listed = crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: "http://192.168.1.65:50051".to_owned(),
+            authenticated: false,
+        };
+        assert!(discovery_admissible(&configured, &listed, false, true));
     }
 
     #[test]
@@ -47183,6 +47463,207 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// Serves `node` the way `start_distributed` does when
+    /// NM_ORCHESTRATOR_BEARER_TOKEN is set: wrapped in `ClusterAuthService`
+    /// with the bearer enforced. Returns its `http://` address.
+    async fn serve_with_enforced_cluster_bearer(
+        node: DistributedNode,
+        token: &str,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bearer-protected listener");
+        let address = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let policy = Arc::new(crate::cluster_auth::ClusterAuthPolicy::from_parts(
+            false,
+            Some(token),
+            false,
+        ));
+        assert!(matches!(
+            policy.mode(),
+            crate::cluster_auth::ClusterAuthMode::SharedBearer(_)
+        ));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(crate::cluster_auth::ClusterAuthService::new(
+                    DistributedNeuromorphicServer::new(node),
+                    policy,
+                ))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve bearer-protected node");
+        });
+        (address, shutdown_tx)
+    }
+
+    fn refused_unauthenticated<T>(result: &Result<T, Status>) -> bool {
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|status| status.code() == tonic::Code::Unauthenticated)
+    }
+
+    /// With NM_ORCHESTRATOR_BEARER_TOKEN set on every process, every
+    /// internal client path reaches a listener that enforces the bearer, and
+    /// without it every one is refused (AARNN_RUST-G03 rollout check). The
+    /// calls below are the production call sites, not hand-built requests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_bearer_reaches_bearer_protected_peers_on_every_internal_path() {
+        const TOKEN: &str = "unit-test-cluster-bearer";
+        const NETWORK: &str = "bearer-brain";
+        // Start with no bearer, whatever the environment holds.
+        let bearer = crate::cluster_auth::test_bearer::set(None);
+
+        let worker = DistributedNode::new("worker-a".to_owned(), false);
+        let (_, json) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp).unwrap();
+        worker
+            .handle_command(load_command(
+                NETWORK,
+                json.into_bytes(),
+                vec![0, 1],
+                Vec::new(),
+                1,
+            ))
+            .await;
+        assert!(worker.state.read().await.networks.contains_key(NETWORK));
+        let (worker_addr, _stop_worker) =
+            serve_with_enforced_cluster_bearer(worker.clone(), TOKEN).await;
+        let orchestrator = DistributedNode::new("orchestrator-a".to_owned(), true);
+        let (orchestrator_addr, _stop_orchestrator) =
+            serve_with_enforced_cluster_bearer(orchestrator.clone(), TOKEN).await;
+        // A second worker as the sender of node-to-node spike streams.
+        let peer = DistributedNode::new("worker-b".to_owned(), false);
+
+        let snapshot_source = LiveSnapshotSource {
+            network_id: NETWORK.to_owned(),
+            primary_node_id: None,
+            peer_addr: Some(worker_addr.clone()),
+            local: false,
+        };
+        let sensory_frame = proto::SensoryInputFrame {
+            schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+            network_id: NETWORK.to_owned(),
+            source_node_id: "orchestrator-a".to_owned(),
+            session_id: "bearer-session".to_owned(),
+            frame_sequence: 0,
+            step_index: 0,
+            spikes: vec![1],
+            ..Default::default()
+        };
+
+        for token in [None, Some(TOKEN)] {
+            bearer.replace(token);
+            let authorised = token.is_some();
+            let phase = if authorised {
+                "with the bearer"
+            } else {
+                "without the bearer"
+            };
+
+            // Node -> orchestrator: Join and Heartbeat, built as
+            // `start_distributed` builds them (attach_node_metadata).
+            let mut orchestrator_client = connect_peer(&orchestrator_addr)
+                .await
+                .expect("connect to orchestrator");
+            let join = orchestrator_client
+                .join(
+                    authenticated_request(
+                        JoinRequest {
+                            node_id: "worker-b".to_owned(),
+                            address: "127.0.0.1:9".to_owned(),
+                            ..Default::default()
+                        },
+                        "worker-b",
+                    )
+                    .expect("join request"),
+                )
+                .await;
+            assert_eq!(
+                refused_unauthenticated(&join),
+                !authorised,
+                "{phase}: {join:?}"
+            );
+            let heartbeat = orchestrator_client
+                .heartbeat(
+                    authenticated_request(
+                        HeartbeatRequest {
+                            node_id: "worker-b".to_owned(),
+                            ..Default::default()
+                        },
+                        "worker-b",
+                    )
+                    .expect("heartbeat request"),
+                )
+                .await;
+            assert_eq!(
+                refused_unauthenticated(&heartbeat),
+                !authorised,
+                "{phase}: {heartbeat:?}"
+            );
+
+            // Orchestrator -> node: live snapshot pull.
+            assert_eq!(
+                orchestrator
+                    .fetch_live_network_snapshot(&snapshot_source)
+                    .await
+                    .is_some(),
+                authorised,
+                "{phase}: live snapshot pull"
+            );
+
+            // Orchestrator -> sensory bridge: prepare. With the bearer the
+            // call reaches the handler, which may still decline the frame.
+            // The error text carries tonic's UNAUTHENTICATED description.
+            let prepared = orchestrator
+                .prepare_remote_sensory_frame("worker-a", &worker_addr, sensory_frame.clone())
+                .await;
+            assert_eq!(
+                prepared.as_ref().err().is_some_and(|error| {
+                    error.contains("does not have valid authentication credentials")
+                }),
+                !authorised,
+                "{phase}: sensory prepare {prepared:?}"
+            );
+
+            // Node -> node: the burst spike transport.
+            let burst = peer
+                .send_spike_batches_burst(
+                    &format!("burst-{authorised}"),
+                    &worker_addr,
+                    vec![SpikeBatch {
+                        network_id: NETWORK.to_owned(),
+                        ..Default::default()
+                    }],
+                )
+                .await;
+            assert_eq!(burst.is_ok(), authorised, "{phase}: burst stream {burst:?}");
+
+            // Node -> node: the persistent spike stream.
+            let key = format!("persistent-{authorised}");
+            peer.request_spike_stream(key.clone(), worker_addr.clone())
+                .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut opened = false;
+            while tokio::time::Instant::now() < deadline {
+                opened = peer.state.read().await.spike_streams.contains_key(&key);
+                if opened {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(opened, authorised, "{phase}: persistent spike stream");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -50490,6 +50971,70 @@ mod control_refusal_tests {
         for node in ["a", "b"] {
             assert_eq!(stops_for(&state, node), 1, "{node}");
         }
+    }
+
+    /// A reload by reference whose import does not fit beside the running
+    /// copy, and whose payload is of another length than the one the copy
+    /// was built from, cannot be a change of layers alone: it is refused,
+    /// and reported as before, without its payload being fetched. One of
+    /// the same length is still fetched, to be hashed.
+    #[tokio::test]
+    async fn an_unfit_reload_of_another_length_is_refused_without_a_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !judged_by_memory() {
+            return;
+        }
+        let (_, checkpoint) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp)
+            .expect("fresh snapshot");
+        let worker = DistributedNode::new("a".to_owned(), false);
+        let running = checkpoint_load(&checkpoint, vec![0], 0);
+        apply(&worker, running.clone()).await;
+        let net_arc = Arc::clone(&worker.state.read().await.networks[NET]);
+        let recorded_len = net_arc
+            .read()
+            .await
+            .last_config_fingerprint
+            .and_then(|recorded| recorded.raw_len);
+        assert_eq!(recorded_len, Some(checkpoint.len() as u64));
+        // As the orchestrator sends a large backup, and far too large to
+        // import beside the running copy.
+        let unfit = |payload_bytes: u64| NetworkCommand {
+            config_json: Vec::new(),
+            payload_bytes,
+            load_fingerprint: 7,
+            load_memory_bytes: 1 << 50,
+            ..running.clone()
+        };
+        let connections = AtomicUsize::new(0);
+        let connect = || {
+            connections.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+
+        Box::pin(worker.run_queued_command(connect, unfit(checkpoint.len() as u64 + 1))).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "nothing fetched");
+        let refusals = worker.reported_load_refusals().await;
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].network_id, NET);
+        assert_eq!(refusals[0].load_fingerprint, 7);
+        assert!(refusals[0].owner_load);
+        assert!(refusals[0].peak_bytes >= 1 << 50);
+
+        // The same length may be the running copy's payload: fetched (with
+        // no orchestrator here, the fetch fails and the load is retried
+        // later, so nothing is refused yet).
+        worker.state.write().await.load_refusals.clear();
+        Box::pin(worker.run_queued_command(connect, unfit(checkpoint.len() as u64))).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "fetched");
+        assert!(worker.reported_load_refusals().await.is_empty());
+        assert_eq!(
+            net_arc
+                .read()
+                .await
+                .last_config_fingerprint
+                .and_then(|recorded| recorded.raw_len),
+            recorded_len
+        );
     }
 
     /// Round 4, nit 13: a load carries its import's point-only

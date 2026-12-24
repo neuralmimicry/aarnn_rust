@@ -48,6 +48,8 @@ pub mod central_auth;
 /// Versioned, bounded network transfer and immutable publication of stable
 /// executor checkpoint sets.
 pub mod checkpoint_transfer;
+/// Authentication for the distributed gRPC plane and UDP discovery.
+pub mod cluster_auth;
 /// Deterministic assembly and validation of complete cluster shard snapshots.
 pub mod cluster_snapshot;
 /// Configuration structures for neurons, learning rules, and network topology.
@@ -124,6 +126,10 @@ pub mod morphology_contract;
 pub mod multi_brain;
 /// Core neural network data structures including layers, neurons, and synapses.
 pub mod network;
+
+/// Native model library, circuit analytics, morphology viewer and
+/// single-neuron simulation shared by the desktop and web GUIs.
+pub mod neuro_explorer;
 pub(crate) mod neuron_kernels;
 pub mod nmchain;
 /// Shared mTLS/session identity checks for inter-node transport.

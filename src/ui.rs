@@ -27,6 +27,7 @@
 mod anatomy;
 /// Plain-English experiment chat window (talks to the web UI agent API).
 mod experiment_chat;
+mod neuro_explorer;
 
 #[cfg(feature = "ui")]
 use eframe::{egui, egui::vec2};
@@ -3281,6 +3282,10 @@ struct App {
     placement_selected_shards: HashSet<String>,
     placement_selected_layers: HashSet<u32>,
     placement_detail_shard: Option<String>,
+    /// Neuro Explorer tab: model library, circuit analytics, morphology
+    /// viewer and single-neuron simulation (`crate::neuro_explorer`).
+    neuro_explorer_tab: bool,
+    neuro_explorer: Box<neuro_explorer::NeuroExplorer>,
     #[cfg(feature = "ui_screenshot")]
     ui_capture_path: Option<String>,
     #[cfg(feature = "ui_screenshot")]
@@ -6796,6 +6801,8 @@ impl App {
             placement_selected_shards: HashSet::new(),
             placement_selected_layers: HashSet::new(),
             placement_detail_shard: None,
+            neuro_explorer_tab: false,
+            neuro_explorer: Box::default(),
             #[cfg(feature = "ui_screenshot")]
             ui_capture_path: std::env::var("NM_UI_CAPTURE_TO")
                 .ok()
@@ -18430,7 +18437,10 @@ impl eframe::App for App {
                     ui.separator();
                     if ui
                         .selectable_label(
-                            !self.graph_explorer && !self.placement_explorer && !self.fpv_planner,
+                            !self.graph_explorer
+                                && !self.placement_explorer
+                                && !self.fpv_planner
+                                && !self.neuro_explorer_tab,
                             "Dashboard",
                         )
                         .clicked()
@@ -18438,6 +18448,7 @@ impl eframe::App for App {
                         self.graph_explorer = false;
                         self.placement_explorer = false;
                         self.fpv_planner = false;
+                        self.neuro_explorer_tab = false;
                     }
                     if ui
                         .selectable_label(self.graph_explorer, "Graph Explorer")
@@ -18446,6 +18457,7 @@ impl eframe::App for App {
                         self.graph_explorer = true;
                         self.placement_explorer = false;
                         self.fpv_planner = false;
+                        self.neuro_explorer_tab = false;
                     }
                     if ui
                         .selectable_label(self.placement_explorer, "Placement")
@@ -18454,12 +18466,27 @@ impl eframe::App for App {
                         self.graph_explorer = false;
                         self.placement_explorer = true;
                         self.fpv_planner = false;
+                        self.neuro_explorer_tab = false;
                     }
                     if ui.selectable_label(self.fpv_planner, "FPV Planner").clicked() {
                         self.graph_explorer = false;
                         self.placement_explorer = false;
                         self.fpv_planner = true;
+                        self.neuro_explorer_tab = false;
                         self.fpv_waypoints.clear();
+                    }
+                    if ui
+                        .selectable_label(self.neuro_explorer_tab, "Neuro Explorer")
+                        .on_hover_text(
+                            "Model library, circuit analytics, morphology viewer and \
+                             single-neuron simulation",
+                        )
+                        .clicked()
+                    {
+                        self.graph_explorer = false;
+                        self.placement_explorer = false;
+                        self.fpv_planner = false;
+                        self.neuro_explorer_tab = true;
                     }
                     if self.fpv_planner {
                         ui.separator();
@@ -18519,24 +18546,34 @@ impl eframe::App for App {
             // full width and keep operational controls on the Dashboard tab.
             // Use a distinct panel id so egui's remembered dashboard width
             // cannot reappear when switching back to the graph.
-            let controls_panel_id =
-                if self.graph_explorer || self.placement_explorer || self.fpv_planner {
-                    "graph_explorer_controls"
-                } else {
-                    "controls"
-                };
-            let controls_panel_min_width =
-                if self.graph_explorer || self.placement_explorer || self.fpv_planner {
-                    0.0
-                } else {
-                    CONTROLS_PANEL_MIN_WIDTH
-                };
+            let controls_panel_id = if self.graph_explorer
+                || self.placement_explorer
+                || self.fpv_planner
+                || self.neuro_explorer_tab
+            {
+                "graph_explorer_controls"
+            } else {
+                "controls"
+            };
+            let controls_panel_min_width = if self.graph_explorer
+                || self.placement_explorer
+                || self.fpv_planner
+                || self.neuro_explorer_tab
+            {
+                0.0
+            } else {
+                CONTROLS_PANEL_MIN_WIDTH
+            };
             egui::Panel::right(controls_panel_id)
                     .resizable(true)
                     .size_range(controls_panel_min_width..=600.0)
                     .default_size(controls_panel_min_width)
                     .show_inside(ui, |ui| {
-                    if self.graph_explorer || self.placement_explorer || self.fpv_planner {
+                    if self.graph_explorer
+                        || self.placement_explorer
+                        || self.fpv_planner
+                        || self.neuro_explorer_tab
+                    {
                         return;
                     }
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -23243,6 +23280,10 @@ impl eframe::App for App {
 
             let state_arc_for_layout = state_arc.clone();
             egui::CentralPanel::default().show_inside(ui, |ui| {
+            if self.neuro_explorer_tab {
+                self.render_neuro_explorer(ui);
+                return;
+            }
             if self.fpv_planner {
                 self.render_fpv_planner(ui);
                 return;

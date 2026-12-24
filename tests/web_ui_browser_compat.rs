@@ -20,6 +20,7 @@ fn shipped_web_ui_scripts_avoid_mobile_hostile_optional_syntax() {
         "web_ui/app.js",
         "web_ui/shell.js",
         "web_ui/experiment-chat.js",
+        "web_ui/neuro-explorer.js",
     ] {
         let source = read_asset(relative);
         assert!(
