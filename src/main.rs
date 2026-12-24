@@ -7614,6 +7614,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         load_payload_fetch: true,
                         known_view_generation: view_copy.known_generation(),
                         load_memory_model: crate::runner::LOAD_MEMORY_MODEL_CURRENT,
+                        reset_lineage: true,
                     };
                     let mut heartbeat_request = tonic::Request::new(hb_req);
                     if let Err(error) = crate::node_auth::attach_node_metadata(
@@ -8043,6 +8044,8 @@ mod worker_command_queue_tests {
             legacy_load_memory_bytes: 0,
             control_issued_at_ms: 0,
             point_reconstruction: None,
+            reset_issued_at_ms: 0,
+            reset_hold: 0,
         }
     }
 

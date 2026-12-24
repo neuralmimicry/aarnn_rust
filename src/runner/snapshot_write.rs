@@ -147,6 +147,7 @@ impl Runner {
             t: self.t,
             t_ms: self.t_ms,
             rng_seed: Some(self.rng.get_seed()),
+            reset_lineage_ms: self.reset_lineage_ms,
             #[cfg(feature = "growth3d")]
             topo: Some(&self.topo),
             #[cfg(feature = "growth3d")]
@@ -341,6 +342,8 @@ pub(crate) struct SnapshotView<'a> {
     t: usize,
     t_ms: f64,
     rng_seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_lineage_ms: Option<u64>,
     #[cfg(feature = "growth3d")]
     topo: Option<&'a crate::topology::Topology3D>,
     #[cfg(feature = "growth3d")]
@@ -565,6 +568,7 @@ fn snapshot_fields_are_viewed(snapshot: Snapshot, state: SnapshotRuntimeState) {
         t: _,
         t_ms: _,
         rng_seed: _,
+        reset_lineage_ms: _,
         #[cfg(feature = "growth3d")]
             topo: _,
         #[cfg(feature = "growth3d")]

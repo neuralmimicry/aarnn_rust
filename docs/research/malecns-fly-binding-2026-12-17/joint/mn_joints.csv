@@ -1,0 +1,303 @@
+node_id,cell_type,manc_type,cell_sub_class,side,side_basis,type_basis,muscle,actuator,action,theta_sign,channel,label
+142379,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,left,side,cell_type,tergopleural_promotor_muscle,lf_coxa,promotion,+,0,720575941552142727
+142454,Ti extensor MN,Ti extensor MN,hl,right,side,cell_type,tibia_extensor_muscle,rr_tibia,extension,-,45,720575941638407199
+142465,Pleural remotor/abductor MN,Pleural remotor/abductor MN,hl,left,side,cell_type,pleural_remotor_and_abductor_muscle,lr_coxa,remotion,-,17,720575941611791590
+142542,Pleural remotor/abductor MN,Pleural remotor/abductor MN,hl,right,side,cell_type,pleural_remotor_and_abductor_muscle,rr_coxa,remotion,+,40,720575941516874094
+142563,Sternal anterior rotator MN,Sternal anterior rotator MN,hl,right,side,cell_type,sternal_anterior_rotator_muscle,rr_coxa,promotion,-,41,720575941455787245
+142703,Sternotrochanter MN,Sternotrochanter MN,hl,left,side,cell_type,sternotrochanter_extensor_muscle,lr_femur,extension,+,18,720575941618366079
+142732,Pleural remotor/abductor MN,Pleural remotor/abductor MN,ml,left,side,cell_type,pleural_remotor_and_abductor_muscle,lm_coxa,remotion,-,9,720575941533704067
+142743,Pleural remotor/abductor MN,Pleural remotor/abductor MN,hl,right,side,cell_type,pleural_remotor_and_abductor_muscle,rr_coxa,remotion,+,40,720575941516874094
+142774,Tr flexor MN,Tr flexor MN,ml,left,side,cell_type,trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+142795,Ti extensor MN,Ti extensor MN,hl,left,side,cell_type,tibia_extensor_muscle,lr_tibia,extension,+,20,720575941508453761
+142802,Ti extensor MN,Ti extensor MN,fl,left,side,cell_type,tibia_extensor_muscle,lf_tibia,extension,+,4,720575941633206944
+142905,Pleural remotor/abductor MN,Pleural remotor/abductor MN,ml,right,side,cell_type,pleural_remotor_and_abductor_muscle,rm_coxa,remotion,+,32,720575941570128498
+142964,Sternotrochanter MN,Sternotrochanter MN,hl,left,side,cell_type,sternotrochanter_extensor_muscle,lr_femur,extension,+,18,720575941618366079
+143007,Ti extensor MN,Ti extensor MN,ml,left,side,cell_type,tibia_extensor_muscle,lm_tibia,extension,+,12,720575941488287797
+143041,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,right,side,cell_type,sternal_posterior_rotator_muscle,rm_coxa,remotion,+,32,720575941570128498
+143109,Tr flexor MN,Tr flexor MN,ml,right,side,cell_type,trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+143110,Tr flexor MN,Tr flexor MN,ml,right,side,cell_type,trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+143124,Sternotrochanter MN,Sternotrochanter MN,fl,right,side,cell_type,sternotrochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+143132,Sternotrochanter MN,Sternotrochanter MN,hl,right,side,cell_type,sternotrochanter_extensor_muscle,rr_femur,extension,-,43,720575941553516167
+143178,Sternotrochanter MN,Sternotrochanter MN,hl,right,side,cell_type,sternotrochanter_extensor_muscle,rr_femur,extension,-,43,720575941553516167
+143197,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,left,side,cell_type,tergopleural_promotor_muscle,lf_coxa,promotion,+,0,720575941552142727
+143243,Ti extensor MN,Ti extensor MN,ml,left,side,cell_type,tibia_extensor_muscle,lm_tibia,extension,+,12,720575941488287797
+143358,Sternotrochanter MN,Sternotrochanter MN,hl,right,side,cell_type,sternotrochanter_extensor_muscle,rr_femur,extension,-,43,720575941553516167
+143427,Sternal anterior rotator MN,Sternal anterior rotator MN,fl,right,side,cell_type,sternal_anterior_rotator_muscle,rf_coxa,promotion,-,25,720575941471955264
+143444,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,left,side,cell_type,sternal_posterior_rotator_muscle,lr_coxa,remotion,-,17,720575941611791590
+143492,Sternal anterior rotator MN,Sternal anterior rotator MN,hl,left,side,cell_type,sternal_anterior_rotator_muscle,lr_coxa,promotion,+,16,720575941519464046
+143557,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+143592,Sternotrochanter MN,Sternotrochanter MN,fl,left,side,cell_type,sternotrochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+143614,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,left,side,cell_type,sternal_posterior_rotator_muscle,lr_coxa,remotion,-,17,720575941611791590
+143619,Tr flexor MN,Tr flexor MN,hl,right,side,cell_type,trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+143650,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,right,side,cell_type,sternal_posterior_rotator_muscle,rm_coxa,remotion,+,32,720575941570128498
+143654,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,left,side,cell_type,sternal_posterior_rotator_muscle,lm_coxa,remotion,-,9,720575941533704067
+143692,Sternal anterior rotator MN,Sternal anterior rotator MN,ml,right,side,cell_type,sternal_anterior_rotator_muscle,rm_coxa,promotion,-,33,720575941569529458
+143701,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,right,side,cell_type,tergopleural_promotor_muscle,rf_coxa,promotion,-,25,720575941471955264
+143765,Sternal posterior rotator MN,Sternal posterior rotator MN,fl,left,side,cell_type,sternal_posterior_rotator_muscle,lf_coxa,remotion,-,1,720575941527162905
+143768,Sternal anterior rotator MN,Sternal anterior rotator MN,fl,right,side,cell_type,sternal_anterior_rotator_muscle,rf_coxa,promotion,-,25,720575941471955264
+143789,Sternal anterior rotator MN,Sternal anterior rotator MN,ml,right,side,cell_type,sternal_anterior_rotator_muscle,rm_coxa,promotion,-,33,720575941569529458
+143881,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,right,side,cell_type,tergopleural_promotor_muscle,rf_coxa,promotion,-,25,720575941471955264
+143982,Sternal anterior rotator MN,Sternal anterior rotator MN,hl,left,side,cell_type,sternal_anterior_rotator_muscle,lr_coxa,promotion,+,16,720575941519464046
+143993,Tr flexor MN,Tr flexor MN,ml,left,side,cell_type,trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+144037,Ti flexor MN,Ti flexor MN,ml,left,side,cell_type,tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+144081,Sternotrochanter MN,Sternotrochanter MN,fl,left,side,cell_type,sternotrochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+144121,Sternotrochanter MN,Sternotrochanter MN,ml,left,side,cell_type,sternotrochanter_extensor_muscle,lm_femur,extension,+,10,720575941441623899
+144200,Pleural remotor/abductor MN,Pleural remotor/abductor MN,fl,left,side,cell_type,pleural_remotor_and_abductor_muscle,lf_coxa,remotion,-,1,720575941527162905
+144207,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,right,side,cell_type,sternal_posterior_rotator_muscle,rm_coxa,remotion,+,32,720575941570128498
+144230,Tergotr. MN,Tergotr. MN,fl,left,side,cell_type,tergotrochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+144461,Sternotrochanter MN,Sternotrochanter MN,ml,right,side,cell_type,sternotrochanter_extensor_muscle,rm_femur,extension,-,35,720575941491992807
+144540,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,left,side,cell_type,sternal_posterior_rotator_muscle,lr_coxa,remotion,-,17,720575941611791590
+144626,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+144685,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+144750,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,left,side,cell_type,sternal_posterior_rotator_muscle,lm_coxa,remotion,-,9,720575941533704067
+144760,Tergotr. MN,Tergotr. MN,fl,left,side,cell_type,tergotrochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+144821,Pleural remotor/abductor MN,Pleural remotor/abductor MN,fl,right,side,cell_type,pleural_remotor_and_abductor_muscle,rf_coxa,remotion,+,24,720575941652633585
+144894,Tr extensor MN,Tr extensor MN,fl,left,side,cell_type,trochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+144959,Pleural remotor/abductor MN,Pleural remotor/abductor MN,ml,right,side,cell_type,pleural_remotor_and_abductor_muscle,rm_coxa,remotion,+,32,720575941570128498
+144980,ltm1-tibia MN,ltm1-tibia MN,ml,right,side,cell_type,long_tendon_muscle,rm_tarsus,depression,+,38,720575941553670791
+145111,Sternotrochanter MN,Sternotrochanter MN,fl,right,side,cell_type,sternotrochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+145116,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,left,side,cell_type,sternal_posterior_rotator_muscle,lm_coxa,remotion,-,9,720575941533704067
+145195,Pleural remotor/abductor MN,Pleural remotor/abductor MN,fl,left,side,cell_type,pleural_remotor_and_abductor_muscle,lf_coxa,remotion,-,1,720575941527162905
+145215,Tr flexor MN,Tr flexor MN,ml,left,side,cell_type,trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+145566,Ti extensor MN,Ti extensor MN,fl,right,side,cell_type,tibia_extensor_muscle,rf_tibia,extension,-,29,720575941551991295
+145680,Ti flexor MN,Ti flexor MN,ml,right,side,cell_type,tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+145733,Tergotr. MN,Tergotr. MN,fl,left,side,cell_type,tergotrochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+145776,Tergotr. MN,Tergotr. MN,hl,left,side,cell_type,tergotrochanter_extensor_muscle,lr_femur,extension,+,18,720575941618366079
+145955,ltm1-tibia MN,ltm1-tibia MN,hl,right,side,cell_type,long_tendon_muscle,rr_tarsus,depression,+,46,720575941558861839
+146041,Sternal posterior rotator MN,Sternal posterior rotator MN,fl,left,side,cell_type,sternal_posterior_rotator_muscle,lf_coxa,remotion,-,1,720575941527162905
+146054,Tergotr. MN,Tergotr. MN,fl,right,side,cell_type,tergotrochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+146099,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+146170,Ti flexor MN,Ti flexor MN,ml,right,side,cell_type,tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+146407,ltm2-femur MN,ltm2-femur MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+146411,Pleural remotor/abductor MN,Pleural remotor/abductor MN,fl,right,side,cell_type,pleural_remotor_and_abductor_muscle,rf_coxa,remotion,+,24,720575941652633585
+146494,Sternal posterior rotator MN,Sternal posterior rotator MN,fl,right,side,cell_type,sternal_posterior_rotator_muscle,rf_coxa,remotion,+,24,720575941652633585
+146549,Tr extensor MN,Tr extensor MN,ml,left,side,cell_type,trochanter_extensor_muscle,lm_femur,extension,+,10,720575941441623899
+146630,Acc. ti flexor MN,Acc. ti flexor MN,ml,right,side,cell_type,accessory_tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+146771,Tergotr. MN,Tergotr. MN,fl,left,side,cell_type,tergotrochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+146774,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,right,side,cell_type,tergopleural_promotor_muscle,rf_coxa,promotion,-,25,720575941471955264
+147149,Tergotr. MN,Tergotr. MN,ml,right,side,cell_type,tergotrochanter_extensor_muscle,rm_femur,extension,-,35,720575941491992807
+147481,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+147761,Sternal anterior rotator MN,Sternal anterior rotator MN,fl,left,side,cell_type,sternal_anterior_rotator_muscle,lf_coxa,promotion,+,0,720575941552142727
+147955,Ti flexor MN,Ti flexor MN,fl,left,side,cell_type,tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+148055,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,left,side,cell_type,tergopleural_promotor_muscle,lf_coxa,promotion,+,0,720575941552142727
+148359,Tr flexor MN,Tr flexor MN,hl,right,side,cell_type,trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+148556,Acc. tr flexor MN,Acc. tr flexor MN,fl,right,side,cell_type,accessory_trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+148583,Tr extensor MN,Tr extensor MN,fl,left,side,cell_type,trochanter_extensor_muscle,lf_femur,extension,+,2,720575941447863316
+148644,ltm2-femur MN,ltm2-femur MN,ml,left,side,cell_type,long_tendon_muscle,lm_tarsus,depression,-,15,720575941471839296
+148679,Sternal posterior rotator MN,Sternal posterior rotator MN,fl,right,side,cell_type,sternal_posterior_rotator_muscle,rf_coxa,remotion,+,24,720575941652633585
+149034,Tr extensor MN,Tr extensor MN,hl,right,side,cell_type,trochanter_extensor_muscle,rr_femur,extension,-,43,720575941553516167
+149195,Sternal posterior rotator MN,Sternal posterior rotator MN,fl,left,side,cell_type,sternal_posterior_rotator_muscle,lf_coxa,remotion,-,1,720575941527162905
+149234,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+150005,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+150059,Acc. ti flexor MN,Acc. ti flexor MN,ml,left,side,cell_type,accessory_tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+150264,Ti flexor MN,Ti flexor MN,fl,left,side,cell_type,tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+150281,Ti extensor MN,Ti extensor MN,hl,right,side,cell_type,tibia_extensor_muscle,rr_tibia,extension,-,45,720575941638407199
+150416,Ti flexor MN,Ti flexor MN,fl,right,side,cell_type,tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+150767,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,right,side,cell_type,tergopleural_promotor_muscle,rf_coxa,promotion,-,25,720575941471955264
+150771,Ta levator MN,Ta levator MN,fl,left,side,cell_type,tarsus_levator_muscle,lf_tarsus,levation,+,6,720575941579876085
+150848,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+150912,Acc. tr flexor MN,Acc. tr flexor MN,ml,right,side,cell_type,accessory_trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+152359,Acc. ti flexor MN,Acc. ti flexor MN,ml,right,side,cell_type,accessory_tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+152630,ltm MN,ltm MN,ml,right,side,cell_type,long_tendon_muscle,rm_tarsus,depression,+,38,720575941553670791
+152696,Ti extensor MN,Ti extensor MN,hl,left,side,cell_type,tibia_extensor_muscle,lr_tibia,extension,+,20,720575941508453761
+153206,ltm MN,ltm MN,ml,left,side,cell_type,long_tendon_muscle,lm_tarsus,depression,-,15,720575941471839296
+153225,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+153331,Tergotr. MN,Tergotr. MN,ml,left,side,cell_type,tergotrochanter_extensor_muscle,lm_femur,extension,+,10,720575941441623899
+153896,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+154241,Tr extensor MN,Tr extensor MN,ml,right,side,cell_type,trochanter_extensor_muscle,rm_femur,extension,-,35,720575941491992807
+154349,ltm MN,ltm MN,hl,right,side,cell_type,long_tendon_muscle,rr_tarsus,depression,+,46,720575941558861839
+154458,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+154523,Ti extensor MN,Ti extensor MN,fl,left,side,cell_type,tibia_extensor_muscle,lf_tibia,extension,+,4,720575941633206944
+154628,ltm2-femur MN,ltm2-femur MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+154756,Ti extensor MN,Ti extensor MN,fl,right,side,cell_type,tibia_extensor_muscle,rf_tibia,extension,-,29,720575941551991295
+154963,Acc. tr flexor MN,Acc. tr flexor MN,hl,right,side,cell_type,accessory_trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+155145,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+155151,Ti flexor MN,Ti flexor MN,ml,right,side,cell_type,tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+155267,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+155418,Tr flexor MN,Tr flexor MN,fl,right,side,cell_type,trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+155759,Ta levator MN,Ta levator MN,fl,right,side,cell_type,tarsus_levator_muscle,rf_tarsus,levation,-,31,720575941626500746
+155801,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+155844,Tergotr. MN,Tergotr. MN,fl,right,side,cell_type,tergotrochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+155866,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+155949,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+156032,Tr flexor MN,Tr flexor MN,fl,right,side,cell_type,trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+156041,Ta depressor MN,Ta depressor MN,fl,left,side,cell_type,tarsus_depressor_muscle,lf_tarsus,depression,-,7,720575941643100754
+156057,Tr flexor MN,Tr flexor MN,ml,right,side,cell_type,trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+156268,Ti flexor MN,Ti flexor MN,fl,left,side,cell_type,tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+156379,Ti flexor MN,Ti flexor MN,ml,left,side,cell_type,tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+156424,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+156430,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,left,side,cell_type,sternal_posterior_rotator_muscle,lr_coxa,remotion,-,17,720575941611791590
+156508,ltm1-tibia MN,ltm1-tibia MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+156589,Tr flexor MN,Tr flexor MN,fl,right,side,cell_type,trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+156646,Tr extensor MN,Tr extensor MN,fl,right,side,cell_type,trochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+156706,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,right,side,cell_type,sternal_posterior_rotator_muscle,rm_coxa,remotion,+,32,720575941570128498
+156752,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+156787,Tr flexor MN,Tr flexor MN,ml,right,side,cell_type,trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+156812,Ta depressor MN,Ta depressor MN,fl,left,side,cell_type,tarsus_depressor_muscle,lf_tarsus,depression,-,7,720575941643100754
+156857,Ti flexor MN,Ti flexor MN,fl,left,side,cell_type,tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+156980,Acc. ti flexor MN,Acc. ti flexor MN,ml,left,side,cell_type,accessory_tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+157035,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+157096,Ta levator MN,Ta levator MN,fl,right,side,cell_type,tarsus_levator_muscle,rf_tarsus,levation,-,31,720575941626500746
+157104,Tr flexor MN,Tr flexor MN,fl,right,side,cell_type,trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+157240,Tr flexor MN,Tr flexor MN,fl,right,side,cell_type,trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+157294,Ta levator MN,Ta levator MN,fl,right,side,cell_type,tarsus_levator_muscle,rf_tarsus,levation,-,31,720575941626500746
+157356,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+157392,Acc. tr flexor MN,Acc. tr flexor MN,fl,left,side,cell_type,accessory_trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+157410,Acc. tr flexor MN,Acc. tr flexor MN,ml,left,side,cell_type,accessory_trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+157418,ltm2-femur MN,ltm2-femur MN,hl,right,side,cell_type,long_tendon_muscle,rr_tarsus,depression,+,46,720575941558861839
+157449,Ti flexor MN,Ti flexor MN,fl,right,side,cell_type,tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+157498,Ti flexor MN,Ti flexor MN,ml,right,side,cell_type,tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+157506,ltm1-tibia MN,ltm1-tibia MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+157511,ltm MN,ltm MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+157534,ltm MN,ltm MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+157618,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+157649,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+157665,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+157671,ltm MN,ltm MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+157691,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+157696,Ti flexor MN,Ti flexor MN,ml,left,side,cell_type,tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+157718,Ti flexor MN,Ti flexor MN,ml,left,side,cell_type,tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+157726,ltm MN,ltm MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+157747,Tr flexor MN,Tr flexor MN,ml,right,side,cell_type,trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+157770,ltm MN,ltm MN,ml,left,side,cell_type,long_tendon_muscle,lm_tarsus,depression,-,15,720575941471839296
+157801,ltm MN,ltm MN,ml,right,side,cell_type,long_tendon_muscle,rm_tarsus,depression,+,38,720575941553670791
+157834,Acc. ti flexor MN,Acc. ti flexor MN,ml,left,side,cell_type,accessory_tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+157836,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+157848,ltm MN,ltm MN,ml,left,side,cell_type,long_tendon_muscle,lm_tarsus,depression,-,15,720575941471839296
+157851,Ta depressor MN,Ta depressor MN,fl,right,side,cell_type,tarsus_depressor_muscle,rf_tarsus,depression,+,30,720575941593843589
+157928,ltm2-femur MN,ltm2-femur MN,ml,left,side,cell_type,long_tendon_muscle,lm_tarsus,depression,-,15,720575941471839296
+157935,Ti flexor MN,Ti flexor MN,fl,right,side,cell_type,tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+157970,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+158018,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+158021,Sternotrochanter MN,Sternotrochanter MN,hl,left,side,cell_type,sternotrochanter_extensor_muscle,lr_femur,extension,+,18,720575941618366079
+158061,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+158070,ltm2-femur MN,ltm2-femur MN,fl,right,side,cell_type,long_tendon_muscle,rf_tarsus,depression,+,30,720575941593843589
+158086,Acc. ti flexor MN,Acc. ti flexor MN,ml,left,side,cell_type,accessory_tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+158089,Ti extensor MN,Ti extensor MN,ml,right,side,cell_type,tibia_extensor_muscle,rm_tibia,extension,-,37,720575941531180261
+158147,Sternal anterior rotator MN,Sternal anterior rotator MN,ml,left,side,cell_type,sternal_anterior_rotator_muscle,lm_coxa,promotion,+,8,720575941657879576
+158158,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+158210,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+158213,Tr extensor MN,Tr extensor MN,fl,right,side,cell_type,trochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+158235,Tr extensor MN,Tr extensor MN,ml,right,side,cell_type,trochanter_extensor_muscle,rm_femur,extension,-,35,720575941491992807
+158239,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+158245,Tr extensor MN,Tr extensor MN,hl,left,side,cell_type,trochanter_extensor_muscle,lr_femur,extension,+,18,720575941618366079
+158267,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+158331,ltm2-femur MN,ltm2-femur MN,ml,right,side,cell_type,long_tendon_muscle,rm_tarsus,depression,+,38,720575941553670791
+158355,Sternotrochanter MN,Sternotrochanter MN,ml,right,side,cell_type,sternotrochanter_extensor_muscle,rm_femur,extension,-,35,720575941491992807
+158363,ltm2-femur MN,ltm2-femur MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+158364,ltm1-tibia MN,ltm1-tibia MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+158372,ltm MN,ltm MN,fl,right,side,cell_type,long_tendon_muscle,rf_tarsus,depression,+,30,720575941593843589
+158400,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+158401,Acc. tr flexor MN,Acc. tr flexor MN,ml,right,side,cell_type,accessory_trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+158454,ltm MN,ltm MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+158466,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+158559,Pleural remotor/abductor MN,Pleural remotor/abductor MN,hl,left,side,cell_type,pleural_remotor_and_abductor_muscle,lr_coxa,remotion,-,17,720575941611791590
+158627,Pleural remotor/abductor MN,Pleural remotor/abductor MN,ml,left,side,cell_type,pleural_remotor_and_abductor_muscle,lm_coxa,remotion,-,9,720575941533704067
+158697,Pleural remotor/abductor MN,Pleural remotor/abductor MN,ml,right,side,cell_type,pleural_remotor_and_abductor_muscle,rm_coxa,remotion,+,32,720575941570128498
+158770,Tr flexor MN,Tr flexor MN,fl,right,side,cell_type,trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+158827,Tr flexor MN,Tr flexor MN,ml,left,side,cell_type,trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+158828,Tr flexor MN,Tr flexor MN,ml,left,side,cell_type,trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+158868,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+158889,Ti flexor MN,Ti flexor MN,ml,right,side,cell_type,tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+158994,Tr flexor MN,Tr flexor MN,ml,left,side,cell_type,trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+159017,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,right,side,cell_type,sternal_posterior_rotator_muscle,rr_coxa,remotion,+,40,720575941516874094
+159018,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,right,side,cell_type,sternal_posterior_rotator_muscle,rr_coxa,remotion,+,40,720575941516874094
+159029,Sternal anterior rotator MN,Sternal anterior rotator MN,ml,left,side,cell_type,sternal_anterior_rotator_muscle,lm_coxa,promotion,+,8,720575941657879576
+159317,Sternotrochanter MN,Sternotrochanter MN,ml,left,side,cell_type,sternotrochanter_extensor_muscle,lm_femur,extension,+,10,720575941441623899
+159547,Acc. ti flexor MN,Acc. ti flexor MN,ml,right,side,cell_type,accessory_tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+159609,Pleural remotor/abductor MN,Pleural remotor/abductor MN,ml,left,side,cell_type,pleural_remotor_and_abductor_muscle,lm_coxa,remotion,-,9,720575941533704067
+159624,ltm MN,ltm MN,ml,right,side,cell_type,long_tendon_muscle,rm_tarsus,depression,+,38,720575941553670791
+159665,Acc. tr flexor MN,Acc. tr flexor MN,hl,right,side,cell_type,accessory_trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+159691,Tr extensor MN,Tr extensor MN,hl,right,side,cell_type,trochanter_extensor_muscle,rr_femur,extension,-,43,720575941553516167
+159750,Tergotr. MN,Tergotr. MN,hl,right,side,cell_type,tergotrochanter_extensor_muscle,rr_femur,extension,-,43,720575941553516167
+159784,Tr flexor MN,Tr flexor MN,hl,right,side,cell_type,trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+159868,Sternal anterior rotator MN,Sternal anterior rotator MN,hl,right,side,cell_type,sternal_anterior_rotator_muscle,rr_coxa,promotion,-,41,720575941455787245
+160090,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,right,side,cell_type,sternal_posterior_rotator_muscle,rr_coxa,remotion,+,40,720575941516874094
+160150,ltm1-tibia MN,ltm1-tibia MN,ml,left,side,cell_type,long_tendon_muscle,lm_tarsus,depression,-,15,720575941471839296
+160269,Acc. ti flexor MN,Acc. ti flexor MN,ml,right,side,cell_type,accessory_tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+160357,Acc. ti flexor MN,Acc. ti flexor MN,ml,left,side,cell_type,accessory_tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+160550,ltm2-femur MN,ltm2-femur MN,ml,right,side,cell_type,long_tendon_muscle,rm_tarsus,depression,+,38,720575941553670791
+160598,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+160726,Tr extensor MN,Tr extensor MN,ml,left,side,cell_type,trochanter_extensor_muscle,lm_femur,extension,+,10,720575941441623899
+160805,Acc. ti flexor MN,Acc. ti flexor MN,ml,right,side,cell_type,accessory_tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+160901,Tergotr. MN,Tergotr. MN,fl,right,side,cell_type,tergotrochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+160938,Acc. tr flexor MN,Acc. tr flexor MN,fl,left,side,cell_type,accessory_trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+160959,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+161003,Ti flexor MN,Ti flexor MN,fl,left,side,cell_type,tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+161062,Tr flexor MN,Tr flexor MN,ml,right,side,cell_type,trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+161086,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+161110,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+161130,ltm MN,ltm MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+161322,Acc. tr flexor MN,Acc. tr flexor MN,fl,left,side,cell_type,accessory_trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+161382,ltm MN,ltm MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+161662,ltm1-tibia MN,ltm1-tibia MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+161860,Tr flexor MN,Tr flexor MN,fl,right,side,cell_type,trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+161874,ltm1-tibia MN,ltm1-tibia MN,hl,right,side,cell_type,long_tendon_muscle,rr_tarsus,depression,+,46,720575941558861839
+161878,Acc. tr flexor MN,Acc. tr flexor MN,hl,right,side,cell_type,accessory_trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+161997,Sternal anterior rotator MN,Sternal anterior rotator MN,fl,left,side,cell_type,sternal_anterior_rotator_muscle,lf_coxa,promotion,+,0,720575941552142727
+162094,Tr flexor MN,Tr flexor MN,ml,right,side,cell_type,trochanter_flexor_muscle,rm_femur,flexion,+,34,720575941595517735
+162096,ltm MN,ltm MN,fl,right,side,cell_type,long_tendon_muscle,rf_tarsus,depression,+,30,720575941593843589
+162105,Tergotr. MN,Tergotr. MN,fl,right,side,cell_type,tergotrochanter_extensor_muscle,rf_femur,extension,-,27,720575941440280767
+162194,Ti flexor MN,Ti flexor MN,ml,left,side,cell_type,tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+162196,Acc. tr flexor MN,Acc. tr flexor MN,ml,left,side,cell_type,accessory_trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+162214,Ti extensor MN,Ti extensor MN,ml,right,side,cell_type,tibia_extensor_muscle,rm_tibia,extension,-,37,720575941531180261
+162240,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+162390,Tergopleural/Pleural promotor MN,Tergopleural/Pleural promotor MN,fl,left,side,cell_type,tergopleural_promotor_muscle,lf_coxa,promotion,+,0,720575941552142727
+162403,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164107,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164108,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+164110,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+164111,ltm MN,ltm MN,fl,right,side,cell_type,long_tendon_muscle,rf_tarsus,depression,+,30,720575941593843589
+164113,ltm MN,ltm MN,fl,right,side,cell_type,long_tendon_muscle,rf_tarsus,depression,+,30,720575941593843589
+164115,Ti flexor MN,Ti flexor MN,fl,right,side,cell_type,tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+164116,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+164117,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+164124,ltm MN,ltm MN,hl,left,side,cell_type,long_tendon_muscle,lr_tarsus,depression,-,23,720575941475745898
+164125,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164126,ltm MN,ltm MN,hl,right,side,cell_type,long_tendon_muscle,rr_tarsus,depression,+,46,720575941558861839
+164127,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+164128,Tr flexor MN,Tr flexor MN,hl,right,side,cell_type,trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+164129,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164130,Acc. tr flexor MN,Acc. tr flexor MN,hl,right,side,cell_type,accessory_trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+164131,Ta levator MN,Ta levator MN,fl,left,side,cell_type,tarsus_levator_muscle,lf_tarsus,levation,+,6,720575941579876085
+164134,Acc. ti flexor MN,Acc. ti flexor MN,fl,left,side,cell_type,accessory_tibia_flexor_muscle,lf_tibia,flexion,-,5,720575941493231536
+164136,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164137,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+164142,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+164146,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+164148,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+164151,Ti flexor MN,Ti flexor MN,hl,left,side,cell_type,tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164153,ltm2-femur MN,ltm2-femur MN,hl,right,side,cell_type,long_tendon_muscle,rr_tarsus,depression,+,46,720575941558861839
+164158,Ti flexor MN,Ti flexor MN,fl,right,side,cell_type,tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+164161,Tr flexor MN,Tr flexor MN,hl,left,side,cell_type,trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+164165,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+164166,ltm MN,ltm MN,hl,right,side,cell_type,long_tendon_muscle,rr_tarsus,depression,+,46,720575941558861839
+164173,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164174,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+164176,Ta depressor MN,Ta depressor MN,fl,right,side,cell_type,tarsus_depressor_muscle,rf_tarsus,depression,+,30,720575941593843589
+164177,ltm2-femur MN,ltm2-femur MN,fl,right,side,cell_type,long_tendon_muscle,rf_tarsus,depression,+,30,720575941593843589
+164179,Acc. ti flexor MN,Acc. ti flexor MN,hl,left,side,cell_type,accessory_tibia_flexor_muscle,lr_tibia,flexion,-,21,720575941568553330
+164180,Acc. ti flexor MN,Acc. ti flexor MN,fl,right,side,cell_type,accessory_tibia_flexor_muscle,rf_tibia,flexion,+,28,720575941572713886
+164186,Ti flexor MN,Ti flexor MN,hl,right,side,cell_type,tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+164187,Acc. tr flexor MN,Acc. tr flexor MN,fl,right,side,cell_type,accessory_trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+164189,Sternal posterior rotator MN,Sternal posterior rotator MN,fl,left,side,cell_type,sternal_posterior_rotator_muscle,lf_coxa,remotion,-,1,720575941527162905
+164191,Acc. tr flexor MN,Acc. tr flexor MN,fl,right,side,cell_type,accessory_trochanter_flexor_muscle,rf_femur,flexion,+,26,720575941655597785
+164197,Ta depressor MN,Ta depressor MN,fl,right,side,cell_type,tarsus_depressor_muscle,rf_tarsus,depression,+,30,720575941593843589
+164200,Ta depressor MN,Ta depressor MN,fl,left,side,cell_type,tarsus_depressor_muscle,lf_tarsus,depression,-,7,720575941643100754
+164210,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
+164212,Sternal posterior rotator MN,Sternal posterior rotator MN,hl,right,side,cell_type,sternal_posterior_rotator_muscle,rr_coxa,remotion,+,40,720575941516874094
+164222,ltm2-femur MN,ltm2-femur MN,fl,left,side,cell_type,long_tendon_muscle,lf_tarsus,depression,-,7,720575941643100754
+164227,Ta depressor MN,Ta depressor MN,fl,left,side,cell_type,tarsus_depressor_muscle,lf_tarsus,depression,-,7,720575941643100754
+164228,Tr flexor MN,Tr flexor MN,ml,left,side,cell_type,trochanter_flexor_muscle,lm_femur,flexion,-,11,720575941456897005
+164232,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+164241,Ta depressor MN,Ta depressor MN,fl,right,side,cell_type,tarsus_depressor_muscle,rf_tarsus,depression,+,30,720575941593843589
+164253,Tr flexor MN,Tr flexor MN,hl,right,side,cell_type,trochanter_flexor_muscle,rr_femur,flexion,+,42,720575941593715569
+164260,Sternal posterior rotator MN,Sternal posterior rotator MN,ml,left,side,cell_type,sternal_posterior_rotator_muscle,lm_coxa,remotion,-,9,720575941533704067
+164263,Ta depressor MN,Ta depressor MN,fl,left,side,cell_type,tarsus_depressor_muscle,lf_tarsus,depression,-,7,720575941643100754
+164275,Acc. tr flexor MN,Acc. tr flexor MN,hl,left,side,cell_type,accessory_trochanter_flexor_muscle,lr_femur,flexion,-,19,720575941510475536
+164283,Acc. ti flexor MN,Acc. ti flexor MN,ml,left,side,cell_type,accessory_tibia_flexor_muscle,lm_tibia,flexion,-,13,720575941720479034
+164286,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+164298,Tr flexor MN,Tr flexor MN,fl,left,side,cell_type,trochanter_flexor_muscle,lf_femur,flexion,-,3,720575941486612034
+164341,Acc. ti flexor MN,Acc. ti flexor MN,ml,right,side,cell_type,accessory_tibia_flexor_muscle,rm_tibia,flexion,+,36,720575941547394081
+164437,ltm1-tibia MN,ltm1-tibia MN,fl,right,side,cell_type,long_tendon_muscle,rf_tarsus,depression,+,30,720575941593843589
+164454,Acc. ti flexor MN,Acc. ti flexor MN,hl,right,side,cell_type,accessory_tibia_flexor_muscle,rr_tibia,flexion,+,44,720575941595193558
