@@ -38196,6 +38196,12 @@ mod tests {
         net.aarnn_plasticity_enabled = true;
         net.aarnn_plasticity_eta = 0.05;
         tweak(&mut net);
+        // Every runner of a comparison starts from the same generator state.
+        // `Runner::new` forks this thread's `fastrand` stream (randomly
+        // seeded per thread) for its own generator and draws its morphology
+        // from it, so two runners built one after the other had different
+        // geometry and formed different contacts.
+        fastrand::seed(0x5EED_0F_A11B_AC4B);
         let mut runner = Runner::new(LIFParams::default(), stdp, net, NeuronModel::Lif, learning);
         #[cfg(feature = "opencl")]
         runner.set_cl(None);
