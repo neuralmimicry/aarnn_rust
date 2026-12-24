@@ -27729,13 +27729,14 @@ impl Runner {
         // start the worker's from the step's stream, as the synchronous path
         // draws from it. When the result lands still depends on the clock.
         let rng_seed = fastrand::get_seed();
+        let threads = morph.evolve_threads_wanted();
 
         std::thread::spawn(move || {
             fastrand::seed(rng_seed);
             let mut morph_local = morph;
-            // Evolve's parallel phases take the evolution pool's threads,
-            // not the ones this and the other networks step on.
-            let res = crate::morphology::run_on_evolve_pool(|| {
+            // Evolve's parallel phases run on a pool of this pass's own, not
+            // on the threads this and the other networks step on.
+            let res = crate::morphology::run_on_evolve_pool(threads, || {
                 morph_local.evolve(
                     &mut evolve,
                     &net_view,
@@ -27762,14 +27763,16 @@ impl Runner {
         }
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
         let net_view = self.build_morpho_net_view(sleep_active);
+        let threads = self.morph.evolve_threads_wanted();
         let morph = &mut self.morph;
         let evolve = &mut self.morpho_evolve;
         #[cfg(feature = "opencl")]
         let cl = self.cl.as_ref();
-        // The step waits for the pass, but other networks keep stepping:
-        // its parallel phases run on the evolution pool, and it draws from
-        // this thread's generator as before.
-        let res = crate::morphology::run_on_evolve_pool(|| {
+        // The step waits for its own pass only. The pass's parallel phases
+        // run on a pool of its own, so other networks' steps never queue
+        // behind them, and this step never waits for another network's
+        // pass. It draws from this thread's generator as before.
+        let res = crate::morphology::run_on_evolve_pool(threads, || {
             morph.evolve(
                 evolve,
                 &net_view,
@@ -35814,8 +35817,8 @@ mod tests {
     }
 
     /// Both evolution paths, on the stepping thread and in the background,
-    /// run `Morphology::evolve` on the evolution pool's threads: never on
-    /// the threads the networks step on.
+    /// run `Morphology::evolve` on `aarnn-morpho-*` threads, a pool of the
+    /// pass's own: never on the threads the networks step on.
     #[test]
     #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
     fn morphology_evolution_runs_on_the_evolution_pool() {

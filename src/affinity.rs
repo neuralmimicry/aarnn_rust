@@ -88,8 +88,10 @@ fn set_next_core() -> Option<usize> {
     }
     let idx = NEXT_CORE.fetch_add(1, Ordering::Relaxed) % cores.len();
     let core = cores.get(idx).cloned()?;
-    // Settle the process figure before this thread narrows its own mask.
+    // Settle the process figures before this thread narrows its own mask.
     let _ = process_parallelism();
+    #[cfg(target_os = "linux")]
+    let _ = process_cpu_set();
     let _ = core_affinity::set_for_current(core);
     Some(core.id)
 }
@@ -130,6 +132,46 @@ pub fn configure_tokio_runtime_affinity(
 pub fn process_parallelism() -> usize {
     static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CPUS.get_or_init(detect_process_parallelism)
+}
+
+/// The process's CPU mask: the main thread's, read once (before any thread
+/// this module pins narrows its own, [`apply_rotating_current_thread`]).
+#[cfg(target_os = "linux")]
+fn process_cpu_set() -> Option<&'static libc::cpu_set_t> {
+    static SET: std::sync::OnceLock<Option<libc::cpu_set_t>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        // SAFETY: `cpu_set_t` is plain data, all zeroes is an empty set, and
+        // the kernel writes at most the size passed.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            (libc::sched_getaffinity(
+                libc::getpid(),
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &mut set,
+            ) == 0)
+                .then_some(set)
+        }
+    })
+    .as_ref()
+}
+
+/// Widens the calling thread's CPU mask to the process's. A new thread
+/// inherits the mask of the thread that spawned it, so a pool started from a
+/// pinned thread (`NM_CORE_AFFINITY_ROTATE`, a GA worker) would otherwise run
+/// on that thread's one core. A no-op off Linux.
+#[allow(dead_code)]
+pub fn widen_current_thread_to_process() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(set) = process_cpu_set() {
+        // SAFETY: `set` is a valid `cpu_set_t` of the size passed; 0 is the
+        // calling thread.
+        let failed =
+            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set) != 0 };
+        if failed {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn detect_process_parallelism() -> usize {
