@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "AARNN MCP server (stdio and streamable HTTP), the shared agent tool registry with scopes, risk classes, approvals and audit, and the plain-English experiment chat over Gail"
+
+[dependencies]
+aarnn-experiment = { path = "../aarnn-experiment" }
+axum = "0.8"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+reqwest = { version = "0.13", features = ["json"] }
+rmcp = { version = "3.15", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time", "macros", "io-std", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+# Serve the in-process mock executor (tests, demos, `aarnn-mcp --mock`).
+mock = ["aarnn-experiment/mock"]
+
+[dev-dependencies]
+aarnn-experiment = { path = "../aarnn-experiment", features = ["mock"] }
+rmcp = { version = "3.15", default-features = false, features = ["server", "client", "transport-io"] }
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[[bin]]
+name = "aarnn-mcp"
+path = "src/bin/aarnn-mcp.rs"
