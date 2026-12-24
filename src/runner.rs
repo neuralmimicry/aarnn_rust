@@ -38268,22 +38268,47 @@ mod tests {
                 net.aarnn_plasticity_w_max = 0.3
             }),
         ];
+        // Every step of this thread takes the serial branches. Otherwise
+        // the choice follows live CPU and free memory, and the two runs could
+        // take different branches at the same step.
+        struct SerialSteps(Option<SimParallelStatus>);
+        impl Drop for SerialSteps {
+            fn drop(&mut self) {
+                FORCED_SIM_PARALLEL.with(|forced| forced.set(self.0));
+            }
+        }
+        let _serial = SerialSteps(
+            FORCED_SIM_PARALLEL.with(|forced| forced.replace(Some(SimParallelStatus::default()))),
+        );
+        // One run of 40 steps, the weights after each. The two runs follow
+        // each other rather than stepping in turn: morphology evolution forms
+        // contacts with draws from this thread's `fastrand` stream, which
+        // `plastic_runner` seeds, so runners stepped in turn took different
+        // draws and formed different contacts.
+        let run = |learning: Learning, tweak: Tweak, device: bool| {
+            let mut runner = plastic_runner(learning, tweak);
+            let initial = weight_bits(&runner);
+            let after_each_step: Vec<Vec<u64>> = (0..40usize)
+                .map(|step| {
+                    let input: Vec<i8> = (0..10).map(|i| i8::from((i + step) % 3 != 0)).collect();
+                    FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(device));
+                    runner.step(Some(&input));
+                    FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(false));
+                    weight_bits(&runner)
+                })
+                .collect();
+            (initial, after_each_step)
+        };
         for (label, learning, tweak) in cases {
-            let mut reference = plastic_runner(learning, tweak);
-            let mut fallback = plastic_runner(learning, tweak);
-            let initial = weight_bits(&reference);
-            for step in 0..40usize {
-                let input: Vec<i8> = (0..10).map(|i| i8::from((i + step) % 3 != 0)).collect();
-                reference.step(Some(&input));
-                FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(true));
-                fallback.step(Some(&input));
-                FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(false));
+            let (initial, reference) = run(learning, tweak, false);
+            let (_, fallback) = run(learning, tweak, true);
+            for (step, (reference, fallback)) in reference.iter().zip(&fallback).enumerate() {
                 assert!(
-                    weight_bits(&reference) == weight_bits(&fallback),
+                    reference == fallback,
                     "{label}: the fallback left the reference at step {step}"
                 );
             }
-            assert_ne!(weight_bits(&reference), initial, "{label}: nothing learned");
+            assert_ne!(reference.last(), Some(&initial), "{label}: nothing learned");
         }
     }
 
