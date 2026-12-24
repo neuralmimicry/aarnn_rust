@@ -508,6 +508,16 @@ mod tests {
         d
     }
 
+    /// These tests write executable scripts and spawn children. A fork in one test while
+    /// another still has its new script open for writing leaks that write descriptor into
+    /// the child until it execs, and an exec of the script in that window fails with
+    /// ETXTBSY (exit 126 through `sh`/`nice`). Run them one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn script(dir: &Path, name: &str, body: &str) {
         let p = dir.join(name);
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -532,6 +542,7 @@ mod tests {
 
     #[test]
     fn slurm_asks_little_runs_only_where_allowed_and_yields() {
+        let _serial = serial();
         let bin = tempdir("slurm");
         let log = bin.join("calls.log");
         script(
@@ -593,6 +604,7 @@ mod tests {
 
     #[test]
     fn slurm_poll_reads_squeue_then_scontrol() {
+        let _serial = serial();
         let bin = tempdir("poll");
         script(&bin, "squeue", "if [ \"$3\" = 1 ]; then echo RUNNING; fi");
         script(
@@ -616,18 +628,32 @@ mod tests {
 
     #[test]
     fn local_runs_one_child_at_a_time() {
+        let _serial = serial();
         let dir = tempdir("local");
         script(&dir, "fake-ames", "sleep 0.3; echo \"$@\"");
         let p = LocalProvider::new(dir.join("fake-ames").display().to_string(), 512);
         let s = spec(&dir);
-        let h = p.submit(&s, &[]).unwrap();
-        assert!(!p.room(512, &BTreeSet::new()).ok);
-        let end = Instant::now() + Duration::from_secs(10);
-        let mut st = p.poll(&h);
-        while st == JobState::Running && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
-            st = p.poll(&h);
-        }
+        // A fork elsewhere in this test binary (an ngspice probe, say) can still hold the
+        // freshly written script open for writing when `nice` execs it, which fails with
+        // ETXTBSY and exit 126. Resubmit on that exit only, a few times.
+        let mut resubmits = 0;
+        let (h, st) = loop {
+            let h = p.submit(&s, &[]).unwrap();
+            assert!(!p.room(512, &BTreeSet::new()).ok);
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut st = p.poll(&h);
+            while st == JobState::Running && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+                st = p.poll(&h);
+            }
+            let text_busy = matches!(&st, JobState::Failed(m) if m.ends_with("status: 126"));
+            if text_busy && resubmits < 3 {
+                resubmits += 1;
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            break (h, st);
+        };
         assert_eq!(st, JobState::Done);
         assert!(
             std::fs::read_to_string(s.dir.join("job.log"))
