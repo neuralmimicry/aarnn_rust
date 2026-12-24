@@ -6589,14 +6589,23 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
 
             if let Some(mut cfg) = preload_cfg {
                 // Hash of the startup bytes, so an orchestrator resending the
-                // same file needs no decode.
+                // same file needs no decode, and their length, so a reload of
+                // another length is known not to be them without a fetch.
                 let preload_raw_fingerprint = preload_snapshot_json
                     .as_ref()
-                    .map(|json| crate::distributed::raw_payload_hash(json.as_bytes()))
+                    .map(|json| {
+                        (
+                            crate::distributed::raw_payload_hash(json.as_bytes()),
+                            json.len() as u64,
+                        )
+                    })
                     .or_else(|| {
-                        serde_json::to_vec(&cfg)
-                            .ok()
-                            .map(|bytes| crate::distributed::raw_payload_hash(&bytes))
+                        serde_json::to_vec(&cfg).ok().map(|bytes| {
+                            (
+                                crate::distributed::raw_payload_hash(&bytes),
+                                bytes.len() as u64,
+                            )
+                        })
                     });
                 if (matches!(args.neuron_model, NeuronModel::Aarnn)
                     || matches!(args.learning, LearningRule::Aarnn))
@@ -6735,9 +6744,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 // `LoadNetwork` of it is applied.
                 let preload_config_fingerprint = preload_raw_fingerprint
                     .filter(|_| !runner.is_import_shell())
-                    .map(|raw| {
+                    .map(|(raw, raw_len)| {
                         crate::distributed::ConfigFingerprint::preloaded(
                             raw,
+                            Some(raw_len),
                             &cfg,
                             preload_snapshot_hash,
                         )
