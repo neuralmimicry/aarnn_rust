@@ -7836,69 +7836,99 @@ impl Runner {
             return;
         }
         let dt = self.lif.dt.max(0.001);
-        // Each cell's compartments are its own: Rayon computes the same.
+        // `syn` holds the separately integrated channels of cells 0..m (their
+        // `curr` excludes that drive); cells m..n carry their drive in `curr`.
+        // Each cell's compartments and channels are its own, so the Rayon
+        // passes run exactly the serial pass's per-cell update.
+        let m = syn.len().min(n);
+        let mut ca = std::mem::take(&mut self.dend_ca_h[layer]);
+        let mut plateau = std::mem::take(&mut self.dend_plateau_h[layer]);
+        let this = &*self;
         #[cfg(feature = "parallel")]
-        if self.par_cells(n)
+        if this.par_cells(n)
             && curr.is_standard_layout()
-            && self.dend_ca_h[layer].is_standard_layout()
-            && self.dend_plateau_h[layer].is_standard_layout()
+            && ca.is_standard_layout()
+            && plateau.is_standard_layout()
         {
             use rayon::prelude::*;
-            let mut ca = std::mem::take(&mut self.dend_ca_h[layer]);
-            let mut plateau = std::mem::take(&mut self.dend_plateau_h[layer]);
-            let this = &*self;
-            let cells = curr.as_slice_mut().expect("contiguous currents")[..n]
+            let (curr_syn, curr_rest) =
+                curr.as_slice_mut().expect("contiguous currents")[..n].split_at_mut(m);
+            let (ca_syn, ca_rest) =
+                ca.as_slice_mut().expect("contiguous calcium")[..n].split_at_mut(m);
+            let (plateau_syn, plateau_rest) =
+                plateau.as_slice_mut().expect("contiguous plateau")[..n].split_at_mut(m);
+            curr_syn
                 .par_iter_mut()
-                .zip(ca.as_slice_mut().expect("contiguous calcium")[..n].par_iter_mut())
-                .zip(plateau.as_slice_mut().expect("contiguous plateau")[..n].par_iter_mut());
-            cells.enumerate().for_each(|(j, ((c, a), p))| {
-                let spec = ActiveDendriteSpec::from_bio(this.hidden_bio_params(layer, j));
-                let (dend_stim, branch_factor) = this.hidden_dendritic_structure_signal(layer, j);
-                let signal = DendriteStructureSignal {
-                    local_stimulus: dend_stim,
-                    branching_gain: branch_factor,
-                };
-                apply_active_dendritic_compartment(c, a, p, dt, spec, signal);
-            });
+                .zip(ca_syn.par_iter_mut())
+                .zip(plateau_syn.par_iter_mut())
+                .zip(syn[..m].par_iter_mut())
+                .enumerate()
+                .for_each(|(j, (((c, a), p), channels))| {
+                    this.active_dendrite_cell(layer, j, dt, c, a, p, Some(channels));
+                });
+            curr_rest
+                .par_iter_mut()
+                .zip(ca_rest.par_iter_mut())
+                .zip(plateau_rest.par_iter_mut())
+                .enumerate()
+                .for_each(|(k, ((c, a), p))| {
+                    this.active_dendrite_cell(layer, m + k, dt, c, a, p, None);
+                });
             self.dend_ca_h[layer] = ca;
             self.dend_plateau_h[layer] = plateau;
             return;
         }
         for j in 0..n {
-            let bio = self.hidden_bio_params(layer, j);
-            let spec = ActiveDendriteSpec::from_bio(bio);
-            let (dend_stim, branch_factor) = self.hidden_dendritic_structure_signal(layer, j);
-            let structure = DendriteStructureSignal {
-                local_stimulus: dend_stim,
-                branching_gain: branch_factor,
-            };
-            if let Some(c) = syn.get_mut(j) {
-                let v = self.v_h[layer].get(j).copied().unwrap_or(0.0);
-                let drive = curr[j] + c.rest_equivalent_net(v);
-                if let Some(gain) = crate::aarnn::dynamics::update_active_dendritic_compartment(
-                    drive,
-                    &mut self.dend_ca_h[layer][j],
-                    &mut self.dend_plateau_h[layer][j],
-                    dt,
-                    spec,
-                    structure,
-                ) {
-                    let quarter = 1.0 + 0.25 * (gain - 1.0);
-                    curr[j] *= if curr[j] >= 0.0 { gain } else { quarter };
-                    c.exc *= gain;
-                    c.g_nmda *= gain;
-                    c.inh *= quarter;
-                }
-                continue;
-            }
-            apply_active_dendritic_compartment(
-                &mut curr[j],
-                &mut self.dend_ca_h[layer][j],
-                &mut self.dend_plateau_h[layer][j],
+            this.active_dendrite_cell(
+                layer,
+                j,
                 dt,
-                spec,
-                structure,
+                &mut curr[j],
+                &mut ca[j],
+                &mut plateau[j],
+                syn.get_mut(j),
             );
+        }
+        self.dend_ca_h[layer] = ca;
+        self.dend_plateau_h[layer] = plateau;
+    }
+
+    /// One hidden cell's active dendritic compartment. A cell whose synaptic
+    /// channels are integrated separately is driven by its current plus the
+    /// channels' rest-equivalent net drive, and the plateau gain scales the
+    /// excitatory channels (inhibition by a quarter of it); any other cell is
+    /// driven by its current alone.
+    #[allow(clippy::too_many_arguments)]
+    fn active_dendrite_cell(
+        &self,
+        layer: usize,
+        j: usize,
+        dt: f64,
+        curr: &mut f64,
+        calcium: &mut f64,
+        plateau: &mut f64,
+        channels: Option<&mut crate::aarnn::dynamics::SynapticChannels>,
+    ) {
+        let spec = ActiveDendriteSpec::from_bio(self.hidden_bio_params(layer, j));
+        let (dend_stim, branch_factor) = self.hidden_dendritic_structure_signal(layer, j);
+        let structure = DendriteStructureSignal {
+            local_stimulus: dend_stim,
+            branching_gain: branch_factor,
+        };
+        let Some(c) = channels else {
+            apply_active_dendritic_compartment(curr, calcium, plateau, dt, spec, structure);
+            return;
+        };
+        let v = self.v_h[layer].get(j).copied().unwrap_or(0.0);
+        let drive = *curr + c.rest_equivalent_net(v);
+        if let Some(gain) = crate::aarnn::dynamics::update_active_dendritic_compartment(
+            drive, calcium, plateau, dt, spec, structure,
+        ) {
+            let quarter = 1.0 + 0.25 * (gain - 1.0);
+            *curr *= if *curr >= 0.0 { gain } else { quarter };
+            c.exc *= gain;
+            c.g_nmda *= gain;
+            c.inh *= quarter;
         }
     }
 
@@ -45674,6 +45704,80 @@ mod tests {
                 heavy_neuron_threshold: 1,
                 matrix_ops_threshold: usize::MAX,
             }
+        }
+
+        /// The active dendritic compartments compute on Rayon exactly what
+        /// they compute serially, for cells whose synaptic channels are
+        /// integrated separately (`curr` excludes that drive, as under
+        /// separate integration) and for cells driven by `curr` alone. The
+        /// plateau engages on the channel drive of a cell whose current is 0:
+        /// the Rayon pass once fed only `curr` and left every large layer's
+        /// plateau inert.
+        #[test]
+        fn active_dendrites_on_rayon_match_serial_with_separate_channels() {
+            use crate::aarnn::dynamics::SynapticChannels;
+            let build = || {
+                let mut net = NetworkConfig::default();
+                net.growth_enabled = true;
+                net.num_hidden_per_layer_initial = 8;
+                net.brain_regions.clear();
+                net.neuron_types.clear();
+                net.clumping_design = crate::config::ClumpingDesign::None;
+                net.aarnn_bio.dendritic_active_enabled = true;
+                net.aarnn_bio.dendritic_ca_influx_gain = 1.0;
+                net.aarnn_bio.dendritic_plateau_threshold = 0.0;
+                net.aarnn_bio.dendritic_plateau_gain = 1.0;
+                Runner::new(
+                    LIFParams::default(),
+                    STDPParams::default(),
+                    net,
+                    NeuronModel::Aarnn,
+                    Learning::Aarnn,
+                )
+            };
+            let mut serial = build();
+            let mut parallel = build();
+            let n = serial.dend_ca_h[0].len();
+            assert!(n >= 3, "need a few hidden cells, got {n}");
+            let m = n - 1;
+            let channels: Vec<SynapticChannels> = (0..m)
+                .map(|j| SynapticChannels {
+                    exc: 0.5 + 0.1 * j as f64,
+                    g_nmda: 0.002 * j as f64,
+                    e_nmda: 0.0,
+                    inh: 0.05 * (j % 3) as f64,
+                })
+                .collect();
+            let currents: Vec<f64> = (0..n).map(|j| if j < m { 0.0 } else { 1.0 }).collect();
+            let (mut curr_s, mut syn_s) = (Array1::from_vec(currents.clone()), channels.clone());
+            let (mut curr_p, mut syn_p) = (Array1::from_vec(currents), channels.clone());
+            {
+                let _serial = ForcedParallelism::set(all_serial());
+                assert!(!serial.par_cells(n));
+                for _ in 0..5 {
+                    serial.apply_active_dendritic_compartments_layer(0, &mut curr_s, &mut syn_s);
+                }
+            }
+            {
+                let _parallel = ForcedParallelism::set(neuron_branches_parallel());
+                assert!(parallel.par_cells(n));
+                for _ in 0..5 {
+                    parallel.apply_active_dendritic_compartments_layer(0, &mut curr_p, &mut syn_p);
+                }
+            }
+            assert_eq!(curr_s, curr_p);
+            assert_eq!(syn_s, syn_p);
+            assert_eq!(serial.dend_ca_h[0], parallel.dend_ca_h[0]);
+            assert_eq!(serial.dend_plateau_h[0], parallel.dend_plateau_h[0]);
+            assert!(
+                parallel.dend_plateau_h[0][0] > 0.0,
+                "plateau inert on channel drive"
+            );
+            assert!(
+                syn_p[0].exc > channels[0].exc,
+                "plateau gain not applied to the channels"
+            );
+            assert!(curr_p[m] > 1.0, "a current-driven cell is boosted too");
         }
 
         fn drive(step: usize, n: usize) -> Vec<i8> {
