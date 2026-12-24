@@ -2786,6 +2786,62 @@ fn apply_admitted_control(
     }
 }
 
+/// How often a network logs a summary of the AER sensory frames it consumed.
+const AER_FRAME_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A line per consumed AER sensory frame (`NM_LOG_AER_FRAMES=1`, for
+/// debugging). Off by default: the line is written on every step under the
+/// network write lock, and a slow stdout reader would stall the step.
+fn aer_frame_debug_log() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("NM_LOG_AER_FRAMES").unwrap_or(false))
+}
+
+/// Rate-limited log of the AER sensory frames one network consumed: the
+/// first frame, then at most one summary per [`AER_FRAME_LOG_INTERVAL`].
+#[derive(Default)]
+struct AerFrameLog {
+    first_logged: bool,
+    window_start: Option<std::time::Instant>,
+    frames: u64,
+    input_spikes: u64,
+}
+
+impl AerFrameLog {
+    fn consumed(
+        &mut self,
+        network_id: &str,
+        sequence: u64,
+        input_spikes: usize,
+        runner_step: usize,
+    ) {
+        if aer_frame_debug_log() || !self.first_logged {
+            let level = if self.first_logged { "debug" } else { "info" };
+            self.first_logged = true;
+            nm_log!(
+                "[{level}] consumed AER sensory frame network={network_id} sequence={sequence} input_spikes={input_spikes} runner_step={runner_step}"
+            );
+            return;
+        }
+        let now = std::time::Instant::now();
+        let window_start = *self.window_start.get_or_insert(now);
+        self.frames += 1;
+        self.input_spikes += input_spikes as u64;
+        let window = now.duration_since(window_start);
+        if window >= AER_FRAME_LOG_INTERVAL {
+            nm_log!(
+                "[info] consumed AER sensory frames network={network_id} frames={} input_spikes={} last_sequence={sequence} runner_step={runner_step} window_s={:.1}",
+                self.frames,
+                self.input_spikes,
+                window.as_secs_f64()
+            );
+            self.frames = 0;
+            self.input_spikes = 0;
+            self.window_start = Some(now);
+        }
+    }
+}
+
 /// Pause a playing network because memory stayed critical. Its state stays
 /// in memory and it is marked so the pacer can start it again later.
 fn pause_for_resources(net: &mut ManagedNetwork, reason: &str) {
@@ -18035,7 +18091,10 @@ impl DistributedNode {
             NetworkSnapshotRequest {
                 network_id: refresh.network_id.clone(),
                 cut_epoch: 0,
-                compact_json: false,
+                // Several times smaller than pretty JSON on the wire and in
+                // memory at both ends. An owner on an older version may
+                // still send pretty JSON; the decode accepts either.
+                compact_json: true,
                 pause_for_handoff: false,
             },
             &sender,
@@ -27657,6 +27716,7 @@ impl DistributedNode {
         // never lower its biological depth. Raises still apply.
         let mut load_hold = LoadDepthHold::default();
         let mut last_load_hold_log: Option<std::time::Instant> = None;
+        let mut aer_frame_log = AerFrameLog::default();
         let mut last_split_log: Option<std::time::Instant> = None;
         let step_watch = crate::step_watch::register(&network_id);
         // Lock-step under routed delivery: the layers this host is sent, as
@@ -28101,12 +28161,11 @@ impl DistributedNode {
                 consumed_sensory_identity.as_ref(),
                 external_sensory.as_ref(),
             ) {
-                nm_log!(
-                    "[info] consumed AER sensory frame network={} sequence={} input_spikes={} runner_step={}",
-                    net.id,
+                aer_frame_log.consumed(
+                    &net.id,
                     identity.sequence,
                     sensory.iter().filter(|&&spike| spike != 0).count(),
-                    net.runner.t
+                    net.runner.t,
                 );
             }
 
@@ -40236,6 +40295,73 @@ mod tests {
             assert_eq!(streamed.step, 42);
         }
         assert_eq!(node.snapshot_export_gate.available_permits(), 1);
+    }
+
+    /// Q4 (F13): warm refreshes ask for compact JSON. During a rolling
+    /// restart an owner on an older version may send pretty JSON instead,
+    /// so the receiver must rebuild the same warm copy from either form.
+    #[tokio::test]
+    async fn a_warm_refresh_rebuilds_the_same_copy_from_compact_or_pretty_json() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("owner".to_owned(), false);
+        let (_, json) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp).unwrap();
+        node.handle_command(load_command(
+            "alpha",
+            json.into_bytes(),
+            vec![0, 1],
+            Vec::new(),
+            1,
+        ))
+        .await;
+        let net_arc = node
+            .state
+            .read()
+            .await
+            .networks
+            .get("alpha")
+            .cloned()
+            .expect("network loaded");
+        let (parameters, owner_step) = {
+            let mut net = net_arc.write().await;
+            for _ in 0..8 {
+                net.runner.step(None);
+            }
+            (runner_parameters(&net.runner), net.runner.t as u64)
+        };
+        let mut rebuilt = Vec::new();
+        for compact_json in [true, false] {
+            let request = Request::new(NetworkSnapshotRequest {
+                network_id: "alpha".to_owned(),
+                cut_epoch: 0,
+                compact_json,
+                ..Default::default()
+            });
+            let mut stream = node
+                .stream_network_snapshot(request)
+                .await
+                .expect("export")
+                .into_inner();
+            let mut assembler = crate::snapshot_transfer::SnapshotChunkAssembler::default();
+            while let Some(chunk) = tokio_stream::StreamExt::next(&mut stream).await {
+                assembler
+                    .push(chunk.expect("frame"))
+                    .expect("frame accepted");
+            }
+            let snapshot_json = assembler.finish().expect("transfer verifies").snapshot_json;
+            assert_eq!(
+                snapshot_json.contains('\n'),
+                !compact_json,
+                "compact {compact_json}"
+            );
+            let (runner, step) = build_warm_copy_runner(parameters, "owner", snapshot_json)
+                .expect("warm copy builds");
+            // The rebuilt copy's complete state, as a snapshot.
+            let state = serde_json::to_string(&runner.snapshot()).expect("snapshot");
+            rebuilt.push((step, state));
+        }
+        assert_eq!(rebuilt[0].0, owner_step);
+        assert_eq!(rebuilt[0], rebuilt[1], "compact and pretty copies differ");
     }
 
     /// Review of PR-6, finding 1: a streamed export whose request is
