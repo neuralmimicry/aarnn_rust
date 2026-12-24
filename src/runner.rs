@@ -5981,6 +5981,36 @@ struct MorphoAsyncResult {
     res: EvolutionResult,
 }
 
+/// Records `morphology/evolve/background_pass`, the time from the step that
+/// started a background pass, when dropped: when the pass ends, panics
+/// included. With the evolve phases' timings it shows whether passes wait or
+/// grow long. Each pass is then counted once more, as applied, discarded or
+/// failed, unless its network was dropped first.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+struct BackgroundPassTimer(std::time::Instant);
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl Drop for BackgroundPassTimer {
+    fn drop(&mut self) {
+        crate::obs::Metrics::global().record("morphology/evolve/background_pass", self.0.elapsed());
+    }
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+thread_local! {
+    /// Failed background passes the runners on this thread noticed.
+    static BACKGROUND_FAILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a background pass that ended without a result (it panicked):
+/// `morphology/evolve/background_failed`.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn note_background_pass_failed() {
+    crate::obs::Metrics::global().increment("morphology/evolve/background_failed");
+    #[cfg(test)]
+    BACKGROUND_FAILED.with(|failed| failed.set(failed.get() + 1));
+}
+
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 fn parse_rt_env_bool(name: &str) -> Option<bool> {
     match std::env::var(name)
@@ -27687,7 +27717,10 @@ impl Runner {
             Ok(done) => Some(done),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
+                // The pass panicked (or was dropped unrun): it is counted
+                // beside the applied and discarded ones.
                 nm_log!("[warn] morphology async worker disconnected before delivering result");
+                note_background_pass_failed();
                 self.morpho_async_rx = None;
                 None
             }
@@ -27734,11 +27767,15 @@ impl Runner {
         // draws from it. When the result lands still depends on the clock.
         let rng_seed = fastrand::get_seed();
         let threads = morph.evolve_threads_wanted();
-        let started = std::time::Instant::now();
+        let timed = BackgroundPassTimer(std::time::Instant::now());
 
         // The pass runs as a job of an evolution pool of its own, not on the
         // threads this and the other networks step on.
         crate::morphology::spawn_on_evolve_pool(threads, move || {
+            // Bound in this order so that, on unwind, the pass is counted
+            // before its sender goes and the runner sees it fail.
+            let sender = tx;
+            let timer = timed;
             fastrand::seed(rng_seed);
             let mut morph_local = morph;
             let res = morph_local.evolve(
@@ -27749,11 +27786,8 @@ impl Runner {
                 #[cfg(feature = "opencl")]
                 cl.as_ref(),
             );
-            // From the step that started it: with the evolve phases'
-            // timings, it shows whether passes wait or grow long.
-            crate::obs::Metrics::global()
-                .record("morphology/evolve/background_pass", started.elapsed());
-            let _ = tx.send(MorphoAsyncResult {
+            drop(timer);
+            let _ = sender.send(MorphoAsyncResult {
                 seq,
                 morph: morph_local,
                 evolve,
@@ -35871,6 +35905,35 @@ mod tests {
                 .is_some_and(|name| name.starts_with("aarnn-morpho-")),
             "evolved on {threads:?}"
         );
+    }
+
+    /// A background pass that panics delivers no result. The runner counts
+    /// it as failed (background_pass = applied + discarded + failed), stops
+    /// waiting for it and keeps its own state.
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn a_background_pass_that_panics_is_counted_as_failed() {
+        let mut runner = mk_aarnn_growth_runner();
+        let before = runner.morpho_evolve_state();
+        let failed = BACKGROUND_FAILED.with(std::cell::Cell::get);
+        let (tx, rx) = mpsc::sync_channel::<MorphoAsyncResult>(1);
+        runner.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        // As the pass in spawn_morpho_evolution_async holds its sender.
+        crate::morphology::spawn_on_evolve_pool(2, move || {
+            let _tx = tx;
+            panic!("a background pass fails");
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while runner.morpho_async_rx.is_some() && std::time::Instant::now() < deadline {
+            runner.apply_ready_morpho_async_result();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            runner.morpho_async_rx.is_none(),
+            "the runner stopped waiting"
+        );
+        assert_eq!(BACKGROUND_FAILED.with(std::cell::Cell::get), failed + 1);
+        assert_eq!(runner.morpho_evolve_state(), before);
     }
 
     fn mk_runner_with_two_biological_areas() -> Runner {
