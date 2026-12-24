@@ -3091,8 +3091,15 @@ start_remote_cluster_runtime() {
         exit 1
     }
 
+    # The distributed gRPC plane refuses remote callers that hold no cluster
+    # credential (AARNN_RUST-G03). This launcher spreads one cluster over
+    # LAN hosts it trusts, so it opts into the explicit lab-network mode for
+    # the processes it starts. Use a shared NM_ORCHESTRATOR_BEARER_TOKEN in
+    # each host's environment instead for anything beyond a trusted LAN.
+    echo "Remote cluster processes run with NM_INSECURE_TRUSTED_NETWORK=1 (trusted LAN only)."
     local orch_cmd=(
         env
+        "NM_INSECURE_TRUSTED_NETWORK=1"
         "NM_DISTRIBUTE_STARTUP_SNAPSHOT=${DISTRIBUTE_STARTUP_SNAPSHOT/auto/1}"
         "NM_DISTRIBUTED_AUTOSTART=$DISTRIBUTED_AUTOSTART"
         "NM_ORCHESTRATOR_NETWORK_SPECS=$orch_specs_json"
@@ -3152,7 +3159,8 @@ start_remote_cluster_runtime() {
         local node_weight
         node_weight="$(remote_weight_for_host "$host")"
         local node_cmd=(
-            env "NM_CAPACITY_MULTIPLIER=$node_weight" "NM_PRELOAD_NODE_NETWORK=$PRELOAD_NODE_NETWORK" \
+            env "NM_INSECURE_TRUSTED_NETWORK=1" \
+                "NM_CAPACITY_MULTIPLIER=$node_weight" "NM_PRELOAD_NODE_NETWORK=$PRELOAD_NODE_NETWORK" \
                 "NM_REALTIME_IPC=$REALTIME_IPC" \
                 "NM_REALTIME_DISABLE_GROWTH=$REALTIME_DISABLE_GROWTH" \
                 "NM_REALTIME_DISABLE_MORPHO=$REALTIME_DISABLE_MORPHO" \
@@ -3173,7 +3181,8 @@ start_remote_cluster_runtime() {
             node_cmd+=(--node-id "$worker_id")
         fi
         if [ -n "$remote_workspace_bindings_json" ]; then
-            node_cmd=("env" "NM_CAPACITY_MULTIPLIER=$node_weight" "NM_PRELOAD_NODE_NETWORK=$PRELOAD_NODE_NETWORK" \
+            node_cmd=("env" "NM_INSECURE_TRUSTED_NETWORK=1" \
+                "NM_CAPACITY_MULTIPLIER=$node_weight" "NM_PRELOAD_NODE_NETWORK=$PRELOAD_NODE_NETWORK" \
                 "NM_REALTIME_IPC=$REALTIME_IPC" \
                 "NM_REALTIME_DISABLE_GROWTH=$REALTIME_DISABLE_GROWTH" \
                 "NM_REALTIME_DISABLE_MORPHO=$REALTIME_DISABLE_MORPHO" \

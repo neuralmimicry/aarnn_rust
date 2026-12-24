@@ -33,6 +33,7 @@ mod central_backup;
 mod checkpoint_transfer;
 #[cfg(feature = "opencl")]
 mod cl_compute;
+mod cluster_auth;
 mod cluster_lock;
 mod cluster_snapshot;
 mod config;
@@ -613,7 +614,7 @@ struct Cli {
     orchestrator_addr: Option<String>,
 
     /// Bearer token for authenticated remote orchestrator gRPC control/status calls.
-    /// Falls back to NM_ORCHESTRATOR_BEARER_TOKEN when omitted.
+    /// Falls back to NM_ORCHESTRATOR_BEARER_TOKEN (else NM_MANAGEMENT_BEARER_TOKEN) when omitted.
     #[arg(long)]
     orchestrator_bearer_token: Option<String>,
 
@@ -3151,10 +3152,12 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
         })?;
 
     let rt = tokio::runtime::Runtime::new()?;
+    // The same cluster bearer the distributed listener checks
+    // (NM_ORCHESTRATOR_BEARER_TOKEN, else NM_MANAGEMENT_BEARER_TOKEN).
     let bearer_token = args
         .orchestrator_bearer_token
         .clone()
-        .or_else(|| std::env::var("NM_ORCHESTRATOR_BEARER_TOKEN").ok())
+        .or_else(crate::cluster_auth::cluster_bearer_token)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .map(|value| {
@@ -7141,6 +7144,20 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         crate::management::configured_grpc_server_tls().map_err(|error| anyhow::anyhow!(error))?;
     crate::distributed::validate_live_causal_transport_config(&node_id)
         .map_err(|error| anyhow::anyhow!(error))?;
+    // AARNN_RUST-G03: remote DistributedNeuromorphic callers need mTLS or the
+    // shared cluster bearer; with neither, only same-host callers are served
+    // unless NM_INSECURE_TRUSTED_NETWORK=1. See `cluster_auth`.
+    let cluster_auth = std::sync::Arc::new(crate::cluster_auth::ClusterAuthPolicy::from_env(
+        grpc_tls.is_some(),
+    ));
+    match cluster_auth.mode() {
+        crate::cluster_auth::ClusterAuthMode::InsecureTrustedNetwork
+        | crate::cluster_auth::ClusterAuthMode::BearerNotEnforced(_)
+        | crate::cluster_auth::ClusterAuthMode::LoopbackOnly => {
+            nm_err!("[warn] {}", cluster_auth.describe())
+        }
+        _ => nm_log!("[info] {}", cluster_auth.describe()),
+    }
     let checkpoint_transfer_service =
         crate::checkpoint_transfer::StableCheckpointTransferService::from_env(node_id.clone())
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -7178,8 +7195,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     }
                 };
                 let server = crate::distributed::configure_grpc_server(builder)
-                    .add_service(crate::distributed::distributed_grpc_service(
-                        node_clone.clone(),
+                    .add_service(crate::cluster_auth::ClusterAuthService::new(
+                        crate::distributed::distributed_grpc_service(node_clone.clone()),
+                        cluster_auth.clone(),
                     ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
@@ -7212,8 +7230,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     None => Server::builder(),
                 };
                 let server = crate::distributed::configure_grpc_server(builder)
-                    .add_service(crate::distributed::distributed_grpc_service(
-                        node_clone.clone(),
+                    .add_service(crate::cluster_auth::ClusterAuthService::new(
+                        crate::distributed::distributed_grpc_service(node_clone.clone()),
+                        cluster_auth.clone(),
                     ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
@@ -7231,8 +7250,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             #[cfg(not(feature = "management_v1"))]
             let result = {
                 let server = crate::distributed::configure_grpc_server(Server::builder())
-                    .add_service(crate::distributed::distributed_grpc_service(
-                        node_clone.clone(),
+                    .add_service(crate::cluster_auth::ClusterAuthService::new(
+                        crate::distributed::distributed_grpc_service(node_clone.clone()),
+                        cluster_auth.clone(),
                     ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
@@ -7363,6 +7383,8 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             resolved_advertise_addr(args).unwrap_or_else(|| args.grpc_addr.clone());
         let mut orchestrator_endpoints = configured_orchestrator_endpoints(args);
         let configured_endpoints = orchestrator_endpoints.clone();
+        // NM_INSECURE_TRUSTED_NETWORK does not widen a configured endpoint
+        // list (see `discovery_admissible`); only this explicit flag does.
         let accept_unlisted_discovery =
             std::env::var("NM_DISCOVERY_ACCEPT_UNLISTED").is_ok_and(|value| {
                 matches!(
@@ -7465,25 +7487,18 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 }
 
                 if connected.is_none() {
+                    // Only admissible beacons are returned: a configured
+                    // endpoint, or a beacon signed with this node's cluster
+                    // bearer when none is configured (AARNN_RUST-G03).
                     match tokio::time::timeout(
                         discovery_window,
-                        DistributedNode::discover_orchestrator(),
+                        DistributedNode::discover_orchestrator(
+                            &configured_endpoints,
+                            accept_unlisted_discovery,
+                        ),
                     )
                     .await
                     {
-                        Ok(Ok(discovered))
-                            if !crate::distributed::discovered_orchestrator_admissible(
-                                &configured_endpoints,
-                                &discovered,
-                                accept_unlisted_discovery,
-                            ) =>
-                        {
-                            nm_err!(
-                                "[warn] Ignoring discovered orchestrator {} because it is not one of the configured endpoints {:?} (set NM_DISCOVERY_ACCEPT_UNLISTED=1 to allow)",
-                                discovered,
-                                configured_endpoints
-                            );
-                        }
                         Ok(Ok(discovered)) => {
                             let discovered = normalize_runtime_url(&discovered);
                             if !orchestrator_endpoints.contains(&discovered) {
