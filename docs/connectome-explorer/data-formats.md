@@ -2,11 +2,13 @@
 
 All records are JSON, published as immutable content-addressed objects (`objects/sha256/ab/<rest>`). A named record binds once; a name bound to a different hash is a conflict. Every record carries a schema or `schema_version`.
 
+Objects are written and read streamed: a writer hashes the bytes as it writes them to `tmp/`, fsyncs, renames the file into place by its hash and reads it back to verify. An object up to 1 GiB (`MAX_OBJECT_BYTES`) is read whole; a larger one, up to 64 GiB (`MAX_STREAMED_OBJECT_BYTES`), is parsed from a stream hashed as it is read and refused unless the hash matches. Every object stays one file, so workers still read a snapshot by its path. A complete connectome needs this: the complete BANC v888 sparse document is 1.47 GB and its topology object 2.6 GB.
+
 ## Identity
 
 - **Stable IDs.** Neuron IDs are the source's names: `connectome_labels.{sensory,hidden,output}_nodes`, or the `id` of the sparse interchange. They are always carried as strings, so integer dataset IDs such as FlyWire root IDs (around 7.2e17) never pass through a float. The sparse importer rejects float IDs.
 - **Dense index.** A neuron's dense index (`role`, `dense`) is generation-bound and is never used as identity across a lowering. Lowering publishes an explicit `Mapping`.
-- **Synapse IDs.** `pre->post`, with `:gap` appended for electrical synapses.
+- **Synapse IDs.** `pre->post`, with `:gap` appended for electrical synapses of a compiled (native) source and `:mod` for modulatory synapses.
 - **Trace neurons.** Trace events carry the global index into the source topology's neuron list, in the order sensory, hidden, output, for topology generation 1.
 
 ## Native AARNN snapshot (`--format aarnn-snapshot`)
@@ -33,8 +35,9 @@ Only single-hidden-layer snapshots are lowered. A snapshot with `runtime_state` 
               "source_files": [{"path": "...", "sha256": "..."}]},
   "units": {"weight": "aarnn-native | synapse-count", "delay": "ticks"},
   "neurons": [{"id": "720575940612345678", "role": "sensory|hidden|output", "type": "Exc",
-               "region": "...", "position": [x, y, z], "position_kind": "measured|inferred|procedural|unknown"}],
-  "edges": [{"pre": "id", "post": "id", "weight": 1.0, "count": 12, "sign": 1, "class": "chemical|electrical", "delay_ticks": 1}],
+               "region": "...", "position": [x, y, z], "position_kind": "measured|inferred|procedural|unknown",
+               "transmitter": "acetylcholine"}],
+  "edges": [{"pre": "id", "post": "id", "weight": 1.0, "count": 12, "sign": 1, "class": "chemical|electrical|modulatory", "delay_ticks": 1}],
   "dynamics": {
     "cell_types": {"Exc": {"izh_preset": "RS", "graded_enabled": false}},
     "weight_conversion": "explicit-weight | count-sign-scale", "scale": 0.1,
@@ -44,8 +47,15 @@ Only single-hidden-layer snapshots are lowered. A snapshot with `runtime_state` 
 }
 ```
 
-- **Unknown fields.** Unknown top-level and manifest fields are rejected.
-- **Allocation budget.** Sizes are checked against the import budget before anything is allocated. There is no dense all-pairs matrix until a network is compiled for execution, and compilation is refused when it would exceed the budget.
+- **Unknown fields.** Unknown top-level and manifest fields are rejected. Neuron and edge objects are read loosely: fields the explorer does not use (a converter's annotations) are ignored.
+- **Streaming and budgets.** `explorer import --format sparse` never holds the document as one JSON value. It reads the file once as a stream: each neuron and edge is parsed, checked and reduced as it is read, and the reader stops with `budget-exhausted` at the first neuron past `IMPORT_MAX_NEURONS` (1,000,000) or edge past `IMPORT_MAX_EDGES` (200,000,000), before anything is stored. The fields may come in any order; edges read before their neurons are resolved at the end. The bytes read are hashed on the way, and the raw object is stored by a streamed copy that must have the same hash. There is no dense all-pairs matrix until a network is compiled for execution. Compilation writes the dense matrices straight from sorted rows to the store, so the import's peak does not grow with them; it is declined (the source is structural-only, with the reason in `limitations`) past `DENSE_SNAPSHOT_MAX_BYTES` = 1 GiB of `8 x (H x S + 2 x H x H + O x H)` bytes, about 8,190 hidden cells. That limit is set by reading the snapshot back: analysis, lesion and optimisation load it as one JSON value, measured at 6.5 x the dense size (6.7 GB at 8,000 hidden cells), and the written snapshot (0.63 x) stays within the store's whole-object read. Measured on the complete BANC release (1.47 GB document, 188,508 neurons, 13,620,865 edges): the import holds every neuron and synapse, structural-only, at a 2.96 GB peak RSS in 3 min 4 s.
+- **Transmitter tag** (`neurons[].transmitter`, optional). The cell's transmitter (for example `dopamine`), kept in the topology (`Neuron.transmitter`).
+- **Modulatory edges** (`class = "modulatory"`). A synapse of a modulatory transmitter (the fly monoamines dopamine, serotonin, octopamine and tyramine act through metabotropic receptors and partly by volume transmission; they are not fast synapses). It has a `count` (and the `transmitter`) but no `sign`; under `count-sign-scale` its weight is the unsigned strength `count x scale`. What the explorer and runtime do with it today:
+  - the explorer keeps it in the topology as class `modulatory` (synapse ID `pre->post:mod`, counted in the summary's `modulatory`), so the import holds every synapse;
+  - it is not compiled into the native snapshot: no `w_in`, `w_hh_rec`, `w_out` or `w_gap` entry, so it drives no fast current, and it is not a GNAT edge (GNAT reads chemical synapses) and cannot be lesioned as a synapse (no native slot);
+  - the native runner has no per-synapse modulator release. It has global dopamine, serotonin, noradrenaline and acetylcholine pools, and `classify_modulatory_cell` puts a cell into a pool by its type name (`dopamin`, `serotonin`, `octopamin` and `tyramin` match; octopamine and tyramine go to the noradrenaline pool). A compiled import keeps the transmitter in the type name (`IN:dopamine`), but compilation turns `aarnn_neuromod_env_enabled` off, so these cells' spikes do not move the pools unless `net_overrides` turns it on; even then only their firing matters, not their synapses' targets;
+  - a limitation records how many modulatory synapses the source has and that they are not compiled.
+- **Passive cells.** A cell type may declare a graded, non-spiking membrane (`graded_enabled = true` with `graded_*` parameters in `dynamics.cell_types`); `aarnn-connectome-import` uses this for non-neurons (glia, trachea, `not_a_neuron`), which AARNN does not model as spiking neurons. Such a cell never spikes; it keeps every synapse of the source, and when it is depolarised its synapses carry graded release under its transmitter's sign (provisional when the transmitter is unknown). AARNN has no glia model (astrocyte Ca2+, gliotransmission, K+ buffering), so this is a placeholder; the converter records it, with its reason, on each cell (`passive`), in the ledger and in the report.
 - **Unknown values.** Unknown weights or signs are kept as unknown (NaN): the source is structural-only, and those edges create no GNAT edges.
 - **Executable sources.** With `dynamics`, and no unknown weights, the document is compiled to a native snapshot and is executable (`declared-cold-start`). Compilation applies:
   - the designed-circuit network overrides of `scripts/aarnn_circuit.py::_net`;

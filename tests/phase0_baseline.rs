@@ -67,7 +67,8 @@ fn standalone_digest(fixture: &StandaloneFixture) -> String {
         &sensory,
         NeuronModel::Lif,
         Learning::Stdp,
-    );
+    )
+    .expect("a LIF network runs in batch mode");
 
     let mut bytes = Vec::new();
     append_u64(&mut bytes, fixture.seed);

@@ -1941,6 +1941,12 @@ enum SimControl {
     ),
     ImportNetwork(String),
     ImportNetworkWithReply(String, std::sync::mpsc::Sender<Result<(), String>>),
+    /// Import the snapshot file at the path through a buffered reader
+    /// (`Runner::import_network_file`), never as one string.
+    ImportNetworkFileWithReply(
+        std::path::PathBuf,
+        std::sync::mpsc::Sender<Result<(), String>>,
+    ),
     SetStdpEta(f64),
     BindIpc(String, usize, usize),
     SetIpcNeuronsPerValue(usize),
@@ -2541,6 +2547,8 @@ fn merge_cluster_snapshot_projection(
     merged.w_out = owner_snapshot(output_layer).w_out.clone();
     merged.p_out = owner_snapshot(output_layer).p_out.clone();
     merged.layer_range = None;
+    // The synapse counts of the matrices merged from the owners.
+    merged.present_synapses = Some(crate::runner::PresentSynapses::of_snapshot(&merged));
 
     #[cfg(feature = "growth3d")]
     {
@@ -2664,6 +2672,7 @@ enum ImportKind {
     NeuroML,
     PyNN,
     Nir,
+    Sonata,
 }
 
 #[cfg(feature = "ui")]
@@ -5114,6 +5123,7 @@ impl App {
                                 | SimControl::ResizeOutput(..)
                                 | SimControl::ImportNetwork(..)
                                 | SimControl::ImportNetworkWithReply(..)
+                                | SimControl::ImportNetworkFileWithReply(..)
                                 | SimControl::SetFeedback(..)
                                 | SimControl::SetStdpEta(..)
                         ) {
@@ -5147,7 +5157,9 @@ impl App {
                                 }
                             }
                             SimControl::ApplyConfig(cfg) => {
-                                sim_write_spin!(sim_runner).apply_config(cfg);
+                                // A refused configuration is logged by
+                                // `apply_config`; the runner keeps its own.
+                                let _ = sim_write_spin!(sim_runner).apply_config(cfg);
                             }
                             SimControl::SetModel(m) => {
                                 sim_write_spin!(sim_runner).set_model(m);
@@ -5173,8 +5185,14 @@ impl App {
                                 sim_write_spin!(sim_runner).feedback_enabled = f;
                             }
                             SimControl::RecreateRunner(lif, stdp, net, model, learning) => {
-                                *sim_write_spin!(sim_runner) =
-                                    Runner::new(lif, stdp, net, model, learning);
+                                // A network this model cannot run is refused
+                                // (logged); the running network stays.
+                                match Runner::try_new(lif, stdp, net, model, learning) {
+                                    Ok(runner) => *sim_write_spin!(sim_runner) = runner,
+                                    Err(e) => {
+                                        nm_err!("[error] network not recreated: {e:#}");
+                                    }
+                                }
                             }
                             SimControl::ImportNetwork(json) => {
                                 let _ = sim_write_spin!(sim_runner).import_network_json(&json);
@@ -5184,6 +5202,20 @@ impl App {
                             }
                             SimControl::ImportNetworkWithReply(json, tx) => {
                                 let res = sim_write_spin!(sim_runner).import_network_json(&json);
+                                if let Ok(ref r) = sim_runner.try_read() {
+                                    sim_provider.set_num_sensory_neurons(r.net.num_sensory_neurons);
+                                    nm_log!(
+                                        "[import] network apply result: {:?} (S={} H={} O={})",
+                                        res.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+                                        r.net.num_sensory_neurons,
+                                        r.net.num_hidden_layers,
+                                        r.net.num_output_neurons
+                                    );
+                                }
+                                let _ = tx.send(res.map_err(|e| e.to_string()));
+                            }
+                            SimControl::ImportNetworkFileWithReply(path, tx) => {
+                                let res = sim_write_spin!(sim_runner).import_network_file(&path);
                                 if let Ok(ref r) = sim_runner.try_read() {
                                     sim_provider.set_num_sensory_neurons(r.net.num_sensory_neurons);
                                     nm_log!(
@@ -9840,7 +9872,8 @@ impl App {
                         }
                         control_update::Action::Stop
                         | control_update::Action::Reset
-                        | control_update::Action::New => {
+                        | control_update::Action::New
+                        | control_update::Action::Retire => {
                             net_status.playing = false;
                         }
                     }
@@ -9947,15 +9980,11 @@ impl App {
         }
     }
 
-    fn export_view_network_json(&self) -> Result<String, String> {
+    /// What the viewed network's snapshot is written from, taken on the UI
+    /// thread without serialising anything (see [`ViewSnapshotSource`]).
+    fn view_snapshot_source(&self) -> Result<ViewSnapshotSource, String> {
         match &self.view_source {
-            ViewSource::Standalone => {
-                let runner = self
-                    .runner
-                    .try_read()
-                    .map_err(|_| "Runner busy".to_string())?;
-                runner.export_network_json().map_err(|e| e.to_string())
-            }
+            ViewSource::Standalone => Ok(ViewSnapshotSource::Runner(self.runner.clone())),
             ViewSource::LocalManaged(id) => {
                 let node = self
                     .distributed_node
@@ -9965,27 +9994,48 @@ impl App {
                     .state
                     .try_read()
                     .map_err(|_| "Cluster state busy".to_string())?;
-                let net_arc = state
+                state
                     .networks
                     .get(id)
                     .cloned()
-                    .ok_or_else(|| "Local managed network not found".to_string())?;
-                drop(state);
-                let net = net_arc
-                    .try_read()
-                    .map_err(|_| "Local managed network busy".to_string())?;
-                net.runner.export_network_json().map_err(|e| e.to_string())
+                    .map(ViewSnapshotSource::Managed)
+                    .ok_or_else(|| "Local managed network not found".to_string())
             }
-            ViewSource::ClusterGlobal(id) => {
-                if let Some(snap) = &self.cluster_snapshot_cache {
-                    if self.cluster_snapshot_network_id.as_deref() == Some(id) {
-                        return serde_json::to_string_pretty(snap.as_ref())
-                            .map_err(|e| e.to_string());
-                    }
+            ViewSource::ClusterGlobal(id) => match &self.cluster_snapshot_cache {
+                Some(snap) if self.cluster_snapshot_network_id.as_deref() == Some(id) => {
+                    Ok(ViewSnapshotSource::Cluster(snap.clone()))
                 }
-                Err("Cluster snapshot not available yet".to_string())
-            }
+                _ => Err("Cluster snapshot not available yet".to_string()),
+            },
         }
+    }
+
+    /// [`App::queue_import`] of a network file for the standalone runner:
+    /// the simulation thread imports it through a buffered reader
+    /// (`Runner::import_network_file`), so a multi-GB snapshot is never read
+    /// into one string.
+    fn queue_import_file(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        self.pending_import = None;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.sim_tx
+            .send(SimControl::ImportNetworkFileWithReply(
+                path.clone(),
+                reply_tx,
+            ))
+            .map_err(|_| "Network import failed: simulation channel closed".to_string())?;
+        self.cached_layer_sizes.clear();
+        self.cached_conn_counts.clear();
+        self.cached_output_conn_count = None;
+        self.status = format!("Loading network from {}", path.display());
+        self.pending_import = Some(PendingImport {
+            path,
+            kind: ImportKind::Standard,
+            stdout: String::new(),
+            stderr: String::new(),
+            rx: reply_rx,
+            result: None,
+        });
+        Ok(())
     }
 
     fn queue_import(
@@ -10002,6 +10052,7 @@ impl App {
             ImportKind::NeuroML => "NeuroML",
             ImportKind::PyNN => "PyNN",
             ImportKind::Nir => "NIR",
+            ImportKind::Sonata => "SONATA",
             ImportKind::Standard => "Network",
         };
         match self.view_source.clone() {
@@ -10079,13 +10130,19 @@ impl App {
             let stdp = net_guard.runner.stdp.clone();
             let model = net_guard.runner.neuron_model;
             let learning = net_guard.runner.learning;
+            // A network this model cannot run is refused before anything
+            // changes.
+            let rebuilt = Runner::try_new(lif, stdp, net.clone(), model, learning)
+                .map_err(|e| format!("Configuration refused: {e:#}"))?;
             let source = net_guard.runner.detach_layer_field_source();
-            net_guard.runner = Runner::new(lif, stdp, net.clone(), model, learning);
+            net_guard.runner = rebuilt;
             if let Some(source) = source {
                 net_guard.runner.attach_layer_field_source(source);
             }
-        } else {
-            net_guard.runner.apply_config(net.clone());
+        } else if !net_guard.runner.apply_config(net.clone()) {
+            return Err(
+                "Configuration refused: this network cannot run it (see the log)".to_string(),
+            );
         }
         net_guard.initial_config = net;
         if matches!(&self.view_source, ViewSource::LocalManaged(id) if id == network_id) {
@@ -10188,6 +10245,7 @@ impl App {
             ImportKind::NeuroML => "NeuroML",
             ImportKind::PyNN => "PyNN",
             ImportKind::Nir => "NIR",
+            ImportKind::Sonata => "SONATA",
             ImportKind::Standard => "Network",
         };
         let layer_sizes: Vec<usize> = (0..net_guard.runner.net.num_hidden_layers)
@@ -11895,10 +11953,13 @@ impl App {
                     aligned.output_source_layer = net.initial_config.output_source_layer;
                 }
                 aligned.spike_io = net.initial_config.spike_io.clone();
-                net.runner.apply_config(aligned);
-                net.initial_config.num_sensory_neurons = s_total;
-                net.initial_config.num_output_neurons = o_total;
-                applied_to_managed_runner = true;
+                // A refused alignment is logged by `apply_config`; the
+                // network then keeps its configuration and its dimensions.
+                if net.runner.apply_config(aligned) {
+                    net.initial_config.num_sensory_neurons = s_total;
+                    net.initial_config.num_output_neurons = o_total;
+                    applied_to_managed_runner = true;
+                }
 
                 if matches!(&self.view_source, ViewSource::LocalManaged(id) if id == &target_id) {
                     self.local_net = net.runner.net.clone();
@@ -12455,11 +12516,13 @@ mod topology_presentation_tests {
             rows: 1,
             cols: 2,
             data: vec![0.5, 0.0],
+            csr: None,
         };
         snapshot.w_out = crate::runner::Matrix2 {
             rows: 1,
             cols: 1,
             data: vec![0.75],
+            csr: None,
         };
 
         let (edges, _, layer_counts, output_count) = App::compute_edges_from_snapshot(1, &snapshot);
@@ -14603,6 +14666,36 @@ enum TfliteImportMode {
 }
 
 #[cfg(feature = "ui")]
+/// What a viewed network's snapshot file is written from: taken on the UI
+/// thread (no serialisation there), written on a worker thread straight
+/// into the file, without a copy of the state or its text in memory (a
+/// complete fly connectome's snapshot is tens of GB of JSON).
+enum ViewSnapshotSource {
+    Runner(Arc<RwLock<Runner>>),
+    Managed(Arc<RwLock<crate::distributed::ManagedNetwork>>),
+    /// The cluster view's assembled snapshot (already a copy).
+    Cluster(Arc<crate::runner::Snapshot>),
+}
+
+impl ViewSnapshotSource {
+    /// Write the snapshot (pretty, the bytes the UI always saved) to `path`
+    /// atomically. Blocking: call from a worker thread. The runner's read
+    /// lock is held while it is serialised, as the in-memory export held
+    /// it.
+    fn write_to_path(&self, path: &std::path::Path) -> Result<u64, String> {
+        let style = crate::runner::SnapshotJsonStyle::Pretty;
+        match self {
+            Self::Runner(runner) => runner.blocking_read().export_network_to_path(path, style),
+            Self::Managed(network) => network
+                .blocking_read()
+                .runner
+                .export_network_to_path(path, style),
+            Self::Cluster(snapshot) => crate::runner::write_snapshot_file(path, snapshot, style),
+        }
+        .map_err(|e| format!("{e:#}"))
+    }
+}
+
 #[derive(PartialEq, Clone, Debug)]
 enum ViewSource {
     Standalone,
@@ -17436,6 +17529,7 @@ impl eframe::App for App {
                             ImportKind::NeuroML => "NeuroML",
                             ImportKind::PyNN => "PyNN",
                             ImportKind::Nir => "NIR",
+                            ImportKind::Sonata => "SONATA",
                             ImportKind::Standard => "Network",
                         };
                         if let Some(e) = error {
@@ -17711,6 +17805,7 @@ impl eframe::App for App {
                                 ImportKind::NeuroML => "NeuroML",
                                 ImportKind::PyNN => "PyNN",
                                 ImportKind::Nir => "NIR",
+                                ImportKind::Sonata => "SONATA",
                                 ImportKind::Standard => "Network",
                             };
                             let summary = format!(
@@ -17751,6 +17846,7 @@ impl eframe::App for App {
                             ImportKind::NeuroML => "NeuroML",
                             ImportKind::PyNN => "PyNN",
                             ImportKind::Nir => "NIR",
+                            ImportKind::Sonata => "SONATA",
                             ImportKind::Standard => "Network",
                         };
                         let details = if pending.stderr.trim().is_empty() {
@@ -19339,8 +19435,11 @@ impl eframe::App for App {
                                                 if ui.button("Apply Node's Best GA Params").clicked() {
                                                     if let Ok(cfg) = serde_json::from_str(&res.ga_best_config_json) {
                                                         if let Ok(mut runner) = self.runner.try_write() {
-                                                            runner.apply_config(cfg);
-                                                            self.status = format!("Applied best GA params from node {}", id);
+                                                            self.status = if runner.apply_config(cfg) {
+                                                                format!("Applied best GA params from node {}", id)
+                                                            } else {
+                                                                format!("Best GA params from node {} refused (see the log)", id)
+                                                            };
                                                         } else {
                                                             self.status = "Runner busy".to_string();
                                                         }
@@ -19374,7 +19473,9 @@ impl eframe::App for App {
                                                 if !res.ga_best_config_json.is_empty() {
                                                     if let Ok(cfg) = serde_json::from_str(&res.ga_best_config_json) {
                                                         if let Ok(mut runner) = self.runner.try_write() {
-                                                            runner.apply_config(cfg);
+                                                            if !runner.apply_config(cfg) {
+                                                                self.status = format!("Best GA params from node {} refused (see the log)", id);
+                                                            }
                                                         } else {
                                                             self.status = "Runner busy".to_string();
                                                         }
@@ -22374,13 +22475,14 @@ impl eframe::App for App {
                         });
                         ui.horizontal(|ui| {
                             if ui.button("Save Network…").on_hover_text("Save weights/topology snapshot to JSON").clicked() {
-                                match self.export_view_network_json() {
-                                    Ok(json) => {
+                                match self.view_snapshot_source() {
+                                    Ok(source) => {
                                         if let Some(path) = rfd::FileDialog::new().add_filter("json", &["json"]).set_file_name("network.json").save_file() {
                                             let tx = self.tool_task_tx.clone();
                                             self.status = format!("Saving network snapshot to {}", path.display());
                                             std::thread::spawn(move || {
-                                                let error = std::fs::write(&path, json).err().map(|e| e.to_string());
+                                                // Serialised straight into the file.
+                                                let error = source.write_to_path(&path).err();
                                                 let _ = tx.send(ToolTaskResult::FileWrite {
                                                     kind: FileTaskKind::SaveNetwork,
                                                     path,
@@ -22396,21 +22498,29 @@ impl eframe::App for App {
                             }
                             if ui.button("Load Network…").on_hover_text("Load weights/topology snapshot from JSON").clicked() {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("json", &["json"]).pick_file() {
-                                    let tx = self.tool_task_tx.clone();
-                                    self.status = format!("Loading network from {}", path.display());
-                                    std::thread::spawn(move || {
-                                        let res = std::fs::read_to_string(&path);
-                                        let (data, error) = match res {
-                                            Ok(s) => (Some(s), None),
-                                            Err(e) => (None, Some(e.to_string())),
-                                        };
-                                        let _ = tx.send(ToolTaskResult::FileRead {
-                                            kind: FileTaskKind::LoadNetwork,
-                                            path,
-                                            data,
-                                            error,
+                                    if self.view_source == ViewSource::Standalone {
+                                        // Read through a buffered reader on the
+                                        // simulation thread, never as one string.
+                                        if let Err(e) = self.queue_import_file(path) {
+                                            self.status = format!("Load failed: {}", e);
+                                        }
+                                    } else {
+                                        let tx = self.tool_task_tx.clone();
+                                        self.status = format!("Loading network from {}", path.display());
+                                        std::thread::spawn(move || {
+                                            let res = std::fs::read_to_string(&path);
+                                            let (data, error) = match res {
+                                                Ok(s) => (Some(s), None),
+                                                Err(e) => (None, Some(e.to_string())),
+                                            };
+                                            let _ = tx.send(ToolTaskResult::FileRead {
+                                                kind: FileTaskKind::LoadNetwork,
+                                                path,
+                                                data,
+                                                error,
+                                            });
                                         });
-                                    });
+                                    }
                                 }
                             }
                         });
@@ -22503,9 +22613,9 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("Export ONNX…").on_hover_text("Export feedforward weights to an ONNX MLP (tools/export_onnx.py)").clicked() {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("ONNX", &["onnx"]).set_file_name("model.onnx").save_file() {
-                                    let json_res = self.export_view_network_json();
+                                    let json_res = self.view_snapshot_source();
                                     match json_res {
-                                        Ok(json) => {
+                                        Ok(source) => {
                                             let tx = self.tool_task_tx.clone();
                                             let python_override = self.python_path.clone();
                                             self.status = format!("Exporting ONNX to {}", path.display());
@@ -22514,7 +22624,7 @@ impl eframe::App for App {
                                                 let mut stdout = String::new();
                                                 let mut stderr = String::new();
                                                 let mut error = None;
-                                                if let Err(e) = std::fs::write(&tmp, json) {
+                                                if let Err(e) = source.write_to_path(&tmp) {
                                                     error = Some(format!("Write temp failed: {}", e));
                                                 } else {
                                                     let args = vec![
@@ -22598,9 +22708,9 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("Export TFLite…").on_hover_text("Export feedforward weights to TFLite (tools/export_tflite.py)").clicked() {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("TFLite", &["tflite"]).set_file_name("model.tflite").save_file() {
-                                    let json_res = self.export_view_network_json();
+                                    let json_res = self.view_snapshot_source();
                                     match json_res {
-                                        Ok(json) => {
+                                        Ok(source) => {
                                             let tx = self.tool_task_tx.clone();
                                             let python_override = self.python_path.clone();
                                             self.status = format!("Exporting TFLite to {}", path.display());
@@ -22609,7 +22719,7 @@ impl eframe::App for App {
                                                 let mut stdout = String::new();
                                                 let mut stderr = String::new();
                                                 let mut error = None;
-                                                if let Err(e) = std::fs::write(&tmp, json) {
+                                                if let Err(e) = source.write_to_path(&tmp) {
                                                     error = Some(format!("Write temp failed: {}", e));
                                                 } else {
                                                     let args = vec![
@@ -22756,9 +22866,9 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("Export NeuroML…").on_hover_text("Export network to NeuroML 2.0 (tools/export_neuroml.py)").clicked() {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("NeuroML", &["nml"]).set_file_name("model.nml").save_file() {
-                                    let export_res = self.export_view_network_json();
+                                    let export_res = self.view_snapshot_source();
                                     match export_res {
-                                        Ok(json) => {
+                                        Ok(source) => {
                                             let tx = self.tool_task_tx.clone();
                                             let python_override = self.python_path.clone();
                                             self.status = format!("Exporting NeuroML to {}", path.display());
@@ -22767,7 +22877,7 @@ impl eframe::App for App {
                                                 let mut stdout = String::new();
                                                 let mut stderr = String::new();
                                                 let mut error = None;
-                                                if let Err(e) = std::fs::write(&tmp, json) {
+                                                if let Err(e) = source.write_to_path(&tmp) {
                                                     error = Some(format!("Write temp failed: {}", e));
                                                 } else {
                                                     let args = vec![
@@ -22847,13 +22957,43 @@ impl eframe::App for App {
                                     });
                                 }
                             }
+                            if ui.button("Import SONATA…").on_hover_text("Import a SONATA circuit (circuit_config.json: Open Brain Institute / Blue Brain / Allen) as an AARNN network; every SONATA property is kept on the network and exports back").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().add_filter("SONATA circuit config", &["json"]).pick_file() {
+                                    let tx = self.tool_task_tx.clone();
+                                    self.status = format!("Importing SONATA circuit {}", path.display());
+                                    // Reading and mapping run on this worker thread; the
+                                    // running network only receives the finished snapshot.
+                                    std::thread::spawn(move || {
+                                        let mut req = crate::sonata::SonataImportRequest::default();
+                                        req.map.fidelity = crate::sonata::FidelityRequest::Auto {
+                                            budget: crate::sonata::local_budget(),
+                                        };
+                                        let (json, stdout, error) = match crate::sonata::convert(&path, &req) {
+                                            Ok(c) => (
+                                                Some(c.snapshot_json),
+                                                crate::sonata::report_summary(&c.report),
+                                                None,
+                                            ),
+                                            Err(e) => (None, String::new(), Some(format!("{:#}", e))),
+                                        };
+                                        let _ = tx.send(ToolTaskResult::ToolImport {
+                                            kind: ImportKind::Sonata,
+                                            path,
+                                            json,
+                                            stdout,
+                                            stderr: String::new(),
+                                            error,
+                                        });
+                                    });
+                                }
+                            }
                         });
                         ui.horizontal(|ui| {
                             if ui.button("Export PyNN…").on_hover_text("Export network to a PyNN Python script (tools/export_pynn.py)").clicked() {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("Python", &["py"]).set_file_name("model_pynn.py").save_file() {
-                                    let export_res = self.export_view_network_json();
+                                    let export_res = self.view_snapshot_source();
                                     match export_res {
-                                        Ok(json) => {
+                                        Ok(source) => {
                                             let tx = self.tool_task_tx.clone();
                                             let python_override = self.python_path.clone();
                                             self.status = format!("Exporting PyNN to {}", path.display());
@@ -22862,7 +23002,7 @@ impl eframe::App for App {
                                                 let mut stdout = String::new();
                                                 let mut stderr = String::new();
                                                 let mut error = None;
-                                                if let Err(e) = std::fs::write(&tmp, json) {
+                                                if let Err(e) = source.write_to_path(&tmp) {
                                                     error = Some(format!("Write temp failed: {}", e));
                                                 } else {
                                                     let args = vec![
@@ -22946,9 +23086,9 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("Export NIR…").on_hover_text("Export network to Neuromorphic Intermediate Representation (tools/export_nir.py)").clicked() {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("NIR", &["nir"]).set_file_name("model.nir").save_file() {
-                                    let export_res = self.export_view_network_json();
+                                    let export_res = self.view_snapshot_source();
                                     match export_res {
-                                        Ok(json) => {
+                                        Ok(source) => {
                                             let tx = self.tool_task_tx.clone();
                                             let python_override = self.python_path.clone();
                                             self.status = format!("Exporting NIR to {}", path.display());
@@ -22957,7 +23097,7 @@ impl eframe::App for App {
                                                 let mut stdout = String::new();
                                                 let mut stderr = String::new();
                                                 let mut error = None;
-                                                if let Err(e) = std::fs::write(&tmp, json) {
+                                                if let Err(e) = source.write_to_path(&tmp) {
                                                     error = Some(format!("Write temp failed: {}", e));
                                                 } else {
                                                     let args = vec![
@@ -25603,8 +25743,8 @@ impl eframe::App for App {
                     match syn.kind {
                         SynKind::In => {
                             // pre_layer: -1 (sensory), post_layer: 0
-                            let i = syn.pre_id; let j = syn.post_id;
-                            let l = if syn.post_layer >= 0 { syn.post_layer as usize } else { continue };
+                            let i = syn.pre_id(); let j = syn.post_id();
+                            let l = if syn.post_layer() >= 0 { syn.post_layer() as usize } else { continue };
                             if l != in_l { continue; }
                             if l < hidden_positions.len()
                                 && j < hidden_positions[l].len()
@@ -25615,7 +25755,7 @@ impl eframe::App for App {
                                 if w.abs() <= 1.0e-8 { continue; }
                                 let p0 = sensory_positions[i];
                                 let p1 = hidden_positions[l][j];
-                                let bend = syn.bend.as_ref().map(|_| {
+                                let bend = syn.bent().then(|| {
                                     // screen-space midpoint offset (visual only)
                                     let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                     let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
@@ -25627,8 +25767,8 @@ impl eframe::App for App {
                             }
                         }
                         SynKind::HiddenFwd => {
-                            let l = syn.pre_layer as usize; // pre: l, post: l+1
-                            let i = syn.pre_id; let j = syn.post_id;
+                            let l = syn.pre_layer() as usize; // pre: l, post: l+1
+                            let i = syn.pre_id(); let j = syn.post_id();
                             if l < l_count_vis && (l+1) < l_count_vis {
                                 if i < hidden_positions[l].len()
                                     && j < hidden_positions[l+1].len()
@@ -25638,7 +25778,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_hh_fwd[l][(j, i)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l][i]; let p1 = hidden_positions[l+1][j];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -25650,8 +25790,8 @@ impl eframe::App for App {
                             }
                         }
                         SynKind::HiddenBwd => {
-                            let l = syn.post_layer as usize; // post: l, pre: l+1
-                            let i = syn.post_id; let j = syn.pre_id;
+                            let l = syn.post_layer() as usize; // post: l, pre: l+1
+                            let i = syn.post_id(); let j = syn.pre_id();
                             if l < l_count_vis && (l+1) < l_count_vis {
                                 if i < hidden_positions[l].len()
                                     && j < hidden_positions[l+1].len()
@@ -25661,7 +25801,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_hh_bwd[l][(i, j)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l+1][j]; let p1 = hidden_positions[l][i];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -25673,8 +25813,8 @@ impl eframe::App for App {
                             }
                         }
                         SynKind::HiddenRec => {
-                            let l = syn.pre_layer as usize;
-                            let i = syn.pre_id; let j = syn.post_id;
+                            let l = syn.pre_layer() as usize;
+                            let i = syn.pre_id(); let j = syn.post_id();
                             if l < l_count_vis {
                                 if i < hidden_positions[l].len()
                                     && j < hidden_positions[l].len()
@@ -25684,7 +25824,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_hh_rec[l][(j, i)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l][i]; let p1 = hidden_positions[l][j];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -25698,8 +25838,8 @@ impl eframe::App for App {
                         SynKind::Out => {
                             // pre: last hidden, post: output
                             if l_count_vis > 0 {
-                                let j = syn.pre_id; let k = syn.post_id;
-                                let l = if syn.pre_layer >= 0 { syn.pre_layer as usize } else { continue };
+                                let j = syn.pre_id(); let k = syn.post_id();
+                                let l = if syn.pre_layer() >= 0 { syn.pre_layer() as usize } else { continue };
                                 if l != out_l { continue; }
                                 if l < hidden_positions.len()
                                     && j < hidden_positions[l].len()
@@ -25709,7 +25849,7 @@ impl eframe::App for App {
                                     let w = active_runner.w_out[(k, j)];
                                     if w.abs() <= 1.0e-8 { continue; }
                                     let p0 = hidden_positions[l][j]; let p1 = output_positions[k];
-                                    let bend = syn.bend.as_ref().map(|_| {
+                                    let bend = syn.bent().then(|| {
                                         let mid = egui::pos2((p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5);
                                         let off = egui::vec2( (p1.y - p0.y)*0.03, -(p1.x - p0.x)*0.03 );
                                         mid + off
@@ -27570,7 +27710,7 @@ impl eframe::App for App {
                                                 let mut msg = format!("Dendrite Segment - Length: {:.3}, Stimuli: {:.3}", seg.length, seg.stimuli);
                                                 if let Some(sidx) = seg.syn_index {
                                                     if let Some(syn) = active_runner.morph.synapses.get(sidx) {
-                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", syn.weight, syn.delay_ms));
+                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", active_runner.synapse_weight(syn), active_runner.synapse_delay_ms(sidx)));
                                                     }
                                                 }
                                                 detail_tooltip = Some(msg);
@@ -27613,7 +27753,7 @@ impl eframe::App for App {
                                                 let mut msg = format!("Axon Segment {} - Length: {:.3}, Stimuli: {:.3}", si, seg.length, seg.stimuli);
                                                 if let Some(sidx) = seg.syn_index {
                                                     if let Some(syn) = active_runner.morph.synapses.get(sidx) {
-                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", syn.weight, syn.delay_ms));
+                                                        msg.push_str(&format!("\nSynapse: w={:.3}, delay={:.1}ms", active_runner.synapse_weight(syn), active_runner.synapse_delay_ms(sidx)));
                                                     }
                                                 }
                                                 detail_tooltip = Some(msg);

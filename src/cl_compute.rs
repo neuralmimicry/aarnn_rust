@@ -70,6 +70,20 @@ mod probe_cache {
             .map(|base| base.join("aarnn"))
     }
 
+    /// The CUDA kernel source, or empty in a build without CUDA (the key
+    /// also holds `cfg!(feature = "cuda")`, so the two builds never share
+    /// an entry).
+    fn cuda_source() -> &'static str {
+        #[cfg(feature = "cuda")]
+        {
+            super::CUDA_PROGRAM_SOURCE
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            ""
+        }
+    }
+
     /// `None` without an NVIDIA driver: nothing identifies the hardware.
     fn path(index: usize) -> Option<PathBuf> {
         let (driver, uuids) = nm_gpu::driver_identity(&nm_gpu::Host::from_env())?;
@@ -79,7 +93,7 @@ mod probe_cache {
             uuids,
             index,
             super::PROGRAM_SOURCE,
-            super::CUDA_PROGRAM_SOURCE,
+            cuda_source(),
             cfg!(feature = "cuda"),
             env!("CARGO_PKG_VERSION"),
         )
