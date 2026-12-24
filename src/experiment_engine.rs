@@ -163,14 +163,24 @@ fn build_runner(spec: &EngineSpec, seed: u64) -> Result<Runner, ExperimentError>
     // The Runner forks its generator from the thread's; seed it so reruns
     // of the same spec give the same result.
     fastrand::seed(seed);
-    Ok(Runner::new(
+    let runner = Runner::new(
         spec.lif,
         spec.stdp,
         spec.net.clone(),
         spec.neuron_model()
             .map_err(|e| engine_error(e.to_string()))?,
         spec.learning().map_err(|e| engine_error(e.to_string()))?,
-    ))
+    );
+    // Morphology evolves on the stepping thread. Asynchronous morphology
+    // (the `ui` default) applies a result when its own thread finishes, so
+    // two runs of the same seeded spec could differ by timing alone.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    let runner = {
+        let mut runner = runner;
+        runner.set_morpho_async(false);
+        runner
+    };
+    Ok(runner)
 }
 
 fn describe(key: &TemplateKey, spec: &EngineSpec, runner: &Runner) -> NetworkDescriptor {
