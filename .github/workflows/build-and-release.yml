@@ -300,13 +300,26 @@ jobs:
         if: matrix.runner_arch != 'ARM64'
         # Examples and the remaining test targets are type-checked once, by
         # "Check examples and test targets" below, rather than linted here.
-        run: cargo clippy --workspace --exclude aarnn-mujoco --exclude aarnn-webots --all-features --lib --bins
+        # A std/parking_lot guard or RefCell borrow held across .await can
+        # stall a tokio worker or deadlock it (audit F20), so these are errors.
+        run: >-
+          cargo clippy --workspace --exclude aarnn-mujoco --exclude aarnn-webots --all-features --lib --bins
+          -- -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref
 
       - name: Enforce Gail image tag policy
         run: bash scripts/check_gail_image_tags.sh .
 
       - name: Check build
         run: cargo check --locked --all-features --lib --bins
+
+      - name: Check workload feature set
+        # Every other gate builds --all-features, which hid an
+        # opencl-without-cuda compile error in every *_workload build (audit
+        # F08). The workload aliases (standalone, orchestrator, node, web_ui)
+        # all resolve to engine_runtime, so one metadata-only check covers
+        # them. X64 only: the Centriq ARM64 runners hang under extra load.
+        if: matrix.runner_arch != 'ARM64'
+        run: cargo check --locked --no-default-features --features engine_runtime --lib --bins
 
       - name: Check examples and test targets
         # Nothing else compiles the examples (packaging builds bins only) or
@@ -543,6 +556,12 @@ jobs:
       # pull request's ARM64 verification behind it and competed with the
       # live brain. Pull requests package X64 only; a push to main, a manual
       # run, or a pull request labelled `package-arm64` packages everything.
+      # The X64 package builds take about 90 minutes on each of the two X64
+      # runners (sm00, sm01). On 22-23 Dec 2026 they held both runners for
+      # pull requests while main's release waited for its X64 manifest and
+      # promote jobs. Pull requests therefore package nothing unless they are
+      # labelled `package` (X64) or `package-arm64` (everything); packaging is
+      # still built and checked on every push to main.
       - name: Select package targets
         id: package-targets
         shell: bash
@@ -569,8 +588,13 @@ jobs:
                       "container_platform": deb,
                   })
           labels = json.loads(os.environ.get("PR_LABELS") or "null") or []
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and "package-arm64" not in labels:
-              targets = [t for t in targets if t["runner_arch"] != "ARM64"]
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              if "package-arm64" in labels:
+                  pass
+              elif "package" in labels:
+                  targets = [t for t in targets if t["runner_arch"] != "ARM64"]
+              else:
+                  targets = []
           print("matrix=" + json.dumps(targets, separators=(",", ":")))
           EOF
 
@@ -579,7 +603,12 @@ jobs:
     needs:
       - verify
       - release-meta
-    if: needs.verify.result == 'success' && needs.release-meta.result == 'success'
+    # An empty matrix (an unlabelled pull request) skips the job instead of
+    # failing it with "Matrix vector does not contain any values".
+    if: >-
+      needs.verify.result == 'success' &&
+      needs.release-meta.result == 'success' &&
+      needs.release-meta.outputs.package_matrix != '[]'
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     # Keep each package job on an ephemeral architecture-matched runner so
     # native builds cannot compete with AARNN workloads on the cluster nodes.
