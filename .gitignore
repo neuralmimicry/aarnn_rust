@@ -76,6 +76,8 @@ data/
 !crates/aarnn-an231/tests/data/
 # Freenove hexapod hardware map (documented facts with sources; MIT).
 !crates/aarnn-body-freenove/data/
+# Experiment cost model shipped with the crate (data, not output).
+!crates/aarnn-experiment/data/
 *.mp4
 # Small checked-in media fixture used to verify video-container audio decoding.
 !tests/fixtures/video-with-audio.mp4
