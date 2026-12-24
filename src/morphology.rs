@@ -9501,13 +9501,7 @@ impl Morphology {
         {
             let contact2 = contact_dist * contact_dist;
             // Sensory -> Hidden layer
-            let mut syn_by_sens: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
-            for (si, s) in self.synapses.iter().enumerate() {
-                if s.kind as i32 == 0 || s.pre_layer() == -1 {
-                    // SynKind::In or sensory pre-layer
-                    syn_by_sens.entry(s.pre_id()).or_default().push(si);
-                }
-            }
+            let syn_by_sens = sensory_contacts_by_sensor(&self.synapses);
 
             // Pre-calculate dendrite candidate positions for in_l
             let dend_cands_in = if in_l < self.dendrites.len() {
@@ -9605,13 +9599,7 @@ impl Morphology {
                 }
             }
             // Output <- Hidden layer
-            let mut syn_by_out: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
-            for (si, s) in self.synapses.iter().enumerate() {
-                if s.kind as i32 == 2 || s.post_layer() == num_layers as isize {
-                    // SynKind::Out or output post-layer
-                    syn_by_out.entry(s.post_id()).or_default().push(si);
-                }
-            }
+            let syn_by_out = output_contacts_by_output(&self.synapses, num_layers);
 
             // Pre-calculate axon candidate positions for all hidden layers
             let axon_cands_by_layer: Vec<Vec<Point3>> = self
@@ -10466,6 +10454,11 @@ impl MigrationGate {
         let Some(s) = synapses.get(si) else {
             return false;
         };
+        // A migration moves a contact to another cell of its own post layer;
+        // it never turns a hidden contact into an output (or sensory) one.
+        if s.post_layer() != post_l {
+            return false;
+        }
         let from = (s.post_layer(), s.post_id());
         if from == (post_l, post_id) || !effective.get(si).copied().unwrap_or(true) {
             return true;
@@ -10525,6 +10518,36 @@ impl MigrationGate {
             *afferents.entry((post_l, post_id)).or_default() += 1;
         }
     }
+}
+
+/// The contacts from each sensor (by sensor id), for the post-pass repair of
+/// capped sensory connections.
+pub(crate) fn sensory_contacts_by_sensor(synapses: &[Synapse]) -> FastHashMap<usize, Vec<usize>> {
+    let mut by_sensor: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
+    for (si, s) in synapses.iter().enumerate() {
+        if s.kind == SynKind::In || s.pre_layer() == -1 {
+            by_sensor.entry(s.pre_id()).or_default().push(si);
+        }
+    }
+    by_sensor
+}
+
+/// The contacts onto each output (by output id), for the post-pass repair of
+/// capped output connections. Selected by variant: `SynKind`'s discriminant
+/// 2 is `HiddenBwd`, and comparing `kind as i32 == 2` here filed every
+/// backward hidden contact under the output with its post id, so the repair
+/// migrated it onto that output.
+pub(crate) fn output_contacts_by_output(
+    synapses: &[Synapse],
+    num_layers: usize,
+) -> FastHashMap<usize, Vec<usize>> {
+    let mut by_output: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
+    for (si, s) in synapses.iter().enumerate() {
+        if s.kind == SynKind::Out || s.post_layer() == num_layers as isize {
+            by_output.entry(s.post_id()).or_default().push(si);
+        }
+    }
+    by_output
 }
 
 /// Drops the planned migrations that [`MigrationGate`] does not admit, in
@@ -11299,6 +11322,58 @@ mod tests {
         // A move that keeps the postsynaptic cell (an output migration
         // changes the presynaptic one) takes no input away.
         assert!(gate.admits(&syns, &effective, 3, 1, 1));
+    }
+
+    fn of_kind(mut s: Synapse, kind: SynKind) -> Synapse {
+        s.kind = kind;
+        s
+    }
+
+    /// Backward, forward and recurrent hidden contacts are not output
+    /// contacts, whatever their post id; only `Out` contacts (or contacts
+    /// onto the output layer) are.
+    #[test]
+    fn only_output_contacts_are_grouped_by_output() {
+        let num_layers = 4;
+        let syns = vec![
+            of_kind(contact(3, 0, 4, 2, 1.0), SynKind::Out),
+            of_kind(contact(1, 0, 0, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(3, 1, 2, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(0, 0, 1, 2, 1.0), SynKind::HiddenFwd),
+            of_kind(contact(2, 0, 2, 2, 1.0), SynKind::HiddenRec),
+            of_kind(contact(-1, 2, 0, 2, 1.0), SynKind::In),
+            // Any contact onto the output layer counts, whatever its kind.
+            of_kind(contact(3, 4, 4, 2, 1.0), SynKind::HiddenFwd),
+        ];
+        let by_out = output_contacts_by_output(&syns, num_layers);
+        assert_eq!(by_out.len(), 1);
+        assert_eq!(by_out.get(&2), Some(&vec![0, 6]));
+        let by_sens = sensory_contacts_by_sensor(&syns);
+        assert_eq!(by_sens.len(), 1);
+        assert_eq!(by_sens.get(&2), Some(&vec![5]));
+    }
+
+    /// A migration moves a contact between cells of the same layer: it
+    /// never turns a hidden contact into an output contact.
+    #[test]
+    fn a_migration_never_changes_the_post_layer() {
+        let syns = vec![
+            of_kind(contact(1, 0, 0, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(1, 1, 0, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(3, 0, 4, 2, 1.0), SynKind::Out),
+        ];
+        let effective = [true; 3];
+        let mut gate = MigrationGate::new(true);
+        assert!(!gate.admits(&syns, &effective, 0, 4, 2));
+        assert!(gate.admits(&syns, &effective, 0, 0, 3));
+        assert!(gate.admits(&syns, &effective, 2, 4, 2));
+        let mut migrations = vec![moving(0, 4, 2), moving(1, 0, 3), moving(2, 4, 2)];
+        retain_admissible_migrations(&syns, &effective, &mut migrations, true);
+        let kept: Vec<(usize, isize, usize)> = migrations
+            .iter()
+            .map(|m| (m.syn_idx, m.new_post_l, m.new_post_id))
+            .collect();
+        assert_eq!(kept, vec![(1, 0, 3), (2, 4, 2)]);
     }
 
     #[test]
