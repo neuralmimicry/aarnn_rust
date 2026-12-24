@@ -101,9 +101,17 @@ These rules come from `discovery/registry.rs`:
 - **Pareto, not a weighted score.** Within a verdict class, the objectives are:
   - the worst ratio (lower is better);
   - instances per chip (higher is better; this is the pack-first rule);
-  - host reads and writes per step (lower is better).
+  - host reads and writes per step (lower is better);
+  - instances in real time on the board's measured host path (higher is better; `host_budget` below).
 
   `rank` is the front number. `functional_front` and `biological_front` mark the non-dominated sets, which are computed separately.
+- **Host budget (PROPOSED).** AMES is meant to accelerate AARNN, and a design the host cannot feed accelerates nothing. `host_budget` (on every ranked candidate and in `/discovery/best`) counts one update frame per per-step host write, at the harnesses' 1 ms step:
+  - `frames_per_bio_s`: frames one instance needs per biological second;
+  - `instances_real_time`: instances one Pi.Ka runs in real time on its measured bus (885 frames/s for the whole board, crowpi2, 5 Dec 2026), at most `per_chip` on each of its 4 chips;
+  - `speed_max`: biological seconds per wall second one instance can reach on that bus (`null` when the host path does not limit it);
+  - `instances_real_time_sequencer` and `speed_max_sequencer`: the same with the ASSUMED timed sequencer (1e5 frames/s per chip). This is for the hardware comparison only, and ranks nothing.
+
+  Comparator reads on IO5 are GPIO samples, not bus frames, so they are not counted. Within a verdict class, a design with `instances_real_time` ≥ 1 ranks before one with none; then the worst ratio, packing and host traffic decide as before. A design with one write per step needs 1000 frames/s, so none runs in real time on today's board. The search should favour designs with no per-step writes.
 - **Borderline.** A candidate is borderline when only some held-out instances pass the functional verdict, or when all pass it and only some pass the biological one. When the best candidate is borderline, its context and device earn another seed.
 
 ## 4. Hardware windows (validation)
@@ -366,7 +374,7 @@ Hence the default of 3 members.
 - **Room.**
   - `squeue -h --partition=P -t PENDING -o %i|%j`: pending jobs not named `ames-disc-*`. If any are pending, AMES does not submit. If they wait longer than the yield time, AMES cancels its own jobs.
   - `sinfo -h -N --partition=P -o %N|%T|%m`: only IDLE nodes on the owner's allow-list (`AMES_DISCOVERY_SLURM_NODES`) with enough memory, and not under memory pressure. **An empty allow-list refuses every submission.** At least `AMES_DISCOVERY_SLURM_MIN_IDLE` (1) allowed nodes must be idle. Gail's dispatcher also takes only IDLE nodes, so the owner reserves capacity for it by leaving nodes off the allow-list.
-- **Submit.** `sbatch --parsable --partition=P --job-name=ames-disc-<task> --nice=5000 --nodelist=<node> --cpus-per-task=C --mem=<M>M --time=<T> --chdir=<dir> --output=<dir>/job.log --export=NONE --wrap "exec nice -n 10 'ames' …"`.
+- **Submit.** `sbatch --parsable --partition=P --job-name=ames-disc-<task> --nice=5000 --nodelist=<node> --cpus-per-task=C --mem=<M>M --time=<T> --chdir=<dir> --output=<dir>/job.log --export=NONE --wrap "exec nice -n 19 'ames' …"`. Nice only orders processes inside one cgroup: the node gives Slurm's job step scope a CPU weight of 1 as well (swarmhpc `ames_web` `discovery_node.yml`), so jobs yield to the model servers beside them.
 - **Poll.** `squeue -h -j ID -o %T`, then `scontrol show job ID` (there is no accounting database). Cancel with `scancel ID`.
 - **Requirements (owner).**
   - The hub's service user must exist with the same UID on the submit host and the compute nodes, and needs munge.
@@ -394,7 +402,7 @@ Both would join `pressure_hosts` and change nothing else.
   - At most `AMES_GAIL_MAX_PER_DAY` (12) calls a day.
   - After a failure, it backs off for 6 hours.
 - **Low priority.** Before each call, AMES reads `GET /v1/status/orchestration`. It calls only when the dispatch load is at most `AMES_GAIL_MAX_LOAD` (0, meaning idle). This never takes capacity from the trading advisers or the shared-brain mirror.
-- **Request.** `POST /v1/chat/completions` with `workflow: "ames_design_batch"`, `role: "designer"`, `request_category: "ames_design"`, `response_format: json_object`, `max_tokens` 1200 and `max_candidates: 1`. This lands in the Solver pool, not the trading pool. A prompt that contains any of Gail's trading-classifier words is never sent. A degraded answer is discarded.
+- **Request.** `POST /v1/chat/completions` with `workflow: "ames_design_batch"`, `role: "planner"` (Gail keeps only providers that declare the requested role; the estate's providers declare `general`, `planner`, `reviewer`, `researcher` and `assistant`), `request_category: "ames_design"`, `response_format: json_object`, `max_tokens` 1200 and `max_candidates: 1`. This lands in the Solver pool, not the trading pool. A prompt that contains any of Gail's trading-classifier words is never sent. A degraded answer is discarded.
 - **What it may do.** It may critique the front and propose up to 3 new parameter contexts inside the registry's bounds. Each proposal is simulated like any other context before it counts. Out-of-bounds proposals are refused and listed. Its text is shown as "LLM commentary", never as evidence.
 - **Credential (owner).** Gail has no `gail:use` claim; its auth is a static `api_tokens` list. Add an entry, for example `client_id: ames-discovery` with scopes `["llm", "status"]`, and give the hub the token in a file readable only by its user. AMES does not create it.
 

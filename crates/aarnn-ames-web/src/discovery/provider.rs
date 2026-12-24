@@ -181,9 +181,11 @@ impl SlurmProvider {
         }
     }
 
-    /// `ames` command line for `--wrap`, every argument quoted.
+    /// `ames` command line for `--wrap`, every argument quoted. Nice 19, as
+    /// for the local provider: discovery runs on hosts that also serve Gail's
+    /// models, and must take only CPU time nobody else wants.
     pub fn wrap(&self, spec: &JobSpec) -> String {
-        std::iter::once("exec nice -n 10".to_string())
+        std::iter::once("exec nice -n 19".to_string())
             .chain(std::iter::once(sh_quote(&self.cfg.ames_bin)))
             .chain(spec.args.iter().map(|a| sh_quote(a)))
             .collect::<Vec<_>>()
@@ -584,6 +586,10 @@ mod tests {
             assert!(args.lines().any(|l| l == want), "{want} in {args}");
         }
         assert!(args.contains("'o u'\\''t'"), "quoted: {args}");
+        assert!(
+            args.contains("--wrap=exec nice -n 19 "),
+            "jobs run at the lowest CPU priority: {args}"
+        );
         // Another user's pending job: no room.
         std::fs::write(bin.join("gail-pending"), "").unwrap();
         let r = p.room(4096, &BTreeSet::new());
