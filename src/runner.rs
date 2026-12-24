@@ -27698,8 +27698,12 @@ impl Runner {
             if done.seq != self.morpho_async_seq {
                 // A topology change occurred while this worker was running.
                 // Its cloned morphology is no longer an admissible base state.
+                // Counted beside the applied ones: a network whose passes are
+                // mostly thrown away is not growing.
+                crate::obs::Metrics::global().increment("morphology/evolve/background_discarded");
                 return;
             }
+            crate::obs::Metrics::global().increment("morphology/evolve/background_applied");
             self.morph = done.morph;
             self.morpho_evolve = done.evolve;
             self.apply_morpho_evolution_result(done.res);
@@ -27730,22 +27734,25 @@ impl Runner {
         // draws from it. When the result lands still depends on the clock.
         let rng_seed = fastrand::get_seed();
         let threads = morph.evolve_threads_wanted();
+        let started = std::time::Instant::now();
 
-        std::thread::spawn(move || {
+        // The pass runs as a job of an evolution pool of its own, not on the
+        // threads this and the other networks step on.
+        crate::morphology::spawn_on_evolve_pool(threads, move || {
             fastrand::seed(rng_seed);
             let mut morph_local = morph;
-            // Evolve's parallel phases run on a pool of this pass's own, not
-            // on the threads this and the other networks step on.
-            let res = crate::morphology::run_on_evolve_pool(threads, || {
-                morph_local.evolve(
-                    &mut evolve,
-                    &net_view,
-                    is_aarnn,
-                    dt,
-                    #[cfg(feature = "opencl")]
-                    cl.as_ref(),
-                )
-            });
+            let res = morph_local.evolve(
+                &mut evolve,
+                &net_view,
+                is_aarnn,
+                dt,
+                #[cfg(feature = "opencl")]
+                cl.as_ref(),
+            );
+            // From the step that started it: with the evolve phases'
+            // timings, it shows whether passes wait or grow long.
+            crate::obs::Metrics::global()
+                .record("morphology/evolve/background_pass", started.elapsed());
             let _ = tx.send(MorphoAsyncResult {
                 seq,
                 morph: morph_local,
@@ -27768,10 +27775,11 @@ impl Runner {
         let evolve = &mut self.morpho_evolve;
         #[cfg(feature = "opencl")]
         let cl = self.cl.as_ref();
-        // The step waits for its own pass only. The pass's parallel phases
-        // run on a pool of its own, so other networks' steps never queue
-        // behind them, and this step never waits for another network's
-        // pass. It draws from this thread's generator as before.
+        // The step waits for its own pass only. A larger pass's parallel
+        // phases run on a pool of its own, so other networks' steps never
+        // queue behind them and this step never waits for another network's
+        // pass; a small one runs here, as before. It draws from this
+        // thread's generator as before.
         let res = crate::morphology::run_on_evolve_pool(threads, || {
             morph.evolve(
                 evolve,
@@ -35816,32 +35824,29 @@ mod tests {
         assert_eq!(result, Ok(true));
     }
 
-    /// Both evolution paths, on the stepping thread and in the background,
-    /// run `Morphology::evolve` on `aarnn-morpho-*` threads, a pool of the
-    /// pass's own: never on the threads the networks step on.
+    /// The background pass runs `Morphology::evolve` as a job of an
+    /// `aarnn-morpho-*` pool, never on the threads the networks step on, and
+    /// its result is applied. A small network's synchronous pass (at most
+    /// 4096 synapses and segments) runs on the stepping thread, as before.
     #[test]
     #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
     fn morphology_evolution_runs_on_the_evolution_pool() {
         use crate::morphology::evolve_probe;
-        let assert_on_pool = |threads: Vec<Option<String>>| {
-            assert_eq!(threads.len(), 1, "one pass: {threads:?}");
-            assert!(
-                threads[0]
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with("aarnn-morpho-")),
-                "evolved on {threads:?}"
-            );
-        };
         let mut runner = mk_aarnn_growth_runner();
         runner.net.morpho_growth_enabled = true;
+        assert_eq!(runner.morph.evolve_threads_wanted(), 1, "a small network");
         // dt values no other test uses tag this test's passes.
         let (sync_dt, async_dt) = (10.000_123_f32, 10.000_321_f32);
         evolve_probe::watch(sync_dt);
         evolve_probe::watch(async_dt);
 
+        let before = runner.morpho_evolve_state();
         runner.apply_morpho_evolution(sync_dt, false);
-        assert_on_pool(evolve_probe::threads(sync_dt));
+        let here = std::thread::current().name().map(str::to_owned);
+        assert_eq!(evolve_probe::threads(sync_dt), vec![here]);
+        assert_ne!(runner.morpho_evolve_state(), before, "the pass ran");
 
+        let before = runner.morpho_evolve_state();
         assert!(runner.spawn_morpho_evolution_async(async_dt, false));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while runner.morpho_async_rx.is_some() && std::time::Instant::now() < deadline {
@@ -35852,7 +35857,20 @@ mod tests {
             runner.morpho_async_rx.is_none(),
             "the background pass ended"
         );
-        assert_on_pool(evolve_probe::threads(async_dt));
+        // Not a worker that died or a result that was dropped: applied.
+        assert_ne!(
+            runner.morpho_evolve_state(),
+            before,
+            "the background result was applied"
+        );
+        let threads = evolve_probe::threads(async_dt);
+        assert_eq!(threads.len(), 1, "one pass: {threads:?}");
+        assert!(
+            threads[0]
+                .as_deref()
+                .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+            "evolved on {threads:?}"
+        );
     }
 
     fn mk_runner_with_two_biological_areas() -> Runner {

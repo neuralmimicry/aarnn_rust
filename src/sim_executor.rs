@@ -118,7 +118,9 @@ impl Drop for LiveStepThread {
 /// `NM_STEP_THREAD_STACK_MB` (default 8, 2-256): stack of a step thread.
 /// A step used to run on a runtime worker (2 MiB stack); the default leaves
 /// room to spare, and only the pages a step touches are ever committed.
-fn step_thread_stack_bytes() -> usize {
+/// Morphology evolution threads get it too: a pass used to run on a step
+/// thread.
+pub(crate) fn step_thread_stack_bytes() -> usize {
     std::env::var("NM_STEP_THREAD_STACK_MB")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
