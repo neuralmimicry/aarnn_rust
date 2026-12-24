@@ -78,7 +78,7 @@ use crate::hierarchical_sharding::{
     BiologicalTopologyTransaction, stable_area_id, stable_biological_neuron_id,
 };
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
-use crate::morphology::{EvolutionResult, Morphology};
+use crate::morphology::{ContactPair, EvolutionResult, EvolveContext, Morphology};
 use crate::network::{BuiltNetwork, build_network};
 use crate::neuron_kernels::{
     GradedParams, graded_release, graded_transition_syn, izh_transition_syn, lif_transition,
@@ -5482,6 +5482,12 @@ pub struct Runner {
     morpho_async_enabled: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_rx: Option<std::sync::Arc<std::sync::Mutex<Receiver<MorphoAsyncResult>>>>,
+    /// Release stabilisation applied while a background evolve call runs,
+    /// indexed by contact at its start (0 where none): the worker's
+    /// morphology replaces this copy, so the boosts are applied again to it.
+    /// Cleared, not freed, between calls.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    morpho_async_boosts: Vec<f32>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_seq: u64,
     /// This network's own `Morphology::evolve` state (call count and
@@ -12453,6 +12459,8 @@ impl Runner {
             ),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_rx: None,
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            morpho_async_boosts: Vec::new(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: 0,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -25759,7 +25767,6 @@ impl Runner {
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
             observe_time!("Runner::step/morpho");
-            let num_layers = self.net.num_hidden_layers;
             let morpho_allowed = self.net.morpho_growth_enabled
                 && !(rt_policy.enabled && (rt_policy.disable_morpho || rt_force_morpho_off));
             let metabolic_allowed =
@@ -25799,68 +25806,7 @@ impl Runner {
                 // Update stimuli for synapses that released a spike this frame (Activity-dependent stabilization)
                 let boost = self.net.synaptic_stabilization_strength
                     * stage_policy.stabilization_boost_scale.max(0.0);
-                for ev in &self.released_events {
-                    let idx = if let Some(syn_idx) = ev.syn_idx {
-                        Some(syn_idx)
-                    } else {
-                        match ev.kind {
-                            ReleasedKind::In => self.syn_in_map.get(ev.post_id, ev.pre_id),
-                            ReleasedKind::Fwd { layer } => self
-                                .syn_fwd_map
-                                .get(layer)
-                                .and_then(|m| m.get(ev.post_id, ev.pre_id)),
-                            ReleasedKind::Bwd { layer } => self
-                                .syn_bwd_map
-                                .get(layer)
-                                .and_then(|m| m.get(ev.post_id, ev.pre_id)),
-                            ReleasedKind::HiddenRec { layer } => self
-                                .syn_rec_map
-                                .get(layer)
-                                .and_then(|m| m.get(ev.post_id, ev.pre_id)),
-                            ReleasedKind::Out => self.syn_out_map.get(ev.post_id, ev.pre_id),
-                        }
-                    }
-                    .unwrap_or(usize::MAX);
-
-                    if idx != usize::MAX && idx < self.morph.synapses.len() {
-                        self.morph.synapses[idx].stimuli =
-                            (self.morph.synapses[idx].stimuli + boost).min(1.0);
-
-                        // Also boost the physical segments (Activity-regulated growth/maintenance)
-                        let axon_seg_idx = self.morph.synapses[idx].axon_seg_idx();
-                        let dend_seg_idx = self.morph.synapses[idx].dend_seg_idx();
-                        let pre_l = self.morph.synapses[idx].pre_layer();
-                        let pre_id = self.morph.synapses[idx].pre_id();
-                        let post_l = self.morph.synapses[idx].post_layer();
-                        let post_id = self.morph.synapses[idx].post_id();
-
-                        let sites = ReleasedSynapseSites {
-                            pre_layer: pre_l,
-                            pre_id,
-                            axon_seg: axon_seg_idx,
-                            post_layer: post_l,
-                            post_id,
-                            dend_seg: dend_seg_idx,
-                        };
-                        if !boost_released_synapse_segments(
-                            &mut self.morph,
-                            num_layers,
-                            &sites,
-                            boost,
-                        ) && !self.morph_layer_mismatch_warned
-                        {
-                            self.morph_layer_mismatch_warned = true;
-                            nm_err!(
-                                "[warn] morphology/network layer mismatch: the network has {} hidden \
-                                 layers but the morphology has {} axon and {} dendrite layers; \
-                                 activity-dependent stabilisation skips the missing layers",
-                                num_layers,
-                                self.morph.axons.len(),
-                                self.morph.dendrites.len()
-                            );
-                        }
-                    }
-                }
+                self.stabilise_released_contacts(boost);
 
                 // Balance morphology evolution frequency based on algorithm depth and load
                 let depth = self.net.aarnn_layer_depth;
@@ -27547,10 +27493,184 @@ impl Runner {
         net_view
     }
 
+    /// Activity-dependent stabilisation: every contact that released on this
+    /// step gains `boost` on its maintenance trace and its arbor segments.
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn apply_morpho_evolution_result(&mut self, res: EvolutionResult) {
-        let mut changed = false;
+    fn stabilise_released_contacts(&mut self, boost: f32) {
+        for ev in &self.released_events {
+            let idx = if let Some(syn_idx) = ev.syn_idx {
+                Some(syn_idx)
+            } else {
+                match ev.kind {
+                    ReleasedKind::In => self.syn_in_map.get(ev.post_id, ev.pre_id),
+                    ReleasedKind::Fwd { layer } => self
+                        .syn_fwd_map
+                        .get(layer)
+                        .and_then(|m| m.get(ev.post_id, ev.pre_id)),
+                    ReleasedKind::Bwd { layer } => self
+                        .syn_bwd_map
+                        .get(layer)
+                        .and_then(|m| m.get(ev.post_id, ev.pre_id)),
+                    ReleasedKind::HiddenRec { layer } => self
+                        .syn_rec_map
+                        .get(layer)
+                        .and_then(|m| m.get(ev.post_id, ev.pre_id)),
+                    ReleasedKind::Out => self.syn_out_map.get(ev.post_id, ev.pre_id),
+                }
+            }
+            .unwrap_or(usize::MAX);
+
+            if idx != usize::MAX && idx < self.morph.synapses.len() {
+                // Stabilisation follows transmission: a contact on a
+                // pair without weight evokes no postsynaptic response
+                // and is not maintained by its presynaptic release
+                // (postsynaptic receptor blockade alone eliminates a
+                // site; Balice-Gordon & Lichtman 1994, Nature 372:519,
+                // doi:10.1038/372519a0). The device recorder and the
+                // layer-0 sensory and output paths skip such routes;
+                // the other CPU paths record their releases.
+                let s = &self.morph.synapses[idx];
+                let pair = (s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id());
+                if self.contact_pair_weight(pair) == Some(0.0) {
+                    continue;
+                }
+                self.morph.synapses[idx].stimuli =
+                    (self.morph.synapses[idx].stimuli + boost).min(1.0);
+                if self.morpho_async_rx.is_some() {
+                    if self.morpho_async_boosts.len() <= idx {
+                        self.morpho_async_boosts
+                            .resize(self.morph.synapses.len(), 0.0);
+                    }
+                    self.morpho_async_boosts[idx] += boost;
+                }
+
+                // Also boost the physical segments (Activity-regulated growth/maintenance)
+                let axon_seg_idx = self.morph.synapses[idx].axon_seg_idx();
+                let dend_seg_idx = self.morph.synapses[idx].dend_seg_idx();
+                let pre_l = self.morph.synapses[idx].pre_layer();
+                let pre_id = self.morph.synapses[idx].pre_id();
+                let post_l = self.morph.synapses[idx].post_layer();
+                let post_id = self.morph.synapses[idx].post_id();
+
+                let sites = ReleasedSynapseSites {
+                    pre_layer: pre_l,
+                    pre_id,
+                    axon_seg: axon_seg_idx,
+                    post_layer: post_l,
+                    post_id,
+                    dend_seg: dend_seg_idx,
+                };
+                if !boost_released_synapse_segments(
+                    &mut self.morph,
+                    self.net.num_hidden_layers,
+                    &sites,
+                    boost,
+                ) && !self.morph_layer_mismatch_warned
+                {
+                    self.morph_layer_mismatch_warned = true;
+                    nm_err!(
+                        "[warn] morphology/network layer mismatch: the network has {} hidden \
+                         layers but the morphology has {} axon and {} dendrite layers; \
+                         activity-dependent stabilisation skips the missing layers",
+                        self.net.num_hidden_layers,
+                        self.morph.axons.len(),
+                        self.morph.dendrites.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Weight of a morphology contact's cell pair in the matrices that carry
+    /// it (`None` when the pair addresses no matrix cell).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn contact_pair_weight(&self, pair: ContactPair) -> Option<f64> {
+        let (pre_l, pre_id, post_l, post_id) = pair;
         let (in_l, out_l) = self.get_io_layers();
+        if pre_l == -1 {
+            (post_l == in_l as isize && post_id < self.in_dim().0 && pre_id < self.in_dim().1)
+                .then(|| self.in_weight(post_id, pre_id))
+        } else if post_l == self.net.num_hidden_layers as isize {
+            (pre_l == out_l as isize && post_id < self.out_dim().0 && pre_id < self.out_dim().1)
+                .then(|| self.out_weight(post_id, pre_id))
+        } else if post_l == pre_l + 1 {
+            self.w_hh_fwd
+                .get(pre_l as usize)
+                .and_then(|m| m.get((post_id, pre_id)).copied())
+        } else if pre_l == post_l + 1 {
+            self.w_hh_bwd
+                .get(post_l as usize)
+                .and_then(|m| m.get((post_id, pre_id)).copied())
+        } else if pre_l == post_l && pre_l >= 0 {
+            let l = pre_l as usize;
+            match self.sparse_rec.get(l).and_then(Option::as_ref) {
+                Some(sm) => sm.get(post_id, pre_id),
+                None => self
+                    .w_hh_rec
+                    .get(l)
+                    .and_then(|m| m.get((post_id, pre_id)).copied()),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Write a contact pair's weight; `false` when the pair addresses no
+    /// matrix cell.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn set_contact_pair_weight(&mut self, pair: ContactPair, w: f64) -> bool {
+        if self.contact_pair_weight(pair).is_none() {
+            return false;
+        }
+        let (pre_l, pre_id, post_l, post_id) = pair;
+        if pre_l == -1 {
+            self.set_in_weight(post_id, pre_id, w);
+        } else if post_l == self.net.num_hidden_layers as isize {
+            self.set_out_weight(post_id, pre_id, w);
+        } else if post_l == pre_l + 1 {
+            self.w_hh_fwd[pre_l as usize][(post_id, pre_id)] = w;
+        } else if pre_l == post_l + 1 {
+            self.w_hh_bwd[post_l as usize][(post_id, pre_id)] = w;
+        } else {
+            let l = pre_l as usize;
+            match self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
+                Some(sm) => sm.set(post_id, pre_id, w),
+                None => self.w_hh_rec[l][(post_id, pre_id)] = w,
+            }
+        }
+        true
+    }
+
+    /// What the morphology needs from the runner on an evolve call: whether
+    /// the development stage allows synapse elimination (the same gate as
+    /// neuron pruning in `step`), and which contacts sit on a pair without
+    /// weight.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn morpho_evolve_context(&self) -> EvolveContext {
+        let rt_policy = realtime_ipc_policy();
+        let rt_force_morpho_off =
+            rt_policy.enabled && self.morph.synapses.len() > rt_policy.morpho_safe_max_synapses;
+        let synapse_elimination_allowed = !(rt_policy.enabled
+            && (rt_policy.disable_pruning || rt_force_morpho_off))
+            && development_stage_policy(&self.net, self.t_ms).pruning_enabled;
+        let ineffective = self
+            .morph
+            .synapses
+            .iter()
+            .map(|s| {
+                self.contact_pair_weight((s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id()))
+                    == Some(0.0)
+            })
+            .collect();
+        EvolveContext {
+            synapse_elimination_allowed,
+            ineffective,
+        }
+    }
+
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn apply_morpho_evolution_result(&mut self, mut res: EvolutionResult) {
+        let mut changed = false;
         // Handle new connections. A contact between cells that are already
         // connected adds a contact site, not a new efficacy: the existing
         // synapse keeps its weight. Writing the contact's weight over it
@@ -27558,113 +27678,31 @@ impl Runner {
         // on 38 cells in 120 s) and silenced or saturated its motor drive
         // (24 Nov).
         for (pre_l, pre_id, post_l, post_id, weight) in res.new_connections {
-            if pre_l == -1 {
-                if post_l == in_l as isize && post_id < self.in_dim().0 && pre_id < self.in_dim().1
-                {
-                    if self.in_weight(post_id, pre_id) == 0.0 {
-                        self.set_in_weight(post_id, pre_id, weight);
-                        changed = true;
-                    }
-                }
-            } else if post_l == self.net.num_hidden_layers as isize {
-                if pre_l == out_l as isize
-                    && post_id < self.out_dim().0
-                    && pre_id < self.out_dim().1
-                {
-                    if self.out_weight(post_id, pre_id) == 0.0 {
-                        self.set_out_weight(post_id, pre_id, weight);
-                        changed = true;
-                    }
-                }
-            } else if post_l == pre_l + 1 {
-                let l = pre_l as usize;
-                if l < self.w_hh_fwd.len()
-                    && post_id < self.w_hh_fwd[l].nrows()
-                    && pre_id < self.w_hh_fwd[l].ncols()
-                {
-                    if self.w_hh_fwd[l][(post_id, pre_id)] == 0.0 {
-                        self.w_hh_fwd[l][(post_id, pre_id)] = weight;
-                        changed = true;
-                    }
-                }
-            } else if pre_l == post_l + 1 {
-                let l = post_l as usize;
-                if l < self.w_hh_bwd.len()
-                    && pre_id < self.w_hh_bwd[l].ncols()
-                    && post_id < self.w_hh_bwd[l].nrows()
-                {
-                    if self.w_hh_bwd[l][(post_id, pre_id)] == 0.0 {
-                        self.w_hh_bwd[l][(post_id, pre_id)] = weight;
-                        changed = true;
-                    }
-                }
-            } else if pre_l == post_l {
-                let l = pre_l as usize;
-                if let Some(sm) = self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
-                    if sm.get(post_id, pre_id) == Some(0.0) {
-                        sm.set(post_id, pre_id, weight);
-                        changed = true;
-                    }
-                } else if l < self.w_hh_rec.len()
-                    && post_id < self.w_hh_rec[l].nrows()
-                    && pre_id < self.w_hh_rec[l].ncols()
-                {
-                    if self.w_hh_rec[l][(post_id, pre_id)] == 0.0 {
-                        self.w_hh_rec[l][(post_id, pre_id)] = weight;
-                        changed = true;
-                    }
-                }
+            let pair = (pre_l, pre_id, post_l, post_id);
+            if self.contact_pair_weight(pair) == Some(0.0) {
+                changed |= self.set_contact_pair_weight(pair, weight);
             }
         }
-        // Handle broken connections
-        for (pre_l, pre_id, post_l, post_id) in res.broken_connections {
-            if pre_l == -1 {
-                if post_l == in_l as isize && post_id < self.in_dim().0 && pre_id < self.in_dim().1
-                {
-                    self.set_in_weight(post_id, pre_id, 0.0);
-                    changed = true;
-                }
-            } else if post_l == self.net.num_hidden_layers as isize {
-                if pre_l == out_l as isize
-                    && post_id < self.out_dim().0
-                    && pre_id < self.out_dim().1
-                {
-                    self.set_out_weight(post_id, pre_id, 0.0);
-                    changed = true;
-                }
-            } else if post_l == pre_l + 1 {
-                let l = pre_l as usize;
-                if l < self.w_hh_fwd.len()
-                    && post_id < self.w_hh_fwd[l].nrows()
-                    && pre_id < self.w_hh_fwd[l].ncols()
-                {
-                    self.w_hh_fwd[l][(post_id, pre_id)] = 0.0;
-                    changed = true;
-                }
-            } else if pre_l == post_l + 1 {
-                let l = post_l as usize;
-                if l < self.w_hh_bwd.len()
-                    && pre_id < self.w_hh_bwd[l].ncols()
-                    && post_id < self.w_hh_bwd[l].nrows()
-                {
-                    self.w_hh_bwd[l][(post_id, pre_id)] = 0.0;
-                    changed = true;
-                }
-            } else if pre_l == post_l {
-                let l = pre_l as usize;
-                if let Some(sm) = self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
-                    if post_id < sm.nrows() && pre_id < sm.ncols() {
-                        sm.set(post_id, pre_id, 0.0);
-                        changed = true;
-                    }
-                } else if l < self.w_hh_rec.len()
-                    && post_id < self.w_hh_rec[l].nrows()
-                    && pre_id < self.w_hh_rec[l].ncols()
-                {
-                    self.w_hh_rec[l][(post_id, pre_id)] = 0.0;
-                    changed = true;
-                }
+        // A migrated contact takes its weight along: the destination pair
+        // takes the origin's weight when it has none of its own.
+        for (from, to) in res.moved_connections {
+            if let (Some(w_from), Some(0.0)) =
+                (self.contact_pair_weight(from), self.contact_pair_weight(to))
+                && w_from != 0.0
+            {
+                changed |= self.set_contact_pair_weight(to, w_from);
             }
+        }
+        // A pair's weight goes with its last contact, and only then: zeroing
+        // every pair that lost a contact left contacts without weight (350 of
+        // nao_0's 468 I/O contacts by 18 Dec, where the I/O floor re-adds the
+        // nearest pair on the call that broke it).
+        crate::morphology::reconcile_broken_connections(
+            &self.morph.synapses,
+            &mut res.broken_connections,
+        );
+        for pair in res.broken_connections {
+            changed |= self.set_contact_pair_weight(pair, 0.0);
         }
         if changed {
             self.note_structure_changed("structure_changed/morphology_result");
@@ -27751,21 +27789,65 @@ impl Runner {
             }
         };
 
-        if let Some(done) = done {
+        if done.is_some() {
             self.morpho_async_rx = None;
-            if done.seq != self.morpho_async_seq {
-                // A topology change occurred while this worker was running.
-                // Its cloned morphology is no longer an admissible base state.
-                // Counted beside the applied ones: a network whose passes are
-                // mostly thrown away is not growing.
-                crate::obs::Metrics::global().increment("morphology/evolve/background_discarded");
-                return;
+        }
+        if self.morpho_async_rx.is_none() {
+            // The releases since the worker started were applied to this copy;
+            // they carry over only if the worker's morphology replaces it.
+            let mut boosts = std::mem::take(&mut self.morpho_async_boosts);
+            // A result from before a topology change (its seq is stale) is
+            // dropped: its cloned morphology is no longer an admissible
+            // base state. Discarded passes are counted beside the applied
+            // ones: a network whose passes are mostly thrown away is not
+            // growing.
+            if let Some(done) = done {
+                if done.seq == self.morpho_async_seq {
+                    crate::obs::Metrics::global().increment("morphology/evolve/background_applied");
+                    self.morph = done.morph;
+                    self.morpho_evolve = done.evolve;
+                    self.reapply_release_boosts(&done.res, &boosts);
+                    self.apply_morpho_evolution_result(done.res);
+                    self.morpho_async_seq = done.seq;
+                } else {
+                    crate::obs::Metrics::global()
+                        .increment("morphology/evolve/background_discarded");
+                }
             }
-            crate::obs::Metrics::global().increment("morphology/evolve/background_applied");
-            self.morph = done.morph;
-            self.morpho_evolve = done.evolve;
-            self.apply_morpho_evolution_result(done.res);
-            self.morpho_async_seq = done.seq;
+            boosts.clear();
+            self.morpho_async_boosts = boosts;
+        }
+    }
+
+    /// Applies to the worker's morphology the release stabilisation this copy
+    /// received while the worker ran (`boosts`, by contact index at its
+    /// start). The worker evolved the morphology as it was when it started,
+    /// so without this every release during a background call was lost.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn reapply_release_boosts(&mut self, res: &EvolutionResult, boosts: &[f32]) {
+        let num_layers = self.net.num_hidden_layers;
+        for (before, &boost) in boosts.iter().enumerate() {
+            // 0: the contact did not release while the worker ran.
+            if boost == 0.0 {
+                continue;
+            }
+            let Some(idx) = res.contact_index_after(before) else {
+                continue;
+            };
+            let Some(syn) = self.morph.synapses.get(idx) else {
+                continue;
+            };
+            let sites = ReleasedSynapseSites {
+                pre_layer: syn.pre_layer(),
+                pre_id: syn.pre_id(),
+                axon_seg: syn.axon_seg_idx(),
+                post_layer: syn.post_layer(),
+                post_id: syn.post_id(),
+                dend_seg: syn.dend_seg_idx(),
+            };
+            let syn = &mut self.morph.synapses[idx];
+            syn.stimuli = (syn.stimuli + boost).min(1.0);
+            boost_released_synapse_segments(&mut self.morph, num_layers, &sites, boost);
         }
     }
 
@@ -27777,6 +27859,7 @@ impl Runner {
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
         let net_view = self.build_morpho_net_view(sleep_active);
         let morph = self.morph.clone();
+        let ctx = self.morpho_evolve_context();
         // The worker evolves this network's state; a result that is
         // discarded (the topology changed meanwhile) leaves it as it was.
         let mut evolve = self.morpho_evolve;
@@ -27784,6 +27867,7 @@ impl Runner {
         let cl = self.cl.clone();
         let seq = self.morpho_async_seq.wrapping_add(1);
         self.morpho_async_seq = seq;
+        self.morpho_async_boosts.clear();
         let (tx, rx) = mpsc::sync_channel::<MorphoAsyncResult>(1);
         self.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
         // Evolution draws (sprouting, contact choice) come from the
@@ -27803,11 +27887,12 @@ impl Runner {
             let timer = timed;
             fastrand::seed(rng_seed);
             let mut morph_local = morph;
-            let res = morph_local.evolve(
+            let res = morph_local.evolve_with(
                 &mut evolve,
                 &net_view,
                 is_aarnn,
                 dt,
+                &ctx,
                 #[cfg(feature = "opencl")]
                 cl.as_ref(),
             );
@@ -27829,6 +27914,7 @@ impl Runner {
         }
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
         let net_view = self.build_morpho_net_view(sleep_active);
+        let ctx = self.morpho_evolve_context();
         let threads = self.morph.evolve_threads_wanted();
         let morph = &mut self.morph;
         let evolve = &mut self.morpho_evolve;
@@ -27840,11 +27926,12 @@ impl Runner {
         // pass; a small one runs here, as before. It draws from this
         // thread's generator as before.
         let res = crate::morphology::run_on_evolve_pool(threads, || {
-            morph.evolve(
+            morph.evolve_with(
                 evolve,
                 &net_view,
                 is_aarnn,
                 dt,
+                &ctx,
                 #[cfg(feature = "opencl")]
                 cl,
             )
@@ -42619,10 +42706,53 @@ mod tests {
             );
         }
 
-        // Set stimuli high to make it "energetic"
+        // A migration withdraws the contact from neuron 0. Before refinement
+        // no contact moves (F2).
+        r.net.development_stage_mode = DevelopmentStageMode::Manual;
+        r.net.development_stage = DevelopmentStage::AxonPathfinding;
         r.morph.synapses[0].stimuli = 2.0;
+        r.apply_morpho_evolution(10.0, false);
+        assert_eq!(
+            r.morph.synapses[0].post_id(),
+            0,
+            "a contact migrated before refinement"
+        );
+        // The refused migration books nothing, so the sensory cell, at its
+        // cap of one contact, gains none on the same call.
+        let sensory_contacts = |r: &Runner| {
+            r.morph
+                .synapses
+                .iter()
+                .filter(|s| s.pre_layer() == -1 && s.pre_id() == 0)
+                .count()
+        };
+        assert_eq!(
+            sensory_contacts(&r),
+            1,
+            "the capped sensory cell gained a contact"
+        );
 
-        // Run evolve.
+        // In refinement it may move, but not when it is neuron 0's last
+        // effective input (F3): with weight it stays, and keeps its weight.
+        r.net.development_stage = DevelopmentStage::RefinementPruning;
+        r.set_in_weight(0, 0, 0.5);
+        r.morph.synapses[0].stimuli = 2.0;
+        r.apply_morpho_evolution(10.0, false);
+        assert_eq!(
+            r.morph.synapses[0].post_id(),
+            0,
+            "neuron 0's last input migrated away"
+        );
+        assert_eq!(r.in_weight(0, 0), 0.5);
+        assert_eq!(
+            sensory_contacts(&r),
+            1,
+            "the capped sensory cell gained a contact"
+        );
+
+        // Without weight it is no input, and it moves.
+        r.set_in_weight(0, 0, 0.0);
+        r.morph.synapses[0].stimuli = 2.0;
         r.apply_morpho_evolution(10.0, false);
 
         // Check if synapse 0 now points to Neuron 1
@@ -42849,10 +42979,24 @@ mod tests {
             );
         }
 
-        // Set stimuli high to make it "energetic"
+        // Before refinement no contact moves (F2). The arbors evolve on that
+        // call, so the scene is restored before the refinement call.
+        r.net.development_stage_mode = DevelopmentStageMode::Manual;
+        r.net.development_stage = DevelopmentStage::AxonPathfinding;
         r.morph.synapses[0].stimuli = 2.0;
+        let (scene, evolve) = (r.morph.clone(), r.morpho_evolve_state());
+        r.apply_morpho_evolution(10.0, false);
+        assert_eq!(
+            r.morph.synapses[0].pre_id(),
+            0,
+            "a contact migrated before refinement"
+        );
+        r.morph = scene;
+        r.set_morpho_evolve_state(evolve);
+        r.rebuild_syn_maps_from_morph();
 
-        // Run evolve.
+        // In refinement it moves: the output keeps its input, from hidden 1.
+        r.net.development_stage = DevelopmentStage::RefinementPruning;
         r.apply_morpho_evolution(10.0, false);
 
         // Check if synapse 0 now points to Hidden 1
@@ -42861,6 +43005,315 @@ mod tests {
             1,
             "Output connection should have migrated to the closer neuron (Hidden 1)"
         );
+    }
+
+    /// One hidden layer of one cell, `sensory` channels and one output, with
+    /// morphology and no wiring, in the refinement stage (synapse elimination
+    /// allowed), contact formation, migration and the I/O floor off.
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn elimination_runner(sensory: usize) -> Runner {
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            use_morphology: true,
+            morpho_growth_enabled: true,
+            growth_enabled: false,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 1,
+            num_sensory_neurons: sensory,
+            num_output_neurons: 1,
+            initial_synaptic_weight: 0.5,
+            p_in: 0.0,
+            p_hidden: 0.0,
+            p_out: 0.0,
+            dendrite_sprout_prob: 0.0,
+            // No contact formation: what reconnects a cell here is the I/O
+            // floor alone.
+            axon_contact_dist: 0.0,
+            morpho_synapse_migration_enabled: false,
+            development_stage_mode: DevelopmentStageMode::Manual,
+            development_stage: DevelopmentStage::RefinementPruning,
+            ..NetworkConfig::default()
+        };
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.net.num_sensory_neurons = sensory;
+        r.net.num_output_neurons = 1;
+        assert_eq!(r.get_io_layers(), (0, 0));
+        r
+    }
+
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn contacts_on(r: &Runner, pair: (isize, usize, isize, usize)) -> Vec<usize> {
+        r.morph
+            .synapses
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| (s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id()) == pair)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Every sensory and output contact sits on a pair with weight.
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn assert_io_contacts_transmit(r: &Runner) {
+        let (in_l, out_l) = r.get_io_layers();
+        for s in &r.morph.synapses {
+            let w = if s.pre_layer() == -1 && s.post_layer() == in_l as isize {
+                r.in_weight(s.post_id(), s.pre_id())
+            } else if s.post_layer() == r.net.num_hidden_layers as isize
+                && s.pre_layer() == out_l as isize
+            {
+                r.out_weight(s.post_id(), s.pre_id())
+            } else {
+                continue;
+            };
+            assert_ne!(
+                w,
+                0.0,
+                "contact {}:{} -> {}:{} has no weight",
+                s.pre_layer(),
+                s.pre_id(),
+                s.post_layer(),
+                s.post_id()
+            );
+        }
+    }
+
+    /// The path that left 350 of nao_0's 468 I/O contacts without weight
+    /// (18 Dec): an unused sensory contact breaks, the I/O floor re-adds the
+    /// nearest pair, which is the same pair, on the same call, and the
+    /// runner then zeroed the broken pair under the new contact.
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn io_floor_readding_a_broken_contact_keeps_the_pair_weight() {
+        let mut r = elimination_runner(2);
+        r.net.growth_enabled = true;
+        r.net.growth_io_floor_enabled = true;
+        r.set_in_weight(0, 0, 0.5);
+        r.set_in_weight(0, 1, 0.7);
+        r.set_out_weight(0, 0, 0.6);
+        r.rebuild_morphology();
+        let p0 = (-1, 0, 0, 0);
+        let c0 = contacts_on(&r, p0);
+        assert_eq!(c0.len(), 1, "one contact on sensory 0 -> hidden 0");
+        // Unused: below the elimination threshold. Hidden 0 keeps sensory 1,
+        // so this is not its last afferent.
+        r.morph.synapses[c0[0]].stimuli = 0.001;
+        r.apply_morpho_evolution(200.0, false);
+        assert_eq!(
+            contacts_on(&r, p0).len(),
+            1,
+            "the I/O floor re-adds sensory 0's only target"
+        );
+        assert_eq!(
+            r.in_weight(0, 0),
+            0.5,
+            "the re-added contact keeps the pair's weight"
+        );
+        assert_io_contacts_transmit(&r);
+    }
+
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn io_floor_gives_a_silent_contact_its_weight_back() {
+        let mut r = elimination_runner(1);
+        r.net.growth_enabled = true;
+        r.net.growth_io_floor_enabled = true;
+        r.set_in_weight(0, 0, 0.5);
+        r.set_out_weight(0, 0, 0.6);
+        r.rebuild_morphology();
+        // The 18 Dec state: the contact is there, its pair has no weight.
+        r.set_in_weight(0, 0, 0.0);
+        r.set_out_weight(0, 0, 0.0);
+        r.apply_morpho_evolution(200.0, false);
+        assert_eq!(contacts_on(&r, (-1, 0, 0, 0)).len(), 1, "no second contact");
+        assert_eq!(contacts_on(&r, (0, 0, 1, 0)).len(), 1, "no second contact");
+        assert!(
+            r.in_weight(0, 0) > 0.0,
+            "the sensory floor counted a silent contact"
+        );
+        assert!(
+            r.out_weight(0, 0) > 0.0,
+            "the output floor counted a silent contact"
+        );
+        assert_io_contacts_transmit(&r);
+    }
+
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn synapses_break_only_from_the_refinement_stage() {
+        let mut r = elimination_runner(2);
+        r.net.development_stage = DevelopmentStage::Synaptogenesis;
+        r.set_in_weight(0, 0, 0.5);
+        r.set_in_weight(0, 1, 0.7);
+        r.rebuild_morphology();
+        let p0 = (-1, 0, 0, 0);
+        let c0 = contacts_on(&r, p0);
+        assert_eq!(c0.len(), 1);
+        r.morph.synapses[c0[0]].stimuli = 0.001;
+        for stage in [
+            DevelopmentStage::AxonPathfinding,
+            DevelopmentStage::DendriticArborization,
+            DevelopmentStage::Synaptogenesis,
+        ] {
+            r.net.development_stage = stage;
+            r.apply_morpho_evolution(200.0, false);
+            assert_eq!(contacts_on(&r, p0).len(), 1, "broke in {stage:?}");
+            assert_eq!(r.in_weight(0, 0), 0.5, "weight lost in {stage:?}");
+        }
+        r.net.development_stage = DevelopmentStage::RefinementPruning;
+        r.apply_morpho_evolution(200.0, false);
+        assert!(contacts_on(&r, p0).is_empty(), "eliminated in refinement");
+        assert_eq!(r.in_weight(0, 0), 0.0, "the weight goes with the contact");
+        assert_eq!(r.in_weight(0, 1), 0.7);
+    }
+
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn a_cells_last_afferent_contact_survives_elimination() {
+        let mut r = elimination_runner(1);
+        r.set_in_weight(0, 0, 0.5);
+        r.set_out_weight(0, 0, 0.6);
+        r.rebuild_morphology();
+        let (p_in, p_out) = ((-1, 0, 0, 0), (0, 0, 1, 0));
+        for pair in [p_in, p_out] {
+            let c = contacts_on(&r, pair);
+            assert_eq!(c.len(), 1, "{pair:?}");
+            r.morph.synapses[c[0]].stimuli = 0.001;
+        }
+        r.apply_morpho_evolution(200.0, false);
+        assert_eq!(
+            contacts_on(&r, p_in).len(),
+            1,
+            "hidden 0 lost its only input"
+        );
+        assert_eq!(
+            contacts_on(&r, p_out).len(),
+            1,
+            "the motor output lost its only input"
+        );
+        assert_eq!(r.in_weight(0, 0), 0.5);
+        assert_eq!(r.out_weight(0, 0), 0.6);
+    }
+
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn a_migrated_contact_takes_its_weight_along() {
+        let mut r = elimination_runner(3);
+        r.set_in_weight(0, 0, 0.5);
+        r.set_in_weight(0, 2, 0.8);
+        r.rebuild_morphology();
+        let (p0, p1, p2) = ((-1, 0, 0, 0), (-1, 1, 0, 0), (-1, 2, 0, 0));
+        // Sensory 0's only contact moves to sensory 1: its pair has no other.
+        let c0 = contacts_on(&r, p0)[0];
+        r.morph.synapses[c0].set_pre_id(1);
+        // One of sensory 2's two contacts moves to sensory 1 as well.
+        let c2 = contacts_on(&r, p2)[0];
+        let twin = r.morph.synapses[c2];
+        r.morph.synapses.push(twin);
+        r.morph.synapses[c2].set_pre_id(1);
+        r.apply_morpho_evolution_result(EvolutionResult {
+            broken_connections: vec![p0, p2],
+            moved_connections: vec![(p0, p1), (p2, p1)],
+            ..Default::default()
+        });
+        assert_eq!(r.in_weight(0, 1), 0.5, "the first contact's weight moved");
+        assert_eq!(r.in_weight(0, 0), 0.0, "no contact is left on sensory 0");
+        assert_eq!(r.in_weight(0, 2), 0.8, "sensory 2 keeps a contact");
+    }
+
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn a_contact_without_weight_is_not_stabilised_by_its_release() {
+        let mut r = elimination_runner(1);
+        r.set_in_weight(0, 0, 0.5);
+        r.rebuild_morphology();
+        let c = contacts_on(&r, (-1, 0, 0, 0))[0];
+        r.released_events = vec![crate::morphology::ReleasedEvent {
+            kind: ReleasedKind::In,
+            pre_layer: -1,
+            post_layer: 0,
+            pre_id: 0,
+            post_id: 0,
+            syn_idx: Some(c),
+        }];
+        r.morph.synapses[c].stimuli = 0.5;
+        r.stabilise_released_contacts(0.05);
+        assert!((r.morph.synapses[c].stimuli - 0.55).abs() < 1e-6);
+        r.set_in_weight(0, 0, 0.0);
+        r.morph.synapses[c].stimuli = 0.5;
+        r.stabilise_released_contacts(0.05);
+        assert_eq!(r.morph.synapses[c].stimuli, 0.5);
+    }
+
+    /// The worker's morphology replaced the stepping copy, and with it every
+    /// release stabilisation applied while the worker ran.
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn releases_during_a_background_evolve_call_are_kept() {
+        let mut r = elimination_runner(3);
+        for (i, w) in [0.5, 0.6, 0.7].into_iter().enumerate() {
+            r.set_in_weight(0, i, w);
+        }
+        r.rebuild_morphology();
+        let mut cs: Vec<usize> = (0..3).map(|i| contacts_on(&r, (-1, i, 0, 0))[0]).collect();
+        cs.sort_unstable();
+        let (gone, quiet, released) = (cs[0], cs[1], cs[2]);
+        let released_pair = {
+            let s = &r.morph.synapses[released];
+            (s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id())
+        };
+        let quiet_pair = {
+            let s = &r.morph.synapses[quiet];
+            (s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id())
+        };
+        // The worker started from this morphology: it eliminated the first
+        // contact (the others move down one) and decayed the rest.
+        let mut evolved = r.morph.clone();
+        evolved.synapses[quiet].stimuli = 0.5;
+        evolved.synapses[released].stimuli = 0.5;
+        evolved.synapses.remove(gone);
+        let res = EvolutionResult {
+            eliminated: vec![gone],
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        r.morpho_async_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        // While it runs, the last contact releases.
+        r.released_events = vec![crate::morphology::ReleasedEvent {
+            kind: ReleasedKind::In,
+            pre_layer: -1,
+            post_layer: 0,
+            pre_id: released_pair.1,
+            post_id: 0,
+            syn_idx: Some(released),
+        }];
+        r.stabilise_released_contacts(0.05);
+        tx.send(MorphoAsyncResult {
+            seq: r.morpho_async_seq,
+            morph: evolved,
+            evolve: r.morpho_evolve,
+            res,
+        })
+        .unwrap();
+        r.apply_ready_morpho_async_result();
+        assert!(r.morpho_async_rx.is_none(), "the result was applied");
+        let now_released = contacts_on(&r, released_pair)[0];
+        let now_quiet = contacts_on(&r, quiet_pair)[0];
+        assert_eq!(now_released, released - 1);
+        assert!(
+            (r.morph.synapses[now_released].stimuli - 0.55).abs() < 1e-6,
+            "the release was lost: {}",
+            r.morph.synapses[now_released].stimuli
+        );
+        assert_eq!(r.morph.synapses[now_quiet].stimuli, 0.5);
+        assert!(r.morpho_async_boosts.is_empty());
     }
 
     #[test]
