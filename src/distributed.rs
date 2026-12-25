@@ -48541,12 +48541,15 @@ mod control_refusal_tests {
             Some(stamp)
         );
 
-        // The UI's path: never on its thread; issued as above off it.
+        // The UI's path: never on its thread; issued as above off it. The
+        // bound is generous: every Reset in this test binary queues on the
+        // process-wide RESET_ISSUE and writes to its backup store, and the
+        // full library suite runs them in parallel on a loaded runner.
         assert_eq!(
             node.apply_network_control(NET, Action::Reset),
             Err("Cluster state busy".to_owned())
         );
-        node.apply_network_control_with_retry(NET, Action::Reset, Duration::from_secs(2))
+        node.apply_network_control_with_retry(NET, Action::Reset, Duration::from_secs(30))
             .await
             .expect("Reset issued");
         let second = node.state.read().await.last_rebuild_issued_ms[NET];

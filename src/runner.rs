@@ -38208,6 +38208,9 @@ mod tests {
         plastic_runner_with(learning, STDPParams::default(), tweak)
     }
 
+    /// The `fastrand` state [`plastic_runner_with`] builds every runner from.
+    const PLASTIC_RUNNER_SEED: u64 = 0x5EED_0F_A11B_AC4B;
+
     fn plastic_runner_with(
         learning: Learning,
         stdp: STDPParams,
@@ -38226,9 +38229,21 @@ mod tests {
         net.aarnn_plasticity_enabled = true;
         net.aarnn_plasticity_eta = 0.05;
         tweak(&mut net);
+        // Every runner of a comparison starts from the same generator state.
+        // `Runner::new` forks this thread's `fastrand` stream (randomly
+        // seeded per thread) for its own generator and draws its morphology
+        // from it, so two runners built one after the other had different
+        // geometry and formed different contacts.
+        fastrand::seed(PLASTIC_RUNNER_SEED);
         let mut runner = Runner::new(LIFParams::default(), stdp, net, NeuronModel::Lif, learning);
         #[cfg(feature = "opencl")]
         runner.set_cl(None);
+        // Morphology evolves on the stepping thread, as in the other bitwise
+        // tests: a background pass (the `ui` default) lands when its thread
+        // finishes, so two runners compared bit for bit took its contacts at
+        // different steps under a loaded test run.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        runner.set_morpho_async(false);
         let fill = |m: &mut Array2<f64>, salt: usize, zero_diagonal: bool| {
             for ((r, c), w) in m.indexed_iter_mut() {
                 let k = (r * 31 + c * 17 + salt) % 23;
@@ -38286,19 +38301,91 @@ mod tests {
                 net.aarnn_plasticity_w_max = 0.3
             }),
         ];
+        // Every step of this thread takes the serial branches. Otherwise
+        // the choice follows live CPU and free memory, and the runners could
+        // take different branches at the same step.
+        struct SerialSteps(Option<SimParallelStatus>);
+        impl Drop for SerialSteps {
+            fn drop(&mut self) {
+                FORCED_SIM_PARALLEL.with(|forced| forced.set(self.0));
+            }
+        }
+        let _serial = SerialSteps(
+            FORCED_SIM_PARALLEL.with(|forced| forced.replace(Some(SimParallelStatus::default()))),
+        );
+        // Where two runners first differ: the first state field
+        // (`first_state_divergence`) and, with morphology, the first contact.
+        let divergence = |a: &Runner, b: &Runner| -> Option<String> {
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            let contacts = {
+                let pairs = |r: &Runner| -> Vec<crate::morphology::ContactPair> {
+                    r.morph
+                        .synapses
+                        .iter()
+                        .map(|s| (s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id()))
+                        .collect()
+                };
+                let (pa, pb) = (pairs(a), pairs(b));
+                (pa != pb).then(|| {
+                    let at = pa.iter().zip(&pb).position(|(x, y)| x != y);
+                    format!(
+                        "contacts {} and {}, first difference at {at:?}: {:?} and {:?}",
+                        pa.len(),
+                        pb.len(),
+                        at.and_then(|i| pa.get(i)),
+                        at.and_then(|i| pb.get(i)),
+                    )
+                })
+            };
+            #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+            let contacts: Option<String> = None;
+            let state = first_state_divergence(a, b);
+            (state.is_some() || contacts.is_some()).then(|| format!("{state:?}; {contacts:?}"))
+        };
         for (label, learning, tweak) in cases {
-            let mut reference = plastic_runner(learning, tweak);
-            let mut fallback = plastic_runner(learning, tweak);
+            // The runners start from one snapshot, as the other bitwise
+            // tests do. `Runner::new` samples the initial connectivity with
+            // the operating system's generator (`rand::rng()`), whatever the
+            // `fastrand` seed, and builds its morphology's contacts from it.
+            // `plastic_runner` then overwrites the weights, but each runner
+            // kept its own contacts, and the evolution passes applied them to
+            // the weights at different places.
+            let snapshot = plastic_runner(learning, tweak)
+                .export_network_json()
+                .unwrap();
+            let from_snapshot = || {
+                let mut runner = plastic_runner(learning, tweak);
+                fastrand::seed(PLASTIC_RUNNER_SEED);
+                runner.import_network_json(&snapshot).unwrap();
+                runner
+            };
+            let mut reference = from_snapshot();
+            let mut repeat = from_snapshot();
+            let mut fallback = from_snapshot();
             let initial = weight_bits(&reference);
+            // The first step at which the fallback's state or contacts
+            // differed from the reference's, weights or not.
+            let mut first_difference: Option<(usize, String)> = None;
             for step in 0..40usize {
                 let input: Vec<i8> = (0..10).map(|i| i8::from((i + step) % 3 != 0)).collect();
                 reference.step(Some(&input));
+                repeat.step(Some(&input));
                 FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(true));
                 fallback.step(Some(&input));
                 FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(false));
+                // A reference that does not reproduce itself compares nothing.
+                if let Some(report) = divergence(&repeat, &reference) {
+                    panic!(
+                        "{label}: a second reference run left the first at step {step}: {report}"
+                    );
+                }
+                if first_difference.is_none() {
+                    first_difference = divergence(&fallback, &reference).map(|r| (step, r));
+                }
                 assert!(
                     weight_bits(&reference) == weight_bits(&fallback),
-                    "{label}: the fallback left the reference at step {step}"
+                    "{label}: the fallback left the reference at step {step}; first difference \
+                     (step, fallback vs reference): {first_difference:?}"
                 );
             }
             assert_ne!(weight_bits(&reference), initial, "{label}: nothing learned");
