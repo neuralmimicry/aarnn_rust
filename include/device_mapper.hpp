@@ -95,8 +95,9 @@ public:
         int n = robot.getNumberOfDevices();
         for (int i = 0; i < n; ++i) {
             Device* d = robot.getDeviceByIndex(i);
-            // The C++ API has no class for some device nodes (Microphone in
-            // R2025a) and returns null for them; those are read elsewhere.
+            // The C++ API has no class for some device nodes (Microphone, up
+            // to R2027a at least) and returns null for them; those are read
+            // elsewhere.
             if (!d)
                 continue;
             int type = d->getNodeType();
