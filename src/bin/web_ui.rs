@@ -10,6 +10,8 @@ use mirror_activity::{MirrorActivity, MirrorStatus};
 #[path = "web_ui/mirror_peers.rs"]
 mod mirror_peers;
 use mirror_peers::MirrorPeers;
+#[path = "web_ui/agentic.rs"]
+mod agentic;
 #[path = "web_ui/single_flight.rs"]
 mod single_flight;
 use single_flight::SingleFlightCache;
@@ -781,6 +783,9 @@ struct AppState {
     /// Hosted tenancy: when set, runtime workspaces are bounded by each
     /// owner's subscription entitlement from Billing.
     tenancy: Option<Arc<EntitlementClient>>,
+    /// Agent tools, experiment service and experiment chat
+    /// (`/api/agentic/*`, `/api/experiments/*`, `/api/mcp`).
+    agentic: Arc<agentic::AgenticState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -986,6 +991,9 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
     } else {
         method.as_str()
     };
+    if let Some(requirement) = agentic::access_requirement(method, segments.as_slice()) {
+        return Some(requirement);
+    }
     match (method, segments.as_slice()) {
         (_, ["api", "logout"]) => None,
         ("GET", ["api", "tokens"]) => Some(AccessRequirement::aarnn_request()),
@@ -2873,6 +2881,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // Kept for the shutdown path below: the state owns the other handle.
     let runtime_for_shutdown = runtime.clone();
+    let agentic_state = agentic::AgenticState::from_env(&args.listen, auth.mode != AuthMode::None);
     let trusted_proxies = TrustedProxies::parse(env_opt("NM_WEB_UI_TRUSTED_PROXIES").as_deref())
         .map_err(|error| anyhow::anyhow!("invalid NM_WEB_UI_TRUSTED_PROXIES: {error}"))?;
     if auth_mode_val == AuthMode::None && !listen_is_loopback(&args.listen) {
@@ -2919,6 +2928,7 @@ async fn main() -> anyhow::Result<()> {
         )),
         fpv_job_root: fpv_job_root.clone(),
         tenancy,
+        agentic: agentic_state,
     });
     if !args.disable_fpv_workers {
         tokio::spawn(fpv_jobs::worker_loop(fpv_job_root));
@@ -3123,6 +3133,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/llm/mirror", post(llm_mirror).layer(data_limit))
         .route("/update_network", post(update_network).layer(upload_limit))
         .route("/control_network", post(control_network))
+        .merge(agentic::routes(&state.agentic))
         .merge(neuro_explorer::routes())
         .merge(neuro_explorer_phase2::routes())
         // The default for every route above without a limit of its own (a
@@ -3145,6 +3156,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/webgl-world.js", get(webgl_world_js))
         .route("/sim-content.generated.js", get(sim_content_js))
         .route("/shell.js", get(shell_js))
+        .route("/experiment-chat.js", get(experiment_chat_js))
         .route("/neuro-explorer.js", get(neuro_explorer_js))
         .route("/style.css", get(style_css))
         .route("/docs", get(docs_page))
@@ -3381,6 +3393,27 @@ async fn sim_content_js() -> impl IntoResponse {
         headers,
         include_str!("../../web_ui/sim-content.generated.js"),
     )
+}
+
+/// The experiment chat panel, or a no-op script while the agent routes are
+/// off (`NM_AARNN_AGENTIC_HTTP` unset), so the page shows no launcher for
+/// routes that are not served.
+async fn experiment_chat_js(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    let body = if state.agentic.http_enabled() {
+        include_str!("../../web_ui/experiment-chat.js")
+    } else {
+        "// The experiment chat is off on this server (NM_AARNN_AGENTIC_HTTP).\n"
+    };
+    (headers, body)
 }
 
 async fn shell_js() -> impl IntoResponse {

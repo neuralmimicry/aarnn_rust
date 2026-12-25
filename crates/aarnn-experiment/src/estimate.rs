@@ -281,7 +281,10 @@ pub fn estimate(
             .aarnn_depth
             .map(|d| d.saturating_sub(descriptor.aarnn_depth) as i32)
             .unwrap_or(0);
-        let depth_factor = model.depth_multiplier_per_tier.powi(depth_extra);
+        // Repeated multiplication, not `powi`, whose rounding sequence is
+        // left to the target (aarnn_rust's libm_model_path_tests scan).
+        let depth_factor =
+            (0..depth_extra).fold(1.0, |factor, _| factor * model.depth_multiplier_per_tier);
 
         // Recorded values per step.
         let mut recorded_per_step = 0.0;
