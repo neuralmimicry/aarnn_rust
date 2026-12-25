@@ -893,3 +893,7 @@ A client without the flag works with servers of either version.
 ## Promotion
 
 Use the CI workflow dispatch to promote an immutable build into an environment/track alias.
+
+## CI runners
+
+The self-hosted X64 runners share their hosts with heavy research jobs, and GitHub offers a job to a repository-level runner before an organisation-level one, so X64 verification usually lands on the busier host; the `verify` job allows 210 minutes for that.
