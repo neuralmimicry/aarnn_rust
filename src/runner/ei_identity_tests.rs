@@ -398,11 +398,18 @@ fn json_floats_round_trip() -> bool {
 /// (`NM_EI_IDENTITY_RECORD=1`, two processes each, identical), without
 /// `superdense_executor` (`--features growth3d,morpho`) and with it
 /// (`--all-features`, as CI and the container images build).
+///
+/// `growth_heavy` (morphology evolving at the network's own depth) was
+/// re-recorded when synapse elimination moved to an hours time constant,
+/// waits for the refinement stage, keeps a cell's last afferent contact and
+/// keeps weights on contacts (main had 0xc02d_4cc5_6a81_38e8 without and
+/// 0xb5d8_ba5f_fbf2_38bf with `superdense_executor`). The other scenarios
+/// did not move.
 const MAIN_HASHES: [(bool, [(&str, u64); 8]); 2] = [
     (
         false,
         [
-            ("growth_heavy", 0xc02d_4cc5_6a81_38e8),
+            ("growth_heavy", 0x0122_95c6_05d8_efb4),
             ("growth_heavy_depth0", 0x0143_1f22_bd05_8f7c),
             ("growth_heavy_depth1", 0x56d5_6926_75b0_24cd),
             ("growth_heavy_depth2", 0x992b_b2ce_1205_8e34),
@@ -415,7 +422,7 @@ const MAIN_HASHES: [(bool, [(&str, u64); 8]); 2] = [
     (
         true,
         [
-            ("growth_heavy", 0xb5d8_ba5f_fbf2_38bf),
+            ("growth_heavy", 0x2679_a6ee_a20b_a35b),
             ("growth_heavy_depth0", 0x2b0e_d6fd_4df8_04bd),
             ("growth_heavy_depth1", 0x7d06_100c_b3b0_1f9a),
             ("growth_heavy_depth2", 0x4b04_686f_4ec3_a37d),

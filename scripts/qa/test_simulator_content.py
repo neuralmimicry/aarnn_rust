@@ -132,7 +132,7 @@ class ContentParity(unittest.TestCase):
                 rf'PositionSensor\s*\{{\s*name\s+"{re.escape(sensor)}"',
             )
         attachments = re.findall(
-            r'# (Left|Right)-(front|mid|rear) leg\s+Transform\s*\{\s*translation\s+([^\n]+)\s+rotation 0 0 1 ([^\n]+)',
+            r'# (Left|Right)-(front|mid|rear) leg\s+Pose\s*\{\s*translation\s+([^\n]+)\s+rotation 0 0 1 ([^\n]+)',
             webots)
         self.assertEqual([(side, row) for side, row, _, _ in attachments], [
             ('Left', 'front'), ('Left', 'mid'), ('Left', 'rear'),

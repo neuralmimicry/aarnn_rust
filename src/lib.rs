@@ -48,6 +48,8 @@ pub mod central_auth;
 /// Versioned, bounded network transfer and immutable publication of stable
 /// executor checkpoint sets.
 pub mod checkpoint_transfer;
+/// Authentication for the distributed gRPC plane and UDP discovery.
+pub mod cluster_auth;
 /// Deterministic assembly and validation of complete cluster shard snapshots.
 pub mod cluster_snapshot;
 /// Configuration structures for neurons, learning rules, and network topology.
@@ -66,6 +68,8 @@ pub mod deterministic;
 pub mod durability;
 /// User-agnostic engine facade around `Runner`.
 pub mod engine;
+/// Local executor for agent experiments (`aarnn-experiment`).
+pub mod experiment_engine;
 /// Explicitly consented independent-brain federation links.
 pub mod federation;
 /// Explicit bounded global-field events for causal execution.
@@ -122,6 +126,10 @@ pub mod morphology_contract;
 pub mod multi_brain;
 /// Core neural network data structures including layers, neurons, and synapses.
 pub mod network;
+
+/// Native model library, circuit analytics, morphology viewer and
+/// single-neuron simulation shared by the desktop and web GUIs.
+pub mod neuro_explorer;
 pub(crate) mod neuron_kernels;
 pub mod nmchain;
 /// Shared mTLS/session identity checks for inter-node transport.
@@ -415,14 +423,21 @@ mod libm_model_path_tests {
     /// into the library, scanned like `src/` (their files named
     /// `<path>/<file>`). Every `path = "..."` dependency in Cargo.toml is
     /// here or in [`EXEMPT_CRATES`].
-    const SCANNED_CRATES: [&str; 3] = [
+    const SCANNED_CRATES: [&str; 4] = [
         "crates/aarnn-aer-legacy",
+        "crates/aarnn-experiment",
         "crates/aarnn-sonata",
         "crates/nm-gpu",
     ];
 
     /// Path dependencies outside the scan, with the reason.
-    const EXEMPT_CRATES: [(&str, &str); 4] = [
+    const EXEMPT_CRATES: [(&str, &str); 5] = [
+        (
+            "crates/aarnn-mcp",
+            "the MCP server and agent tool registry: it carries tool calls, \
+             approvals and audit records between an agent and the web UI's \
+             experiment service, and computes no model value",
+        ),
         (
             "crates/aarnn-fpaa-orchestrator",
             "runs on its own thread against analogue hardware (or a model of \

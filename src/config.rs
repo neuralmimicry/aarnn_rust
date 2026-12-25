@@ -3840,8 +3840,56 @@ pub struct NetworkConfig {
     pub synaptic_stabilization_strength: f32,
     /// Maximum distance between a dendrite bouton and an axon for synapse formation.
     pub axon_contact_dist: f32,
-    /// Rate at which component activity (and physical size) decays when inactive.
+    /// Per-millisecond retention of an inactive arbor segment's and soma's
+    /// activity trace (`stimuli *= rate^dt`). Synaptic contacts no longer use
+    /// it: they decay with [`Self::synapse_stimuli_tau_ms`].
     pub component_decay_rate: f32,
+    /// Time constant (ms) of an unused synaptic contact's maintenance trace
+    /// (`stimuli`). Each evolve call scales the trace by `exp(-dt/tau)` (with
+    /// the existing consolidation and energy terms raised to the same elapsed
+    /// time), so elimination does not depend on how often the morphology is
+    /// evolved. Every transmitter release adds `synaptic_stabilization_strength`
+    /// back. A contact that never releases falls from 1 to
+    /// `component_pruning_threshold` in about 4.2 tau.
+    ///
+    /// Default 6 h: an unused contact is eliminated after about a day, and a
+    /// contact that releases even once every 20 min is kept. Synapse turnover
+    /// in vivo runs on hours to days, never sub-second:
+    /// - adult mouse barrel cortex: about half the spines persist for at least
+    ///   a month, and the transient ones last a few days or less; spine
+    ///   retraction goes with synapse elimination (Trachtenberg et al. 2002,
+    ///   Nature 420:788, doi:10.1038/nature01273);
+    /// - thin spines appear and disappear over a few days, thick spines persist
+    ///   for months (Holtmaat et al. 2005, Neuron 45:279,
+    ///   doi:10.1016/j.neuron.2005.01.003);
+    /// - filopodia extend and retract over hours in young animals; adult spines
+    ///   have a half-life of more than 13 months (Grutzendler, Kasthuri & Gan
+    ///   2002, Nature 420:812, doi:10.1038/nature01276);
+    /// - neuromuscular polyneuronal innervation is eliminated over the first
+    ///   two postnatal weeks (Brown, Jansen & Van Essen 1976, J Physiol 261:387,
+    ///   doi:10.1113/jphysiol.1976.sp011565), by asynchronous, progressive
+    ///   branch withdrawal (Keller-Peck et al. 2001, Neuron 31:381,
+    ///   doi:10.1016/s0896-6273(01)00383-x; Walsh & Lichtman 2003, Neuron 37:67,
+    ///   doi:10.1016/s0896-6273(02)01142-x);
+    /// - silencing a whole junction does not eliminate it; only a site that is
+    ///   inactive beside active ones is lost (Balice-Gordon & Lichtman 1994,
+    ///   Nature 372:519, doi:10.1038/372519a0);
+    /// - in Drosophila, NMJ boutons retract during normal growth (Eaton, Fetter
+    ///   & Davis 2002, Neuron 34:729, doi:10.1016/s0896-6273(02)00721-3), adult
+    ///   calyx microglomeruli change with experience over days (Kremer et al.
+    ///   2010, Curr Biol 20:1938, doi:10.1016/j.cub.2010.09.060), and
+    ///   photoreceptor active zones remodel reversibly over hours to days of
+    ///   light (Sugie et al. 2015, Neuron 86:711,
+    ///   doi:10.1016/j.neuron.2015.03.046).
+    ///
+    /// The old fixed rule (`0.99^dt` per evolve call) eliminated a contact
+    /// whose presynaptic cell fired below about 10 Hz within about 0.5 s at
+    /// depth 1 (only about 40 Hz kept it reliably).
+    ///
+    /// A non-positive or non-finite value stops the decay altogether (no
+    /// contact is ever eliminated); the first evolve call with one logs a
+    /// warning.
+    pub synapse_stimuli_tau_ms: f32,
     /// Growth rate of the main dendritic trunk.
     pub trunk_growth_rate: f32,
     /// Growth rate of dendritic branches.
@@ -4266,6 +4314,7 @@ impl Default for NetworkConfig {
             synaptic_stabilization_strength: 0.05,
             axon_contact_dist: 0.03,
             component_decay_rate: 0.99,
+            synapse_stimuli_tau_ms: 21_600_000.0,
             trunk_growth_rate: 0.005,
             branch_growth_rate: 0.02,
             bouton_growth_rate: 0.1,

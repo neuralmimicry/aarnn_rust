@@ -2507,11 +2507,16 @@ impl MorphoEnergyTuning {
 /// as it would have (a durable worker re-imports its network before every
 /// step); a network without one (a config, an older snapshot) starts from
 /// the initial state.
+///
+/// It also holds the time since the contacts' maintenance traces last
+/// decayed ([`Self::synapse_decay_due`]).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct EvolveState {
     calls: u64,
     tuning: MorphoEnergyTuning,
+    /// Evolve time (ms) not yet applied to the contacts' maintenance traces.
+    stimuli_elapsed_ms: f64,
 }
 
 impl Default for EvolveState {
@@ -2519,9 +2524,18 @@ impl Default for EvolveState {
         Self {
             calls: 0,
             tuning: MorphoEnergyTuning::INITIAL,
+            stimuli_elapsed_ms: 0.0,
         }
     }
 }
+
+/// Smallest fraction of `synapse_stimuli_tau_ms` the contact traces decay
+/// by at once. A trace is an f32: a decrement below about 6e-8 of its value
+/// rounds away, so at a 1 ms evolve interval and tau 6 h (dt/tau 4.6e-8),
+/// or at 7.5 ms and tau 2 days, a per-call decay left every trace where it
+/// was and no contact was ever eliminated. At 1e-5 the decrement is at
+/// least about 80 units in the last place.
+pub(crate) const SYNAPSE_DECAY_MIN_TAU_FRACTION: f64 = 1.0e-5;
 
 impl EvolveState {
     /// `Morphology::evolve` calls so far.
@@ -2539,16 +2553,47 @@ impl EvolveState {
     /// back to the initial one.
     pub fn for_snapshot(self) -> Self {
         let t = self.tuning;
+        let elapsed = if self.stimuli_elapsed_ms.is_finite() && self.stimuli_elapsed_ms >= 0.0 {
+            self.stimuli_elapsed_ms
+        } else {
+            0.0
+        };
         if [t.ema, t.dev, t.cap_scale, t.skip_bias]
             .iter()
             .all(|v| v.is_finite())
         {
-            self
+            Self {
+                stimuli_elapsed_ms: elapsed,
+                ..self
+            }
         } else {
             Self {
                 calls: self.calls,
                 tuning: MorphoEnergyTuning::INITIAL,
+                stimuli_elapsed_ms: elapsed,
             }
+        }
+    }
+
+    /// Adds an evolve call's `dt_ms` to the time since the contact traces
+    /// last decayed, and returns that time (resetting it) once it reaches
+    /// [`SYNAPSE_DECAY_MIN_TAU_FRACTION`] of `tau_ms`; `None` until then,
+    /// and always for a non-positive or non-finite `tau_ms` (no decay).
+    pub(crate) fn synapse_decay_due(&mut self, dt_ms: f32, tau_ms: f32) -> Option<f64> {
+        if !(tau_ms.is_finite() && tau_ms > 0.0) {
+            return None;
+        }
+        if dt_ms.is_finite() && dt_ms > 0.0 {
+            self.stimuli_elapsed_ms += f64::from(dt_ms);
+        }
+        if !(self.stimuli_elapsed_ms.is_finite() && self.stimuli_elapsed_ms >= 0.0) {
+            self.stimuli_elapsed_ms = 0.0;
+            return None;
+        }
+        if self.stimuli_elapsed_ms >= SYNAPSE_DECAY_MIN_TAU_FRACTION * f64::from(tau_ms) {
+            Some(std::mem::take(&mut self.stimuli_elapsed_ms))
+        } else {
+            None
         }
     }
 
@@ -2572,6 +2617,7 @@ impl EvolveState {
                 cap_scale,
                 skip_bias,
             },
+            stimuli_elapsed_ms: 0.0,
         }
     }
 
@@ -5930,6 +5976,13 @@ impl Morphology {
     }
 
     /// Evolve morphology: grow towards energy, detect axon contact, and shrink inactive components.
+    /// Without a runner's context: elimination allowed, every contact
+    /// effective.
+    ///
+    /// Its parallel phases run on the calling thread's rayon pool. A network
+    /// evolves through [`run_on_evolve_pool`] or [`spawn_on_evolve_pool`],
+    /// on a pool of the pass's own, so they never take the threads the
+    /// networks step on.
     pub fn evolve(
         &mut self,
         state: &mut EvolveState,
@@ -5938,6 +5991,31 @@ impl Morphology {
         dt: f32,
         #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
     ) -> EvolutionResult {
+        self.evolve_with(
+            state,
+            config,
+            is_aarnn,
+            dt,
+            &EvolveContext::default(),
+            #[cfg(feature = "opencl")]
+            _cl,
+        )
+    }
+
+    /// [`Self::evolve`] with the runner's view of the network: whether the
+    /// development stage allows elimination, and which contacts carry no
+    /// weight.
+    pub fn evolve_with(
+        &mut self,
+        state: &mut EvolveState,
+        config: &crate::config::NetworkConfig,
+        is_aarnn: bool,
+        dt: f32,
+        ctx: &EvolveContext,
+        #[cfg(feature = "opencl")] _cl: Option<&Arc<OpenCLManager>>,
+    ) -> EvolutionResult {
+        #[cfg(all(test, feature = "parallel"))]
+        evolve_probe::record(dt);
         let should_log = state.calls % 100 == 99;
         state.calls = state.calls.wrapping_add(1);
         let is_trace = std::env::var("NM_TRACE").is_ok();
@@ -6013,6 +6091,20 @@ impl Morphology {
         // Update stimuli based on quadratic energy field and decay
         let break_threshold = config.component_pruning_threshold;
         let consolidation = config.synaptic_consolidation_factor;
+        let syn_tau_ms = config.synapse_stimuli_tau_ms;
+        if !(syn_tau_ms.is_finite() && syn_tau_ms > 0.0) {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                nm_err!(
+                    "[warn] synapse_stimuli_tau_ms = {syn_tau_ms}: contact maintenance traces do not \
+                     decay, so no synapse is ever eliminated"
+                );
+            }
+        }
+        // Elapsed time the contact traces decay over on this call: none until
+        // enough has gathered for f32 to represent the decrement.
+        let syn_decay_ms = state.synapse_decay_due(dt, syn_tau_ms);
 
         // Attempt batched energy evaluation on GPU for stimuli updates
         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
@@ -6114,13 +6206,11 @@ impl Morphology {
             let energies = self.energies_at_gpu(&pts, src_slice, attraction_r, kernel_k, cl);
 
             // Apply updates using energies
-            let mut idx = off_syn;
-            for syn in &mut self.synapses {
-                let e = energies[idx];
-                idx += 1;
-                let energy_factor = (0.9 + e * 0.2).min(1.05);
-                let eff_decay = decay + (1.0 - decay) * syn.stimuli * consolidation;
-                syn.stimuli = (syn.stimuli * eff_decay * energy_factor).min(1.0);
+            if let Some(syn_dt) = syn_decay_ms {
+                for (syn, &e) in self.synapses.iter_mut().zip(&energies[off_syn..]) {
+                    syn.stimuli =
+                        synapse_stimuli_after(syn.stimuli, e, syn_dt, syn_tau_ms, consolidation);
+                }
             }
             let mut i = off_ax_s;
             for ax in &mut self.sensory_axons {
@@ -6192,23 +6282,30 @@ impl Morphology {
 
         if !stimuli_updated_via_gpu {
             // A. Synapses
-            #[cfg(feature = "parallel")]
-            let syn_energies: Vec<f32> = self
-                .synapses
-                .par_iter()
-                .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
-                .collect();
-            #[cfg(not(feature = "parallel"))]
-            let syn_energies: Vec<f32> = self
-                .synapses
-                .iter()
-                .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
-                .collect();
-            for (syn, e) in self.synapses.iter_mut().zip(syn_energies) {
-                let energy_factor = (0.9 + e * 0.2).min(1.05);
-                // Consolidation: slow decay for established components
-                let eff_decay = decay + (1.0 - decay) * syn.stimuli * consolidation;
-                syn.stimuli = (syn.stimuli * eff_decay * energy_factor).min(1.0);
+            // Synaptic contacts decay with their own time constant (hours,
+            // `synapse_stimuli_tau_ms`). Arbor segments and somas keep the
+            // per-ms `component_decay_rate` below: a segment that carries a
+            // contact is never pruned (synaptotropic growth: synapses
+            // stabilise the branches they sit on; Niell, Meyer & Smith 2004,
+            // Nat Neurosci 7:254, doi:10.1038/nn1191), so their decay does
+            // not remove synapses.
+            if let Some(syn_dt) = syn_decay_ms {
+                #[cfg(feature = "parallel")]
+                let syn_energies: Vec<f32> = self
+                    .synapses
+                    .par_iter()
+                    .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
+                    .collect();
+                #[cfg(not(feature = "parallel"))]
+                let syn_energies: Vec<f32> = self
+                    .synapses
+                    .iter()
+                    .map(|s| self.energy_at(s.post_site, attraction_r, kernel_k))
+                    .collect();
+                for (syn, e) in self.synapses.iter_mut().zip(syn_energies) {
+                    syn.stimuli =
+                        synapse_stimuli_after(syn.stimuli, e, syn_dt, syn_tau_ms, consolidation);
+                }
             }
 
             // B. Axons (sensory, output, hidden)
@@ -6413,15 +6510,30 @@ impl Morphology {
             .record("morphology/evolve/grid_energy", phase_start.elapsed());
         phase_start = std::time::Instant::now();
 
-        // Identify broken synapses
+        // Identify broken synapses: none before the refinement stage, and
+        // never a cell's last effective afferent contact.
+        let effective_before: Vec<bool> = (0..self.synapses.len())
+            .map(|i| !ctx.ineffective.get(i).copied().unwrap_or(false))
+            .collect();
+        let breaking = synapse_elimination_mask(
+            &self.synapses,
+            &effective_before,
+            break_threshold,
+            ctx.synapse_elimination_allowed,
+        );
+        // Effectiveness of the surviving contacts, aligned with
+        // `self.synapses` after the retain (contacts added later on this call
+        // are effective: the runner gives their pairs a weight).
+        let mut synapse_effective: Vec<bool> = Vec::with_capacity(self.synapses.len());
         let mut old_idx = 0;
         let mut new_idx = 0;
         let mut old_to_new = vec![None; self.synapses.len()];
 
         self.synapses.retain(|syn| {
-            let keep = syn.stimuli >= break_threshold;
+            let keep = !breaking[old_idx];
             if keep {
                 old_to_new[old_idx] = Some(new_idx);
+                synapse_effective.push(effective_before[old_idx]);
                 new_idx += 1;
             } else {
                 if is_trace {
@@ -6453,6 +6565,7 @@ impl Morphology {
                     syn.post_layer(),
                     syn.post_id(),
                 ));
+                res.eliminated.push(old_idx);
                 observe_hit!("morphology/synapse_pruned");
             }
             old_idx += 1;
@@ -7304,6 +7417,11 @@ impl Morphology {
         let mut new_dendrite_branches = Vec::new();
         let mut new_axon_branches = Vec::new();
         let mut new_syns = Vec::new();
+        // Migrations are admitted while they are planned, before they move
+        // any pair or per-cell count (see `MigrationGate`).
+        let mut migration_gate = MigrationGate::new(
+            config.morpho_synapse_migration_enabled && ctx.synapse_elimination_allowed,
+        );
 
         // Axon Sprouting (Refined: tree root style, space-aware)
         for l_idx in -1..=(num_layers as isize) {
@@ -7882,7 +8000,16 @@ impl Morphology {
                                                 let pre_pos = neuron_positions[pre_idx];
                                                 let new_d2 = tip.dist_sq(pre_pos);
                                                 let tip_e = tip_energy;
-                                                if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                                if tip_e > 0.2
+                                                    && new_d2 < max_d2 * 0.7
+                                                    && migration_gate.admits(
+                                                        &self.synapses,
+                                                        &synapse_effective,
+                                                        si,
+                                                        l_idx,
+                                                        j,
+                                                    )
+                                                {
                                                     migration_idx = Some(si);
                                                     true
                                                 } else {
@@ -7916,7 +8043,16 @@ impl Morphology {
                                                 let pre_pos = neuron_positions[pre_idx];
                                                 let new_d2 = tip.dist_sq(pre_pos);
                                                 let tip_e = tip_energy;
-                                                if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                                if tip_e > 0.2
+                                                    && new_d2 < max_d2 * 0.7
+                                                    && migration_gate.admits(
+                                                        &self.synapses,
+                                                        &synapse_effective,
+                                                        si,
+                                                        l_idx,
+                                                        j,
+                                                    )
+                                                {
                                                     migration_idx = Some(si);
                                                     true
                                                 } else {
@@ -7989,6 +8125,13 @@ impl Morphology {
                                                             .saturating_sub(1);
                                                     }
 
+                                                    migration_gate.record(
+                                                        &self.synapses,
+                                                        &synapse_effective,
+                                                        si,
+                                                        l_idx,
+                                                        j,
+                                                    );
                                                     res.migrations.push(MigrationInfo {
                                                         syn_idx: si,
                                                         new_pre_l: al,
@@ -8187,7 +8330,16 @@ impl Morphology {
                                             let tip_e = tip_energy;
                                             let near_thresh = (max_d2 * 0.7)
                                                 .max(contact_dist * contact_dist * 0.25);
-                                            if tip_e > 0.2 && new_d2 < near_thresh {
+                                            if tip_e > 0.2
+                                                && new_d2 < near_thresh
+                                                && migration_gate.admits(
+                                                    &self.synapses,
+                                                    &synapse_effective,
+                                                    si,
+                                                    l_idx,
+                                                    j,
+                                                )
+                                            {
                                                 migration_idx = Some(si);
                                                 true
                                             } else {
@@ -8231,7 +8383,16 @@ impl Morphology {
                                             let tip_e = tip_energy;
                                             let near_thresh = (max_d2 * 0.7)
                                                 .max(contact_dist * contact_dist * 0.25);
-                                            if tip_e > 0.2 && new_d2 < near_thresh {
+                                            if tip_e > 0.2
+                                                && new_d2 < near_thresh
+                                                && migration_gate.admits(
+                                                    &self.synapses,
+                                                    &synapse_effective,
+                                                    si,
+                                                    l_idx,
+                                                    j,
+                                                )
+                                            {
                                                 migration_idx = Some(si);
                                                 true
                                             } else {
@@ -8315,6 +8476,13 @@ impl Morphology {
                                                     conn_counts[post_idx_old].saturating_sub(1);
                                             }
 
+                                            migration_gate.record(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            );
                                             res.migrations.push(MigrationInfo {
                                                 syn_idx: si,
                                                 new_pre_l: al,
@@ -8540,7 +8708,16 @@ impl Morphology {
                                     let (new_d2, _) =
                                         dist2_point_to_segment(tip, aseg.from, aseg.to);
                                     let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                    if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                    if tip_e > 0.2
+                                        && new_d2 < max_d2 * 0.7
+                                        && migration_gate.admits(
+                                            &self.synapses,
+                                            &synapse_effective,
+                                            si,
+                                            l_idx,
+                                            j,
+                                        )
+                                    {
                                         migration_idx = Some(si);
                                         true
                                     } else {
@@ -8574,7 +8751,16 @@ impl Morphology {
                                     let (new_d2, _) =
                                         dist2_point_to_segment(tip, aseg.from, aseg.to);
                                     let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                    if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                    if tip_e > 0.2
+                                        && new_d2 < max_d2 * 0.7
+                                        && migration_gate.admits(
+                                            &self.synapses,
+                                            &synapse_effective,
+                                            si,
+                                            l_idx,
+                                            j,
+                                        )
+                                    {
                                         migration_idx = Some(si);
                                         true
                                     } else {
@@ -8677,6 +8863,13 @@ impl Morphology {
                                                 conn_counts[post_idx_old].saturating_sub(1);
                                         }
 
+                                        migration_gate.record(
+                                            &self.synapses,
+                                            &synapse_effective,
+                                            si,
+                                            l_idx,
+                                            j,
+                                        );
                                         res.migrations.push(MigrationInfo {
                                             syn_idx: si,
                                             new_pre_l: al,
@@ -8916,7 +9109,16 @@ impl Morphology {
                                         let (new_d2, _) =
                                             dist2_point_to_segment(tip, aseg.from, aseg.to);
                                         let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                        if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                        if tip_e > 0.2
+                                            && new_d2 < max_d2 * 0.7
+                                            && migration_gate.admits(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            )
+                                        {
                                             migration_idx = Some(si);
                                             true
                                         } else {
@@ -8950,7 +9152,16 @@ impl Morphology {
                                         let (new_d2, _) =
                                             dist2_point_to_segment(tip, aseg.from, aseg.to);
                                         let tip_e = self.energy_at(tip, attraction_r, kernel_k);
-                                        if tip_e > 0.2 && new_d2 < max_d2 * 0.7 {
+                                        if tip_e > 0.2
+                                            && new_d2 < max_d2 * 0.7
+                                            && migration_gate.admits(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            )
+                                        {
                                             migration_idx = Some(si);
                                             true
                                         } else {
@@ -9044,6 +9255,13 @@ impl Morphology {
                                                     conn_counts[post_idx_old].saturating_sub(1);
                                             }
 
+                                            migration_gate.record(
+                                                &self.synapses,
+                                                &synapse_effective,
+                                                si,
+                                                l_idx,
+                                                j,
+                                            );
                                             res.migrations.push(MigrationInfo {
                                                 syn_idx: si,
                                                 new_pre_l: al,
@@ -9273,6 +9491,7 @@ impl Morphology {
                         }
                     }
                 }
+                migration_gate.note_new_contact(syn.post_layer(), syn.post_id());
                 self.synapses.push(syn);
             }
         }
@@ -9282,13 +9501,7 @@ impl Morphology {
         {
             let contact2 = contact_dist * contact_dist;
             // Sensory -> Hidden layer
-            let mut syn_by_sens: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
-            for (si, s) in self.synapses.iter().enumerate() {
-                if s.kind as i32 == 0 || s.pre_layer() == -1 {
-                    // SynKind::In or sensory pre-layer
-                    syn_by_sens.entry(s.pre_id()).or_default().push(si);
-                }
-            }
+            let syn_by_sens = sensory_contacts_by_sensor(&self.synapses);
 
             // Pre-calculate dendrite candidate positions for in_l
             let dend_cands_in = if in_l < self.dendrites.len() {
@@ -9346,6 +9559,13 @@ impl Morphology {
                             && best_d2 < cur_d2 * 0.7
                             && best_d2 < contact2
                             && tip_e > 0.2
+                            && migration_gate.admit(
+                                &self.synapses,
+                                &synapse_effective,
+                                si,
+                                in_l as isize,
+                                best_j,
+                            )
                         {
                             // Plan migration
                             let new_dsi = 0usize.min(
@@ -9379,13 +9599,7 @@ impl Morphology {
                 }
             }
             // Output <- Hidden layer
-            let mut syn_by_out: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
-            for (si, s) in self.synapses.iter().enumerate() {
-                if s.kind as i32 == 2 || s.post_layer() == num_layers as isize {
-                    // SynKind::Out or output post-layer
-                    syn_by_out.entry(s.post_id()).or_default().push(si);
-                }
-            }
+            let syn_by_out = output_contacts_by_output(&self.synapses, num_layers);
 
             // Pre-calculate axon candidate positions for all hidden layers
             let axon_cands_by_layer: Vec<Vec<Point3>> = self
@@ -9458,6 +9672,13 @@ impl Morphology {
                             && best_d2 < cur_d2 * 0.7
                             && best_d2 < contact2
                             && tip_e > 0.2
+                            && migration_gate.admit(
+                                &self.synapses,
+                                &synapse_effective,
+                                si,
+                                num_layers as isize,
+                                out_id,
+                            )
                         {
                             let new_asi = 0usize
                                 .min(self.axons[pre_l][best_i].segments.len().saturating_sub(1));
@@ -9606,6 +9827,14 @@ impl Morphology {
         if !config.morpho_synapse_migration_enabled {
             res.migrations.clear();
         }
+        // A migration withdraws a contact from its origin, so it follows the
+        // elimination rules (F2, F3).
+        retain_admissible_migrations(
+            &self.synapses,
+            &synapse_effective,
+            &mut res.migrations,
+            ctx.synapse_elimination_allowed,
+        );
         for mig in &res.migrations {
             let si = mig.syn_idx;
             let old_pre_l = self.synapses[si].pre_layer();
@@ -9614,6 +9843,21 @@ impl Morphology {
             let old_post_id = self.synapses[si].post_id();
             let old_asi = self.synapses[si].axon_seg_idx();
             let old_dsi = self.synapses[si].dend_seg_idx();
+
+            // The weight moves with the contact. The origin pair loses its
+            // weight only if no other contact is left on it (reconciled at
+            // the end of the call).
+            let old_pair = (old_pre_l, old_pre_id, old_post_l, old_post_id);
+            let new_pair = (
+                mig.new_pre_l,
+                mig.new_pre_id,
+                mig.new_post_l,
+                mig.new_post_id,
+            );
+            if old_pair != new_pair {
+                res.moved_connections.push((old_pair, new_pair));
+                res.broken_connections.push(old_pair);
+            }
 
             // 1. Clear old indices
             if let Some(oasi) = old_asi {
@@ -9717,29 +9961,72 @@ impl Morphology {
                 output_cap_base.max(min_required_output)
             };
 
+            // The floor counts contacts that transmit. A contact whose pair has
+            // no weight (a silent contact) is anatomy without input: the floor
+            // first gives such a contact its efficacy back (as silent synapses
+            // are unsilenced by receptor insertion; Isaac, Nicoll & Malenka
+            // 1995, Neuron 15:427, doi:10.1016/0896-6273(95)90046-2), and only
+            // then grows new contacts. Counting silent contacts left 58 of
+            // nao_0's 65 motor outputs with contacts and no input (18 Dec).
             let mut sensory_conn_counts = vec![0usize; sensory_count];
             let mut sensory_targets = vec![HashSet::<usize>::new(); sensory_count];
+            let mut sensory_silent: Vec<Vec<usize>> = vec![Vec::new(); sensory_count];
             let mut output_conn_counts = vec![0usize; output_count];
             let mut output_sources = vec![HashSet::<usize>::new(); output_count];
+            let mut output_silent: Vec<Vec<usize>> = vec![Vec::new(); output_count];
 
-            for syn in &self.synapses {
+            for (si, syn) in self.synapses.iter().enumerate() {
+                let effective = synapse_effective.get(si).copied().unwrap_or(true);
                 if syn.pre_layer() == -1
                     && syn.post_layer() == in_l as isize
                     && syn.pre_id() < sensory_count
                 {
-                    sensory_conn_counts[syn.pre_id()] += 1;
-                    sensory_targets[syn.pre_id()].insert(syn.post_id());
+                    if sensory_targets[syn.pre_id()].insert(syn.post_id()) && !effective {
+                        sensory_silent[syn.pre_id()].push(si);
+                    }
+                    if effective {
+                        sensory_conn_counts[syn.pre_id()] += 1;
+                    }
                 }
                 if syn.post_layer() == num_layers as isize
                     && syn.pre_layer() == out_l as isize
                     && syn.post_id() < output_count
                 {
-                    output_conn_counts[syn.post_id()] += 1;
-                    output_sources[syn.post_id()].insert(syn.pre_id());
+                    if output_sources[syn.post_id()].insert(syn.pre_id()) && !effective {
+                        output_silent[syn.post_id()].push(si);
+                    }
+                    if effective {
+                        output_conn_counts[syn.post_id()] += 1;
+                    }
                 }
             }
-
             for sens_id in 0..sensory_count {
+                // Give the channel's silent contacts (highest trace first)
+                // their efficacy back before growing new ones.
+                if sensory_conn_counts[sens_id] < min_required_sensory {
+                    let silent = &mut sensory_silent[sens_id];
+                    silent.sort_by(|&a, &b| {
+                        self.synapses[b]
+                            .stimuli
+                            .partial_cmp(&self.synapses[a].stimuli)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for &si in silent.iter() {
+                        if sensory_conn_counts[sens_id] >= min_required_sensory {
+                            break;
+                        }
+                        let w = (config.initial_synaptic_weight * (0.8 + 0.4 * fastrand::f64()))
+                            .max(0.01);
+                        let syn = &mut self.synapses[si];
+                        syn.stimuli = 1.0;
+                        res.new_connections
+                            .push((-1, sens_id, syn.post_layer(), syn.post_id(), w));
+                        if let Some(flag) = synapse_effective.get_mut(si) {
+                            *flag = true;
+                        }
+                        sensory_conn_counts[sens_id] += 1;
+                    }
+                }
                 let current = sensory_conn_counts[sens_id];
                 if hidden_in_count == 0 || current >= min_required_sensory || current >= sensory_cap
                 {
@@ -9831,6 +10118,35 @@ impl Morphology {
             }
 
             for out_id in 0..output_count {
+                if output_conn_counts[out_id] < min_required_output {
+                    let silent = &mut output_silent[out_id];
+                    silent.sort_by(|&a, &b| {
+                        self.synapses[b]
+                            .stimuli
+                            .partial_cmp(&self.synapses[a].stimuli)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for &si in silent.iter() {
+                        if output_conn_counts[out_id] >= min_required_output {
+                            break;
+                        }
+                        let w = (config.initial_synaptic_weight * (0.8 + 0.4 * fastrand::f64()))
+                            .max(0.01);
+                        let syn = &mut self.synapses[si];
+                        syn.stimuli = 1.0;
+                        res.new_connections.push((
+                            syn.pre_layer(),
+                            syn.pre_id(),
+                            syn.post_layer(),
+                            out_id,
+                            w,
+                        ));
+                        if let Some(flag) = synapse_effective.get_mut(si) {
+                            *flag = true;
+                        }
+                        output_conn_counts[out_id] += 1;
+                    }
+                }
                 let current = output_conn_counts[out_id];
                 if hidden_out_count == 0 || current >= min_required_output || current >= output_cap
                 {
@@ -9926,6 +10242,9 @@ impl Morphology {
             }
         }
 
+        // A pair's weight goes only with its last contact.
+        reconcile_broken_connections(&self.synapses, &mut res.broken_connections);
+
         // Apply spatial forces at the end so contact/migration are based on pre-move geometry
         crate::obs::Metrics::global().record(
             "morphology/evolve/connectivity_repair",
@@ -9938,11 +10257,767 @@ impl Morphology {
     }
 }
 
+/// A contact's cell pair: `(pre_layer, pre_id, post_layer, post_id)`, with
+/// layer -1 for a sensory cell and `num_hidden_layers` for an output cell.
+pub type ContactPair = (isize, usize, isize, usize);
+
+/// What the runner knows about a network that its morphology does not.
+#[derive(Clone, Debug)]
+pub struct EvolveContext {
+    /// The development stage admits synapse elimination. Contacts formed
+    /// during axon pathfinding, arborisation and synaptogenesis are only
+    /// competed away in the refinement stage (the stage policy's
+    /// `pruning_enabled`), as in vivo, where polyneuronal innervation is
+    /// eliminated after it forms (Brown, Jansen & Van Essen 1976, J Physiol
+    /// 261:387, doi:10.1113/jphysiol.1976.sp011565).
+    pub synapse_elimination_allowed: bool,
+    /// Per contact (indexed as `Morphology::synapses` when the context was
+    /// taken), the pair carries no weight in the runner's matrices: an
+    /// anatomical contact without transmission. Indices past the end count as
+    /// effective.
+    pub ineffective: Vec<bool>,
+}
+
+impl Default for EvolveContext {
+    /// Direct callers without a runner: elimination allowed, every contact
+    /// effective (the behaviour before the context existed).
+    fn default() -> Self {
+        Self {
+            synapse_elimination_allowed: true,
+            ineffective: Vec::new(),
+        }
+    }
+}
+
+/// A contact's maintenance trace after `dt_ms` without transmitter release.
+///
+/// The trace relaxes as `ds/dt = -s (1 - c s) / tau` (`c` the consolidation
+/// factor, which slows the loss of an established contact), scaled by the
+/// local growth-energy factor `min(0.9 + 0.2 e, 1.05)` per `tau`. Every term
+/// is raised to the elapsed time, so one call over 200 ms and twenty calls
+/// over 10 ms agree to first order in `dt/tau` (the old rule applied the
+/// energy factor once per call, whatever the interval). Computed in f64 and
+/// stored as f32: the evolve call applies it only once the elapsed time is
+/// at least [`SYNAPSE_DECAY_MIN_TAU_FRACTION`] of tau
+/// ([`EvolveState::synapse_decay_due`]), so the decrement is never lost to
+/// rounding.
+pub(crate) fn synapse_stimuli_after(
+    stimuli: f32,
+    energy: f32,
+    dt_ms: f64,
+    tau_ms: f32,
+    consolidation: f32,
+) -> f32 {
+    if !(tau_ms.is_finite() && tau_ms > 0.0 && dt_ms.is_finite() && dt_ms > 0.0) {
+        return stimuli.min(1.0);
+    }
+    let x = dt_ms / f64::from(tau_ms);
+    let s = f64::from(stimuli);
+    let decay = libm::exp(-x);
+    let eff_decay = decay + (1.0 - decay) * s * f64::from(consolidation);
+    let energy_factor = libm::pow((0.9 + f64::from(energy) * 0.2).clamp(0.0, 1.05), x);
+    (s * eff_decay * energy_factor).min(1.0) as f32
+}
+
+/// Which contacts the elimination rule removes on this call (`true` =
+/// break), before any is removed.
+///
+/// No contact breaks while the development stage does not allow it.
+/// Otherwise a contact whose maintenance trace is below `threshold` breaks,
+/// unless it is the last effective afferent contact of its postsynaptic cell:
+/// of a cell's breaking contacts, the one with the highest trace is kept when
+/// none of the cell's other effective contacts survives. Afferent input is
+/// trophic: deafferented neurons atrophy and die (25-30 % of chick nucleus
+/// magnocellularis neurons within about 2 days of cochlea removal; Born &
+/// Rubel 1985, J Comp Neurol 231:435, doi:10.1002/cne.902310403), and
+/// competitive elimination at the neuromuscular junction ends with every
+/// fibre keeping one input, never none (Brown, Jansen & Van Essen 1976,
+/// doi:10.1113/jphysiol.1976.sp011565). Elimination is competitive: a site
+/// inactive beside active ones is lost, while silencing a whole junction
+/// does not eliminate it (Balice-Gordon & Lichtman 1994, Nature 372:519,
+/// doi:10.1038/372519a0). Contacts without efficacy (`effective` false) do
+/// not count as input and are not protected.
+pub(crate) fn synapse_elimination_mask(
+    synapses: &[Synapse],
+    effective: &[bool],
+    threshold: f32,
+    allowed: bool,
+) -> Vec<bool> {
+    if !allowed {
+        return vec![false; synapses.len()];
+    }
+    let mut breaking: Vec<bool> = synapses.iter().map(|s| s.stimuli < threshold).collect();
+    let is_effective = |i: usize| effective.get(i).copied().unwrap_or(true);
+    // Postsynaptic cells that lose an effective contact on this call, with
+    // the breaking contact they would keep.
+    let mut at_risk: HashMap<(isize, usize), Option<usize>> = HashMap::new();
+    for (i, s) in synapses.iter().enumerate() {
+        if breaking[i] && is_effective(i) {
+            at_risk.insert((s.post_layer(), s.post_id()), None);
+        }
+    }
+    if at_risk.is_empty() {
+        return breaking;
+    }
+    for (i, s) in synapses.iter().enumerate() {
+        if !breaking[i] && is_effective(i) {
+            at_risk.remove(&(s.post_layer(), s.post_id()));
+            if at_risk.is_empty() {
+                return breaking;
+            }
+        }
+    }
+    for (i, s) in synapses.iter().enumerate() {
+        if breaking[i]
+            && is_effective(i)
+            && let Some(best) = at_risk.get_mut(&(s.post_layer(), s.post_id()))
+        {
+            match best {
+                Some(b) if synapses[*b].stimuli >= s.stimuli => {}
+                _ => *best = Some(i),
+            }
+        }
+    }
+    for keep in at_risk.values().flatten() {
+        breaking[*keep] = false;
+    }
+    breaking
+}
+
+/// Plan-time admission of contact migrations under the elimination rules.
+/// Moving a contact withdraws it from its origin pair, whose weight then
+/// goes with it (or, at a sensory or output migration, from its postsynaptic
+/// cell), so:
+/// - no contact moves while migration is off or the development stage does
+///   not allow elimination: contacts formed during pathfinding,
+///   arborisation and synaptogenesis stay where they formed until
+///   refinement;
+/// - no migration takes a cell's last effective afferent contact to another
+///   cell, the rule [`synapse_elimination_mask`] applies to breaking
+///   contacts (trophic support). A contact without efficacy (`effective`
+///   false) is not input and may move.
+///
+/// The contact-formation pass asks [`Self::admits`] before it chooses a
+/// migration, because planning one already moves the pair and per-cell
+/// counts the caps read: a plan dropped afterwards would leave its origin
+/// counted one contact short, and a later contact on the same call could
+/// pass the cap. [`Self::record`] then books the planned move. Of a cell's
+/// contacts all asked to move away, the last one stays; a contact moves at
+/// most once per call (a second plan would be made from where it stood
+/// before the first move). Contacts without an `effective` entry (formed on
+/// this call) count as effective.
+pub(crate) struct MigrationGate {
+    allowed: bool,
+    /// Effective afferent contacts per postsynaptic cell, counted on first
+    /// use.
+    afferents: Option<HashMap<(isize, usize), usize>>,
+    planned: HashSet<usize>,
+}
+
+impl MigrationGate {
+    pub(crate) fn new(allowed: bool) -> Self {
+        Self {
+            allowed,
+            afferents: None,
+            planned: HashSet::new(),
+        }
+    }
+
+    fn afferents(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+    ) -> &mut HashMap<(isize, usize), usize> {
+        self.afferents.get_or_insert_with(|| {
+            let mut afferents = HashMap::new();
+            for (i, s) in synapses.iter().enumerate() {
+                if effective.get(i).copied().unwrap_or(true) {
+                    *afferents.entry((s.post_layer(), s.post_id())).or_default() += 1;
+                }
+            }
+            afferents
+        })
+    }
+
+    /// Whether contact `si` may move to postsynaptic cell `(post_l, post_id)`.
+    pub(crate) fn admits(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+        si: usize,
+        post_l: isize,
+        post_id: usize,
+    ) -> bool {
+        if !self.allowed || self.planned.contains(&si) {
+            return false;
+        }
+        let Some(s) = synapses.get(si) else {
+            return false;
+        };
+        // A migration moves a contact to another cell of its own post layer;
+        // it never turns a hidden contact into an output (or sensory) one.
+        if s.post_layer() != post_l {
+            return false;
+        }
+        let from = (s.post_layer(), s.post_id());
+        if from == (post_l, post_id) || !effective.get(si).copied().unwrap_or(true) {
+            return true;
+        }
+        self.afferents(synapses, effective)
+            .get(&from)
+            .copied()
+            .unwrap_or(0)
+            > 1
+    }
+
+    /// Books the move of contact `si` to `(post_l, post_id)`; call it only
+    /// after [`Self::admits`] said yes.
+    pub(crate) fn record(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+        si: usize,
+        post_l: isize,
+        post_id: usize,
+    ) {
+        self.planned.insert(si);
+        let Some(s) = synapses.get(si) else {
+            return;
+        };
+        let from = (s.post_layer(), s.post_id());
+        if from == (post_l, post_id) || !effective.get(si).copied().unwrap_or(true) {
+            return;
+        }
+        let afferents = self.afferents(synapses, effective);
+        if let Some(left) = afferents.get_mut(&from) {
+            *left = left.saturating_sub(1);
+        }
+        *afferents.entry((post_l, post_id)).or_default() += 1;
+    }
+
+    /// [`Self::admits`], then [`Self::record`] on a yes.
+    pub(crate) fn admit(
+        &mut self,
+        synapses: &[Synapse],
+        effective: &[bool],
+        si: usize,
+        post_l: isize,
+        post_id: usize,
+    ) -> bool {
+        let yes = self.admits(synapses, effective, si, post_l, post_id);
+        if yes {
+            self.record(synapses, effective, si, post_l, post_id);
+        }
+        yes
+    }
+
+    /// Counts a contact appended to the synapses after the counts were
+    /// taken.
+    pub(crate) fn note_new_contact(&mut self, post_l: isize, post_id: usize) {
+        if let Some(afferents) = self.afferents.as_mut() {
+            *afferents.entry((post_l, post_id)).or_default() += 1;
+        }
+    }
+}
+
+/// The contacts from each sensor (by sensor id), for the post-pass repair of
+/// capped sensory connections.
+pub(crate) fn sensory_contacts_by_sensor(synapses: &[Synapse]) -> FastHashMap<usize, Vec<usize>> {
+    let mut by_sensor: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
+    for (si, s) in synapses.iter().enumerate() {
+        if s.kind == SynKind::In || s.pre_layer() == -1 {
+            by_sensor.entry(s.pre_id()).or_default().push(si);
+        }
+    }
+    by_sensor
+}
+
+/// The contacts onto each output (by output id), for the post-pass repair of
+/// capped output connections. Selected by variant: `SynKind`'s discriminant
+/// 2 is `HiddenBwd`, and comparing `kind as i32 == 2` here filed every
+/// backward hidden contact under the output with its post id, so the repair
+/// migrated it onto that output.
+pub(crate) fn output_contacts_by_output(
+    synapses: &[Synapse],
+    num_layers: usize,
+) -> FastHashMap<usize, Vec<usize>> {
+    let mut by_output: FastHashMap<usize, Vec<usize>> = FastHashMap::default();
+    for (si, s) in synapses.iter().enumerate() {
+        if s.kind == SynKind::Out || s.post_layer() == num_layers as isize {
+            by_output.entry(s.post_id()).or_default().push(si);
+        }
+    }
+    by_output
+}
+
+/// Drops the planned migrations that [`MigrationGate`] does not admit, in
+/// order. The contact-formation pass already plans through the gate; this
+/// keeps the rule for any plan made another way.
+pub(crate) fn retain_admissible_migrations(
+    synapses: &[Synapse],
+    effective: &[bool],
+    migrations: &mut Vec<MigrationInfo>,
+    allowed: bool,
+) {
+    if !allowed {
+        migrations.clear();
+        return;
+    }
+    let mut gate = MigrationGate::new(true);
+    migrations.retain(|m| gate.admit(synapses, effective, m.syn_idx, m.new_post_l, m.new_post_id));
+}
+
+/// Keeps in `broken` only the pairs that no longer have any contact: a pair
+/// that lost one contact but keeps another (or regained one on the same call,
+/// as the I/O floor does when it re-adds the nearest pair) keeps its weight.
+pub(crate) fn reconcile_broken_connections(synapses: &[Synapse], broken: &mut Vec<ContactPair>) {
+    if broken.is_empty() {
+        return;
+    }
+    let mut pending: HashSet<ContactPair> = broken.drain(..).collect();
+    for s in synapses {
+        pending.remove(&(s.pre_layer(), s.pre_id(), s.post_layer(), s.post_id()));
+        if pending.is_empty() {
+            break;
+        }
+    }
+    broken.extend(pending);
+    broken.sort_unstable();
+}
+
+/// `NM_MORPHO_THREADS`: the most threads one morphology evolution pass
+/// runs on ([`run_on_evolve_pool`], [`spawn_on_evolve_pool`]), and the most
+/// that idle pools kept for reuse hold. Default a quarter of the process's
+/// CPUs ([`crate::affinity::process_parallelism`], the same whichever
+/// thread asks first, pinned or not), at least one; any value is clamped to
+/// one up to that CPU count.
+pub fn evolve_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        evolve_threads_for(
+            std::env::var("NM_MORPHO_THREADS").ok().as_deref(),
+            crate::affinity::process_parallelism(),
+        )
+    })
+}
+
+fn evolve_threads_for(setting: Option<&str>, cores: usize) -> usize {
+    let cores = cores.max(1);
+    setting
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(cores / 4)
+        .clamp(1, cores)
+}
+
+/// Synapses and segments per thread a pass asks for: a smaller pass gains
+/// less from another thread than it costs to start one.
+const EVOLVE_ITEMS_PER_THREAD: usize = 4096;
+
+impl Morphology {
+    /// Evolution threads a pass over this morphology asks for
+    /// ([`run_on_evolve_pool`]): one per [`EVOLVE_ITEMS_PER_THREAD`]
+    /// synapses and segments, at least one.
+    pub fn evolve_threads_wanted(&self) -> usize {
+        fn axons(axons: &[Axon]) -> usize {
+            axons.iter().map(|axon| axon.segments.len()).sum()
+        }
+        fn dendrites(dendrites: &[Dendrite]) -> usize {
+            dendrites
+                .iter()
+                .map(|dendrite| dendrite.tree.branches.len())
+                .sum()
+        }
+        let items = self.synapses.len()
+            + axons(&self.sensory_axons)
+            + axons(&self.output_axons)
+            + self.axons.iter().map(|layer| axons(layer)).sum::<usize>()
+            + dendrites(&self.sensory_dendrites)
+            + dendrites(&self.output_dendrites)
+            + self
+                .dendrites
+                .iter()
+                .map(|layer| dendrites(layer))
+                .sum::<usize>();
+        items.div_ceil(EVOLVE_ITEMS_PER_THREAD).max(1)
+    }
+}
+
+/// Evolution pools, and the threads passes have out. A pass takes a free
+/// pool with the number of threads it runs on, or builds one when none is
+/// free, and gives it back when it ends ([`EvolveLease`]).
+///
+/// - **No sharing.** A pool is only ever out to one pass at a time, so a
+///   thread waiting in a pass's parallel section only picks up that pass's
+///   jobs, and a pass never runs nested inside another.
+/// - **Threads in use.** Passes together have at most twice the cap out.
+///   A pass that would take the total past that gets one thread. It never
+///   waits, so the bound is exceeded by at most one thread for each pass
+///   that starts while it is reached.
+/// - **Idle pools.** Together they hold at most the cap's threads. Giving
+///   one back past that drops the smallest first, so a large network's
+///   pool is not rebuilt because a small one came back.
+#[cfg(feature = "parallel")]
+struct EvolvePools {
+    cap: usize,
+    state: std::sync::Mutex<EvolvePoolState>,
+}
+
+#[cfg(feature = "parallel")]
+#[derive(Default)]
+struct EvolvePoolState {
+    idle: Vec<std::sync::Arc<rayon::ThreadPool>>,
+    /// Threads of the pools out to passes.
+    in_use: usize,
+}
+
+/// A pass's pool and threads; dropping it (when the pass ends, panics
+/// included) gives both back.
+#[cfg(feature = "parallel")]
+struct EvolveLease<'a> {
+    pools: &'a EvolvePools,
+    threads: usize,
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+}
+
+#[cfg(feature = "parallel")]
+impl EvolveLease<'_> {
+    fn pool(&self) -> &std::sync::Arc<rayon::ThreadPool> {
+        self.pool
+            .as_ref()
+            .expect("a lease holds its pool until dropped")
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl Drop for EvolveLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pools.lock();
+        state.in_use = state.in_use.saturating_sub(self.threads);
+        let Some(pool) = self.pool.take() else {
+            return;
+        };
+        state.idle.push(pool);
+        let mut held: usize = state.idle.iter().map(|p| p.current_num_threads()).sum();
+        while held > self.pools.cap && state.idle.len() > 1 {
+            let smallest = state
+                .idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, pool)| pool.current_num_threads())
+                .map_or(0, |(at, _)| at);
+            held -= state.idle.remove(smallest).current_num_threads();
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl EvolvePools {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            state: std::sync::Mutex::new(EvolvePoolState::default()),
+        }
+    }
+
+    /// The process's pools: [`evolve_threads`] is the cap.
+    fn process() -> &'static Self {
+        static POOLS: std::sync::OnceLock<EvolvePools> = std::sync::OnceLock::new();
+        POOLS.get_or_init(|| Self::new(evolve_threads()))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EvolvePoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A pool for a pass that asks for `want` threads: all of them up to
+    /// the cap, whatever other passes run, unless that would take the
+    /// threads in use past twice the cap; then one. The threads run at nice
+    /// 10, so passes running together share the CPUs the steps leave free.
+    /// A split fixed when a pass starts would leave a long pass on few
+    /// threads after the others had ended.
+    fn take(&self, want: usize) -> Result<EvolveLease<'_>, rayon::ThreadPoolBuildError> {
+        let mut lease = {
+            let mut state = self.lock();
+            let mut threads = want.clamp(1, self.cap);
+            if state.in_use + threads > 2 * self.cap {
+                threads = 1;
+            }
+            state.in_use += threads;
+            let pool = state
+                .idle
+                .iter()
+                .position(|pool| pool.current_num_threads() == threads)
+                .map(|at| state.idle.remove(at));
+            EvolveLease {
+                pools: self,
+                threads,
+                pool,
+            }
+        };
+        if lease.pool.is_none() {
+            // Built outside the lock. On an error the lease, dropped, gives
+            // its threads back.
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(lease.threads)
+                .thread_name(|index| format!("aarnn-morpho-{index}"))
+                // The step threads' stack: a pass on the stepping thread had it.
+                .stack_size(crate::sim_executor::step_thread_stack_bytes())
+                .start_handler(|_| prepare_evolve_thread())
+                // A panicking background pass is caught in the pass
+                // (`spawn_on`); this keeps any other from aborting.
+                .panic_handler(|_| nm_err!("[warn] A morphology evolution job panicked"))
+                .build()?;
+            lease.pool = Some(std::sync::Arc::new(pool));
+        }
+        Ok(lease)
+    }
+
+    /// Threads out to passes.
+    #[cfg(test)]
+    fn in_use(&self) -> usize {
+        self.lock().in_use
+    }
+
+    /// Threads the idle pools hold.
+    #[cfg(test)]
+    fn idle_threads(&self) -> usize {
+        self.lock()
+            .idle
+            .iter()
+            .map(|pool| pool.current_num_threads())
+            .sum()
+    }
+}
+
+/// CPU priority (nice value) of the evolution threads, below the stepping
+/// threads; the network import threads' default too.
+#[cfg(all(feature = "parallel", target_os = "linux"))]
+const EVOLVE_NICE: i32 = 10;
+
+/// Readies an evolution thread: the process's CPU mask as it is now, not the
+/// one it inherited (a pool built from a pinned step or GA thread would put
+/// every thread on that one core), then a lower CPU priority, never a
+/// higher one. A failure leaves the thread as it was and is logged once.
+#[cfg(feature = "parallel")]
+fn prepare_evolve_thread() {
+    if let Err(error) = crate::affinity::widen_current_thread_to_process() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            nm_err!(
+                "[warn] Morphology evolution threads keep the CPU mask they inherited \
+                 (sched_setaffinity: {})",
+                error
+            )
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain syscalls on the calling thread's own id; no memory
+        // is shared with the kernel.
+        let failed = unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            // -1 is also the error value; setting it then is harmless.
+            libc::getpriority(libc::PRIO_PROCESS, tid) < EVOLVE_NICE
+                && libc::setpriority(libc::PRIO_PROCESS, tid, EVOLVE_NICE) != 0
+        };
+        if failed {
+            let error = std::io::Error::last_os_error();
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                nm_err!(
+                    "[warn] Morphology evolution threads keep the step's CPU priority \
+                     (setpriority: {})",
+                    error
+                )
+            });
+        }
+    }
+}
+
+/// A pass that cannot get a pool runs elsewhere: says so at most once a
+/// minute.
+#[cfg(feature = "parallel")]
+fn note_evolve_pool_failure(error: &rayon::ThreadPoolBuildError) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+        *last = Some(std::time::Instant::now());
+        nm_err!(
+            "[warn] A morphology evolution pass runs without a pool of its own (cannot build \
+             one: {}); the next pass tries again",
+            error
+        );
+    }
+}
+
+/// Sets the thread's `fastrand` state when dropped, on unwind too.
+#[cfg(feature = "parallel")]
+struct RestoreRng(u64);
+
+#[cfg(feature = "parallel")]
+impl Drop for RestoreRng {
+    fn drop(&mut self) {
+        fastrand::seed(self.0);
+    }
+}
+
+/// Runs `work`, a [`Morphology::evolve`] pass, and blocks until it returns:
+/// the synchronous path, a step waiting for its own pass.
+///
+/// - A small pass (`want` 1, [`Morphology::evolve_threads_wanted`]) runs on
+///   the calling thread, as before: its parallel sections take microseconds
+///   wherever they run.
+/// - A larger one runs on an evolution pool of its own ([`EvolvePools`]):
+///   `want` threads up to [`evolve_threads`], on the process's CPUs at a
+///   lower priority. The networks step on the global pool (or pools of their
+///   own). Evolve's parallel phases (grid energy, growth movement, spatial
+///   forces) used to run there too, and each parallel section of every step
+///   queued behind them for the whole phase: minutes on a 12,800-neuron
+///   network. Here they only compete for cores, and no step waits for
+///   another network's pass.
+///
+/// `work` draws from the calling thread's `fastrand` stream as it would
+/// inline. The stream moves to the pool thread for the pass and comes back
+/// advanced, so a pass gives the same result either way. The pool thread's
+/// own stream is put back, on unwind too; if the pass panics the caller's
+/// stream is left as it was. If no pool can be had, the pass runs on the
+/// calling thread and the next pass tries again.
+pub fn run_on_evolve_pool<R: Send>(want: usize, work: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "parallel")]
+    {
+        run_on(EvolvePools::process(), want, work)
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = want;
+        work()
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn run_on<R: Send>(pools: &EvolvePools, want: usize, work: impl FnOnce() -> R + Send) -> R {
+    if want > 1 {
+        match pools.take(want) {
+            Ok(lease) => {
+                let seed = fastrand::get_seed();
+                let (out, advanced) = lease.pool().install(move || {
+                    let _own = RestoreRng(fastrand::get_seed());
+                    fastrand::seed(seed);
+                    let out = work();
+                    (out, fastrand::get_seed())
+                });
+                drop(lease);
+                fastrand::seed(advanced);
+                return out;
+            }
+            Err(error) => note_evolve_pool_failure(&error),
+        }
+    }
+    work()
+}
+
+/// Starts `work`, a background [`Morphology::evolve`] pass, on an evolution
+/// pool of its own and returns at once: `want` threads up to
+/// [`evolve_threads`] ([`run_on_evolve_pool`], [`EvolvePools`]). The pass
+/// runs as a job of that pool, with no thread of its own, and every
+/// parallel section inside it stays in the pool. The pool and its threads
+/// go back when the pass ends, however it ends.
+///
+/// `work` seeds the thread's generator itself; the pool thread's own state
+/// is put back afterwards. A pass that panics is logged and ends; its
+/// result never arrives. If no pool can be had, the pass runs on a thread of
+/// its own, as before, and the next pass tries again.
+pub fn spawn_on_evolve_pool(want: usize, work: impl FnOnce() + Send + 'static) {
+    #[cfg(feature = "parallel")]
+    spawn_on(EvolvePools::process(), want, work);
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = want;
+        std::thread::spawn(work);
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn spawn_on(pools: &'static EvolvePools, want: usize, work: impl FnOnce() + Send + 'static) {
+    match pools.take(want) {
+        Ok(lease) => {
+            let pool = std::sync::Arc::clone(lease.pool());
+            pool.spawn(move || {
+                let _own = RestoreRng(fastrand::get_seed());
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                    nm_err!("[warn] A background morphology evolution pass panicked");
+                }
+                drop(lease);
+            });
+        }
+        Err(error) => {
+            note_evolve_pool_failure(&error);
+            std::thread::spawn(work);
+        }
+    }
+}
+
+/// Test-only: the threads the evolve passes of a watched `dt` ran on.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) mod evolve_probe {
+    use std::sync::Mutex;
+
+    type Seen = Vec<(u32, Vec<Option<String>>)>;
+    static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+
+    /// Start recording the passes evolved with `dt`.
+    pub(crate) fn watch(dt: f32) {
+        SEEN.lock().unwrap().push((dt.to_bits(), Vec::new()));
+    }
+
+    pub(super) fn record(dt: f32) {
+        let mut seen = SEEN.lock().unwrap();
+        if let Some((_, threads)) = seen.iter_mut().find(|(key, _)| *key == dt.to_bits()) {
+            threads.push(std::thread::current().name().map(str::to_owned));
+        }
+    }
+
+    /// The names of the threads the passes with `dt` ran on, in order.
+    pub(crate) fn threads(dt: f32) -> Vec<Option<String>> {
+        SEEN.lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| *key == dt.to_bits())
+            .map(|(_, threads)| threads.clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EvolutionResult {
     pub new_connections: Vec<(isize, usize, isize, usize, f64)>, // pre_l, pre_id, post_l, post_id, weight
-    pub broken_connections: Vec<(isize, usize, isize, usize)>,
+    /// Pairs that lost their last contact on this call: their weight goes.
+    pub broken_connections: Vec<ContactPair>,
     pub migrations: Vec<MigrationInfo>,
+    /// Contacts that migrated, `(from, to)`: the weight moves with the
+    /// contact (the destination takes the origin's weight when it has none).
+    /// The origin is in `broken_connections` when no contact is left on it.
+    pub moved_connections: Vec<(ContactPair, ContactPair)>,
+    /// Indices, in the morphology the call started from, of the contacts it
+    /// eliminated, ascending. Every other contact keeps its order (it may
+    /// migrate in place), and new contacts follow them
+    /// ([`Self::contact_index_after`]).
+    pub eliminated: Vec<usize>,
+}
+
+impl EvolutionResult {
+    /// Where the contact at index `before` in the morphology the call
+    /// started from is after it; `None` if the call eliminated it.
+    pub fn contact_index_after(&self, before: usize) -> Option<usize> {
+        match self.eliminated.binary_search(&before) {
+            Ok(_) => None,
+            Err(removed_below) => Some(before - removed_below),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -9961,6 +11036,373 @@ pub struct MigrationInfo {
 #[cfg(all(test, feature = "growth3d", feature = "morpho"))]
 mod tests {
     use super::*;
+
+    fn contact(pre_l: isize, pre: usize, post_l: isize, post: usize, stimuli: f32) -> Synapse {
+        Synapse::from(SynapseSpec {
+            kind: SynKind::HiddenFwd,
+            pre_layer: pre_l,
+            pre_id: pre,
+            post_layer: post_l,
+            post_id: post,
+            pre_site: Point3::default(),
+            post_site: Point3::default(),
+            axon_seg_idx: None,
+            dend_seg_idx: None,
+            bent: false,
+            stimuli,
+        })
+    }
+
+    #[test]
+    fn synapse_stimuli_decay_does_not_depend_on_the_evolve_interval() {
+        let c = 0.1;
+        for &(tau, e) in &[(1_000.0f32, 0.0f32), (1_000.0, 0.5), (1_000.0, 1.0)] {
+            let once = synapse_stimuli_after(0.8, e, 200.0, tau, c);
+            let mut many = 0.8f32;
+            for _ in 0..20 {
+                many = synapse_stimuli_after(many, e, 10.0, tau, c);
+            }
+            let drop = 0.8 - once;
+            assert!(drop > 0.05, "tau {tau} ms, energy {e}: drop {drop}");
+            // First order in dt/tau: the step sizes differ by 0.2 vs 0.01 tau.
+            assert!(
+                (once - many).abs() < 0.03 * drop.abs(),
+                "tau {tau} ms, energy {e}: one 200 ms call {once} vs twenty 10 ms calls {many}"
+            );
+        }
+        // The default time constant over the depth-1 and depth-3 intervals.
+        let tau = crate::config::NetworkConfig::default().synapse_stimuli_tau_ms;
+        let mut a = 1.0f32;
+        let mut b = 1.0f32;
+        for _ in 0..1_000 {
+            a = synapse_stimuli_after(a, 0.0, 200.0, tau, c);
+            b = synapse_stimuli_after(
+                synapse_stimuli_after(b, 0.0, 100.0, tau, c),
+                0.0,
+                100.0,
+                tau,
+                c,
+            );
+        }
+        assert!(
+            ((1.0 - a) - (1.0 - b)).abs() < 0.05 * (1.0 - a),
+            "{a} vs {b}"
+        );
+    }
+
+    /// The old rule (`0.99^dt` with the energy factor once per call) broke a
+    /// contact whose presynaptic cell fired below about 10 Hz within about
+    /// 0.5 s at depth 1 (only about 40 Hz kept it reliably).
+    /// An unused contact now lasts about a day, and one that releases at
+    /// 1 Hz, or once a minute, is kept.
+    #[test]
+    fn unused_contacts_last_about_a_day_and_releasing_contacts_are_kept() {
+        let cfg = crate::config::NetworkConfig::default();
+        let tau = cfg.synapse_stimuli_tau_ms;
+        let thr = cfg.component_pruning_threshold;
+        let c = cfg.synaptic_consolidation_factor;
+        // Depth-1 evolve interval in the Human axon-pathfinding stage.
+        let dt = 170.0f64;
+        // Lowest growth energy: the energy factor is at its 0.9 minimum.
+        let mut s = 1.0f32;
+        let mut t_ms = 0.0f64;
+        while s >= thr {
+            s = synapse_stimuli_after(s, 0.0, dt, tau, c);
+            t_ms += dt;
+            assert!(t_ms < 7.0 * 86_400_000.0, "an unused contact never broke");
+        }
+        let hours = t_ms / 3_600_000.0;
+        assert!(
+            (12.0..=48.0).contains(&hours),
+            "an unused contact broke after {hours:.1} h"
+        );
+        // A release adds the stabilisation strength (scaled by the stage's
+        // boost, 0.9 at its lowest).
+        let boost = cfg.synaptic_stabilization_strength * 0.9;
+        for &period_ms in &[1_000.0f64, 500.0, 60_000.0] {
+            let mut s = 1.0f32;
+            let mut since_release = 0.0f64;
+            let mut min_s = 1.0f32;
+            for _ in 0..(6 * 3_600_000 / dt as usize) {
+                s = synapse_stimuli_after(s, 0.0, dt, tau, c);
+                since_release += dt;
+                if since_release >= period_ms {
+                    since_release -= period_ms;
+                    s = (s + boost).min(1.0);
+                }
+                min_s = min_s.min(s);
+            }
+            assert!(
+                min_s > 0.9,
+                "a contact releasing every {period_ms} ms fell to {min_s}"
+            );
+        }
+    }
+
+    /// At short evolve intervals one call's decay is near or below f32
+    /// resolution (dt/tau 4.6e-8 at 1 ms and tau 6 h; 2.5e-8 at 7.5 ms and
+    /// 3.5 days): applied per call it left the trace stuck. The evolve state
+    /// gathers the time until the decrement is representable; the trace then
+    /// follows an f64 reference that decays on every call.
+    #[test]
+    fn short_evolve_intervals_decay_like_an_f64_reference() {
+        let c = crate::config::NetworkConfig::default().synaptic_consolidation_factor;
+        let e = 0.2f32;
+        for &(dt, tau, per_call_fails) in &[
+            (1.0f32, 21_600_000.0f32, true),
+            (1.0, 302_400_000.0, true),
+            (7.5, 21_600_000.0, false),
+            (7.5, 302_400_000.0, true),
+        ] {
+            let x = f64::from(dt) / f64::from(tau);
+            let decay = libm::exp(-x);
+            let energy = libm::pow((0.9 + f64::from(e) * 0.2).clamp(0.0, 1.05), x);
+            let calls = (3_600_000.0 / f64::from(dt)) as usize;
+            let mut state = EvolveState::default();
+            let (mut s, mut per_call, mut r) = (0.6f32, 0.6f32, 0.6f64);
+            for _ in 0..calls {
+                if let Some(elapsed) = state.synapse_decay_due(dt, tau) {
+                    s = synapse_stimuli_after(s, e, elapsed, tau, c);
+                }
+                per_call = synapse_stimuli_after(per_call, e, f64::from(dt), tau, c);
+                r *= (decay + (1.0 - decay) * r * f64::from(c)) * energy;
+            }
+            // Bring the gathered trace to the same time.
+            s = synapse_stimuli_after(s, e, state.stimuli_elapsed_ms, tau, c);
+            let loss = 0.6 - r;
+            assert!(loss > 1.0e-3, "dt {dt} tau {tau}: reference loss {loss}");
+            assert!(
+                (f64::from(s) - r).abs() < 0.01 * loss,
+                "dt {dt} tau {tau}: {s} vs reference {r} (loss {loss})"
+            );
+            if per_call_fails {
+                assert!(
+                    (f64::from(per_call) - r).abs() > 0.1 * loss,
+                    "dt {dt} tau {tau}: per call {per_call} was close to {r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evolve_state_gathers_the_decay_time_and_rejects_no_tau() {
+        let mut state = EvolveState::default();
+        let tau = 1.0e6f32;
+        // 1e-5 of tau is 10 ms.
+        assert_eq!(state.synapse_decay_due(4.0, tau), None);
+        assert_eq!(state.synapse_decay_due(4.0, tau), None);
+        assert_eq!(state.synapse_decay_due(4.0, tau), Some(12.0));
+        assert_eq!(state.synapse_decay_due(4.0, tau), None);
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(state.synapse_decay_due(1.0e9, bad), None, "tau {bad}");
+        }
+        // The pending time survives a snapshot.
+        let json = serde_json::to_string(&state.for_snapshot()).unwrap();
+        let back: EvolveState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state);
+        // An older snapshot without the field starts with none pending.
+        let old: EvolveState = serde_json::from_str(r#"{"calls":3}"#).unwrap();
+        assert_eq!(old.stimuli_elapsed_ms, 0.0);
+    }
+
+    #[test]
+    fn no_contact_breaks_while_the_stage_does_not_allow_elimination() {
+        let syns = vec![contact(0, 0, 1, 0, 0.0), contact(0, 1, 1, 0, 0.001)];
+        let mask = synapse_elimination_mask(&syns, &[true, true], 0.01, false);
+        assert_eq!(mask, vec![false, false]);
+    }
+
+    fn moving(syn_idx: usize, new_post_l: isize, new_post_id: usize) -> MigrationInfo {
+        MigrationInfo {
+            syn_idx,
+            new_pre_l: 0,
+            new_pre_id: 0,
+            new_post_l,
+            new_post_id,
+            new_dsi: 0,
+            new_asi: 0,
+            new_pre_site: Point3::default(),
+            new_post_site: Point3::default(),
+        }
+    }
+
+    #[test]
+    fn contact_indices_follow_the_eliminated_contacts() {
+        let res = EvolutionResult {
+            eliminated: vec![1, 4],
+            ..Default::default()
+        };
+        let after: Vec<Option<usize>> = (0..6).map(|i| res.contact_index_after(i)).collect();
+        assert_eq!(after, vec![Some(0), None, Some(1), Some(2), None, Some(3)]);
+    }
+
+    #[test]
+    fn no_contact_migrates_while_the_stage_does_not_allow_elimination() {
+        let syns = vec![contact(0, 0, 1, 0, 1.0), contact(0, 1, 1, 0, 1.0)];
+        let mut migrations = vec![moving(0, 1, 1)];
+        retain_admissible_migrations(&syns, &[true, true], &mut migrations, false);
+        assert!(migrations.is_empty());
+    }
+
+    #[test]
+    fn a_migration_never_takes_a_cells_last_effective_input() {
+        let syns = vec![
+            // Cell (1, 0): one input, planned to move away.
+            contact(0, 0, 1, 0, 1.0),
+            // Cell (1, 2): two inputs, both planned to move away.
+            contact(0, 1, 1, 2, 1.0),
+            contact(0, 2, 1, 2, 1.0),
+            // Cell (1, 3): its only contact is silent (no weight).
+            contact(0, 3, 1, 3, 1.0),
+            // Cell (1, 4): one input that changes presynaptic cell only.
+            contact(0, 4, 1, 4, 1.0),
+        ];
+        let effective = [true, true, true, false, true];
+        let mut migrations = vec![
+            moving(0, 1, 1),
+            moving(1, 1, 1),
+            moving(2, 1, 1),
+            moving(3, 1, 1),
+            moving(4, 1, 4),
+            // A second plan for a contact that already moves.
+            moving(4, 1, 5),
+        ];
+        retain_admissible_migrations(&syns, &effective, &mut migrations, true);
+        let kept: Vec<(usize, usize)> = migrations
+            .iter()
+            .map(|m| (m.syn_idx, m.new_post_id))
+            .collect();
+        assert_eq!(kept, vec![(1, 1), (3, 1), (4, 4)]);
+    }
+
+    /// The contact-formation pass asks the gate before it plans a migration,
+    /// because planning moves the pair and per-cell counts the caps read; a
+    /// refused plan must leave them as they were. So a refusal books
+    /// nothing, and only a recorded move changes what is admitted next.
+    #[test]
+    fn the_migration_gate_refuses_before_anything_is_booked() {
+        let syns = vec![
+            // Cell (1, 0): one effective input and one silent contact.
+            contact(0, 0, 1, 0, 1.0),
+            contact(0, 3, 1, 0, 1.0),
+            // Cell (1, 1): two effective inputs.
+            contact(0, 1, 1, 1, 1.0),
+            contact(0, 2, 1, 1, 1.0),
+        ];
+        let effective = [true, false, true, true];
+
+        // Before refinement (or with migration off) nothing is admitted.
+        let mut off = MigrationGate::new(false);
+        assert!(!off.admits(&syns, &effective, 2, 1, 0));
+        assert!(!off.admit(&syns, &effective, 2, 1, 0));
+
+        let mut gate = MigrationGate::new(true);
+        // Cell (1, 0)'s last effective input stays; its silent contact may go.
+        assert!(!gate.admits(&syns, &effective, 0, 1, 1));
+        assert!(gate.admits(&syns, &effective, 1, 1, 1));
+        // Asking books nothing: the same question, the same answer.
+        assert!(gate.admits(&syns, &effective, 2, 1, 0));
+        assert!(gate.admits(&syns, &effective, 2, 1, 0));
+        assert!(gate.admits(&syns, &effective, 3, 1, 0));
+        // Moving contact 2 to (1, 0) leaves (1, 1) one input and gives
+        // (1, 0) a second one.
+        gate.record(&syns, &effective, 2, 1, 0);
+        assert!(
+            !gate.admits(&syns, &effective, 2, 1, 2),
+            "moves once per call"
+        );
+        assert!(
+            !gate.admits(&syns, &effective, 3, 1, 0),
+            "(1, 1)'s last input"
+        );
+        assert!(gate.admits(&syns, &effective, 0, 1, 1));
+        // A contact formed on this call counts as input.
+        gate.note_new_contact(1, 1);
+        assert!(gate.admits(&syns, &effective, 3, 1, 0));
+        // A move that keeps the postsynaptic cell (an output migration
+        // changes the presynaptic one) takes no input away.
+        assert!(gate.admits(&syns, &effective, 3, 1, 1));
+    }
+
+    fn of_kind(mut s: Synapse, kind: SynKind) -> Synapse {
+        s.kind = kind;
+        s
+    }
+
+    /// Backward, forward and recurrent hidden contacts are not output
+    /// contacts, whatever their post id; only `Out` contacts (or contacts
+    /// onto the output layer) are.
+    #[test]
+    fn only_output_contacts_are_grouped_by_output() {
+        let num_layers = 4;
+        let syns = vec![
+            of_kind(contact(3, 0, 4, 2, 1.0), SynKind::Out),
+            of_kind(contact(1, 0, 0, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(3, 1, 2, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(0, 0, 1, 2, 1.0), SynKind::HiddenFwd),
+            of_kind(contact(2, 0, 2, 2, 1.0), SynKind::HiddenRec),
+            of_kind(contact(-1, 2, 0, 2, 1.0), SynKind::In),
+            // Any contact onto the output layer counts, whatever its kind.
+            of_kind(contact(3, 4, 4, 2, 1.0), SynKind::HiddenFwd),
+        ];
+        let by_out = output_contacts_by_output(&syns, num_layers);
+        assert_eq!(by_out.len(), 1);
+        assert_eq!(by_out.get(&2), Some(&vec![0, 6]));
+        let by_sens = sensory_contacts_by_sensor(&syns);
+        assert_eq!(by_sens.len(), 1);
+        assert_eq!(by_sens.get(&2), Some(&vec![5]));
+    }
+
+    /// A migration moves a contact between cells of the same layer: it
+    /// never turns a hidden contact into an output contact.
+    #[test]
+    fn a_migration_never_changes_the_post_layer() {
+        let syns = vec![
+            of_kind(contact(1, 0, 0, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(1, 1, 0, 2, 1.0), SynKind::HiddenBwd),
+            of_kind(contact(3, 0, 4, 2, 1.0), SynKind::Out),
+        ];
+        let effective = [true; 3];
+        let mut gate = MigrationGate::new(true);
+        assert!(!gate.admits(&syns, &effective, 0, 4, 2));
+        assert!(gate.admits(&syns, &effective, 0, 0, 3));
+        assert!(gate.admits(&syns, &effective, 2, 4, 2));
+        let mut migrations = vec![moving(0, 4, 2), moving(1, 0, 3), moving(2, 4, 2)];
+        retain_admissible_migrations(&syns, &effective, &mut migrations, true);
+        let kept: Vec<(usize, isize, usize)> = migrations
+            .iter()
+            .map(|m| (m.syn_idx, m.new_post_l, m.new_post_id))
+            .collect();
+        assert_eq!(kept, vec![(1, 0, 3), (2, 4, 2)]);
+    }
+
+    #[test]
+    fn a_cells_last_effective_afferent_contact_does_not_break() {
+        // Cell (1, 0): both afferents are below threshold; the stronger stays.
+        // Cell (1, 1): one afferent survives, so the weak one breaks.
+        // Cell (1, 2): its only other contact is silent (no weight): the
+        // effective one stays, the silent one breaks.
+        let syns = vec![
+            contact(0, 0, 1, 0, 0.002),
+            contact(0, 1, 1, 0, 0.005),
+            contact(0, 0, 1, 1, 0.5),
+            contact(0, 1, 1, 1, 0.001),
+            contact(0, 2, 1, 2, 0.003),
+            contact(0, 3, 1, 2, 0.004),
+            contact(0, 4, 1, 2, 0.9),
+        ];
+        let effective = [true, true, true, true, true, false, false];
+        let mask = synapse_elimination_mask(&syns, &effective, 0.01, true);
+        assert_eq!(mask, vec![true, false, false, true, false, true, false]);
+    }
+
+    #[test]
+    fn a_pair_keeps_its_weight_while_it_keeps_a_contact() {
+        let syns = vec![contact(0, 0, 1, 0, 1.0), contact(-1, 3, 0, 2, 1.0)];
+        let mut broken = vec![(0, 0, 1, 0), (0, 5, 1, 0), (-1, 3, 0, 2), (0, 5, 1, 0)];
+        reconcile_broken_connections(&syns, &mut broken);
+        assert_eq!(broken, vec![(0, 5, 1, 0)]);
+    }
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state
@@ -10318,6 +11760,602 @@ mod tests {
                 serde_json::to_value(parallel_pool.install(build)).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn evolve_threads_default_to_a_quarter_of_the_cores() {
+        assert_eq!(evolve_threads_for(None, 16), 4);
+        assert_eq!(evolve_threads_for(None, 3), 1);
+        assert_eq!(evolve_threads_for(None, 0), 1);
+        assert_eq!(evolve_threads_for(Some("6"), 16), 6);
+        assert_eq!(evolve_threads_for(Some(" 2 "), 16), 2);
+        assert_eq!(evolve_threads_for(Some("0"), 16), 1);
+        assert_eq!(evolve_threads_for(Some("64"), 16), 16);
+        assert_eq!(evolve_threads_for(Some("-1"), 16), 4);
+        assert_eq!(evolve_threads_for(Some("many"), 16), 4);
+        // Sized from the process's CPUs, not the asking thread's mask.
+        assert_eq!(
+            evolve_threads(),
+            evolve_threads_for(
+                std::env::var("NM_MORPHO_THREADS").ok().as_deref(),
+                crate::affinity::process_parallelism()
+            )
+        );
+    }
+
+    /// A pass takes a free pool of its size or builds one, and only ever
+    /// one pass has a pool; idle pools beyond the cap's threads are dropped,
+    /// smallest first.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_pools_are_reused_never_shared_and_capped() {
+        use std::sync::Arc;
+        let pools = EvolvePools::new(5);
+        let first = pools.take(2).unwrap();
+        let second = pools.take(2).unwrap();
+        assert!(
+            !Arc::ptr_eq(first.pool(), second.pool()),
+            "a pool out is not shared"
+        );
+        assert_eq!(first.pool().current_num_threads(), 2);
+        let first_pool = Arc::clone(first.pool());
+        drop(first);
+        let again = pools.take(2).unwrap();
+        assert!(
+            Arc::ptr_eq(&first_pool, again.pool()),
+            "a free pool is reused"
+        );
+        let three = pools.take(3).unwrap();
+        assert_eq!(
+            three.pool().current_num_threads(),
+            3,
+            "none free of that size"
+        );
+        let three_pool = Arc::clone(three.pool());
+        drop(again);
+        drop(second);
+        assert_eq!(pools.idle_threads(), 4);
+        // 4 + 3 idle threads is past the cap of 5: a 2-thread pool goes,
+        // and the 3-thread one stays.
+        drop(three);
+        assert_eq!(pools.idle_threads(), 5);
+        assert_eq!(pools.in_use(), 0);
+        assert!(Arc::ptr_eq(pools.take(3).unwrap().pool(), &three_pool));
+
+        // A small pool coming back does not push out a large one.
+        let pools = EvolvePools::new(4);
+        let large = pools.take(4).unwrap();
+        let large_pool = Arc::clone(large.pool());
+        drop(large);
+        drop(pools.take(1).unwrap());
+        assert_eq!(pools.idle_threads(), 4);
+        assert!(Arc::ptr_eq(pools.take(4).unwrap().pool(), &large_pool));
+    }
+
+    /// Passes together have at most twice the cap's threads out; past that
+    /// a pass gets one. Threads come back when a lease is dropped.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn threads_in_use_stay_within_twice_the_cap() {
+        let pools = EvolvePools::new(4);
+        let a = pools.take(4).unwrap();
+        let b = pools.take(4).unwrap();
+        assert_eq!(pools.in_use(), 8);
+        let c = pools.take(4).unwrap();
+        assert_eq!(
+            c.pool().current_num_threads(),
+            1,
+            "at the bound: one thread"
+        );
+        assert_eq!(pools.in_use(), 9);
+        drop(a);
+        assert_eq!(pools.in_use(), 5);
+        let d = pools.take(4).unwrap();
+        assert_eq!(d.pool().current_num_threads(), 1, "4 more would make 9");
+        assert_eq!(pools.in_use(), 6);
+        let e = pools.take(2).unwrap();
+        assert_eq!(e.pool().current_num_threads(), 2, "2 more make 8");
+        assert_eq!(pools.in_use(), 8);
+        drop((b, c, d, e));
+        assert_eq!(pools.in_use(), 0);
+        assert_eq!(pools.take(9).unwrap().pool().current_num_threads(), 4);
+        assert_eq!(pools.take(0).unwrap().pool().current_num_threads(), 1);
+        assert_eq!(pools.in_use(), 0);
+    }
+
+    /// Several large background passes at once keep the threads in use
+    /// within the bound, and give them all back when they end, a panicking
+    /// one included.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn concurrent_large_passes_keep_the_thread_bound() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let pools: &'static EvolvePools = Box::leak(Box::new(EvolvePools::new(4)));
+        let (release, hold) = std::sync::mpsc::sync_channel::<()>(0);
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(hold));
+        let (tx, rx) = channel();
+        for _ in 0..6 {
+            let (tx, hold) = (tx.clone(), std::sync::Arc::clone(&hold));
+            spawn_on(pools, 4, move || {
+                let _ = tx.send(rayon::current_num_threads());
+                let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            });
+        }
+        let mut threads: Vec<usize> = (0..6)
+            .map(|_| rx.recv_timeout(Duration::from_secs(60)).unwrap())
+            .collect();
+        threads.sort_unstable();
+        assert_eq!(threads, [1, 1, 1, 1, 4, 4]);
+        assert_eq!(
+            pools.in_use(),
+            12,
+            "2 × 4 plus one thread for each pass past it"
+        );
+        spawn_on(pools, 4, || panic!("a background pass fails"));
+        for _ in 0..6 {
+            release.send(()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while pools.in_use() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{} threads still out",
+                pools.in_use()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pools.idle_threads() <= 4);
+    }
+
+    /// A small pass runs on the calling thread, a larger one on a pool.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn small_passes_run_on_the_caller_and_larger_ones_on_their_pool() {
+        let here = std::thread::current().id();
+        assert_eq!(run_on_evolve_pool(1, || std::thread::current().id()), here);
+        let (thread, name) = run_on_evolve_pool(2, || {
+            let thread = std::thread::current();
+            (thread.id(), thread.name().map(str::to_owned))
+        });
+        assert_ne!(thread, here);
+        assert!(name.is_some_and(|name| name.starts_with("aarnn-morpho-")));
+    }
+
+    /// A background pass runs as a job of its own pool. One that panics is
+    /// caught (a spawned rayon job's panic would abort the process) and the
+    /// next pass runs.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn background_passes_run_on_their_pool_and_survive_a_panic() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        spawn_on_evolve_pool(2, || panic!("a background pass fails"));
+        let (tx, rx) = channel();
+        spawn_on_evolve_pool(2, move || {
+            let _ = tx.send(std::thread::current().name().map(str::to_owned));
+        });
+        let name = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(
+            name.as_deref()
+                .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+            "ran on {name:?}"
+        );
+    }
+
+    /// A small pass asks for one thread; a larger one, one per 4096
+    /// synapses and segments.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_threads_wanted_follow_the_arbor_size() {
+        let (fixture, _) = evolve_pool_fixture();
+        assert_eq!(fixture.evolve_threads_wanted(), 1);
+        let mut m = Morphology::default();
+        assert_eq!(m.evolve_threads_wanted(), 1);
+        m.synapses = vec![fixture.synapses[0]; 2 * EVOLVE_ITEMS_PER_THREAD];
+        m.axons = vec![vec![fixture.axons[0][0].clone()]];
+        let segments = m.axons[0][0].segments.len();
+        assert!(segments > 0);
+        assert_eq!(m.evolve_threads_wanted(), 3);
+        m.synapses.truncate(2 * EVOLVE_ITEMS_PER_THREAD - segments);
+        assert_eq!(m.evolve_threads_wanted(), 2);
+    }
+
+    /// The process's CPU mask, the CPUs in it, and the calling thread's.
+    #[cfg(all(feature = "parallel", target_os = "linux"))]
+    fn cpu_masks() -> (libc::cpu_set_t, usize, usize) {
+        // SAFETY: plain data out of the kernel, at most the size passed.
+        unsafe {
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            let mut process: libc::cpu_set_t = std::mem::zeroed();
+            let mut thread: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(
+                libc::sched_getaffinity(libc::getpid(), size, &mut process),
+                0
+            );
+            assert_eq!(libc::sched_getaffinity(0, size, &mut thread), 0);
+            (
+                process,
+                libc::CPU_COUNT(&process) as usize,
+                libc::CPU_COUNT(&thread) as usize,
+            )
+        }
+    }
+
+    /// A pool built from a thread pinned to one CPU (a rotated step
+    /// thread, a GA worker) runs a pass, with every parallel section inside
+    /// it, on `aarnn-morpho-*` threads that use all of the process's CPUs
+    /// at the lower priority.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_pool_runs_a_pass_on_its_own_threads_across_the_process_cpus() {
+        let observed = std::thread::spawn(|| {
+            #[cfg(target_os = "linux")]
+            let process_cpus = {
+                let (process, cpus, _) = cpu_masks();
+                // Pin this thread to the process's first CPU.
+                let first = (0..libc::CPU_SETSIZE as usize)
+                    .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &process) })
+                    .unwrap();
+                // SAFETY: a valid one-CPU set of the size passed, for the
+                // calling thread.
+                unsafe {
+                    let mut one: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_SET(first, &mut one);
+                    assert_eq!(
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one),
+                        0
+                    );
+                }
+                assert_eq!(cpu_masks().2, 1, "the caller is pinned");
+                cpus
+            };
+            // A pool built from this thread now, not one an earlier pass
+            // built from an unpinned thread.
+            let pools = EvolvePools::new(4);
+            let lease = pools.take(4).unwrap();
+            let observed = lease.pool().install(|| {
+                let name = || std::thread::current().name().map(str::to_owned);
+                let inner: Vec<Option<String>> = (0..256).into_par_iter().map(|_| name()).collect();
+                #[cfg(target_os = "linux")]
+                // SAFETY: plain syscalls on the calling thread's own id.
+                let nice = unsafe {
+                    let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                    libc::getpriority(libc::PRIO_PROCESS, tid)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let nice = 0;
+                #[cfg(target_os = "linux")]
+                let cpus = cpu_masks().2;
+                #[cfg(not(target_os = "linux"))]
+                let cpus = 0;
+                (name(), inner, rayon::current_num_threads(), nice, cpus)
+            });
+            #[cfg(not(target_os = "linux"))]
+            let process_cpus = 0;
+            (observed, process_cpus)
+        })
+        .join()
+        .unwrap();
+        let ((outer, inner, threads, nice, cpus), process_cpus) = observed;
+        assert_eq!(threads, 4);
+        for name in std::iter::once(outer).chain(inner) {
+            assert!(
+                name.as_deref()
+                    .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+                "ran on {name:?}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(nice >= EVOLVE_NICE, "evolution thread at nice {nice}");
+            assert_eq!(cpus, process_cpus, "the pool thread's CPU mask");
+        }
+        let _ = (nice, cpus, process_cpus);
+    }
+
+    /// Two layers of 24 connected neurons: evolve draws from the generator
+    /// (sprouting) and runs its parallel phases (energy, growth, spatial
+    /// forces) on them.
+    #[cfg(feature = "parallel")]
+    fn evolve_pool_fixture() -> (Morphology, crate::config::NetworkConfig) {
+        let config = crate::config::NetworkConfig {
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 24,
+            num_sensory_neurons: 0,
+            num_output_neurons: 0,
+            dendrite_sprout_prob: 0.5,
+            enforce_unique_geometry: false,
+            ..Default::default()
+        };
+        let mut jitter = 7u64;
+        let topo: Vec<Vec<crate::topology::Node3D>> = (0..2)
+            .map(|layer| {
+                (0..24)
+                    .map(|index| crate::topology::Node3D {
+                        x: layer as f32 * 0.2 + 0.02 * lcg(&mut jitter),
+                        y: index as f32 * 0.02 - 0.24,
+                        z: 0.02 * lcg(&mut jitter),
+                        layer,
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+            .collect();
+        let morphology = Morphology::from_weights(
+            &topo,
+            &Vec::new(),
+            &Vec::new(),
+            &ndarray::Array2::zeros((24, 0)),
+            &vec![ndarray::Array2::ones((24, 24))],
+            &Vec::new(),
+            &Vec::new(),
+            &ndarray::Array2::zeros((0, 24)),
+            &config,
+            true,
+        );
+        (morphology, config)
+    }
+
+    /// Four evolve passes on the calling thread's generator; their results.
+    #[cfg(feature = "parallel")]
+    fn evolve_passes(m: &mut Morphology, config: &crate::config::NetworkConfig) -> String {
+        let mut state = EvolveState::default();
+        let mut results = String::new();
+        for _ in 0..4 {
+            let res = m.evolve(
+                &mut state,
+                config,
+                true,
+                10.0,
+                #[cfg(feature = "opencl")]
+                None,
+            );
+            results.push_str(&format!("{res:?}\n"));
+        }
+        results
+    }
+
+    /// Evolve's parallel phases are order-preserving maps of pure functions
+    /// and its draws are on the calling thread, so a pass gives the same
+    /// arbors, results and generator stream inline, through a pass's own
+    /// pool and on pools of one or four threads.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn evolve_gives_the_same_result_on_its_own_pool_and_any_thread_count() {
+        const SEED: u64 = 0x5eed_f00d_9a55;
+        let (base, config) = evolve_pool_fixture();
+        let digest = |m: &Morphology, results: String, next: u64| {
+            (serde_json::to_value(m).unwrap(), results, next)
+        };
+
+        // On the calling thread, as a pass ran before its own pool.
+        let mut inline_m = base.clone();
+        fastrand::seed(SEED);
+        let results = evolve_passes(&mut inline_m, &config);
+        let inline = digest(&inline_m, results, fastrand::u64(..));
+        assert_ne!(
+            serde_json::to_value(&base).unwrap(),
+            inline.0,
+            "the passes evolved the arbors"
+        );
+        fastrand::seed(SEED);
+        assert_ne!(fastrand::u64(..), inline.2, "the passes drew");
+
+        // On a pass's own pool: the caller's stream comes back advanced.
+        let mut pooled_m = base.clone();
+        fastrand::seed(SEED);
+        let results = run_on_evolve_pool(4, || evolve_passes(&mut pooled_m, &config));
+        assert_eq!(inline, digest(&pooled_m, results, fastrand::u64(..)));
+
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut m = base.clone();
+            let (results, next) = pool.install(|| {
+                fastrand::seed(SEED);
+                let results = evolve_passes(&mut m, &config);
+                (results, fastrand::u64(..))
+            });
+            assert_eq!(inline, digest(&m, results, next), "{threads} threads");
+        }
+    }
+
+    /// A pass on a pool that panics leaves the caller's generator as it was.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn a_panicking_pass_leaves_the_callers_generator_alone() {
+        fastrand::seed(0xba11_0dd5);
+        let before = fastrand::get_seed();
+        let unwound = std::panic::catch_unwind(|| {
+            run_on_evolve_pool(2, || {
+                fastrand::seed(7);
+                let _ = fastrand::u64(..);
+                panic!("a pass fails");
+            })
+        });
+        assert!(unwound.is_err());
+        assert_eq!(fastrand::get_seed(), before);
+    }
+
+    /// A pass that holds every thread of its pool leaves the global pool
+    /// free: a parallel section there finishes while the pass runs.
+    /// Evolve's phases on the global pool held each step's parallel sections
+    /// for minutes. Every wait has its own bound, so a regression fails the
+    /// test instead of hanging it.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn global_pool_work_finishes_while_an_evolve_pass_runs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        // The held pieces give up at this point whatever happens, so every
+        // thread ends even when an assertion fails first.
+        let give_up = Instant::now() + Duration::from_secs(180);
+        let release = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (pass_done, pass_finished) = channel();
+        {
+            let (release, entered) = (release.clone(), entered.clone());
+            std::thread::spawn(move || {
+                run_on_evolve_pool(4, || {
+                    // Far more pieces than threads: on the global pool they
+                    // would take every one of its threads.
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    (0..64 * cores).into_par_iter().for_each(|_| {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) && Instant::now() < give_up {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                });
+                let _ = pass_done.send(());
+            });
+        }
+        let started = Instant::now() + Duration::from_secs(30);
+        while entered.load(Ordering::SeqCst) == 0 && Instant::now() < started {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pass_started = entered.load(Ordering::SeqCst) > 0;
+
+        let (sum_done, sum) = channel();
+        std::thread::spawn(move || {
+            let _ = sum_done.send((0..10_000u64).into_par_iter().map(|x| 2 * x).sum::<u64>());
+        });
+        let sum = sum.recv_timeout(Duration::from_secs(60));
+        let still_held = pass_finished.try_recv().is_err();
+        release.store(true, Ordering::SeqCst);
+        let finished = pass_finished.recv_timeout(Duration::from_secs(60));
+
+        assert!(pass_started, "the pass started within 30 s");
+        assert_eq!(
+            sum,
+            Ok(99_990_000),
+            "the global pool's work finished within 60 s"
+        );
+        assert!(still_held, "the pass was still running");
+        assert!(finished.is_ok(), "the released pass ended within 60 s");
+    }
+
+    thread_local! {
+        /// Evolve passes running on this thread, nested ones included.
+        static PASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Two networks' passes run at once, each on threads of its own: the
+    /// second starts and ends while the first holds all of its threads, and
+    /// no pass ever runs nested inside another on one thread.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn two_passes_never_nest_or_wait_for_each_other() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        use std::sync::{Arc, Mutex};
+        use std::thread::ThreadId;
+        use std::time::{Duration, Instant};
+
+        /// Threads a pass ran on; for the thread it started on, the passes
+        /// on that thread then, this one included.
+        type Seen = Arc<Mutex<Vec<(ThreadId, Option<String>, Option<usize>)>>>;
+        fn note(seen: &Seen, depth: Option<usize>) {
+            let thread = std::thread::current();
+            seen.lock()
+                .unwrap()
+                .push((thread.id(), thread.name().map(str::to_owned), depth));
+        }
+        /// Runs `work` as one pass started on this thread.
+        fn as_pass<R>(seen: &Seen, work: impl FnOnce() -> R) -> R {
+            let depth = PASS_DEPTH.with(|depth| {
+                depth.set(depth.get() + 1);
+                depth.get()
+            });
+            note(seen, Some(depth));
+            let out = work();
+            PASS_DEPTH.with(|depth| depth.set(depth.get() - 1));
+            out
+        }
+
+        let give_up = Instant::now() + Duration::from_secs(180);
+        let (first_seen, second_seen): (Seen, Seen) = Default::default();
+        let second_done = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (first_tx, first_rx) = channel();
+        {
+            let (seen, second_done, entered) =
+                (first_seen.clone(), second_done.clone(), entered.clone());
+            std::thread::spawn(move || {
+                let held = run_on_evolve_pool(4, || {
+                    as_pass(&seen, || {
+                        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                        // Each piece waits until the second pass has ended.
+                        (0..64 * cores).into_par_iter().for_each(|_| {
+                            entered.fetch_add(1, Ordering::SeqCst);
+                            note(&seen, None);
+                            while !second_done.load(Ordering::SeqCst) && Instant::now() < give_up {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        });
+                        Instant::now() < give_up
+                    })
+                });
+                let _ = first_tx.send(held);
+            });
+        }
+        let started = Instant::now() + Duration::from_secs(30);
+        while entered.load(Ordering::SeqCst) == 0 && Instant::now() < started {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let first_started = entered.load(Ordering::SeqCst) > 0;
+
+        let (second_tx, second_rx) = channel();
+        {
+            let (seen, second_done) = (second_seen.clone(), second_done.clone());
+            std::thread::spawn(move || {
+                run_on_evolve_pool(4, || {
+                    as_pass(&seen, || {
+                        (0..256).into_par_iter().for_each(|_| note(&seen, None));
+                    })
+                });
+                second_done.store(true, Ordering::SeqCst);
+                let _ = second_tx.send(());
+            });
+        }
+        let second = second_rx.recv_timeout(Duration::from_secs(60));
+        let first = first_rx.recv_timeout(Duration::from_secs(60));
+        // Whatever happened, let the first pass's pieces go.
+        second_done.store(true, Ordering::SeqCst);
+
+        assert!(first_started, "the first pass started within 30 s");
+        assert!(second.is_ok(), "the second pass ended within 60 s");
+        assert_eq!(first, Ok(true), "the first pass ended, not at give-up");
+        let (first_seen, second_seen) = (first_seen.lock().unwrap(), second_seen.lock().unwrap());
+        for (thread, name, depth) in first_seen.iter().chain(second_seen.iter()) {
+            assert!(
+                depth.is_none_or(|depth| depth == 1),
+                "{name:?} ({thread:?}) ran passes nested"
+            );
+            assert!(
+                name.as_deref()
+                    .is_some_and(|name| name.starts_with("aarnn-morpho-")),
+                "ran on {name:?}"
+            );
+        }
+        let starts = |seen: &[(ThreadId, Option<String>, Option<usize>)]| {
+            seen.iter().filter(|(_, _, depth)| depth.is_some()).count()
+        };
+        assert_eq!((starts(&first_seen), starts(&second_seen)), (1, 1));
+        let threads = |seen: &[(ThreadId, Option<String>, Option<usize>)]| -> HashSet<ThreadId> {
+            seen.iter().map(|(thread, _, _)| *thread).collect()
+        };
+        assert!(
+            threads(&first_seen).is_disjoint(&threads(&second_seen)),
+            "the two passes shared a thread"
+        );
     }
 
     #[test]

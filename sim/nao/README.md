@@ -41,7 +41,7 @@ accounts, launcher profiles, installed mods, existing saves or running BDS.
 | Environment | Start / player interface |
 |---|---|
 | WebGL | `--sim webgl`; shared window beside the rendered world, reply bubble. Focus the canvas and use Shift+arrows to move the blue participant; ordinary arrows orbit. |
-| Webots R2025a | `--sim webots`; open NAO's `nao_chat` robot window. The launcher creates a temporary world with the existing NAO body/controller. Build that controller with `make -C webots_world/controllers/nao_nn_controller_uds` if needed. |
+| Webots R2027a | `--sim webots`; open NAO's `nao_chat` robot window. The launcher creates a temporary world with the existing NAO body/controller. Build that controller with `make -C webots_world/controllers/nao_nn_controller_uds` if needed. |
 | Unity | `--sim unity --no-engine`; source the printed `environment.sh` before starting the Editor, open a NAO scene and press Play. The component clones/configures its connector and adds focused chat. `NmNaoChat.Submit` is the host-side player/NPC integration seam. |
 | Unreal 5.8 | `--sim unreal`; set `UE_ENGINE` to the engine directory if autodetection's local default differs. Build `NeuralMimicrySimEditor` first. The sample shows a Slate window and world text; `SubmitText` is a Blueprint host-side integration seam. |
 | Minecraft Java | `--sim minecraft --minecraft-edition java`; see the isolated installation below. Ordinary players within 24 blocks use `/nao say hello` and `/nao stop`. |

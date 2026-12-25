@@ -10,9 +10,15 @@ use mirror_activity::{MirrorActivity, MirrorStatus};
 #[path = "web_ui/mirror_peers.rs"]
 mod mirror_peers;
 use mirror_peers::MirrorPeers;
+#[path = "web_ui/agentic.rs"]
+mod agentic;
 #[path = "web_ui/single_flight.rs"]
 mod single_flight;
 use single_flight::SingleFlightCache;
+#[path = "web_ui/neuro_explorer.rs"]
+mod neuro_explorer;
+#[path = "web_ui/neuro_explorer_phase2.rs"]
+mod neuro_explorer_phase2;
 
 use aarnn_rust::auth_store::{
     FileOidcPendingStore, FileSessionStore, OidcPendingRecord, SessionIdentityRecord, SessionRecord,
@@ -107,6 +113,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -271,21 +278,12 @@ async fn fetch_streamed_network_snapshot(
     aarnn_rust::snapshot_transfer::collect_snapshot_stream(response.into_inner()).await
 }
 
+/// A cluster request carrying the shared cluster bearer
+/// (`NM_ORCHESTRATOR_BEARER_TOKEN`, else `NM_MANAGEMENT_BEARER_TOKEN`), which
+/// the orchestrator and nodes require from remote callers.
 fn authenticated_grpc_request<T>(message: T) -> Request<T> {
     let mut request = Request::new(message);
-    let token = std::env::var("NM_ORCHESTRATOR_BEARER_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("NM_MANAGEMENT_BEARER_TOKEN").ok())
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-                .unwrap_or(&value)
-                .to_owned()
-        });
-    if let Some(token) = token {
+    if let Some(token) = aarnn_rust::cluster_auth::cluster_bearer_token() {
         attach_grpc_bearer(&mut request, &token);
     }
     request
@@ -349,9 +347,16 @@ struct Args {
     #[arg(long, default_value_t = false)]
     disable_fpv_workers: bool,
 
-    /// Auth mode: none, local, oidc.
+    /// Auth mode: none, local, oidc. `none` gives every caller aarnn:control,
+    /// so it is refused on a non-loopback `--listen` unless
+    /// `--insecure-allow-unauthenticated` is also given.
     #[arg(long, default_value = "none")]
     auth_mode: String,
+
+    /// Let `--auth-mode none` listen beyond loopback. Local development and
+    /// lab networks only; also NM_WEB_UI_INSECURE_ALLOW_UNAUTHENTICATED=1.
+    #[arg(long, default_value_t = false)]
+    insecure_allow_unauthenticated: bool,
 
     /// User database file path.
     #[arg(long, default_value = "data/users.json")]
@@ -496,11 +501,14 @@ enum AuthMode {
 }
 
 impl AuthMode {
-    fn parse(raw: &str) -> Self {
-        match raw.to_lowercase().as_str() {
-            "local" => AuthMode::Local,
-            "oidc" => AuthMode::Oidc,
-            _ => AuthMode::None,
+    /// `None` for an unrecognised mode, which used to fall back to `none`
+    /// (no auth) silently.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(AuthMode::None),
+            "local" => Some(AuthMode::Local),
+            "oidc" => Some(AuthMode::Oidc),
+            _ => None,
         }
     }
     fn as_str(&self) -> &'static str {
@@ -639,6 +647,86 @@ fn canonical_cluster_target(raw: &str) -> Result<String, String> {
     ))
 }
 
+/// Peers whose `x-nm-runtime-user` header is believed in `--auth-mode none`
+/// (AARNN_RUST-G04).
+///
+/// In `none` mode there is no session, and the header used to pick the
+/// identity for every caller, so anyone who could reach the listener could
+/// act as any workspace owner. The header is now honoured only from these
+/// peers: by default the loopback addresses, so a browser or desktop UI on
+/// the same machine keeps its workspace namespace. A reverse proxy that sets
+/// (and strips client copies of) the header is listed with
+/// `NM_WEB_UI_TRUSTED_PROXIES` (comma-separated IPs or CIDRs; `none`
+/// trusts no peer). Other callers get `NM_WEB_UI_DEFAULT_RUNTIME_USER`, or
+/// `anonymous`. Authenticated modes never read the header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrustedProxies(Vec<(IpAddr, u8)>);
+
+impl TrustedProxies {
+    fn loopback() -> Self {
+        Self(vec![
+            (IpAddr::from([127, 0, 0, 0]), 8),
+            (IpAddr::from(std::net::Ipv6Addr::LOCALHOST), 128),
+        ])
+    }
+
+    /// Parses `NM_WEB_UI_TRUSTED_PROXIES`. `None` or blank means the
+    /// loopback default; `none` means no peer is trusted.
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::loopback());
+        };
+        if raw.eq_ignore_ascii_case("none") {
+            return Ok(Self(Vec::new()));
+        }
+        let mut entries = Vec::new();
+        for entry in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            let (address, prefix) = match entry.split_once('/') {
+                Some((address, prefix)) => (address, Some(prefix)),
+                None => (entry, None),
+            };
+            let address = address
+                .parse::<IpAddr>()
+                .map_err(|_| format!("'{entry}' is not an IP address or CIDR"))?;
+            let max_prefix = if address.is_ipv4() { 32 } else { 128 };
+            let prefix = match prefix {
+                Some(prefix) => prefix
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|prefix| *prefix <= max_prefix)
+                    .ok_or_else(|| format!("'{entry}' has an invalid prefix length"))?,
+                None => max_prefix,
+            };
+            entries.push((address, prefix));
+        }
+        Ok(Self(entries))
+    }
+
+    fn contains(&self, peer: IpAddr) -> bool {
+        let peer = match peer {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
+            v4 => v4,
+        };
+        self.0
+            .iter()
+            .any(|(network, prefix)| match (network, peer) {
+                (IpAddr::V4(network), IpAddr::V4(peer)) => {
+                    let mask = u32::MAX.checked_shl(32 - u32::from(*prefix)).unwrap_or(0);
+                    u32::from(*network) & mask == u32::from(peer) & mask
+                }
+                (IpAddr::V6(network), IpAddr::V6(peer)) => {
+                    let mask = u128::MAX.checked_shl(128 - u32::from(*prefix)).unwrap_or(0);
+                    u128::from(*network) & mask == u128::from(peer) & mask
+                }
+                _ => false,
+            })
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     default_orchestrator: Option<String>,
@@ -648,6 +736,9 @@ struct AppState {
     default_network: Option<String>,
     default_node: Option<String>,
     default_runtime_user: Option<String>,
+    /// Peers allowed to choose the identity with `x-nm-runtime-user` in
+    /// `--auth-mode none` (see [`TrustedProxies`]).
+    trusted_proxies: TrustedProxies,
     auth: AuthConfig,
     cors: CorsConfig,
     users: Arc<RwLock<UserStore>>,
@@ -692,6 +783,9 @@ struct AppState {
     /// Hosted tenancy: when set, runtime workspaces are bounded by each
     /// owner's subscription entitlement from Billing.
     tenancy: Option<Arc<EntitlementClient>>,
+    /// Agent tools, experiment service and experiment chat
+    /// (`/api/agentic/*`, `/api/experiments/*`, `/api/mcp`).
+    agentic: Arc<agentic::AgenticState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -897,6 +991,9 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
     } else {
         method.as_str()
     };
+    if let Some(requirement) = agentic::access_requirement(method, segments.as_slice()) {
+        return Some(requirement);
+    }
     match (method, segments.as_slice()) {
         (_, ["api", "logout"]) => None,
         ("GET", ["api", "tokens"]) => Some(AccessRequirement::aarnn_request()),
@@ -965,6 +1062,46 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         ("POST", ["api", "fpv", "jobs"])
         | ("POST", ["api", "fpv", "jobs", _, "cancel"])
         | ("POST", ["api", "fpv", "jobs", _, "retry"]) => Some(AccessRequirement::aarnn_use()),
+        // Neuro Explorer: reading is observe, analysing and simulating are
+        // use; adding files to the shared model library (uploads, converted
+        // circuits) and starting or stopping simulated bodies are control.
+        ("GET", ["api", "neuro", "library"])
+        | ("GET", ["api", "neuro", "forms", "single-neuron"])
+        | ("GET", ["api", "neuro", "forms", "campaign"])
+        | ("GET", ["api", "neuro", "forms", "embody"])
+        | ("GET", ["api", "neuro", "embodiments"])
+        | ("GET", ["api", "neuro", "jobs"])
+        | ("GET", ["api", "neuro", "jobs", _])
+        | ("GET", ["api", "neuro", "sonata", "fidelity"])
+        | ("GET", ["api", "neuro", "atlas"])
+        | ("GET", ["api", "neuro", "embody", "sessions"])
+        | ("GET", ["api", "neuro", "embody", "sessions", _]) => {
+            Some(AccessRequirement::aarnn_observe())
+        }
+        ("POST", ["api", "neuro", "library", "scan"])
+        | ("POST", ["api", "neuro", "forms", "single-neuron", "diff"])
+        | ("POST", ["api", "neuro", "forms", "campaign", "diff"])
+        | ("POST", ["api", "neuro", "forms", "embody", "diff"])
+        | ("POST", ["api", "neuro", "analytics"])
+        | ("POST", ["api", "neuro", "analytics", "drill"])
+        | ("POST", ["api", "neuro", "morphology"])
+        | ("POST", ["api", "neuro", "morphology", "compare"])
+        | ("POST", ["api", "neuro", "simulate"])
+        | ("POST", ["api", "neuro", "embody", "check"])
+        | ("POST", ["api", "neuro", "jobs", _, "cancel"])
+        | ("POST", ["api", "neuro", "sonata", "edges"])
+        | ("POST", ["api", "neuro", "sonata", "edge-stats"])
+        | ("POST", ["api", "neuro", "sonata", "cells"])
+        | ("POST", ["api", "neuro", "sonata", "morphology"])
+        | ("POST", ["api", "neuro", "channels"])
+        | ("POST", ["api", "neuro", "synapses", "place"])
+        | ("POST", ["api", "neuro", "campaigns"]) => Some(AccessRequirement::aarnn_use()),
+        ("POST", ["api", "neuro", "library", "upload"])
+        | ("POST", ["api", "neuro", "sonata", "convert"])
+        | ("POST", ["api", "neuro", "embody", "launch"])
+        | ("POST", ["api", "neuro", "embody", "sessions", _, "stop"]) => {
+            Some(AccessRequirement::aarnn_control())
+        }
         ("POST", ["api", "aer", "inject"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "simulation", "aer", "inject"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "aer", "infer"]) => Some(AccessRequirement::aarnn_use()),
@@ -1443,6 +1580,46 @@ fn validate_production_web_auth(args: &Args) -> anyhow::Result<()> {
         anyhow::bail!("NM_PRODUCTION_CUTOVER requires OIDC issuer, client ID and redirect URL");
     }
     Ok(())
+}
+
+/// Environment form of `--insecure-allow-unauthenticated`.
+const INSECURE_ALLOW_UNAUTHENTICATED_ENV: &str = "NM_WEB_UI_INSECURE_ALLOW_UNAUTHENTICATED";
+
+/// Whether `--listen` binds only a loopback interface. Any host name other
+/// than `localhost` counts as reachable from elsewhere.
+fn listen_binds_loopback_only(listen: &str) -> bool {
+    let listen = listen.trim();
+    if let Ok(addr) = listen.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    listen
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
+}
+
+/// Refuses `--auth-mode none` on a non-loopback listener (ExecPlan G6).
+///
+/// `none` gives every caller that reaches the listener `aarnn:control`, and
+/// the default `--listen` is `0.0.0.0:8080`. Without an explicit opt-in the
+/// web UI therefore runs unauthenticated only on loopback. Returns whether
+/// the opt-in is what let it start, so the caller can warn.
+fn check_unauthenticated_listen(
+    mode: AuthMode,
+    listen: &str,
+    insecure_allow_unauthenticated: bool,
+) -> anyhow::Result<bool> {
+    if mode != AuthMode::None || listen_binds_loopback_only(listen) {
+        return Ok(false);
+    }
+    if insecure_allow_unauthenticated {
+        return Ok(true);
+    }
+    anyhow::bail!(
+        "refusing --auth-mode none on {listen}: every caller that reaches it would get \
+         aarnn:control. Use --auth-mode local or oidc, listen on loopback (127.0.0.1:8080), \
+         or, for local development only, pass --insecure-allow-unauthenticated (or set \
+         {INSECURE_ALLOW_UNAUTHENTICATED_ENV}=1)"
+    )
 }
 
 async fn cors_middleware(
@@ -2448,7 +2625,26 @@ async fn main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("NM_ORCHESTRATOR_BEARER_TOKEN", token) };
     }
     validate_production_web_auth(&args)?;
-    let auth_mode_val = AuthMode::parse(&args.auth_mode);
+    let auth_mode_val = AuthMode::parse(&args.auth_mode).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown --auth-mode '{}': use none, local or oidc",
+            args.auth_mode.trim()
+        )
+    })?;
+    let insecure_flag = args.insecure_allow_unauthenticated;
+    let insecure_allow_unauthenticated =
+        insecure_flag || env_bool(&[INSECURE_ALLOW_UNAUTHENTICATED_ENV]).unwrap_or(false);
+    if check_unauthenticated_listen(auth_mode_val, &args.listen, insecure_allow_unauthenticated)? {
+        eprintln!(
+            "[web_ui] WARNING: --auth-mode none on {} ({}): every caller that reaches this listener gets aarnn:control. Local development and lab networks only.",
+            args.listen,
+            if insecure_flag {
+                "--insecure-allow-unauthenticated"
+            } else {
+                INSECURE_ALLOW_UNAUTHENTICATED_ENV
+            }
+        );
+    }
     let central_auth = match args.central_auth_api_base.clone() {
         Some(base_url) if !base_url.trim().is_empty() => Some(Arc::new(
             CentralAuthClient::new(
@@ -2685,6 +2881,15 @@ async fn main() -> anyhow::Result<()> {
     }
     // Kept for the shutdown path below: the state owns the other handle.
     let runtime_for_shutdown = runtime.clone();
+    let agentic_state = agentic::AgenticState::from_env(&args.listen, auth.mode != AuthMode::None);
+    let trusted_proxies = TrustedProxies::parse(env_opt("NM_WEB_UI_TRUSTED_PROXIES").as_deref())
+        .map_err(|error| anyhow::anyhow!("invalid NM_WEB_UI_TRUSTED_PROXIES: {error}"))?;
+    if auth_mode_val == AuthMode::None && !listen_is_loopback(&args.listen) {
+        eprintln!(
+            "[web_ui] WARNING: --auth-mode none on {}: every caller that reaches this listener gets aarnn:control. Use --auth-mode oidc or local (with central auth) for anything beyond a trusted lab network.",
+            args.listen
+        );
+    }
     let state = Arc::new(AppState {
         // The canonical form, so the browser's default target matches the
         // allow-list entry exactly.
@@ -2697,6 +2902,7 @@ async fn main() -> anyhow::Result<()> {
             .default_node
             .or_else(|| env_opt("NM_WEB_UI_DEFAULT_NODE")),
         default_runtime_user: env_opt("NM_WEB_UI_DEFAULT_RUNTIME_USER"),
+        trusted_proxies,
         auth,
         cors,
         users: Arc::new(RwLock::new(users)),
@@ -2722,6 +2928,7 @@ async fn main() -> anyhow::Result<()> {
         )),
         fpv_job_root: fpv_job_root.clone(),
         tenancy,
+        agentic: agentic_state,
     });
     if !args.disable_fpv_workers {
         tokio::spawn(fpv_jobs::worker_loop(fpv_job_root));
@@ -2735,9 +2942,7 @@ async fn main() -> anyhow::Result<()> {
     let stop_accepting = Arc::new(tokio::sync::Notify::new());
     let stop_signal = stop_accepting.clone();
     let mut server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move { stop_signal.notified().await })
-            .await
+        serve_app(listener, app, async move { stop_signal.notified().await }).await
     });
     tokio::select! {
         result = &mut server => {
@@ -2774,6 +2979,32 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
+}
+
+/// Serves the app with each connection's peer address available to
+/// middleware as `ConnectInfo<SocketAddr>` (used by [`TrustedProxies`]),
+/// until `shutdown` resolves.
+async fn serve_app(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
+/// Whether a `--listen` address binds only the loopback interface.
+fn listen_is_loopback(listen: &str) -> bool {
+    listen
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+        || listen
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
 }
 
 /// Builds the complete HTTP surface: static assets, OIDC endpoints and the
@@ -2902,6 +3133,9 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/llm/mirror", post(llm_mirror).layer(data_limit))
         .route("/update_network", post(update_network).layer(upload_limit))
         .route("/control_network", post(control_network))
+        .merge(agentic::routes(&state.agentic))
+        .merge(neuro_explorer::routes())
+        .merge(neuro_explorer_phase2::routes())
         // The default for every route above without a limit of its own (a
         // route's own layer is applied after this one, so it wins).
         .layer(DefaultBodyLimit::max(api_body_limit()))
@@ -2922,6 +3156,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/webgl-world.js", get(webgl_world_js))
         .route("/sim-content.generated.js", get(sim_content_js))
         .route("/shell.js", get(shell_js))
+        .route("/experiment-chat.js", get(experiment_chat_js))
+        .route("/neuro-explorer.js", get(neuro_explorer_js))
         .route("/style.css", get(style_css))
         .route("/docs", get(docs_page))
         .route("/docs/", get(docs_page))
@@ -3159,6 +3395,27 @@ async fn sim_content_js() -> impl IntoResponse {
     )
 }
 
+/// The experiment chat panel, or a no-op script while the agent routes are
+/// off (`NM_AARNN_AGENTIC_HTTP` unset), so the page shows no launcher for
+/// routes that are not served.
+async fn experiment_chat_js(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    let body = if state.agentic.http_enabled() {
+        include_str!("../../web_ui/experiment-chat.js")
+    } else {
+        "// The experiment chat is off on this server (NM_AARNN_AGENTIC_HTTP).\n"
+    };
+    (headers, body)
+}
+
 async fn shell_js() -> impl IntoResponse {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -3170,6 +3427,19 @@ async fn shell_js() -> impl IntoResponse {
         HeaderValue::from_static("no-store, max-age=0"),
     );
     (headers, include_str!("../../web_ui/shell.js"))
+}
+
+async fn neuro_explorer_js() -> impl IntoResponse {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    (headers, include_str!("../../web_ui/neuro-explorer.js"))
 }
 
 async fn style_css() -> impl IntoResponse {
@@ -4644,14 +4914,21 @@ async fn api_auth_middleware(
     next: middleware::Next,
 ) -> axum::response::Response {
     if state.auth.mode == AuthMode::None {
-        let runtime_user = req
-            .headers()
-            .get("x-nm-runtime-user")
+        // AARNN_RUST-G04: only a trusted peer may choose the identity.
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip());
+        let header_user = peer
+            .filter(|peer| state.trusted_proxies.contains(*peer))
+            .and_then(|_| req.headers().get("x-nm-runtime-user"))
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or("anonymous")
-            .to_string();
+            .map(str::to_string);
+        let runtime_user = header_user
+            .or_else(|| state.default_runtime_user.clone())
+            .unwrap_or_else(|| "anonymous".to_string());
         req.extensions_mut().insert(AuthUser::local(runtime_user));
         return next.run(req).await;
     }
@@ -12254,6 +12531,18 @@ mod tests {
     #[test]
     fn api_access_requirement_maps_runtime_routes() {
         assert_eq!(
+            api_access_requirement(&Method::GET, "/api/neuro/library"),
+            Some(AccessRequirement::aarnn_observe())
+        );
+        assert_eq!(
+            api_access_requirement(&Method::POST, "/api/neuro/simulate"),
+            Some(AccessRequirement::aarnn_use())
+        );
+        assert_eq!(
+            api_access_requirement(&Method::POST, "/api/neuro/library/upload"),
+            Some(AccessRequirement::aarnn_control())
+        );
+        assert_eq!(
             api_access_requirement(&Method::GET, "/api/tokens"),
             Some(AccessRequirement::aarnn_request())
         );
@@ -12896,5 +13185,50 @@ mod tests {
         let response = neuron_cap_error_response(&err, Some(&entitlement)).unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert!(neuron_cap_error_response(&anyhow::anyhow!("other"), None).is_none());
+    }
+
+    #[test]
+    fn auth_mode_parse_refuses_unknown_modes() {
+        assert_eq!(AuthMode::parse("none"), Some(AuthMode::None));
+        assert_eq!(AuthMode::parse(" Local "), Some(AuthMode::Local));
+        assert_eq!(AuthMode::parse("OIDC"), Some(AuthMode::Oidc));
+        // A typo used to mean `none`, with no auth at all.
+        assert_eq!(AuthMode::parse("odic"), None);
+        assert_eq!(AuthMode::parse(""), None);
+    }
+
+    #[test]
+    fn listen_loopback_detection() {
+        for listen in [
+            "127.0.0.1:8080",
+            "127.0.0.2:8080",
+            "[::1]:8080",
+            "localhost:8080",
+        ] {
+            assert!(listen_binds_loopback_only(listen), "{listen}");
+        }
+        for listen in ["0.0.0.0:8080", "[::]:8080", "10.0.0.5:8080", "spirit:8080"] {
+            assert!(!listen_binds_loopback_only(listen), "{listen}");
+        }
+    }
+
+    #[test]
+    fn auth_mode_none_needs_loopback_or_explicit_opt_in() {
+        // The defaults (`--listen 0.0.0.0:8080 --auth-mode none`) are refused.
+        let defaults = Args::parse_from(["web_ui"]);
+        let mode = AuthMode::parse(&defaults.auth_mode).unwrap();
+        let err = check_unauthenticated_listen(mode, &defaults.listen, false).unwrap_err();
+        assert!(err.to_string().contains("refusing --auth-mode none"));
+
+        assert!(!check_unauthenticated_listen(AuthMode::None, "127.0.0.1:8080", false).unwrap());
+        // The opt-in lets it start, and says so so the caller warns.
+        assert!(check_unauthenticated_listen(AuthMode::None, "0.0.0.0:8080", true).unwrap());
+        // Authenticated modes listen anywhere.
+        for mode in [AuthMode::Local, AuthMode::Oidc] {
+            assert!(!check_unauthenticated_listen(mode, "0.0.0.0:8080", false).unwrap());
+        }
+
+        let opted_in = Args::parse_from(["web_ui", "--insecure-allow-unauthenticated"]);
+        assert!(opted_in.insecure_allow_unauthenticated);
     }
 }

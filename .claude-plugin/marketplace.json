@@ -1,0 +1,21 @@
+{
+  "name": "neuralmimicry",
+  "description": "NeuralMimicry plugins for Claude: design, run and analyse experiments on AARNN biologically detailed neural networks, from single neurons to connectomes driving simulated and real robot bodies.",
+  "owner": {
+    "name": "NeuralMimicry",
+    "url": "https://neuralmimicry.ai"
+  },
+  "plugins": [
+    {
+      "name": "aarnn",
+      "displayName": "NeuralMimicry AARNN",
+      "source": "./integrations/claude-plugin",
+      "version": "0.1.0",
+      "description": "Plain-English experiments on AARNN neural networks: stimulate, record, scan, grow, import connectomes and embody networks in Webots, MuJoCo, Isaac, Unity, Unreal or a real hexapod robot, with cost estimates and human approval before anything runs.",
+      "category": "science",
+      "license": "MIT",
+      "homepage": "https://neuralmimicry.ai",
+      "keywords": ["neuroscience", "neuromorphic", "simulation", "connectome", "robotics", "aarnn"]
+    }
+  ]
+}

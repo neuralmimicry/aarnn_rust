@@ -1,4 +1,4 @@
-#VRML_SIM R2025a utf8
+#VRML_SIM R2027a utf8
 
 PROTO DrosophilaRobot [
   field SFVec3f     translation 0 0.008 0
@@ -107,10 +107,10 @@ PROTO DrosophilaRobot [
       }
 
       # Abdomen striping and ventral taper.
-      Transform { translation -0.0055 0.00300 0 children [ Shape { appearance PBRAppearance { baseColor 0.17 0.13 0.09 roughness 0.64 } geometry Box { size 0.00066 0.0055 0.0059 } } ] }
-      Transform { translation -0.0084 0.00282 0 children [ Shape { appearance PBRAppearance { baseColor 0.17 0.13 0.09 roughness 0.64 } geometry Box { size 0.00064 0.0052 0.0056 } } ] }
-      Transform { translation -0.0110 0.00260 0 children [ Shape { appearance PBRAppearance { baseColor 0.17 0.13 0.09 roughness 0.64 } geometry Box { size 0.00060 0.0048 0.0052 } } ] }
-      Transform { translation -0.0082 0.00158 0 children [ Shape { appearance PBRAppearance { baseColor 0.62 0.46 0.29 roughness 0.56 } geometry Sphere { radius 0.00116 } } ] }
+      Pose { translation -0.0055 0.00300 0 children [ Shape { appearance PBRAppearance { baseColor 0.17 0.13 0.09 roughness 0.64 } geometry Box { size 0.00066 0.0055 0.0059 } } ] }
+      Pose { translation -0.0084 0.00282 0 children [ Shape { appearance PBRAppearance { baseColor 0.17 0.13 0.09 roughness 0.64 } geometry Box { size 0.00064 0.0052 0.0056 } } ] }
+      Pose { translation -0.0110 0.00260 0 children [ Shape { appearance PBRAppearance { baseColor 0.17 0.13 0.09 roughness 0.64 } geometry Box { size 0.00060 0.0048 0.0052 } } ] }
+      Pose { translation -0.0082 0.00158 0 children [ Shape { appearance PBRAppearance { baseColor 0.62 0.46 0.29 roughness 0.56 } geometry Sphere { radius 0.00116 } } ] }
 
       # Compound eyes
       Transform {
@@ -125,24 +125,24 @@ PROTO DrosophilaRobot [
       }
 
       # Ocelli
-      Transform { translation 0.00755 0.00492 0 children [ Shape { appearance PBRAppearance { baseColor 0.10 0.08 0.06 roughness 0.30 } geometry Sphere { radius 0.00024 } } ] }
-      Transform { translation 0.00705 0.00470 0.00046 children [ Shape { appearance PBRAppearance { baseColor 0.10 0.08 0.06 roughness 0.30 } geometry Sphere { radius 0.00020 } } ] }
-      Transform { translation 0.00705 0.00470 -0.00046 children [ Shape { appearance PBRAppearance { baseColor 0.10 0.08 0.06 roughness 0.30 } geometry Sphere { radius 0.00020 } } ] }
+      Pose { translation 0.00755 0.00492 0 children [ Shape { appearance PBRAppearance { baseColor 0.10 0.08 0.06 roughness 0.30 } geometry Sphere { radius 0.00024 } } ] }
+      Pose { translation 0.00705 0.00470 0.00046 children [ Shape { appearance PBRAppearance { baseColor 0.10 0.08 0.06 roughness 0.30 } geometry Sphere { radius 0.00020 } } ] }
+      Pose { translation 0.00705 0.00470 -0.00046 children [ Shape { appearance PBRAppearance { baseColor 0.10 0.08 0.06 roughness 0.30 } geometry Sphere { radius 0.00020 } } ] }
 
       # Antennae and aristae
-      Transform { translation 0.00935 0.00305 0.00092 rotation 0 0 1 0.72 children [ Shape { appearance PBRAppearance { baseColor 0.73 0.59 0.40 roughness 0.74 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
-      Transform { translation 0.00935 0.00305 -0.00092 rotation 0 0 1 -0.72 children [ Shape { appearance PBRAppearance { baseColor 0.73 0.59 0.40 roughness 0.74 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
-      Transform { translation 0.01030 0.00408 0.00135 rotation 0 0 1 0.40 children [ Shape { appearance PBRAppearance { baseColor 0.18 0.15 0.11 roughness 0.78 } geometry Capsule { radius 0.00004 height 0.0021 } } ] }
-      Transform { translation 0.01030 0.00408 -0.00135 rotation 0 0 1 -0.40 children [ Shape { appearance PBRAppearance { baseColor 0.18 0.15 0.11 roughness 0.78 } geometry Capsule { radius 0.00004 height 0.0021 } } ] }
+      Pose { translation 0.00935 0.00305 0.00092 rotation 0 0 1 0.72 children [ Shape { appearance PBRAppearance { baseColor 0.73 0.59 0.40 roughness 0.74 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
+      Pose { translation 0.00935 0.00305 -0.00092 rotation 0 0 1 -0.72 children [ Shape { appearance PBRAppearance { baseColor 0.73 0.59 0.40 roughness 0.74 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
+      Pose { translation 0.01030 0.00408 0.00135 rotation 0 0 1 0.40 children [ Shape { appearance PBRAppearance { baseColor 0.18 0.15 0.11 roughness 0.78 } geometry Capsule { radius 0.00004 height 0.0021 } } ] }
+      Pose { translation 0.01030 0.00408 -0.00135 rotation 0 0 1 -0.40 children [ Shape { appearance PBRAppearance { baseColor 0.18 0.15 0.11 roughness 0.78 } geometry Capsule { radius 0.00004 height 0.0021 } } ] }
 
       # Proboscis
-      Transform { translation 0.00945 0.00170 0 rotation 0 0 1 0.10 children [ Shape { appearance PBRAppearance { baseColor 0.73 0.57 0.39 roughness 0.78 } geometry Capsule { radius 0.00016 height 0.0027 } } ] }
+      Pose { translation 0.00945 0.00170 0 rotation 0 0 1 0.10 children [ Shape { appearance PBRAppearance { baseColor 0.73 0.57 0.39 roughness 0.78 } geometry Capsule { radius 0.00016 height 0.0027 } } ] }
 
       # Halteres behind wing bases
-      Transform { translation -0.0027 0.00480 0.00222 rotation 0 0 1 0.90 children [ Shape { appearance PBRAppearance { baseColor 0.80 0.72 0.53 roughness 0.62 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
-      Transform { translation -0.0027 0.00480 -0.00222 rotation 0 0 1 -0.90 children [ Shape { appearance PBRAppearance { baseColor 0.80 0.72 0.53 roughness 0.62 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
-      Transform { translation -0.00355 0.00570 0.00246 children [ Shape { appearance PBRAppearance { baseColor 0.84 0.73 0.50 roughness 0.52 } geometry Sphere { radius 0.00021 } } ] }
-      Transform { translation -0.00355 0.00570 -0.00246 children [ Shape { appearance PBRAppearance { baseColor 0.84 0.73 0.50 roughness 0.52 } geometry Sphere { radius 0.00021 } } ] }
+      Pose { translation -0.0027 0.00480 0.00222 rotation 0 0 1 0.90 children [ Shape { appearance PBRAppearance { baseColor 0.80 0.72 0.53 roughness 0.62 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
+      Pose { translation -0.0027 0.00480 -0.00222 rotation 0 0 1 -0.90 children [ Shape { appearance PBRAppearance { baseColor 0.80 0.72 0.53 roughness 0.62 } geometry Capsule { radius 0.00012 height 0.0020 } } ] }
+      Pose { translation -0.00355 0.00570 0.00246 children [ Shape { appearance PBRAppearance { baseColor 0.84 0.73 0.50 roughness 0.52 } geometry Sphere { radius 0.00021 } } ] }
+      Pose { translation -0.00355 0.00570 -0.00246 children [ Shape { appearance PBRAppearance { baseColor 0.84 0.73 0.50 roughness 0.52 } geometry Sphere { radius 0.00021 } } ] }
     Solid { name "nm_ommatidium_-1_0" translation 0.008406 0.002680 0.004420 rotation 0 1 0 0.000000 children [ Transform { scale 0.000504 0.000504 0.000288 children [ Shape { appearance PBRAppearance { baseColor 0.81 0.16 0.06 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_ommatidium_-1_1" translation 0.007846 0.002968 0.004388 rotation 0 1 0 0.000000 children [ Transform { scale 0.000504 0.000504 0.000288 children [ Shape { appearance PBRAppearance { baseColor 0.81 0.18 0.06 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_ommatidium_-1_2" translation 0.008208 0.002132 0.004366 rotation 0 1 0 0.000000 children [ Transform { scale 0.000504 0.000504 0.000288 children [ Shape { appearance PBRAppearance { baseColor 0.81 0.2 0.06 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
@@ -229,12 +229,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "wing_left_solid"
           translation -0.00170 0.00600 0.00245
           children [
-            Transform {
+            Pose {
               rotation 0 1 0 0.40000
               children [
-                Transform {
+                Pose {
                   rotation 1 0 0 0.22000
-                  scale 1 1 1
                   children [
                     Shape {
                       appearance PBRAppearance {
@@ -266,22 +265,22 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                   creaseAngle 0.6
                 }
                     }
-                    Transform {
+                    Pose {
                       translation -0.0086 0.00010 0.00028
                       rotation 0 0 1 -1.34
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.70 transparency 0.28 } geometry Capsule { radius 0.000045 height 0.0186 } } ]
                     }
-                    Transform {
+                    Pose {
                       translation -0.0120 0.00007 -0.00065
                       rotation 0 0 1 -0.94
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.72 transparency 0.34 } geometry Capsule { radius 0.000036 height 0.0118 } } ]
                     }
-                    Transform {
+                    Pose {
                       translation -0.0135 0.00005 -0.00165
                       rotation 0 0 1 -0.58
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.74 transparency 0.38 } geometry Capsule { radius 0.000030 height 0.0086 } } ]
                     }
-                    Transform {
+                    Pose {
                       translation -0.0060 0.00007 -0.00135
                       rotation 0 0 1 -0.22
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.74 transparency 0.42 } geometry Capsule { radius 0.000026 height 0.0062 } } ]
@@ -293,12 +292,12 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           ]
           boundingObject Group {
             children [
-              Transform {
+              Pose {
                 translation -0.0098 0.00002 0
                 rotation 0 0 1 -1.33
                 children [ Box { size 0.00100 0.0190 0.0052 } ]
               }
-              Transform {
+              Pose {
                 translation -0.0142 -0.00002 -0.0012
                 rotation 0 0 1 -0.92
                 children [ Box { size 0.00085 0.0120 0.0039 } ]
@@ -332,12 +331,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "wing_right_solid"
           translation -0.00170 0.00600 -0.00245
           children [
-            Transform {
+            Pose {
               rotation 0 1 0 -0.40000
               children [
-                Transform {
+                Pose {
                   rotation 1 0 0 0.22000
-                  scale 1 1 1
                   children [
                     Shape {
                       appearance PBRAppearance {
@@ -369,22 +367,22 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                   creaseAngle 0.6
                 }
                     }
-                    Transform {
+                    Pose {
                       translation -0.0086 0.00010 0.00028
                       rotation 0 0 1 -1.34
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.70 transparency 0.28 } geometry Capsule { radius 0.000045 height 0.0186 } } ]
                     }
-                    Transform {
+                    Pose {
                       translation -0.0120 0.00007 -0.00065
                       rotation 0 0 1 -0.94
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.72 transparency 0.34 } geometry Capsule { radius 0.000036 height 0.0118 } } ]
                     }
-                    Transform {
+                    Pose {
                       translation -0.0135 0.00005 -0.00165
                       rotation 0 0 1 -0.58
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.74 transparency 0.38 } geometry Capsule { radius 0.000030 height 0.0086 } } ]
                     }
-                    Transform {
+                    Pose {
                       translation -0.0060 0.00007 -0.00135
                       rotation 0 0 1 -0.22
                       children [ Shape { appearance PBRAppearance { baseColor 0.63 0.56 0.43 roughness 0.74 transparency 0.42 } geometry Capsule { radius 0.000026 height 0.0062 } } ]
@@ -396,12 +394,12 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           ]
           boundingObject Group {
             children [
-              Transform {
+              Pose {
                 translation -0.0098 0.00002 0
                 rotation 0 0 1 -1.33
                 children [ Box { size 0.00100 0.0190 0.0052 } ]
               }
-              Transform {
+              Pose {
                 translation -0.0142 -0.00002 -0.0012
                 rotation 0 0 1 -0.92
                 children [ Box { size 0.00085 0.0120 0.0039 } ]
@@ -437,11 +435,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "leg_left_front_coxa_solid"
           translation 0.00490 0.00235 0.00220
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 -1.05000
               children [
                 Shape { appearance PBRAppearance { baseColor 0.78 0.62 0.40 roughness 0.78 } geometry Capsule { radius 0.00023 height 0.00210 } }
-                Transform {
+                Pose {
                   translation 0.00034 -0.00101 0.00030
                   rotation 0 0 1 0.42000
                   children [
@@ -471,7 +469,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                 name "leg_left_front_femur_solid"
                 translation 0.00055 -0.00084 0.00090
                 children [
-                  Transform {
+                  Pose {
                     rotation 0 0 1 -0.80000
                     children [
                       Shape { appearance PBRAppearance { baseColor 0.84 0.70 0.48 roughness 0.76 } geometry Capsule { radius 0.00035 height 0.00390 } }
@@ -498,16 +496,16 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                       name "leg_left_front_tibia_solid"
                       translation 0.00120 -0.00187 0.00100
                       children [
-                        Transform {
+                        Pose {
                           rotation 0 0 1 0.44000
                           children [
                             Shape { appearance PBRAppearance { baseColor 0.86 0.73 0.50 roughness 0.78 } geometry Capsule { radius 0.00038 height 0.00590 } }
-                            Transform {
+                            Pose {
                               translation 0.00036 -0.00083 0.00022
                               rotation 0 0 1 0.66000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00085 } } ]
                             }
-                            Transform {
+                            Pose {
                               translation 0.00048 -0.00201 0.00020
                               rotation 0 0 1 0.72000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00090 } } ]
@@ -535,20 +533,20 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                             name "leg_left_front_tarsus_solid"
                             translation 0.00135 -0.00271 0.00080
                             children [
-                              Transform {
+                              Pose {
                                 rotation 0 0 1 0.52000
                                 children [
                                   Shape { appearance PBRAppearance { baseColor 0.88 0.77 0.56 roughness 0.80 } geometry Capsule { radius 0.00034 height 0.00480 } }
-                                  Transform {
+                                  Pose {
                                     translation 0.00058 -0.00230 0
                                     children [ Shape { appearance PBRAppearance { baseColor 0.11 0.10 0.08 roughness 0.52 } geometry Sphere { radius 0.00010 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00274 0.00013
                                     rotation 0 0 1 0.78000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00060 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00274 -0.00013
                                     rotation 0 0 1 0.58000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00058 } } ]
@@ -556,7 +554,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                                 ]
                               }
                             ]
-                            boundingObject Transform {
+                            boundingObject Pose {
                               rotation 0 0 1 0.52000
                               children [
                                 Box {
@@ -571,7 +569,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                           }
                         }
                       ]
-                      boundingObject Transform {
+                      boundingObject Pose {
                               rotation 0 0 1 0.44000
                               children [
                                 Box {
@@ -586,7 +584,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                     }
                   }
                 ]
-                boundingObject Transform {
+                boundingObject Pose {
                               rotation 0 0 1 -0.80000
                               children [
                                 Box {
@@ -601,7 +599,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
               }
             }
           ]
-          boundingObject Transform {
+          boundingObject Pose {
                               rotation 0 0 1 -1.05000
                               children [
                                 Box {
@@ -636,11 +634,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "leg_right_front_coxa_solid"
           translation 0.00490 0.00235 -0.00220
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 -1.05000
               children [
                 Shape { appearance PBRAppearance { baseColor 0.78 0.62 0.40 roughness 0.78 } geometry Capsule { radius 0.00023 height 0.00210 } }
-                Transform {
+                Pose {
                   translation 0.00034 -0.00101 -0.00030
                   rotation 0 0 1 -0.42000
                   children [
@@ -670,7 +668,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                 name "leg_right_front_femur_solid"
                 translation 0.00055 -0.00084 -0.00090
                 children [
-                  Transform {
+                  Pose {
                     rotation 0 0 1 -0.80000
                     children [
                       Shape { appearance PBRAppearance { baseColor 0.84 0.70 0.48 roughness 0.76 } geometry Capsule { radius 0.00035 height 0.00390 } }
@@ -697,16 +695,16 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                       name "leg_right_front_tibia_solid"
                       translation 0.00120 -0.00187 -0.00100
                       children [
-                        Transform {
+                        Pose {
                           rotation 0 0 1 0.44000
                           children [
                             Shape { appearance PBRAppearance { baseColor 0.86 0.73 0.50 roughness 0.78 } geometry Capsule { radius 0.00038 height 0.00590 } }
-                            Transform {
+                            Pose {
                               translation 0.00036 -0.00083 -0.00022
                               rotation 0 0 1 -0.66000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00085 } } ]
                             }
-                            Transform {
+                            Pose {
                               translation 0.00048 -0.00201 -0.00020
                               rotation 0 0 1 -0.72000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00090 } } ]
@@ -734,20 +732,20 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                             name "leg_right_front_tarsus_solid"
                             translation 0.00135 -0.00271 -0.00080
                             children [
-                              Transform {
+                              Pose {
                                 rotation 0 0 1 0.52000
                                 children [
                                   Shape { appearance PBRAppearance { baseColor 0.88 0.77 0.56 roughness 0.80 } geometry Capsule { radius 0.00034 height 0.00480 } }
-                                  Transform {
+                                  Pose {
                                     translation 0.00058 -0.00230 0
                                     children [ Shape { appearance PBRAppearance { baseColor 0.11 0.10 0.08 roughness 0.52 } geometry Sphere { radius 0.00010 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00274 -0.00013
                                     rotation 0 0 1 -0.78000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00060 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00274 0.00013
                                     rotation 0 0 1 -0.58000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00058 } } ]
@@ -755,7 +753,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                                 ]
                               }
                             ]
-                            boundingObject Transform {
+                            boundingObject Pose {
                               rotation 0 0 1 0.52000
                               children [
                                 Box {
@@ -770,7 +768,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                           }
                         }
                       ]
-                      boundingObject Transform {
+                      boundingObject Pose {
                               rotation 0 0 1 0.44000
                               children [
                                 Box {
@@ -785,7 +783,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                     }
                   }
                 ]
-                boundingObject Transform {
+                boundingObject Pose {
                               rotation 0 0 1 -0.80000
                               children [
                                 Box {
@@ -800,7 +798,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
               }
             }
           ]
-          boundingObject Transform {
+          boundingObject Pose {
                               rotation 0 0 1 -1.05000
                               children [
                                 Box {
@@ -835,11 +833,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "leg_left_mid_coxa_solid"
           translation 0.00035 0.00215 0.00275
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 -0.05000
               children [
                 Shape { appearance PBRAppearance { baseColor 0.78 0.62 0.40 roughness 0.78 } geometry Capsule { radius 0.00026 height 0.00240 } }
-                Transform {
+                Pose {
                   translation 0.00034 -0.00115 0.00030
                   rotation 0 0 1 0.42000
                   children [
@@ -869,7 +867,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                 name "leg_left_mid_femur_solid"
                 translation 0.00055 -0.00096 0.00090
                 children [
-                  Transform {
+                  Pose {
                     rotation 0 0 1 0.50000
                     children [
                       Shape { appearance PBRAppearance { baseColor 0.84 0.70 0.48 roughness 0.76 } geometry Capsule { radius 0.00040 height 0.00450 } }
@@ -896,16 +894,16 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                       name "leg_left_mid_tibia_solid"
                       translation 0.00120 -0.00216 0.00100
                       children [
-                        Transform {
+                        Pose {
                           rotation 0 0 1 0.62000
                           children [
                             Shape { appearance PBRAppearance { baseColor 0.86 0.73 0.50 roughness 0.78 } geometry Capsule { radius 0.00042 height 0.00650 } }
-                            Transform {
+                            Pose {
                               translation 0.00036 -0.00091 0.00022
                               rotation 0 0 1 0.66000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00085 } } ]
                             }
-                            Transform {
+                            Pose {
                               translation 0.00048 -0.00221 0.00020
                               rotation 0 0 1 0.72000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00090 } } ]
@@ -933,20 +931,20 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                             name "leg_left_mid_tarsus_solid"
                             translation 0.00135 -0.00299 0.00080
                             children [
-                              Transform {
+                              Pose {
                                 rotation 0 0 1 0.66000
                                 children [
                                   Shape { appearance PBRAppearance { baseColor 0.88 0.77 0.56 roughness 0.80 } geometry Capsule { radius 0.00036 height 0.00520 } }
-                                  Transform {
+                                  Pose {
                                     translation 0.00058 -0.00250 0
                                     children [ Shape { appearance PBRAppearance { baseColor 0.11 0.10 0.08 roughness 0.52 } geometry Sphere { radius 0.00010 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00296 0.00013
                                     rotation 0 0 1 0.78000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00060 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00296 -0.00013
                                     rotation 0 0 1 0.58000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00058 } } ]
@@ -954,7 +952,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                                 ]
                               }
                             ]
-                            boundingObject Transform {
+                            boundingObject Pose {
                               rotation 0 0 1 0.66000
                               children [
                                 Box {
@@ -969,7 +967,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                           }
                         }
                       ]
-                      boundingObject Transform {
+                      boundingObject Pose {
                               rotation 0 0 1 0.62000
                               children [
                                 Box {
@@ -984,7 +982,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                     }
                   }
                 ]
-                boundingObject Transform {
+                boundingObject Pose {
                               rotation 0 0 1 0.50000
                               children [
                                 Box {
@@ -999,7 +997,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
               }
             }
           ]
-          boundingObject Transform {
+          boundingObject Pose {
                               rotation 0 0 1 -0.05000
                               children [
                                 Box {
@@ -1034,11 +1032,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "leg_right_mid_coxa_solid"
           translation 0.00035 0.00215 -0.00275
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 -0.05000
               children [
                 Shape { appearance PBRAppearance { baseColor 0.78 0.62 0.40 roughness 0.78 } geometry Capsule { radius 0.00026 height 0.00240 } }
-                Transform {
+                Pose {
                   translation 0.00034 -0.00115 -0.00030
                   rotation 0 0 1 -0.42000
                   children [
@@ -1068,7 +1066,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                 name "leg_right_mid_femur_solid"
                 translation 0.00055 -0.00096 -0.00090
                 children [
-                  Transform {
+                  Pose {
                     rotation 0 0 1 0.50000
                     children [
                       Shape { appearance PBRAppearance { baseColor 0.84 0.70 0.48 roughness 0.76 } geometry Capsule { radius 0.00040 height 0.00450 } }
@@ -1095,16 +1093,16 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                       name "leg_right_mid_tibia_solid"
                       translation 0.00120 -0.00216 -0.00100
                       children [
-                        Transform {
+                        Pose {
                           rotation 0 0 1 0.62000
                           children [
                             Shape { appearance PBRAppearance { baseColor 0.86 0.73 0.50 roughness 0.78 } geometry Capsule { radius 0.00042 height 0.00650 } }
-                            Transform {
+                            Pose {
                               translation 0.00036 -0.00091 -0.00022
                               rotation 0 0 1 -0.66000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00085 } } ]
                             }
-                            Transform {
+                            Pose {
                               translation 0.00048 -0.00221 -0.00020
                               rotation 0 0 1 -0.72000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00090 } } ]
@@ -1132,20 +1130,20 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                             name "leg_right_mid_tarsus_solid"
                             translation 0.00135 -0.00299 -0.00080
                             children [
-                              Transform {
+                              Pose {
                                 rotation 0 0 1 0.66000
                                 children [
                                   Shape { appearance PBRAppearance { baseColor 0.88 0.77 0.56 roughness 0.80 } geometry Capsule { radius 0.00036 height 0.00520 } }
-                                  Transform {
+                                  Pose {
                                     translation 0.00058 -0.00250 0
                                     children [ Shape { appearance PBRAppearance { baseColor 0.11 0.10 0.08 roughness 0.52 } geometry Sphere { radius 0.00010 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00296 -0.00013
                                     rotation 0 0 1 -0.78000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00060 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00296 0.00013
                                     rotation 0 0 1 -0.58000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00058 } } ]
@@ -1153,7 +1151,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                                 ]
                               }
                             ]
-                            boundingObject Transform {
+                            boundingObject Pose {
                               rotation 0 0 1 0.66000
                               children [
                                 Box {
@@ -1168,7 +1166,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                           }
                         }
                       ]
-                      boundingObject Transform {
+                      boundingObject Pose {
                               rotation 0 0 1 0.62000
                               children [
                                 Box {
@@ -1183,7 +1181,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                     }
                   }
                 ]
-                boundingObject Transform {
+                boundingObject Pose {
                               rotation 0 0 1 0.50000
                               children [
                                 Box {
@@ -1198,7 +1196,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
               }
             }
           ]
-          boundingObject Transform {
+          boundingObject Pose {
                               rotation 0 0 1 -0.05000
                               children [
                                 Box {
@@ -1233,11 +1231,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "leg_left_rear_coxa_solid"
           translation -0.00460 0.00220 0.00255
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 0.52000
               children [
                 Shape { appearance PBRAppearance { baseColor 0.78 0.62 0.40 roughness 0.78 } geometry Capsule { radius 0.00031 height 0.00280 } }
-                Transform {
+                Pose {
                   translation 0.00034 -0.00134 0.00030
                   rotation 0 0 1 0.42000
                   children [
@@ -1267,7 +1265,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                 name "leg_left_rear_femur_solid"
                 translation 0.00055 -0.00112 0.00090
                 children [
-                  Transform {
+                  Pose {
                     rotation 0 0 1 0.95000
                     children [
                       Shape { appearance PBRAppearance { baseColor 0.84 0.70 0.48 roughness 0.76 } geometry Capsule { radius 0.00050 height 0.00560 } }
@@ -1294,16 +1292,16 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                       name "leg_left_rear_tibia_solid"
                       translation 0.00120 -0.00269 0.00100
                       children [
-                        Transform {
+                        Pose {
                           rotation 0 0 1 0.82000
                           children [
                             Shape { appearance PBRAppearance { baseColor 0.86 0.73 0.50 roughness 0.78 } geometry Capsule { radius 0.00050 height 0.00770 } }
-                            Transform {
+                            Pose {
                               translation 0.00036 -0.00108 0.00022
                               rotation 0 0 1 0.66000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00085 } } ]
                             }
-                            Transform {
+                            Pose {
                               translation 0.00048 -0.00262 0.00020
                               rotation 0 0 1 0.72000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00090 } } ]
@@ -1331,20 +1329,20 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                             name "leg_left_rear_tarsus_solid"
                             translation 0.00135 -0.00354 0.00080
                             children [
-                              Transform {
+                              Pose {
                                 rotation 0 0 1 0.74000
                                 children [
                                   Shape { appearance PBRAppearance { baseColor 0.88 0.77 0.56 roughness 0.80 } geometry Capsule { radius 0.00039 height 0.00550 } }
-                                  Transform {
+                                  Pose {
                                     translation 0.00058 -0.00264 0
                                     children [ Shape { appearance PBRAppearance { baseColor 0.11 0.10 0.08 roughness 0.52 } geometry Sphere { radius 0.00010 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00313 0.00013
                                     rotation 0 0 1 0.78000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00060 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00313 -0.00013
                                     rotation 0 0 1 0.58000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00058 } } ]
@@ -1352,7 +1350,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                                 ]
                               }
                             ]
-                            boundingObject Transform {
+                            boundingObject Pose {
                               rotation 0 0 1 0.74000
                               children [
                                 Box {
@@ -1367,7 +1365,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                           }
                         }
                       ]
-                      boundingObject Transform {
+                      boundingObject Pose {
                               rotation 0 0 1 0.82000
                               children [
                                 Box {
@@ -1382,7 +1380,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                     }
                   }
                 ]
-                boundingObject Transform {
+                boundingObject Pose {
                               rotation 0 0 1 0.95000
                               children [
                                 Box {
@@ -1397,7 +1395,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
               }
             }
           ]
-          boundingObject Transform {
+          boundingObject Pose {
                               rotation 0 0 1 0.52000
                               children [
                                 Box {
@@ -1432,11 +1430,11 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           name "leg_right_rear_coxa_solid"
           translation -0.00460 0.00220 -0.00255
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 0.52000
               children [
                 Shape { appearance PBRAppearance { baseColor 0.78 0.62 0.40 roughness 0.78 } geometry Capsule { radius 0.00031 height 0.00280 } }
-                Transform {
+                Pose {
                   translation 0.00034 -0.00134 -0.00030
                   rotation 0 0 1 -0.42000
                   children [
@@ -1466,7 +1464,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                 name "leg_right_rear_femur_solid"
                 translation 0.00055 -0.00112 -0.00090
                 children [
-                  Transform {
+                  Pose {
                     rotation 0 0 1 0.95000
                     children [
                       Shape { appearance PBRAppearance { baseColor 0.84 0.70 0.48 roughness 0.76 } geometry Capsule { radius 0.00050 height 0.00560 } }
@@ -1493,16 +1491,16 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                       name "leg_right_rear_tibia_solid"
                       translation 0.00120 -0.00269 -0.00100
                       children [
-                        Transform {
+                        Pose {
                           rotation 0 0 1 0.82000
                           children [
                             Shape { appearance PBRAppearance { baseColor 0.86 0.73 0.50 roughness 0.78 } geometry Capsule { radius 0.00050 height 0.00770 } }
-                            Transform {
+                            Pose {
                               translation 0.00036 -0.00108 -0.00022
                               rotation 0 0 1 -0.66000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00085 } } ]
                             }
-                            Transform {
+                            Pose {
                               translation 0.00048 -0.00262 -0.00020
                               rotation 0 0 1 -0.72000
                               children [ Shape { appearance PBRAppearance { baseColor 0.69 0.56 0.39 roughness 0.70 } geometry Capsule { radius 0.00005 height 0.00090 } } ]
@@ -1530,20 +1528,20 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                             name "leg_right_rear_tarsus_solid"
                             translation 0.00135 -0.00354 -0.00080
                             children [
-                              Transform {
+                              Pose {
                                 rotation 0 0 1 0.74000
                                 children [
                                   Shape { appearance PBRAppearance { baseColor 0.88 0.77 0.56 roughness 0.80 } geometry Capsule { radius 0.00039 height 0.00550 } }
-                                  Transform {
+                                  Pose {
                                     translation 0.00058 -0.00264 0
                                     children [ Shape { appearance PBRAppearance { baseColor 0.11 0.10 0.08 roughness 0.52 } geometry Sphere { radius 0.00010 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00313 -0.00013
                                     rotation 0 0 1 -0.78000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00060 } } ]
                                   }
-                                  Transform {
+                                  Pose {
                                     translation 0.00076 -0.00313 0.00013
                                     rotation 0 0 1 -0.58000
                                     children [ Shape { appearance PBRAppearance { baseColor 0.09 0.08 0.06 roughness 0.52 } geometry Capsule { radius 0.00004 height 0.00058 } } ]
@@ -1551,7 +1549,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                                 ]
                               }
                             ]
-                            boundingObject Transform {
+                            boundingObject Pose {
                               rotation 0 0 1 0.74000
                               children [
                                 Box {
@@ -1566,7 +1564,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                           }
                         }
                       ]
-                      boundingObject Transform {
+                      boundingObject Pose {
                               rotation 0 0 1 0.82000
                               children [
                                 Box {
@@ -1581,7 +1579,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
                     }
                   }
                 ]
-                boundingObject Transform {
+                boundingObject Pose {
                               rotation 0 0 1 0.95000
                               children [
                                 Box {
@@ -1596,7 +1594,7 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
               }
             }
           ]
-          boundingObject Transform {
+          boundingObject Pose {
                               rotation 0 0 1 0.52000
                               children [
                                 Box {
@@ -3730,21 +3728,21 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
     ]
     boundingObject Group {
       children [
-        Transform {
+        Pose {
           translation 0.0009 0.0030 0
           rotation 0 0 1 1.5708
           children [ Capsule { radius 0.0032 height 0.0082 } ]
         }
-        Transform {
+        Pose {
           translation 0.0076 0.0031 0
           children [ Sphere { radius 0.0025 } ]
         }
-        Transform {
+        Pose {
           translation -0.0056 0.0030 0
           rotation 0 0 1 1.5708
           children [ Capsule { radius 0.0030 height 0.0118 } ]
         }
-        Transform {
+        Pose {
           translation -0.0141 0.0026 0
           children [ Sphere { radius 0.0020 } ]
         }

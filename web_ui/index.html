@@ -34,6 +34,7 @@ Licensed under the MIT License. See LICENSE in the project root.
             <button class="surface-tab active" type="button" data-surface-tab="dashboard">Dashboard</button>
             <button class="surface-tab" type="button" data-surface-tab="placement">Placement</button>
             <button class="surface-tab" type="button" data-surface-tab="fpv">FPV Studio</button>
+            <button class="surface-tab" type="button" data-surface-tab="neuro">Neuro Explorer</button>
           </nav>
 
           <section id="placement-surface" class="placement-surface" hidden>
@@ -126,6 +127,10 @@ Licensed under the MIT License. See LICENSE in the project root.
             <div id="fpv-job-feedback" class="panel-note" aria-live="polite">Jobs continue after you close this page. Return here to check progress or download completed videos.</div>
             <div id="fpv-jobs" class="fpv-jobs" aria-live="polite"></div>
           </section>
+
+          <!-- Neuro Explorer: model library, circuit analytics, morphology
+               viewer and single-neuron simulation (web_ui/neuro-explorer.js). -->
+          <section id="neuro-surface" class="neuro-surface" hidden></section>
 
           <div id="dashboard-surface">
           <section class="network-panel">
@@ -582,5 +587,7 @@ Licensed under the MIT License. See LICENSE in the project root.
     <script src="/aer-transport.js?v=20261012-workspace-fpv-retry"></script>
     <script src="/visualization-policy.js?v=20260928-stage-policy"></script>
     <script src="/app.js?v=20261012-workspace-fpv-retry"></script>
+    <script src="/experiment-chat.js?v=20261217-agentic"></script>
+    <script src="/neuro-explorer.js?v=20261217-neuro-explorer"></script>
   </body>
 </html>

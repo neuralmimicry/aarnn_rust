@@ -1,4 +1,4 @@
-#VRML_SIM R2025a utf8
+#VRML_SIM R2027a utf8
 
 PROTO CelegansRobot [
   field SFVec3f     translation 0 0.038 0
@@ -44,7 +44,7 @@ PROTO CelegansRobot [
         name "celegans_spine_seg_01"
         translation -0.17000 0.0 0.0
         children [
-          Transform {
+          Pose {
             rotation 0 0 1 1.5708
             children [
               Shape {
@@ -63,7 +63,7 @@ PROTO CelegansRobot [
           }
           # Lateral alae-like ridges improve directional traction during
           # dorsoventral undulation on flat surfaces.
-          Transform {
+          Pose {
             translation 0.0 0.0 0.01109
             children [
               Shape {
@@ -78,7 +78,7 @@ PROTO CelegansRobot [
               }
             ]
           }
-          Transform {
+          Pose {
             translation 0.0 0.0 -0.01109
             children [
               Shape {
@@ -97,7 +97,7 @@ Solid { name "nm_muscle_23_0" translation 0.000000 0.006306 -0.006306 rotation 0
 Solid { name "nm_muscle_23_1" translation 0.000000 0.006306 0.006306 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_23_3" translation 0.000000 -0.006306 0.006306 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_23" translation 0.000000 0.003923 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_23" translation 0.000000 0.008919 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.015227 } } ] } ]  }
+Solid { name "nm_annulus_23" translation 0.000000 0.008919 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.015227 } } ] } ]  }
 Solid { name "nm_phasmid_-1" translation 0.003400 0.001308 0.004707 rotation 0 1 0 0.000000 children [ Transform { scale 0.003400 0.003400 0.003400 children [ Shape { appearance PBRAppearance { baseColor 0.4 0.64 0.68 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_phasmid_1" translation 0.003400 0.001308 -0.004707 rotation 0 1 0 0.000000 children [ Transform { scale 0.003400 0.003400 0.003400 children [ Shape { appearance PBRAppearance { baseColor 0.4 0.64 0.68 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 
@@ -122,7 +122,7 @@ Solid { name "nm_phasmid_1" translation 0.003400 0.001308 -0.004707 rotation 0 1
           name "celegans_spine_seg_02"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -141,7 +141,7 @@ Solid { name "nm_phasmid_1" translation 0.003400 0.001308 -0.004707 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01158
               children [
                 Shape {
@@ -156,7 +156,7 @@ Solid { name "nm_phasmid_1" translation 0.003400 0.001308 -0.004707 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01158
               children [
                 Shape {
@@ -176,7 +176,7 @@ Solid { name "nm_muscle_22_1" translation 0.000000 0.007072 0.007072 rotation 0 
 Solid { name "nm_muscle_22_2" translation 0.000000 -0.007072 -0.007072 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_22_3" translation 0.000000 -0.007072 0.007072 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_22" translation 0.000000 0.004098 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_22" translation 0.000000 0.010002 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.016343 } } ] } ]  }
+Solid { name "nm_annulus_22" translation 0.000000 0.010002 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.016343 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -199,7 +199,7 @@ Solid { name "nm_annulus_22" translation 0.000000 0.010002 -0.000000 rotation 0 
           name "celegans_spine_seg_03"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -218,7 +218,7 @@ Solid { name "nm_annulus_22" translation 0.000000 0.010002 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01208
               children [
                 Shape {
@@ -233,7 +233,7 @@ Solid { name "nm_annulus_22" translation 0.000000 0.010002 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01208
               children [
                 Shape {
@@ -253,7 +253,7 @@ Solid { name "nm_muscle_21_1" translation 0.000000 0.007870 0.007870 rotation 0 
 Solid { name "nm_muscle_21_2" translation 0.000000 -0.007870 -0.007870 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_21_3" translation 0.000000 -0.007870 0.007870 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_21" translation 0.000000 0.004274 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_21" translation 0.000000 0.011130 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.017439 } } ] } ]  }
+Solid { name "nm_annulus_21" translation 0.000000 0.011130 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.017439 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -276,7 +276,7 @@ Solid { name "nm_annulus_21" translation 0.000000 0.011130 -0.000000 rotation 0 
           name "celegans_spine_seg_04"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -295,7 +295,7 @@ Solid { name "nm_annulus_21" translation 0.000000 0.011130 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01258
               children [
                 Shape {
@@ -310,7 +310,7 @@ Solid { name "nm_annulus_21" translation 0.000000 0.011130 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01258
               children [
                 Shape {
@@ -330,7 +330,7 @@ Solid { name "nm_muscle_20_1" translation 0.000000 0.008688 0.008688 rotation 0 
 Solid { name "nm_muscle_20_2" translation 0.000000 -0.008688 -0.008688 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_20_3" translation 0.000000 -0.008688 0.008688 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_20" translation 0.000000 0.004450 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_20" translation 0.000000 0.012288 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.018493 } } ] } ]  }
+Solid { name "nm_annulus_20" translation 0.000000 0.012288 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.018493 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -353,7 +353,7 @@ Solid { name "nm_annulus_20" translation 0.000000 0.012288 -0.000000 rotation 0 
           name "celegans_spine_seg_05"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -372,7 +372,7 @@ Solid { name "nm_annulus_20" translation 0.000000 0.012288 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01307
               children [
                 Shape {
@@ -387,7 +387,7 @@ Solid { name "nm_annulus_20" translation 0.000000 0.012288 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01307
               children [
                 Shape {
@@ -407,7 +407,7 @@ Solid { name "nm_muscle_19_1" translation 0.000000 0.009517 0.009517 rotation 0 
 Solid { name "nm_muscle_19_2" translation 0.000000 -0.009517 -0.009517 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_19_3" translation 0.000000 -0.009517 0.009517 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_19" translation 0.000000 0.004626 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_19" translation 0.000000 0.013459 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.019487 } } ] } ]  }
+Solid { name "nm_annulus_19" translation 0.000000 0.013459 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.019487 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -430,7 +430,7 @@ Solid { name "nm_annulus_19" translation 0.000000 0.013459 -0.000000 rotation 0 
           name "celegans_spine_seg_06"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -449,7 +449,7 @@ Solid { name "nm_annulus_19" translation 0.000000 0.013459 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01357
               children [
                 Shape {
@@ -464,7 +464,7 @@ Solid { name "nm_annulus_19" translation 0.000000 0.013459 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01357
               children [
                 Shape {
@@ -484,7 +484,7 @@ Solid { name "nm_muscle_18_1" translation 0.000000 0.010342 0.010342 rotation 0 
 Solid { name "nm_muscle_18_2" translation 0.000000 -0.010342 -0.010342 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_18_3" translation 0.000000 -0.010342 0.010342 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_18" translation 0.000000 0.004801 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_18" translation 0.000000 0.014626 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.020401 } } ] } ]  }
+Solid { name "nm_annulus_18" translation 0.000000 0.014626 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.020401 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -507,7 +507,7 @@ Solid { name "nm_annulus_18" translation 0.000000 0.014626 -0.000000 rotation 0 
           name "celegans_spine_seg_07"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -526,7 +526,7 @@ Solid { name "nm_annulus_18" translation 0.000000 0.014626 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01407
               children [
                 Shape {
@@ -541,7 +541,7 @@ Solid { name "nm_annulus_18" translation 0.000000 0.014626 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01407
               children [
                 Shape {
@@ -561,7 +561,7 @@ Solid { name "nm_muscle_17_1" translation 0.000000 0.011150 0.011150 rotation 0 
 Solid { name "nm_muscle_17_2" translation 0.000000 -0.011150 -0.011150 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_17_3" translation 0.000000 -0.011150 0.011150 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_17" translation 0.000000 0.004977 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_17" translation 0.000000 0.015769 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021219 } } ] } ]  }
+Solid { name "nm_annulus_17" translation 0.000000 0.015769 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021219 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -584,7 +584,7 @@ Solid { name "nm_annulus_17" translation 0.000000 0.015769 -0.000000 rotation 0 
           name "celegans_spine_seg_08"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -603,7 +603,7 @@ Solid { name "nm_annulus_17" translation 0.000000 0.015769 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01456
               children [
                 Shape {
@@ -618,7 +618,7 @@ Solid { name "nm_annulus_17" translation 0.000000 0.015769 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01456
               children [
                 Shape {
@@ -638,7 +638,7 @@ Solid { name "nm_muscle_16_1" translation 0.000000 0.011928 0.011928 rotation 0 
 Solid { name "nm_muscle_16_2" translation 0.000000 -0.011928 -0.011928 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_16_3" translation 0.000000 -0.011928 0.011928 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_16" translation 0.000000 0.005153 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_16" translation 0.000000 0.016869 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021925 } } ] } ]  }
+Solid { name "nm_annulus_16" translation 0.000000 0.016869 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021925 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -661,7 +661,7 @@ Solid { name "nm_annulus_16" translation 0.000000 0.016869 -0.000000 rotation 0 
           name "celegans_spine_seg_09"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -680,7 +680,7 @@ Solid { name "nm_annulus_16" translation 0.000000 0.016869 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01506
               children [
                 Shape {
@@ -695,7 +695,7 @@ Solid { name "nm_annulus_16" translation 0.000000 0.016869 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01506
               children [
                 Shape {
@@ -715,7 +715,7 @@ Solid { name "nm_muscle_15_1" translation 0.000000 0.012662 0.012662 rotation 0 
 Solid { name "nm_muscle_15_2" translation 0.000000 -0.012662 -0.012662 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_15_3" translation 0.000000 -0.012662 0.012662 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_15" translation 0.000000 0.005328 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_15" translation 0.000000 0.017907 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022507 } } ] } ]  }
+Solid { name "nm_annulus_15" translation 0.000000 0.017907 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022507 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -738,7 +738,7 @@ Solid { name "nm_annulus_15" translation 0.000000 0.017907 -0.000000 rotation 0 
           name "celegans_spine_seg_10"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -757,7 +757,7 @@ Solid { name "nm_annulus_15" translation 0.000000 0.017907 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01556
               children [
                 Shape {
@@ -772,7 +772,7 @@ Solid { name "nm_annulus_15" translation 0.000000 0.017907 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01556
               children [
                 Shape {
@@ -792,7 +792,7 @@ Solid { name "nm_muscle_14_1" translation 0.000000 0.013338 0.013338 rotation 0 
 Solid { name "nm_muscle_14_2" translation 0.000000 -0.013338 -0.013338 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_14_3" translation 0.000000 -0.013338 0.013338 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_14" translation 0.000000 0.005504 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_14" translation 0.000000 0.018864 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022953 } } ] } ]  }
+Solid { name "nm_annulus_14" translation 0.000000 0.018864 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022953 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -815,7 +815,7 @@ Solid { name "nm_annulus_14" translation 0.000000 0.018864 -0.000000 rotation 0 
           name "celegans_spine_seg_11"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -834,7 +834,7 @@ Solid { name "nm_annulus_14" translation 0.000000 0.018864 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01605
               children [
                 Shape {
@@ -849,7 +849,7 @@ Solid { name "nm_annulus_14" translation 0.000000 0.018864 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01605
               children [
                 Shape {
@@ -869,7 +869,7 @@ Solid { name "nm_muscle_13_1" translation 0.000000 0.013945 0.013945 rotation 0 
 Solid { name "nm_muscle_13_2" translation 0.000000 -0.013945 -0.013945 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_13_3" translation 0.000000 -0.013945 0.013945 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_13" translation 0.000000 0.005680 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_13" translation 0.000000 0.019723 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023255 } } ] } ]  }
+Solid { name "nm_annulus_13" translation 0.000000 0.019723 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023255 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -892,7 +892,7 @@ Solid { name "nm_annulus_13" translation 0.000000 0.019723 -0.000000 rotation 0 
           name "celegans_spine_seg_12"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -911,7 +911,7 @@ Solid { name "nm_annulus_13" translation 0.000000 0.019723 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01655
               children [
                 Shape {
@@ -926,7 +926,7 @@ Solid { name "nm_annulus_13" translation 0.000000 0.019723 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01655
               children [
                 Shape {
@@ -946,7 +946,7 @@ Solid { name "nm_muscle_12_1" translation 0.000000 0.014471 0.014471 rotation 0 
 Solid { name "nm_muscle_12_2" translation 0.000000 -0.014471 -0.014471 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_12_3" translation 0.000000 -0.014471 0.014471 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_12" translation 0.000000 0.005856 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_12" translation 0.000000 0.020466 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023407 } } ] } ]  }
+Solid { name "nm_annulus_12" translation 0.000000 0.020466 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023407 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -969,7 +969,7 @@ Solid { name "nm_annulus_12" translation 0.000000 0.020466 -0.000000 rotation 0 
           name "celegans_spine_seg_13"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -988,7 +988,7 @@ Solid { name "nm_annulus_12" translation 0.000000 0.020466 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01655
               children [
                 Shape {
@@ -1003,7 +1003,7 @@ Solid { name "nm_annulus_12" translation 0.000000 0.020466 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01655
               children [
                 Shape {
@@ -1023,7 +1023,7 @@ Solid { name "nm_muscle_11_1" translation 0.000000 0.014471 0.014471 rotation 0 
 Solid { name "nm_muscle_11_2" translation 0.000000 -0.014471 -0.014471 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_11_3" translation 0.000000 -0.014471 0.014471 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_11" translation 0.000000 0.005856 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_11" translation 0.000000 0.020466 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023407 } } ] } ]  }
+Solid { name "nm_annulus_11" translation 0.000000 0.020466 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023407 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1046,7 +1046,7 @@ Solid { name "nm_annulus_11" translation 0.000000 0.020466 -0.000000 rotation 0 
           name "celegans_spine_seg_14"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1065,7 +1065,7 @@ Solid { name "nm_annulus_11" translation 0.000000 0.020466 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01605
               children [
                 Shape {
@@ -1080,7 +1080,7 @@ Solid { name "nm_annulus_11" translation 0.000000 0.020466 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01605
               children [
                 Shape {
@@ -1100,7 +1100,7 @@ Solid { name "nm_muscle_10_1" translation 0.000000 0.013945 0.013945 rotation 0 
 Solid { name "nm_muscle_10_2" translation 0.000000 -0.013945 -0.013945 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_10_3" translation 0.000000 -0.013945 0.013945 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_10" translation 0.000000 0.005680 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_10" translation 0.000000 0.019723 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023255 } } ] } ]  }
+Solid { name "nm_annulus_10" translation 0.000000 0.019723 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.023255 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1123,7 +1123,7 @@ Solid { name "nm_annulus_10" translation 0.000000 0.019723 -0.000000 rotation 0 
           name "celegans_spine_seg_15"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1142,7 +1142,7 @@ Solid { name "nm_annulus_10" translation 0.000000 0.019723 -0.000000 rotation 0 
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01556
               children [
                 Shape {
@@ -1157,7 +1157,7 @@ Solid { name "nm_annulus_10" translation 0.000000 0.019723 -0.000000 rotation 0 
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01556
               children [
                 Shape {
@@ -1177,7 +1177,7 @@ Solid { name "nm_muscle_9_1" translation 0.000000 0.013338 0.013338 rotation 0 1
 Solid { name "nm_muscle_9_2" translation 0.000000 -0.013338 -0.013338 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_9_3" translation 0.000000 -0.013338 0.013338 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_9" translation 0.000000 0.005504 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_9" translation 0.000000 0.018864 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022953 } } ] } ]  }
+Solid { name "nm_annulus_9" translation 0.000000 0.018864 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022953 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1200,7 +1200,7 @@ Solid { name "nm_annulus_9" translation 0.000000 0.018864 -0.000000 rotation 0 1
           name "celegans_spine_seg_16"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1219,7 +1219,7 @@ Solid { name "nm_annulus_9" translation 0.000000 0.018864 -0.000000 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01506
               children [
                 Shape {
@@ -1234,7 +1234,7 @@ Solid { name "nm_annulus_9" translation 0.000000 0.018864 -0.000000 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01506
               children [
                 Shape {
@@ -1254,7 +1254,7 @@ Solid { name "nm_muscle_8_1" translation 0.000000 0.012662 0.012662 rotation 0 1
 Solid { name "nm_muscle_8_2" translation 0.000000 -0.012662 -0.012662 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_8_3" translation 0.000000 -0.012662 0.012662 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_8" translation 0.000000 0.005328 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_8" translation 0.000000 0.017907 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022507 } } ] } ]  }
+Solid { name "nm_annulus_8" translation 0.000000 0.017907 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.022507 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1277,7 +1277,7 @@ Solid { name "nm_annulus_8" translation 0.000000 0.017907 -0.000000 rotation 0 1
           name "celegans_spine_seg_17"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1296,7 +1296,7 @@ Solid { name "nm_annulus_8" translation 0.000000 0.017907 -0.000000 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01456
               children [
                 Shape {
@@ -1311,7 +1311,7 @@ Solid { name "nm_annulus_8" translation 0.000000 0.017907 -0.000000 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01456
               children [
                 Shape {
@@ -1331,7 +1331,7 @@ Solid { name "nm_muscle_7_1" translation 0.000000 0.011928 0.011928 rotation 0 1
 Solid { name "nm_muscle_7_2" translation 0.000000 -0.011928 -0.011928 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_7_3" translation 0.000000 -0.011928 0.011928 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_7" translation 0.000000 0.005153 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_7" translation 0.000000 0.016869 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021925 } } ] } ]  }
+Solid { name "nm_annulus_7" translation 0.000000 0.016869 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021925 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1354,7 +1354,7 @@ Solid { name "nm_annulus_7" translation 0.000000 0.016869 -0.000000 rotation 0 1
           name "celegans_spine_seg_18"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1373,7 +1373,7 @@ Solid { name "nm_annulus_7" translation 0.000000 0.016869 -0.000000 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01407
               children [
                 Shape {
@@ -1388,7 +1388,7 @@ Solid { name "nm_annulus_7" translation 0.000000 0.016869 -0.000000 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01407
               children [
                 Shape {
@@ -1408,7 +1408,7 @@ Solid { name "nm_muscle_6_1" translation 0.000000 0.011150 0.011150 rotation 0 1
 Solid { name "nm_muscle_6_2" translation 0.000000 -0.011150 -0.011150 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_6_3" translation 0.000000 -0.011150 0.011150 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_6" translation 0.000000 0.004977 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_6" translation 0.000000 0.015769 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021219 } } ] } ]  }
+Solid { name "nm_annulus_6" translation 0.000000 0.015769 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.021219 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1431,7 +1431,7 @@ Solid { name "nm_annulus_6" translation 0.000000 0.015769 -0.000000 rotation 0 1
           name "celegans_spine_seg_19"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1450,7 +1450,7 @@ Solid { name "nm_annulus_6" translation 0.000000 0.015769 -0.000000 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01357
               children [
                 Shape {
@@ -1465,7 +1465,7 @@ Solid { name "nm_annulus_6" translation 0.000000 0.015769 -0.000000 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01357
               children [
                 Shape {
@@ -1485,7 +1485,7 @@ Solid { name "nm_muscle_5_1" translation 0.000000 0.010342 0.010342 rotation 0 1
 Solid { name "nm_muscle_5_2" translation 0.000000 -0.010342 -0.010342 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_5_3" translation 0.000000 -0.010342 0.010342 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_5" translation 0.000000 0.004801 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_5" translation 0.000000 0.014626 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.020401 } } ] } ]  }
+Solid { name "nm_annulus_5" translation 0.000000 0.014626 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.020401 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1508,7 +1508,7 @@ Solid { name "nm_annulus_5" translation 0.000000 0.014626 -0.000000 rotation 0 1
           name "celegans_spine_seg_20"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1527,7 +1527,7 @@ Solid { name "nm_annulus_5" translation 0.000000 0.014626 -0.000000 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01307
               children [
                 Shape {
@@ -1542,7 +1542,7 @@ Solid { name "nm_annulus_5" translation 0.000000 0.014626 -0.000000 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01307
               children [
                 Shape {
@@ -1562,7 +1562,7 @@ Solid { name "nm_muscle_4_1" translation 0.000000 0.009517 0.009517 rotation 0 1
 Solid { name "nm_muscle_4_2" translation 0.000000 -0.009517 -0.009517 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_4_3" translation 0.000000 -0.009517 0.009517 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_4" translation 0.000000 0.004626 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_4" translation 0.000000 0.013459 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.019487 } } ] } ]  }
+Solid { name "nm_annulus_4" translation 0.000000 0.013459 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.019487 } } ] } ]  }
 Solid { name "nm_nerve_ring_0" translation 0.001330 0.000000 -0.013260 rotation 0 1 0 0.000000 children [ Transform { scale 0.004760 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.38 0.68 0.76 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_nerve_ring_1" translation 0.001330 0.005074 -0.012250 rotation 0 1 0 0.000000 children [ Transform { scale 0.004760 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.38 0.68 0.76 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_nerve_ring_2" translation 0.001330 0.009376 -0.009376 rotation 0 1 0 0.000000 children [ Transform { scale 0.004760 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.38 0.68 0.76 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
@@ -1601,7 +1601,7 @@ Solid { name "nm_nerve_ring_15" translation 0.001330 -0.005074 -0.012250 rotatio
           name "celegans_spine_seg_21"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1620,7 +1620,7 @@ Solid { name "nm_nerve_ring_15" translation 0.001330 -0.005074 -0.012250 rotatio
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01258
               children [
                 Shape {
@@ -1635,7 +1635,7 @@ Solid { name "nm_nerve_ring_15" translation 0.001330 -0.005074 -0.012250 rotatio
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01258
               children [
                 Shape {
@@ -1655,7 +1655,7 @@ Solid { name "nm_muscle_3_1" translation 0.000000 0.008688 0.008688 rotation 0 1
 Solid { name "nm_muscle_3_2" translation 0.000000 -0.008688 -0.008688 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_3_3" translation 0.000000 -0.008688 0.008688 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_3" translation 0.000000 0.004450 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_3" translation 0.000000 0.012288 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.018493 } } ] } ]  }
+Solid { name "nm_annulus_3" translation 0.000000 0.012288 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.018493 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1678,7 +1678,7 @@ Solid { name "nm_annulus_3" translation 0.000000 0.012288 -0.000000 rotation 0 1
           name "celegans_spine_seg_22"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1697,7 +1697,7 @@ Solid { name "nm_annulus_3" translation 0.000000 0.012288 -0.000000 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01208
               children [
                 Shape {
@@ -1712,7 +1712,7 @@ Solid { name "nm_annulus_3" translation 0.000000 0.012288 -0.000000 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01208
               children [
                 Shape {
@@ -1732,7 +1732,7 @@ Solid { name "nm_muscle_2_1" translation 0.000000 0.007870 0.007870 rotation 0 1
 Solid { name "nm_muscle_2_2" translation 0.000000 -0.007870 -0.007870 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_2_3" translation 0.000000 -0.007870 0.007870 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_2" translation 0.000000 0.004274 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_2" translation 0.000000 0.011130 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.017439 } } ] } ]  }
+Solid { name "nm_annulus_2" translation 0.000000 0.011130 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.017439 } } ] } ]  }
 Solid { name "nm_pharynx_bulb_0" translation 0.002365 0.007123 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.022100 0.017000 0.018020 children [ Shape { appearance PBRAppearance { baseColor 0.72 0.79 0.62 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_pharynx_bulb_1" translation -0.031635 0.007123 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.022100 0.017000 0.018020 children [ Shape { appearance PBRAppearance { baseColor 0.72 0.79 0.62 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 
@@ -1757,7 +1757,7 @@ Solid { name "nm_pharynx_bulb_1" translation -0.031635 0.007123 -0.000000 rotati
           name "celegans_spine_seg_23"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1776,7 +1776,7 @@ Solid { name "nm_pharynx_bulb_1" translation -0.031635 0.007123 -0.000000 rotati
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01158
               children [
                 Shape {
@@ -1791,7 +1791,7 @@ Solid { name "nm_pharynx_bulb_1" translation -0.031635 0.007123 -0.000000 rotati
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01158
               children [
                 Shape {
@@ -1811,7 +1811,7 @@ Solid { name "nm_muscle_1_1" translation 0.000000 0.007072 0.007072 rotation 0 1
 Solid { name "nm_muscle_1_2" translation 0.000000 -0.007072 -0.007072 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_1_3" translation 0.000000 -0.007072 0.007072 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_1" translation 0.000000 0.004098 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_1" translation 0.000000 0.010002 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.016343 } } ] } ]  }
+Solid { name "nm_annulus_1" translation 0.000000 0.010002 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.016343 } } ] } ]  }
 
         HingeJoint {
           jointParameters HingeJointParameters {
@@ -1834,7 +1834,7 @@ Solid { name "nm_annulus_1" translation 0.000000 0.010002 -0.000000 rotation 0 1
           name "celegans_spine_seg_24"
           translation 0.01417 0.0 0.0
           children [
-            Transform {
+            Pose {
               rotation 0 0 1 1.5708
               children [
                 Shape {
@@ -1853,7 +1853,7 @@ Solid { name "nm_annulus_1" translation 0.000000 0.010002 -0.000000 rotation 0 1
             }
             # Lateral alae-like ridges improve directional traction during
             # dorsoventral undulation on flat surfaces.
-            Transform {
+            Pose {
               translation 0.0 0.0 0.01109
               children [
                 Shape {
@@ -1868,7 +1868,7 @@ Solid { name "nm_annulus_1" translation 0.000000 0.010002 -0.000000 rotation 0 1
                 }
               ]
             }
-            Transform {
+            Pose {
               translation 0.0 0.0 -0.01109
               children [
                 Shape {
@@ -1888,7 +1888,7 @@ Solid { name "nm_muscle_0_1" translation 0.000000 0.006306 0.006306 rotation 0 1
 Solid { name "nm_muscle_0_2" translation 0.000000 -0.006306 -0.006306 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_muscle_0_3" translation 0.000000 -0.006306 0.006306 rotation 0 1 0 0.000000 children [ Transform { scale 0.015300 0.004760 0.004760 children [ Shape { appearance PBRAppearance { baseColor 0.8 0.33 0.23 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_intestine_0" translation 0.000000 0.003923 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 0.020400 0.010200 0.008840 children [ Shape { appearance PBRAppearance { baseColor 0.63 0.46 0.17 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_annulus_0" translation 0.000000 0.008919 -0.000000 rotation 0 1 0 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.015227 } } ] } ]  }
+Solid { name "nm_annulus_0" translation 0.000000 0.008919 -0.000000 rotation 0 1 0 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.47 0.45 0.29 roughness 0.65 metalness 0  } geometry Box { size 0.002040 0.001020 0.015227 } } ] } ]  }
 Solid { name "nm_amphid_-1" translation 0.005100 0.002615 0.006538 rotation 0 1 0 0.000000 children [ Transform { scale 0.004760 0.004080 0.004080 children [ Shape { appearance PBRAppearance { baseColor 0.4 0.64 0.68 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_amphid_1" translation 0.005100 0.002615 -0.006538 rotation 0 1 0 0.000000 children [ Transform { scale 0.004760 0.004080 0.004080 children [ Shape { appearance PBRAppearance { baseColor 0.4 0.64 0.68 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 
