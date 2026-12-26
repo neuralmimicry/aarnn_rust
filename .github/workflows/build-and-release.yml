@@ -1044,6 +1044,133 @@ jobs:
 
           gh release create "${args[@]}"
 
+      # The rolling `latest` release holds only the newest package set, so a
+      # deployment pinned to an older build lost its packages from GitHub as
+      # soon as the next build published. Each published build therefore
+      # also gets its own prerelease, tagged build-<package version> (for
+      # example build-0.1.80.dev.938.266b7c4), with the same assets.
+      # Deployments resolve a pinned build from that tag before falling back
+      # to `latest`. GitHub never marks a prerelease as the latest release.
+      - name: Publish the per-build prerelease
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.release_mode == 'draft') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.X_GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT_VERSION: ${{ needs.release-meta.outputs.artifact_version }}
+          RELEASE_TAG: ${{ needs.release-meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # Debian versions put '~' before the build suffix and GitHub
+          # publishes it as '.', so artifact version 0.1.80-dev.938.266b7c4
+          # is published as aarnn-rust_0.1.80.dev.938.266b7c4_<series>_<arch>.deb.
+          package_version="${ARTIFACT_VERSION//-/.}"
+          build_tag="build-${package_version}"
+          if [[ ! "${build_tag}" =~ ^build-[0-9]+[.][0-9]+[.][0-9]+([.][0-9A-Za-z]+)*$ ]]; then
+            echo "::error::Unexpected per-build release tag '${build_tag}'"
+            exit 1
+          fi
+
+          release_assets_dir="$(mktemp -d "${RUNNER_TEMP}/aarnn-build-release-assets.XXXXXX")"
+          trap 'rm -rf -- "${release_assets_dir}"' EXIT
+          bash .github/scripts/prepare-release-assets.sh dist "${release_assets_dir}"
+          mapfile -d '' files < <(
+            find "${release_assets_dir}" -maxdepth 1 -type f \
+              \( -name '*.deb' -o -name '*.tar.gz' -o -name '*.sha256.txt' \) \
+              -print0 | sort -z
+          )
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::No packaged artifacts were downloaded"
+            exit 1
+          fi
+
+          if gh release view "${build_tag}" >/dev/null 2>&1; then
+            # A rerun of this job: replace the same build's assets.
+            gh release upload "${build_tag}" "${files[@]}" --clobber
+            exit 0
+          fi
+
+          notes="$(printf '%s\n\n%s\n\n%s\n' \
+            "AARNN Rust packages ${package_version}, built by run ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA} on ${GITHUB_REF_NAME}." \
+            "These are the files the '${RELEASE_TAG}' release published for this build. They stay here after newer builds replace that release, so deployments pinned to this build can still install them." \
+            "Only the newest 15 build prereleases are kept. To keep this one, add a line that reads exactly 'keep: pinned' (without the quotes) to these notes.")"
+          gh release create "${build_tag}" "${files[@]}" \
+            --target "${GITHUB_SHA}" \
+            --title "AARNN Rust build ${package_version}" \
+            --notes "${notes}" \
+            --prerelease
+
+      # Keep the newest BUILD_RELEASE_KEEP build-* prereleases by creation
+      # time. Older ones are deleted with their tags, unless their notes hold
+      # a line `keep: pinned`. Only build-* prereleases are ever deleted:
+      # `latest`, v* and every other release or tag are never touched. Set the
+      # repository variable AARNN_BUILD_RELEASE_PRUNE_DRY_RUN to true to log
+      # what would be deleted without deleting anything. Pruning is cleanup,
+      # so a failure here does not fail the release.
+      - name: Prune old per-build prereleases
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.release_mode == 'draft') }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.X_GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_RELEASE_KEEP: "15"
+          BUILD_RELEASE_PRUNE_DRY_RUN: ${{ vars.AARNN_BUILD_RELEASE_PRUNE_DRY_RUN || 'false' }}
+        run: |
+          set -euo pipefail
+          # One TSV row per build-* prerelease: created_at, tag, pinned.
+          select_builds='
+            .[]
+            | select(.prerelease and (.draft | not) and (.tag_name | startswith("build-")))
+            | [.created_at, .tag_name,
+               ((.body // "") | test("(^|\\n)[ \\t]*keep: pinned[ \\t]*\\r?(\\n|$)") | tostring)]
+            | @tsv'
+          listing="$(mktemp)"
+          trap 'rm -f -- "${listing}"' EXIT
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq "${select_builds}" >"${listing}"
+          total="$(wc -l <"${listing}")"
+          pinned="$(awk -F'\t' '$3 == "true"' "${listing}" | wc -l)"
+          mapfile -t prune < <(
+            sort -r "${listing}" |
+              awk -F'\t' -v keep="${BUILD_RELEASE_KEEP}" 'NR > keep && $3 == "false" {print $2}'
+          )
+          echo "Build prereleases: ${total} (${pinned} pinned); keeping the newest ${BUILD_RELEASE_KEEP} and every pinned one."
+          echo "Build prerelease prune would delete ${#prune[@]}: ${prune[*]:-none}"
+          if [[ ${#prune[@]} -eq 0 ]]; then
+            exit 0
+          fi
+          if [[ "${BUILD_RELEASE_PRUNE_DRY_RUN}" == "true" ]]; then
+            echo "Dry run: nothing deleted."
+            exit 0
+          fi
+
+          failed=0
+          for tag in "${prune[@]}"; do
+            if [[ "${tag}" != build-* ]]; then
+              echo "::error::Refusing to delete '${tag}': not a build-* release"
+              exit 1
+            fi
+            # Re-read the release just before deleting it, so a pin added
+            # after the listing is still honoured.
+            state="$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '[(.prerelease | tostring),
+              ((.body // "") | test("(^|\\n)[ \\t]*keep: pinned[ \\t]*\\r?(\\n|$)") | tostring)] | @tsv')" || {
+              echo "::warning::Could not re-read build prerelease ${tag}; kept"
+              failed=1
+              continue
+            }
+            if [[ "${state}" != $'true\tfalse' ]]; then
+              echo "Keeping ${tag}: it is no longer an unpinned prerelease."
+              continue
+            fi
+            if gh release delete "${tag}" --yes --cleanup-tag; then
+              echo "Deleted build prerelease ${tag}"
+            else
+              echo "::warning::Could not delete build prerelease ${tag}"
+              failed=1
+            fi
+          done
+          exit "${failed}"
+
       - name: Remove downloaded release artifacts from the persistent runner
         if: always()
         shell: bash
