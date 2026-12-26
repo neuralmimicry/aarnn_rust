@@ -1364,7 +1364,10 @@ class FlySenses {
         ch.sign = b == "pro" ? -1 : 1;  // ThC pitch: promotors drive it negative
       } else {
         ch.dof = leg_dof("lf_ctr_pitch");
-        ch.sign = -1;  // CTr flexion (femur levation) = negative
+        // tr_flex: CTr flexion (femur levation) = negative. tr_ext (v21, estimated): the
+        // depression-limit counterpart, CTr extension (femur depression) = positive, with the
+        // same set points on the neutral-to-max span (LOCAL_CHANGES.md)
+        ch.sign = b == "ext" ? 1 : -1;
       }
       // two set points near the range limit (Pringle 1938; Dallmann et al. 2023, D47)
       ch.lo = ch.k == 0 ? 0.6 : 0.85;

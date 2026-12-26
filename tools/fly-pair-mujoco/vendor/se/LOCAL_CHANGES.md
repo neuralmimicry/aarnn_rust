@@ -1005,3 +1005,49 @@ The middle-leg claw deficit (lm 34 / rm 13) is not a label gap (rm's afferents d
 claws); it is reconstruction incompleteness (unrooted claw-like arbors in BANC), handled by the
 FeCO completeness compensation in the nets (target/flyc/nets_v14_feco, feco_compensation.json),
 not here.
+
+## v21 part 1: a CTr depression-limit hair-plate channel, `hp_<leg>_tr_ext` (`fly_senses.hpp`, `fly_sense_tables.hpp`; 26 Dec 2026)
+
+**Why.** Every trochanteral hair-plate afferent sat on `hp_<leg>_tr_flex`, a levation-limit
+detector. In the female (BANC) the front-leg trochanteral plate cells excite the levator
+directly (nets_v20b_label, structural hp_tr_flex -> tr_lev e1+e2+e3 +0.521 x1e3, mean of legs,
+e1 +0.627; positive on all 6 legs). A levation
+limit that excites levation is a positive-feedback fold loop, consistent with the left legs
+folding in the roll diagnosis (D2). Pratt et al. 2026 (Nat Commun,
+doi:10.1038/s41467-026-69333-z) find that each Drosophila hair plate's reflex is matched to the
+joint limit it detects and drives the leg away from it. A cell that drives levation therefore
+detects the opposite (depression) limit, and the world had no channel for it.
+
+**What.**
+- `docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv`: six rows
+  `hp_<leg>_tr_ext` (`dros_s_hp_<leg>_tr_ext_{0..1}`), appended after the 326 existing rows, so
+  every existing group keeps its index. Each is its leg's `hp_<leg>_tr_flex` row with the
+  response, count note, confidence ("estimated ...") and source changed.
+- The 18 leg hair-plate rows: the confidence string no longer claims a published "TrHP5
+  flexion" limit. Pratt 2026 does not publish one. It now reads "the CxHP8 promotion limit is
+  published, Pratt 2026; the remotion and trochanter groups are estimated".
+- `fly_sense_tables.hpp`: the `kSenseGroups` block is re-emitted from that CSV exactly as
+  `scripts/gen_fly_body_tables.py` (at `SE_COMMIT`) writes it, giving 332 groups and 4850
+  channels. The emulation reproduced the d6 header byte for byte from the d6 CSV before the
+  edit. The rest of the header is unchanged.
+- `fly_senses.hpp` `classify`: `hp_<leg>_tr_ext` sits on the leg's CTr pitch with sign +1 (CTr
+  extension = femur depression). Its two set points (0.6 and 0.85 of the neutral-to-max span),
+  sigmoid width (0.05) and r_max (150 Hz) are the same as tr_flex. Only the direction is new.
+  `tr_flex` is unchanged.
+- No net carries a tr_ext label before v21. The v21 nets (label only, from nets_v20b_label)
+  put hair-plate cells on it by the reflex-matched-limit rule, labelled "inferred (reflex
+  matched to limit, Pratt 2026)". The rule is pre-registered in
+  target/flyc/preview/v21_build/PREREG.txt. It was validated blind on the 20 BANC cells with a
+  peripheral plate name (16 CoHP8 -> cx_pro, 4 CoHP4 -> cx_rem): 20 of 20 correct.
+  target/flyc/scripts/hp_reflex_assign.py.
+- A future import with this CSV deals hair-plate pools over four fields per leg instead of
+  three.
+
+**Checks.** `tests/hp_tr_ext_tests.cpp` (standalone) covers:
+- the table: 332 groups, the tr_ext groups appended, the d6 indices unchanged, no TrHP5 claim;
+- resolution: CTr pitch of the own leg, sign +1 / -1, set points, rate;
+- transduction over the whole CTr range against the sigmoid on each direction's own span:
+  silent at neutral, tr_ext rising with depression and tr_flex with levation, other legs still.
+
+The world binary is the d6 world source (`target/flyc/tools/fly_pair_world_d6.cpp`) built
+with these headers. The unchanged sources rebuilt to the d6 binary's md5 (9fea357ca040) first.
