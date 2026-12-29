@@ -160,6 +160,68 @@ fn grpc_max_message_bytes() -> usize {
 }
 
 #[cfg(feature = "ui")]
+/// Bearer token for remote orchestrators when none was typed into the UI.
+///
+/// `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN` wins. Otherwise the token is read from the
+/// file named by `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN_FILE`, which keeps the secret out
+/// of the environment and the process list (keep the file mode 600).
+fn remote_orchestrator_bearer_from_env() -> Option<String> {
+    std::env::var("NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let path = std::env::var_os("NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN_FILE")?;
+            read_bearer_token_file(std::path::Path::new(&path))
+        })
+}
+
+#[cfg(feature = "ui")]
+/// Reads a bearer token file: the whole file, trimmed, with an optional `Bearer ` prefix.
+/// Returns `None` for a missing, unreadable or empty file; the token itself is never logged.
+fn read_bearer_token_file(path: &std::path::Path) -> Option<String> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) => {
+            eprintln!(
+                "NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN_FILE {} is not readable: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let token = contents.trim();
+    let token = token
+        .strip_prefix("Bearer ")
+        .or_else(|| token.strip_prefix("bearer "))
+        .unwrap_or(token)
+        .trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+#[cfg(all(test, feature = "ui"))]
+mod bearer_token_file_tests {
+    use super::read_bearer_token_file;
+
+    #[test]
+    fn reads_trimmed_token_and_strips_bearer_prefix() {
+        let dir = std::env::temp_dir().join(format!("aarnn-ui-bearer-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "abc.def\n").unwrap();
+        assert_eq!(read_bearer_token_file(&plain).as_deref(), Some("abc.def"));
+        let prefixed = dir.join("prefixed");
+        std::fs::write(&prefixed, "Bearer  xyz \n").unwrap();
+        assert_eq!(read_bearer_token_file(&prefixed).as_deref(), Some("xyz"));
+        let empty = dir.join("empty");
+        std::fs::write(&empty, " \n").unwrap();
+        assert_eq!(read_bearer_token_file(&empty), None);
+        assert_eq!(read_bearer_token_file(&dir.join("missing")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(feature = "ui")]
 fn remote_orchestrator_timeout(var: &str, default: Duration) -> Duration {
     std::env::var(var)
         .ok()
@@ -7584,12 +7646,7 @@ impl App {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| {
-                std::env::var("NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN")
-                    .ok()
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-            });
+            .or_else(remote_orchestrator_bearer_from_env);
         let request_token = bearer_token.clone();
         self.remote_statuses.insert(
             addr.clone(),
@@ -7840,12 +7897,7 @@ impl App {
             .iter()
             .find(|connection| connection.addr == addr)
             .and_then(|connection| connection.bearer_token.clone())
-            .or_else(|| {
-                std::env::var("NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN")
-                    .ok()
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-            })
+            .or_else(remote_orchestrator_bearer_from_env)
     }
 
     fn apply_aarnn_bio_defaults(&mut self) {
@@ -19100,7 +19152,7 @@ impl eframe::App for App {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.remote_bearer_input)
                                 .password(true)
-                                .hint_text("optional; also NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN"),
+                                .hint_text("optional; also NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN[_FILE]"),
                         );
                     });
                     ui.label("The token is sent as gRPC Authorization metadata and kept only for this UI session.");

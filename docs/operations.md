@@ -565,7 +565,9 @@ snapshot, control, and AER request. Configure the web gateway with
 `NM_ORCHESTRATOR_BEARER_TOKEN`; the Rust CLI accepts
 `--orchestrator-bearer-token` or the same environment variable. The native Rust
 UI exposes a password-style Bearer token field in **Remote Orchestrators** and
-also reads `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN`. Browser login remains the
+also reads `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN`, or the token file named by
+`NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN_FILE` (mode 600; keeps the token out of the
+environment and the process list). Browser login remains the
 gateway session login, while Android and iOS use the gateway's `/api/login`
 session and never connect directly to port 50051.
 
@@ -673,7 +675,8 @@ it whenever it is set, in every mode:
 - The web UI and control API, the CLI (`--orchestrator-bearer-token`, else
   the variables above), the runtime autoscaler and remote GA send it.
 - The desktop UI sends the token typed into **Remote Orchestrators**, else
-  `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN`.
+  `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN`, else the file named by
+  `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN_FILE`.
 
 `CausalDataPlane`, `StableShardDataPlane` and `StableCheckpointTransfer` share
 the listener but are not wrapped; they are used by the live (mTLS) profile.
