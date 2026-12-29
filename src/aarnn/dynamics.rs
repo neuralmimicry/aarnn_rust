@@ -20,7 +20,9 @@
 use ndarray::Array1;
 use std::collections::HashMap;
 
-use crate::config::{AarnnBioParams, IzhikevichParams, NetworkConfig, NmdaGateModel};
+use crate::config::{
+    AarnnBioParams, InhibitoryWeightReference, IzhikevichParams, NetworkConfig, NmdaGateModel,
+};
 use crate::neuron_kernels::izh_resting_state;
 
 /// Precomputed exponential decays and derived gains for one biological parameter set.
@@ -179,6 +181,7 @@ pub fn izh_params_for(bio: &AarnnBioParams, dt_ms: f64) -> IzhikevichParams {
     let mut p = IzhikevichParams::from_preset(&bio.izh_preset, dt_ms);
     p.inh_reversal_mv = bio.inhibitory_reversal_mv;
     p.exc_reversal_mv = bio.excitatory_reversal_mv;
+    p.inh_weight_reference = bio.inhibitory_weight_reference;
     p
 }
 
@@ -735,8 +738,38 @@ impl SynapticChannels {
     /// conductance, it never moves the reversal).
     #[inline]
     pub fn conductance(&self, ref_mv: f64, e_exc: f64, e_inh: f64) -> (f64, f64) {
-        let g_e = self.exc / (e_exc - ref_mv).max(MIN_DRIVING_FORCE_MV);
-        let g_i = self.inh / (ref_mv - e_inh).max(MIN_DRIVING_FORCE_MV);
+        self.conductance_with(
+            ref_mv,
+            e_exc,
+            e_inh,
+            InhibitoryWeightReference::DrivingForce,
+        )
+    }
+
+    /// [`Self::conductance`] with the inhibitory weight referred as
+    /// `inh_ref` says ([`InhibitoryWeightReference`]): the default divides
+    /// it by its own driving force at the reference, `V_ref - E_inh`;
+    /// `EqualConductance` by the excitatory one, `E_exc - V_ref`, so one unit
+    /// of weight is the same conductance on both channels; `GeometricMean`
+    /// by the geometric mean of the two. The excitatory and NMDA channels
+    /// and every reversal are the same in all three.
+    #[inline]
+    pub fn conductance_with(
+        &self,
+        ref_mv: f64,
+        e_exc: f64,
+        e_inh: f64,
+        inh_ref: InhibitoryWeightReference,
+    ) -> (f64, f64) {
+        let exc_force = (e_exc - ref_mv).max(MIN_DRIVING_FORCE_MV);
+        let inh_force = (ref_mv - e_inh).max(MIN_DRIVING_FORCE_MV);
+        let g_e = self.exc / exc_force;
+        let g_i = self.inh
+            / match inh_ref {
+                InhibitoryWeightReference::DrivingForce => inh_force,
+                InhibitoryWeightReference::EqualConductance => exc_force,
+                InhibitoryWeightReference::GeometricMean => libm::sqrt(exc_force * inh_force),
+            };
         (
             g_e + self.g_nmda + g_i,
             g_e * e_exc + self.g_nmda * self.e_nmda + g_i * e_inh,
@@ -1793,5 +1826,57 @@ mod tests {
         assert_eq!(bad.exc, 0.0);
         assert_eq!(bad.inh, 0.0);
         assert!(bad.g_nmda.is_finite() && bad.e_nmda == 0.0);
+    }
+
+    /// The inhibitory weight reference: the default is `conductance`
+    /// bit for bit; equal conductance gives one unit of inhibitory weight
+    /// the excitatory channel's conductance per unit weight (E_inh kept);
+    /// the geometric mean sits between the two.
+    #[test]
+    fn inhibitory_weight_reference_forms() {
+        let c = SynapticChannels {
+            exc: 7.0,
+            g_nmda: 0.01,
+            e_nmda: 0.0,
+            inh: 3.0,
+        };
+        let (rest, e_exc, e_inh) = (-70.0, 0.0, -75.0);
+        assert_eq!(
+            c.conductance(rest, e_exc, e_inh),
+            c.conductance_with(rest, e_exc, e_inh, InhibitoryWeightReference::DrivingForce)
+        );
+        let g_i = |r| {
+            let only = SynapticChannels {
+                inh: 3.0,
+                ..Default::default()
+            };
+            let (g, ge) = only.conductance_with(rest, e_exc, e_inh, r);
+            assert!((ge / g - e_inh).abs() < 1e-12, "reversal kept");
+            g
+        };
+        let g_e = 1.0 / 70.0;
+        assert!((g_i(InhibitoryWeightReference::DrivingForce) - 3.0 / 5.0).abs() < 1e-12);
+        assert!((g_i(InhibitoryWeightReference::EqualConductance) - 3.0 * g_e).abs() < 1e-12);
+        let mid = g_i(InhibitoryWeightReference::GeometricMean);
+        assert!((mid - 3.0 / (350.0f64).sqrt()).abs() < 1e-12, "{mid}");
+        assert!(InhibitoryWeightReference::default().is_default());
+        let bio: AarnnBioParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            bio.inhibitory_weight_reference,
+            InhibitoryWeightReference::DrivingForce
+        );
+        let text = serde_json::to_string(&bio).unwrap();
+        assert!(
+            !text.contains("inhibitory_weight_reference"),
+            "default not written"
+        );
+        let mut eq = bio.clone();
+        eq.inhibitory_weight_reference = InhibitoryWeightReference::EqualConductance;
+        let text = serde_json::to_string(&eq).unwrap();
+        assert!(text.contains("\"inhibitory_weight_reference\":\"equal_conductance\""));
+        assert_eq!(
+            izh_params_for(&eq, 1.0).inh_weight_reference,
+            InhibitoryWeightReference::EqualConductance
+        );
     }
 }

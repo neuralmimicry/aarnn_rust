@@ -324,6 +324,50 @@ pub struct IzhikevichParams {
     /// see `AarnnBioParams::excitatory_reversal_mv`. None = 0 mV there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exc_reversal_mv: Option<f64>,
+    /// How an inhibitory weight becomes a conductance under separate
+    /// integration; see `AarnnBioParams::inhibitory_weight_reference`.
+    #[serde(default, skip_serializing_if = "InhibitoryWeightReference::is_default")]
+    pub inh_weight_reference: InhibitoryWeightReference,
+}
+
+/// How an inhibitory synaptic weight is turned into a conductance under
+/// separate synaptic integration (`NetworkConfig::aarnn_synaptic_integration
+/// = separate`), per cell type (`AarnnBioParams::inhibitory_weight_reference`).
+///
+/// A weight is a synapse's strength (in the connectome imports, its synapse
+/// count scaled by the postsynaptic input resistance). The default refers
+/// each channel's weight to its own driving force at the cell type's
+/// synaptic reference potential `V_ref` (its intrinsic rest): the weight is
+/// the current the synapse carries at rest, so an inhibitory weight `w` is
+/// the conductance `w / (V_ref - E_inh)` and an excitatory one
+/// `w / (E_exc - V_ref)`. With `E_inh` -75 mV and `V_ref` -70 mV that makes
+/// one unit of inhibitory weight 14 times the conductance of one unit of
+/// excitatory weight. The other forms give an inhibitory weight the
+/// conductance of an excitatory weight of the same size (or the geometric
+/// middle of the two, for a dose response), so the synapse count sets the
+/// conductance whatever the channel's reversal. They are opt-in per network
+/// for a pre-registered fly sensitivity experiment (owner decision, 29 Dec
+/// 2026); the default is unchanged and bit-identical.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InhibitoryWeightReference {
+    /// `g_i = w / (V_ref - E_inh)`: the weight is the inhibitory current at
+    /// rest (the engine's form; the default).
+    #[default]
+    DrivingForce,
+    /// `g_i = w / (E_exc - V_ref)`: equal conductance per unit weight for
+    /// the excitatory and inhibitory channels, `E_inh` unchanged.
+    EqualConductance,
+    /// `g_i = w / sqrt((E_exc - V_ref) (V_ref - E_inh))`: the geometric
+    /// middle of the two forms above (the dose-response arm).
+    GeometricMean,
+}
+
+impl InhibitoryWeightReference {
+    /// True for the default form (used to keep it out of serialised files).
+    pub fn is_default(&self) -> bool {
+        *self == Self::DrivingForce
+    }
 }
 
 impl IzhikevichParams {
@@ -365,6 +409,7 @@ impl IzhikevichParams {
             dt,
             inh_reversal_mv: None,
             exc_reversal_mv: None,
+            inh_weight_reference: InhibitoryWeightReference::DrivingForce,
         }
     }
 }
@@ -482,6 +527,11 @@ pub struct AarnnBioParams {
     /// net integration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excitatory_reversal_mv: Option<f64>,
+    /// How this cell type's inhibitory weights become conductances under
+    /// separate integration ([`InhibitoryWeightReference`]). Default
+    /// `driving_force`: unchanged. Opt-in; not written when default.
+    #[serde(default, skip_serializing_if = "InhibitoryWeightReference::is_default")]
+    pub inhibitory_weight_reference: InhibitoryWeightReference,
     /// Neuromodulation enabled (affects plasticity/excitability).
     pub neuromodulation_enabled: bool,
     /// Dopaminergic gain multiplier for plasticity.
@@ -686,6 +736,7 @@ impl Default for AarnnBioParams {
             homeostasis_gain: 0.25,
             inhibitory_reversal_mv: None,
             excitatory_reversal_mv: None,
+            inhibitory_weight_reference: InhibitoryWeightReference::DrivingForce,
             neuromodulation_enabled: true,
             dopamine_gain: 1.0,
             acetylcholine_gain: 1.0,
