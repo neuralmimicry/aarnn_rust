@@ -1233,7 +1233,8 @@ mod tests {
         let pic = DendriticPicParams::SPINAL_MOTONEURON;
         let g = izh_rest_input_conductance(0.2).unwrap();
         let full = |v: f64| pic.somatic_ratio() * g * (pic.reversal_mv - v);
-        // At rest (-70 mV) the activation settles at m_inf(-70) = 1 / (1 + e^(30/7)).
+        // At rest (-70 mV) the activation settles at m_inf(-70) = 1 / (1 + e^(30/7)):
+        // after 2 s (8 tau_on) within e^-8 of it.
         let mut m = 0.0;
         let mut i = 0.0;
         for _ in 0..20_000 {
@@ -1241,7 +1242,7 @@ mod tests {
         }
         let m_rest = 1.0 / (1.0 + (30.0f64 / 7.0).exp());
         assert!(
-            (m - m_rest).abs() < 1e-6 && i / full(-70.0) < 0.02,
+            (m / m_rest - 1.0).abs() < 1e-3 && i / full(-70.0) < 0.02,
             "{m} {i}"
         );
         // A step to -20 mV opens it with tau_on (250 ms): 1 - 1/e of the way at 250 ms.
