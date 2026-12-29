@@ -1,0 +1,60 @@
+# Periodic stable releases.
+#
+# CI publishes every green build of main as a development build (a build-<version> prerelease and the rolling latest release). Once a
+# week this workflow promotes the newest proven main commit to a stable
+# vX.Y.Z GitHub Release marked Latest: all of its required checks passed,
+# and it has been on main for at least 48 hours (a build marked as soaked
+# in production is preferred). Notes list the merged pull requests by area.
+# Run it by hand with a dry run to preview the next release. See
+# https://github.com/neuralmimicry/.github/tree/main/actions/stable-release
+name: Stable Release
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report what would be released and change nothing"
+        type: boolean
+        default: false
+      sha:
+        description: "Release this main commit instead of the automatic choice (its checks must still pass)"
+        required: false
+        default: ""
+      highlights:
+        description: "Optional Markdown for the Highlights section"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
+
+jobs:
+  stable-release:
+    name: Stable release
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Promote the newest proven build
+        uses: neuralmimicry/.github/actions/stable-release@main
+        with:
+          token: ${{ secrets.X_GITHUB_TOKEN }}
+          dry-run: ${{ inputs.dry_run || false }}
+          sha: ${{ inputs.sha }}
+          highlights: ${{ inputs.highlights }}
+          args: |
+            --name=AARNN Rust
+            --required-check=^Verify \(X64\)$
+            --required-check=^Verify \(ARM64\)$
+            --required-check=^Package Linux 
+            --asset-release-pattern=^build-
+            --require-assets
+            --soak-marker=(^|\n)[ \t]*(keep: pinned|soaked: production)[ \t]*\r?($|\n)
+            --tag-scheme=bump-tag
