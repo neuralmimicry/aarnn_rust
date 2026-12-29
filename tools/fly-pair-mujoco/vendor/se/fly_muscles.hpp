@@ -124,6 +124,96 @@ inline double activation_step(double a, double u, double dt_model_ms, Activation
   return u + (a - u) * std::exp(-dt / std::max(1e-6, k.tau_deact_ms * time_stretch()));
 }
 
+// Slow-unit excitation-contraction coupling (owner decision 29 Dec 2026, item 2: make the slow
+// leg muscles' coupling biological). NM_FLY_SLOW_EC=wilson selects it; unset or "linear" keeps
+// activation_step above for every unit, bit for bit.
+//
+// Why. With the linear form a slow spike gives a 3.5 ms real excitation pulse (fly_mn_rate_drive)
+// and the activation relaxes (tau_deact 35 ms) faster than it rises (tau_act 170 ms), so almost
+// nothing carries over the 33 ms between spikes at the slow units' resting 30 Hz: twitches sum
+// only ~1.7x, and the slow pool's resting force is 0.20-0.22 uN at the front tibia tip, against
+// the ~1.5 uN that bath MLA removed (Azevedo et al. 2020, eLife 9:e56754, doi:10.7554/eLife.56754,
+// Results / Fig 4C). Slow (tonic) insect leg muscle sums strongly: locust SETi reaches ~0.80 of
+// its 50 Hz force at 30 Hz from a twitch of ~0.09 (about 9x; Harischandra et al. 2019, PLoS
+// Comput Biol 15:e1007437, doi:10.1371/journal.pcbi.1007437, Fig 3A; stick insect extensor
+// twitch / 50 Hz about 1 / 11, Guschlbauer et al. 2007, J Exp Biol 210:1092,
+// doi:10.1242/jeb.02729), and "linear first-order models ... cannot account for appropriate
+// force time courses at low spike rates" (Harischandra 2019).
+//
+// What. The non-linear Wilson model of Harischandra et al. 2019 (Eq 7-10), verbatim:
+//   dC/dt + C / tau_c = sum_i delta(t - t_i)        (each spike adds 1; a calcium-like state)
+//   x = C^m / (C^m + k^m)
+//   dF/dt + F / (tau_1 + tau_2 x) = A x
+// with their locust SETi fit of animal D (Table 2; the lowest fit error, 0.0400, of the three
+// SETi fits; animal B's tau_1 + tau_2 x turns negative above x 0.886): tau_c 0.152 s, tau_1
+// 0.005 s, tau_2 0.103 s, k 1.57, A 25.59 /s, m 1.59. Their force is normalised to the largest
+// measured force, the fused 50 Hz train, so the activation here is F over the model's steady
+// 50 Hz force (computed once from the same equations), capped at 1. No Drosophila slow-fibre
+// kinetics are published (Azevedo 2020: single slow twitches "<0.1 uN", too small for EMG; the
+// rise "did not reach its peak within 500 ms", hyperpolarisation "~100 ms to reach its maximal
+// effect"); the locust slow unit builds up over a similar ~600 ms (Harischandra 2019), so its
+// constants are taken as the fly's real-time constants, stretched by sqrt(S) like every other
+// muscle time (decision D3). Checks (tests/slow_ec_tests.cpp): twitch / 30 Hz about 1 / 12,
+// 30 Hz at 0.84 of 50 Hz, twitch time to peak ~49 ms and half relaxation ~68 ms after it (locust
+// 67 +- 9 ms and ~60-65 ms); the front tibia slow pool at 29.5 Hz real gives ~5 uN at the tip
+// (>= the 1.5 uN MLA removed). Spike timing comes from the MN spikes themselves (spike()), not
+// from the excitation trace. The paper's fixed 10 ms stimulus shift is not modelled (no delay
+// is modelled for any unit here).
+enum class SlowCoupling { linear, wilson };
+
+inline SlowCoupling slow_coupling_from_env() {
+  const char *v = std::getenv("NM_FLY_SLOW_EC");
+  return v && std::strcmp(v, "wilson") == 0 ? SlowCoupling::wilson : SlowCoupling::linear;
+}
+
+struct WilsonSlowUnit {
+  double tau_c_s, tau_1_s, tau_2_s, k, a_per_s, m;
+};
+// Harischandra et al. 2019 Table 2, locust SETi, animal D.
+inline constexpr WilsonSlowUnit kSetiWilsonD = {0.152, 0.005, 0.103, 1.57, 25.59, 1.59};
+
+struct WilsonState {
+  double c = 0.0;  // spikes (calcium-like state)
+  double f = 0.0;  // force, the paper's units
+};
+
+// One step of dt_real_s (real seconds) after `spikes` arrived at its start. Exact for C; the
+// force is exact for x held over the step (x evaluated at the step's mid C).
+inline void wilson_step(WilsonState &s, double spikes, double dt_real_s,
+                        const WilsonSlowUnit &p = kSetiWilsonD) {
+  const double dt = std::max(0.0, dt_real_s);
+  s.c += std::max(0.0, spikes);
+  const double c_mid = s.c * std::exp(-0.5 * dt / p.tau_c_s);
+  s.c *= std::exp(-dt / p.tau_c_s);
+  const double cm = std::pow(std::max(0.0, c_mid), p.m);
+  const double x = cm / (cm + std::pow(p.k, p.m));
+  const double tau_f = std::max(1e-6, p.tau_1_s + p.tau_2_s * x);
+  const double f_inf = p.a_per_s * x * tau_f;
+  s.f = f_inf + (s.f - f_inf) * std::exp(-dt / tau_f);
+}
+
+// The model's steady force for a regular 50 Hz train (the mean over 1.5-2.0 s at a 0.1 ms
+// step): the normalisation of the paper's data (largest measured force = the fused 50 Hz train).
+inline double wilson_force_50hz(const WilsonSlowUnit &p = kSetiWilsonD) {
+  WilsonState s;
+  const double dt = 1e-4;
+  double acc = 0.0;
+  int n = 0;
+  for (int i = 0; i < 20000; ++i) {
+    wilson_step(s, i % 200 == 0 ? 1.0 : 0.0, dt, p);
+    if (i >= 15000) {
+      acc += s.f;
+      ++n;
+    }
+  }
+  return acc / std::max(1, n);
+}
+
+inline double wilson_activation(const WilsonState &s) {
+  static const double ref = wilson_force_50hz();
+  return std::clamp(s.f / ref, 0.0, 1.0);
+}
+
 // Active force-length curve (MuJoCo mju_muscleGainLength: piecewise quadratic, 1 at L~ = 1).
 inline double force_length(double length, double lmin, double lmax) {
   if (!(length >= lmin && length <= lmax))
@@ -640,6 +730,13 @@ class FlyLegMuscles {
             tita_target_uNmm(static_cast<Leg>(l), dep == 0);
     activation_.assign(map.outputs.size(), 0.0);
     falling_.assign(map.outputs.size(), 0.0);
+    slow_coupling_ = slow_coupling_from_env();
+    slow_.assign(map.outputs.size(), 0);
+    for (std::size_t o = 0; o < map.outputs.size(); ++o)
+      slow_[o] = map.outputs[o].kinetics == MnKinetics::slow &&
+                 map.outputs[o].effector == Effector::leg_muscle;
+    wilson_.assign(map.outputs.size(), WilsonState{});
+    pending_.assign(map.outputs.size(), 0.0);
     set_limits();
     clamped_ = 0;
   }
@@ -683,12 +780,29 @@ class FlyLegMuscles {
 
   // excitation: one value per network output (0..1). q, qdot: per body DOF (kDofs order),
   // model rad and rad/s. torque: per body DOF, model N m; this adds to it.
+  // One MN spike of `output` (model time now): the slow units' Wilson coupling counts spikes
+  // (SlowCoupling::wilson); every other unit reads its excitation trace in step().
+  void spike(std::size_t output) {
+    if (output < pending_.size())
+      pending_[output] += 1.0;
+  }
+  SlowCoupling slow_coupling() const { return slow_coupling_; }
+
   void step(const std::vector<double> &excitation, const double *q, const double *qdot,
             double dt_model_ms, double *torque) {
-    for (std::size_t o = 0; o < activation_.size(); ++o)
+    const bool wilson = slow_coupling_ == SlowCoupling::wilson;
+    const double dt_real_s = std::max(0.0, dt_model_ms) * 1e-3 / time_stretch();
+    for (std::size_t o = 0; o < activation_.size(); ++o) {
+      if (wilson && slow_[o]) {
+        wilson_step(wilson_[o], pending_[o], dt_real_s);
+        pending_[o] = 0.0;
+        activation_[o] = wilson_activation(wilson_[o]);
+        continue;
+      }
       activation_[o] = activation_step(activation_[o],
                                        o < excitation.size() ? excitation[o] : 0.0,
                                        dt_model_ms, kinetics_[o], &falling_[o]);
+    }
     for (auto &unit : units_) {
       const auto &g = muscle_geometry(unit.muscle, unit.leg);
       const double a = activation_[static_cast<std::size_t>(unit.output)];
@@ -842,6 +956,10 @@ class FlyLegMuscles {
   std::vector<ActivationKinetics> kinetics_;
   std::vector<double> activation_;
   std::vector<double> falling_;  // model ms each output's drive has been below its activation
+  SlowCoupling slow_coupling_ = SlowCoupling::linear;
+  std::vector<char> slow_;           // per output: a slow leg-muscle unit
+  std::vector<WilsonState> wilson_;  // per output: the slow units' Wilson state
+  std::vector<double> pending_;      // per output: spikes since the last step
   std::vector<double> limit_;    // per DOF: the torque limit (model N m)
   std::size_t clamped_ = 0;
 };

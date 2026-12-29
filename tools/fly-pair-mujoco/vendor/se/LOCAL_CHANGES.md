@@ -1051,3 +1051,32 @@ detects the opposite (depression) limit, and the world had no channel for it.
 
 The world binary is the d6 world source (`target/flyc/tools/fly_pair_world_d6.cpp`) built
 with these headers. The unchanged sources rebuilt to the d6 binary's md5 (9fea357ca040) first.
+
+## Owner item 2: slow-unit excitation-contraction coupling (`fly_muscles.hpp`, `fly_pair_world.cpp`; 29 Dec 2026)
+
+**Why.** The slow leg units used the same first-order activation as the fast and intermediate units. Their twitch
+summation was about 1.7x, and the front tibia flexor's slow pool gave 0.20-0.22 uN at the tip at 30 Hz.
+Azevedo et al. 2020 (eLife, doi:10.7554/eLife.56754) record the slow tibia flexor MNs at about 30 Hz at rest
+and measure at least 1.5 uN when they are silenced, so the implied summation is about 9x.
+
+**What.**
+- The slow-class leg units (kinetics slow, effector leg_muscle) can use the Wilson non-linear muscle model
+  fitted to locust slow extensor (SETi) muscle. The source is Harischandra et al. 2019 (PLoS Comput Biol,
+  doi:10.1371/journal.pcbi.1007437, Eq 7-10), animal D in Table 2: tau_c 0.152 s, tau_1 0.005 s, tau_2 0.103 s,
+  k 1.57, A 25.59 /s, m 1.59 (fit error 0.040).
+  - Each MN spike increments the unit's calcium-like state.
+  - Force follows the model. Activation is F / F(50 Hz), clamped to [0, 1].
+  - Real time is the model time divided by time_stretch, so the kinetics stay the real animal's.
+- Drosophila has no published fit of its own, so the locust slow-muscle fit is the nearest one.
+- Selection: `NM_FLY_SLOW_EC=wilson`. Unset or any other value keeps the linear path byte for byte, so
+  fast and intermediate units never change.
+- `fly_pair_world.cpp`: each MN spike also goes to `legs.spike(o)`. It is ignored unless the output is a
+  slow unit with Wilson coupling on.
+
+**Checks.** `tests/slow_ec_tests.cpp` (standalone, 0 failures):
+- twitch time to peak 48.2 ms (locust 67 +/- 9) and half relaxation 67.7 ms;
+- force-frequency over 50 Hz at 10 / 15 / 20 / 30 Hz: 0.278 / 0.487 / 0.645 / 0.838 (data 0.23 / 0.49 /
+  0.62 / 0.80); tetanus / twitch at 30 Hz 12.0;
+- front tibia slow pool at 29.5 Hz real: 4.92 uN (regular) and 4.53 uN (Poisson), against at least 1.5;
+  still rising at 500 ms, as Azevedo report;
+- the env switch leaves the linear path unchanged.

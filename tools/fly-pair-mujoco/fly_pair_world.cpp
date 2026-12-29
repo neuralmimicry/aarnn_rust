@@ -1532,6 +1532,7 @@ int main(int argc, char **argv) {
         if (out_buf[base + o]) {
           w.fly[f].drive.spike(o, w.now_ms);
           w.fly[f].rate_drive.spike(o, w.now_ms);
+          w.fly[f].legs.spike(o);  // slow units: Wilson coupling (NM_FLY_SLOW_EC)
           ++w.fly[f].out_spikes;
         }
     }
