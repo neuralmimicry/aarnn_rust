@@ -39,7 +39,7 @@ Native engine/dependency boundaries:
   notices. The repository does not vendor a new SDK binary. `bindgen` generates
   bindings from that exact SDK, rather than linking incompatible `mujoco-rs`
   structs. Its lock entry is `bindgen 0.73.2` (BSD-3-Clause).
-- Webots R2025a uses its installed controller SDK/library and engine licensing;
+- Webots R2027a uses its installed controller SDK/library and engine licensing;
   C API headers are Apache-2.0. No Webots engine binary is copied into source.
 - `signal-hook 0.3.18` is MIT OR Apache-2.0. Shared serde/serde_json/sha2 and
   axum/tokio remain Cargo.lock-pinned; their upstream package notices apply.

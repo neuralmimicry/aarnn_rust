@@ -1878,7 +1878,7 @@ fn adviser(app: &Arc<App>) {
         )
         .into_iter()
         .take(6)
-        .map(|r| json!({"name": r.candidate.name, "context": s.results.iter().find(|x| x.id == r.result_id).map(|x| x.context.clone()), "verdict": r.verdict, "worst_ratio": r.candidate.worst_ratio_max, "per_chip": r.candidate.per_chip, "functional": format!("{}/{}", r.candidate.functional_pass, r.candidate.devices), "biological": format!("{}/{}", r.candidate.biological_pass, r.candidate.devices)}))
+        .map(|r| json!({"name": r.candidate.name, "context": s.results.iter().find(|x| x.id == r.result_id).map(|x| x.context.clone()), "verdict": r.verdict, "worst_ratio": r.candidate.worst_ratio_max, "per_chip": r.candidate.per_chip, "host_budget": r.host_budget, "functional": format!("{}/{}", r.candidate.functional_pass, r.candidate.devices), "biological": format!("{}/{}", r.candidate.biological_pass, r.candidate.devices)}))
         .collect();
         (tested, front)
     };
@@ -2106,6 +2106,7 @@ fn design_entry(
         "biological": format!("{}/{}", best.candidate.biological_pass, best.candidate.devices),
         "worst_ratio": best.candidate.worst_ratio_max,
         "per_chip": best.candidate.per_chip,
+        "host_budget": best.host_budget,
         "result_id": best.result_id,
         "working_for": working::design_uses(&ev).into_iter().map(Use::name).collect::<Vec<_>>(),
         "usefulness": crate::usefulness::score(&axes, w),
@@ -2261,7 +2262,7 @@ pub fn fronts(app: &App, include_all: bool) -> Value {
             })
         })
         .collect();
-    json!({"groups": list, "include": if include_all { "all" } else { "working" }, "objectives": ["worst metric-to-threshold ratio (lower)", "instances per chip (higher)", "host reads and writes per step (lower)"], "rule": "functional-first: a candidate failing the functional verdict ranks after every one that passes; biological and functional fronts are kept apart"})
+    json!({"groups": list, "include": if include_all { "all" } else { "working" }, "objectives": ["worst metric-to-threshold ratio (lower)", "instances per chip (higher)", "host reads and writes per step (lower)", "instances in real time on the measured Pi.Ka host path (higher)"], "rule": "functional-first, then biological: a candidate failing the functional verdict ranks after every one that passes, a functional-only one after every biological one; within a verdict a design the board's measured host path can feed in real time ranks first; biological and functional fronts are kept apart"})
 }
 
 /// What a storage pass needs from the discovery state (cloned under the

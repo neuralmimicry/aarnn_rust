@@ -854,6 +854,42 @@ fn weight_storage_dense_max_bytes_default() -> u64 {
     WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT
 }
 
+/// Default [`NetworkConfig::weight_storage_sparse_density_max`]: 5 %.
+///
+/// Per synapse, a sparse matrix holds 25 bytes once running (12 in its row,
+/// 4 in the presence ledger's track, 9 that running adds: the estimate's
+/// rates), and a dense one 8.125 bytes a cell (the weight and a ledger
+/// bit), so the sparse form is the smaller below about 32 % density. Per
+/// step, the dense recurrent loop reads a spike for every cell and the
+/// sparse one an index and a spike for every synapse, so it is the cheaper
+/// below at least that density too. 5 % keeps a margin of 6.5 times on
+/// both: the sparse form's other costs (a synapse inserted into a row moves
+/// the row's tail, a lookup searches the row, no device kernels) never
+/// outweigh what it saves, and a network denser than that keeps the form it
+/// ran in before.
+pub const WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT: f64 = 0.05;
+
+/// Default [`NetworkConfig::weight_storage_density_min_bytes`]: 64 MiB, a
+/// matrix of 2,896 x 2,896 cells. Smaller matrices (designed networks) keep
+/// their storage: the most density could save on one is 64 MiB.
+pub const WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT: u64 = 64 << 20;
+
+fn weight_storage_sparse_density_max_is_default(v: &f64) -> bool {
+    *v == WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT
+}
+
+fn weight_storage_sparse_density_max_default() -> f64 {
+    WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT
+}
+
+fn weight_storage_density_min_bytes_is_default(v: &u64) -> bool {
+    *v == WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT
+}
+
+fn weight_storage_density_min_bytes_default() -> u64 {
+    WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxonDelayModel {
@@ -3804,8 +3840,56 @@ pub struct NetworkConfig {
     pub synaptic_stabilization_strength: f32,
     /// Maximum distance between a dendrite bouton and an axon for synapse formation.
     pub axon_contact_dist: f32,
-    /// Rate at which component activity (and physical size) decays when inactive.
+    /// Per-millisecond retention of an inactive arbor segment's and soma's
+    /// activity trace (`stimuli *= rate^dt`). Synaptic contacts no longer use
+    /// it: they decay with [`Self::synapse_stimuli_tau_ms`].
     pub component_decay_rate: f32,
+    /// Time constant (ms) of an unused synaptic contact's maintenance trace
+    /// (`stimuli`). Each evolve call scales the trace by `exp(-dt/tau)` (with
+    /// the existing consolidation and energy terms raised to the same elapsed
+    /// time), so elimination does not depend on how often the morphology is
+    /// evolved. Every transmitter release adds `synaptic_stabilization_strength`
+    /// back. A contact that never releases falls from 1 to
+    /// `component_pruning_threshold` in about 4.2 tau.
+    ///
+    /// Default 6 h: an unused contact is eliminated after about a day, and a
+    /// contact that releases even once every 20 min is kept. Synapse turnover
+    /// in vivo runs on hours to days, never sub-second:
+    /// - adult mouse barrel cortex: about half the spines persist for at least
+    ///   a month, and the transient ones last a few days or less; spine
+    ///   retraction goes with synapse elimination (Trachtenberg et al. 2002,
+    ///   Nature 420:788, doi:10.1038/nature01273);
+    /// - thin spines appear and disappear over a few days, thick spines persist
+    ///   for months (Holtmaat et al. 2005, Neuron 45:279,
+    ///   doi:10.1016/j.neuron.2005.01.003);
+    /// - filopodia extend and retract over hours in young animals; adult spines
+    ///   have a half-life of more than 13 months (Grutzendler, Kasthuri & Gan
+    ///   2002, Nature 420:812, doi:10.1038/nature01276);
+    /// - neuromuscular polyneuronal innervation is eliminated over the first
+    ///   two postnatal weeks (Brown, Jansen & Van Essen 1976, J Physiol 261:387,
+    ///   doi:10.1113/jphysiol.1976.sp011565), by asynchronous, progressive
+    ///   branch withdrawal (Keller-Peck et al. 2001, Neuron 31:381,
+    ///   doi:10.1016/s0896-6273(01)00383-x; Walsh & Lichtman 2003, Neuron 37:67,
+    ///   doi:10.1016/s0896-6273(02)01142-x);
+    /// - silencing a whole junction does not eliminate it; only a site that is
+    ///   inactive beside active ones is lost (Balice-Gordon & Lichtman 1994,
+    ///   Nature 372:519, doi:10.1038/372519a0);
+    /// - in Drosophila, NMJ boutons retract during normal growth (Eaton, Fetter
+    ///   & Davis 2002, Neuron 34:729, doi:10.1016/s0896-6273(02)00721-3), adult
+    ///   calyx microglomeruli change with experience over days (Kremer et al.
+    ///   2010, Curr Biol 20:1938, doi:10.1016/j.cub.2010.09.060), and
+    ///   photoreceptor active zones remodel reversibly over hours to days of
+    ///   light (Sugie et al. 2015, Neuron 86:711,
+    ///   doi:10.1016/j.neuron.2015.03.046).
+    ///
+    /// The old fixed rule (`0.99^dt` per evolve call) eliminated a contact
+    /// whose presynaptic cell fired below about 10 Hz within about 0.5 s at
+    /// depth 1 (only about 40 Hz kept it reliably).
+    ///
+    /// A non-positive or non-finite value stops the decay altogether (no
+    /// contact is ever eliminated); the first evolve call with one logs a
+    /// warning.
+    pub synapse_stimuli_tau_ms: f32,
     /// Growth rate of the main dendritic trunk.
     pub trunk_growth_rate: f32,
     /// Growth rate of dendritic branches.
@@ -4017,6 +4101,28 @@ pub struct NetworkConfig {
         skip_serializing_if = "weight_storage_dense_max_bytes_is_default"
     )]
     pub weight_storage_dense_max_bytes: u64,
+    /// A weight matrix (`w_in`, a recurrent one, `w_out`) of at least
+    /// [`Self::weight_storage_density_min_bytes`] dense whose non-zero cells
+    /// are fewer than this fraction of its cells loads sparse, whatever
+    /// [`Self::weight_storage`] says (default
+    /// [`WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT`], 5 %; 0 turns it off).
+    /// Exact: an absent synapse adds nothing, so either form gives the same
+    /// results. Not for a network that turns on what sparse layers do not
+    /// run (routed morphology, or import rewiring of a network file): it
+    /// loads as its storage says.
+    #[serde(
+        default = "weight_storage_sparse_density_max_default",
+        skip_serializing_if = "weight_storage_sparse_density_max_is_default"
+    )]
+    pub weight_storage_sparse_density_max: f64,
+    /// The dense size (bytes) from which a matrix's density decides its
+    /// storage ([`Self::weight_storage_sparse_density_max`]; default
+    /// [`WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT`], 64 MiB).
+    #[serde(
+        default = "weight_storage_density_min_bytes_default",
+        skip_serializing_if = "weight_storage_density_min_bytes_is_default"
+    )]
+    pub weight_storage_density_min_bytes: u64,
 
     // --- UI Configuration ---
     /// Target frame rate for the visualization engine.
@@ -4208,6 +4314,7 @@ impl Default for NetworkConfig {
             synaptic_stabilization_strength: 0.05,
             axon_contact_dist: 0.03,
             component_decay_rate: 0.99,
+            synapse_stimuli_tau_ms: 21_600_000.0,
             trunk_growth_rate: 0.005,
             branch_growth_rate: 0.02,
             bouton_growth_rate: 0.1,
@@ -4261,6 +4368,8 @@ impl Default for NetworkConfig {
             deployment: DeploymentConfig::default(),
             weight_storage: WeightStorage::Dense,
             weight_storage_dense_max_bytes: WEIGHT_STORAGE_DENSE_MAX_BYTES_DEFAULT,
+            weight_storage_sparse_density_max: WEIGHT_STORAGE_SPARSE_DENSITY_MAX_DEFAULT,
+            weight_storage_density_min_bytes: WEIGHT_STORAGE_DENSITY_MIN_BYTES_DEFAULT,
             ui_target_fps: 60.0,
         };
         apply_aarnn_human_biomimicry_defaults(&mut cfg);

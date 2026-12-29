@@ -178,7 +178,8 @@ pub struct ImportedRunner {
 /// import error the runner returned is the network built from `cfg`, the
 /// runner the old path (build, then import) kept; for a snapshot that loads
 /// sparse it is the shell, as that build would be dense matrices of the
-/// network's size.
+/// network's size. So it is when that build does not fit in the node's
+/// load budget ([`crate::node_loads::admit_configured_build`]).
 pub fn import_into_new_runner(
     recipe: &RunnerRecipe,
     cfg: &NetworkConfig,
@@ -210,9 +211,19 @@ pub fn import_into_new_runner(
             label
         );
     } else if imported.is_err() {
-        drop(runner);
-        progress.set(PreloadPhase::BuildingFromConfig);
-        runner = recipe.build(cfg.clone());
+        match crate::node_loads::admit_configured_build(
+            &format!("node {label}: the fallback build after a failed snapshot import"),
+            cfg,
+            recipe.model,
+        ) {
+            Ok(permit) => {
+                drop(runner);
+                progress.set(PreloadPhase::BuildingFromConfig);
+                runner = recipe.build(cfg.clone());
+                drop(permit);
+            }
+            Err(error) => nm_err!("[alert] {error}; the node keeps the import shell"),
+        }
     }
     ImportedRunner {
         runner,
@@ -236,10 +247,27 @@ pub fn preload_startup_runner(
     label: &str,
     progress: &PreloadProgress,
 ) -> StartupRunner {
-    let from_config = |progress: &PreloadProgress| {
+    // `fallback`: the build replaces a snapshot that did not decode, and is
+    // admitted into the node's load budget first (else the shell is kept).
+    let from_config = |progress: &PreloadProgress, fallback: bool| {
         progress.set(PreloadPhase::BuildingFromConfig);
         let started = Instant::now();
-        let runner = recipe.build(cfg.clone());
+        let admitted = match fallback {
+            true => crate::node_loads::admit_configured_build(
+                &format!("node {label}: the fallback build for a snapshot that does not decode"),
+                cfg,
+                recipe.model,
+            )
+            .map(Some),
+            false => Ok(None),
+        };
+        let runner = match admitted {
+            Ok(_permit) => recipe.build(cfg.clone()),
+            Err(error) => {
+                nm_err!("[alert] {error}; the node keeps an import shell");
+                recipe.shell()
+            }
+        };
         progress.set(PreloadPhase::Done);
         StartupRunner {
             runner,
@@ -250,7 +278,7 @@ pub fn preload_startup_runner(
         }
     };
     let Some(json) = snapshot_json else {
-        return from_config(progress);
+        return from_config(progress, false);
     };
     progress.set(PreloadPhase::Decoding);
     let decode_started = Instant::now();
@@ -267,7 +295,7 @@ pub fn preload_startup_runner(
                 label,
                 e
             );
-            return from_config(progress);
+            return from_config(progress, true);
         }
     };
     nm_log!(
@@ -372,6 +400,20 @@ mod tests {
         runner
     }
 
+    /// Makes `runner` evolve its morphology on the stepping thread, for a
+    /// runner-against-runner comparison. Asynchronous morphology (the `ui`
+    /// default, so on in an `--all-features` build) applies a result when
+    /// its thread has finished, so two runners stepped on the same input can
+    /// diverge by timing alone: the #199 X64 failure of
+    /// `shell_preload_matches_full_build_preload`. The choice is not in a
+    /// snapshot, so it is set on each runner after its import.
+    fn synchronous(runner: &mut Runner) {
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        runner.set_morpho_async(false);
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let _ = runner;
+    }
+
     fn preload(cfg: &NetworkConfig, json: &str) -> StartupRunner {
         preload_startup_runner(
             &recipe(),
@@ -396,6 +438,8 @@ mod tests {
         assert_eq!(new.base, ImportBase::Shell);
         assert!(new.snapshot_imported);
         let mut new = new.runner;
+        synchronous(&mut old);
+        synchronous(&mut new);
         assert_eq!(
             new.export_network_json().unwrap(),
             old.export_network_json().unwrap()
@@ -434,6 +478,8 @@ mod tests {
         let new = preload(&cfg, &json);
         assert_eq!(new.base, ImportBase::Shell);
         let mut new = new.runner;
+        synchronous(&mut old);
+        synchronous(&mut new);
         assert_eq!(
             new.export_network_json().unwrap(),
             old.export_network_json().unwrap()
@@ -563,6 +609,43 @@ mod tests {
                 assert_eq!(loaded.runner.net.num_hidden_layers, net.num_hidden_layers);
             }
         }
+    }
+
+    /// Review of #201, finding 2: after a dense snapshot fails to import, or
+    /// does not decode, the node built its configuration outside any
+    /// budget. A configuration that does not fit in the node's load budget
+    /// keeps the import shell instead.
+    #[test]
+    fn a_fallback_build_that_does_not_fit_keeps_the_shell() {
+        if crate::monitor::resource_sample().headroom_bytes.is_none() {
+            return; // no memory to judge by
+        }
+        let mut net = network(8);
+        net.use_morphology = false;
+        let mut v: serde_json::Value = serde_json::from_str(&snapshot_json(&net)).unwrap();
+        // Refused by its import: a format newer than this binary's.
+        v["format_version"] = 99.into();
+        let snapshot =
+            crate::runner::decode_snapshot_with_profile_backfill(&v.to_string()).unwrap();
+        assert!(!snapshot.loads_sparse());
+        let mut huge = net.clone();
+        huge.num_hidden_layers = 6;
+        huge.num_hidden_per_layer_initial = 50_000_000;
+        let loaded =
+            import_into_new_runner(&recipe(), &huge, snapshot, "test", &PreloadProgress::new());
+        assert!(loaded.result.is_err());
+        assert!(loaded.runner.is_import_shell());
+
+        let loaded = preload_startup_runner(
+            &recipe(),
+            &huge,
+            Some("{ not a snapshot".to_owned()),
+            false,
+            "test",
+            &PreloadProgress::new(),
+        );
+        assert!(!loaded.snapshot_imported);
+        assert!(loaded.runner.is_import_shell());
     }
 
     /// The fingerprint is taken from the decoded snapshot, as the load path
@@ -737,6 +820,8 @@ mod tests {
                 new.runner.export_network_json().unwrap(),
                 old.export_network_json().unwrap()
             );
+            synchronous(&mut old);
+            synchronous(&mut new.runner);
             let input: Vec<i8> = (0..cfg.num_sensory_neurons)
                 .map(|i| i8::from(i % 2 == 0))
                 .collect();

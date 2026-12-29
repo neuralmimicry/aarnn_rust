@@ -1248,6 +1248,7 @@
           { label: "Worst ratio", render: (x) => fmt(x.candidate.worst_ratio_max, 3) },
           { label: "Per chip", render: (x) => String(x.candidate.per_chip) },
           { label: "Host IO", render: (x) => x.candidate.host_writes_per_step + "w " + x.candidate.host_reads_per_step + "r" },
+          { label: "Real time on Pi.Ka", render: (x) => x.host_budget ? (x.host_budget.instances_real_time + " inst" + (x.host_budget.speed_max == null ? "" : ", max " + fmt(x.host_budget.speed_max, 3) + "x")) : "–" },
           { label: "Front", render: (x) => (x.biological_front ? "biological " : "") + (x.functional_front ? "functional" : "") || "–" },
           { label: "Working for", render: (x) => workingBadges(x.working_for) },
           { label: "Seed", key: "seed", num: true, digits: 0 },

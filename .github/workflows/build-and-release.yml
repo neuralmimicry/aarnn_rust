@@ -137,8 +137,11 @@ jobs:
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     # The self-hosted X64 verify took about 85 minutes on 10 Dec 2026 (39 of
     # them in the release build at two jobs) and timed out at 90 twice on
-    # 11 Dec while the runner hosts also ran busy AARNN workers.
-    timeout-minutes: 150
+    # 11 Dec while the runner hosts also ran busy AARNN workers. The X64
+    # runners share their hosts with heavy research jobs: on 25 Dec a verify
+    # that takes about 115 minutes on a quiet host ran every step about 30 %
+    # slower beside one and timed out at 150 in the release build.
+    timeout-minutes: 210
     env:
       # Bound verification compilation while leaving release linking enough
       # parallelism to finish in the hosted job window.
@@ -298,15 +301,36 @@ jobs:
         # still performs the build, test, release, and smoke-test gates below
         # without duplicating this disk and CPU heavy dependency compile.
         if: matrix.runner_arch != 'ARM64'
-        # Examples and benchmarks are compile-checked by their dedicated
-        # packaging/build jobs; avoid duplicating every test harness here.
-        run: cargo clippy --workspace --exclude aarnn-mujoco --exclude aarnn-webots --all-features --lib --bins
+        # Examples and the remaining test targets are type-checked once, by
+        # "Check examples and test targets" below, rather than linted here.
+        # A std/parking_lot guard or RefCell borrow held across .await can
+        # stall a tokio worker or deadlock it (audit F20), so these are errors.
+        run: >-
+          cargo clippy --workspace --exclude aarnn-mujoco --exclude aarnn-webots --all-features --lib --bins
+          -- -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref
 
       - name: Enforce Gail image tag policy
         run: bash scripts/check_gail_image_tags.sh .
 
       - name: Check build
         run: cargo check --locked --all-features --lib --bins
+
+      - name: Check workload feature set
+        # Every other gate builds --all-features, which hid an
+        # opencl-without-cuda compile error in every *_workload build (audit
+        # F08). The workload aliases (standalone, orchestrator, node, web_ui)
+        # all resolve to engine_runtime, so one metadata-only check covers
+        # them. X64 only: the Centriq ARM64 runners hang under extra load.
+        if: matrix.runner_arch != 'ARM64'
+        run: cargo check --locked --no-default-features --features engine_runtime --lib --bins
+
+      - name: Check examples and test targets
+        # Nothing else compiles the examples (packaging builds bins only) or
+        # the aarnn_rust bin's test target, and the all-features steps hide
+        # code that only breaks without the ui feature. One non-ui feature
+        # set, check only (no codegen), catches both.
+        if: matrix.runner_arch != 'ARM64'
+        run: cargo check --locked --lib --bins --tests --examples --features growth3d,morpho
 
       - name: Run library and web UI tests
         env:
@@ -379,6 +403,23 @@ jobs:
         # The rpi feature (rppal I2C and GPIO) is compiled too. Runs on both
         # architectures (the robot's computer is a 64-bit Pi).
         run: cargo test --locked -p aarnn-body-freenove --all-features
+
+      - name: Run experiment crate tests
+        # crates/aarnn-experiment (the agentic experiment spec, schema,
+        # validation, estimate, stimulus compiler and job service) is a
+        # workspace crate outside the default members. Its tests use the
+        # mock executor: job lifecycle, tenancy, idempotency, cancellation,
+        # reproducible reruns, the schema snapshot and the non-blocking
+        # proof. Runs on both architectures.
+        run: cargo test --locked -p aarnn-experiment --features mock
+
+      - name: Run MCP server tests
+        # crates/aarnn-mcp (the MCP server over stdio and streamable HTTP,
+        # the agent tool registry with scopes, risk classes, approvals and
+        # audit, and the experiment chat over Gail). The tests run the MCP
+        # protocol in memory and over loopback HTTP against the mock engine,
+        # and the Gail client against a local stand-in: no network.
+        run: cargo test --locked -p aarnn-mcp --features mock
 
       - name: Run AMES web service tests
         # crates/aarnn-ames-web is a workspace crate outside the default
@@ -535,6 +576,12 @@ jobs:
       # pull request's ARM64 verification behind it and competed with the
       # live brain. Pull requests package X64 only; a push to main, a manual
       # run, or a pull request labelled `package-arm64` packages everything.
+      # The X64 package builds take about 90 minutes on each of the two X64
+      # runners (sm00, sm01). On 22-23 Dec 2026 they held both runners for
+      # pull requests while main's release waited for its X64 manifest and
+      # promote jobs. Pull requests therefore package nothing unless they are
+      # labelled `package` (X64) or `package-arm64` (everything); packaging is
+      # still built and checked on every push to main.
       - name: Select package targets
         id: package-targets
         shell: bash
@@ -561,8 +608,13 @@ jobs:
                       "container_platform": deb,
                   })
           labels = json.loads(os.environ.get("PR_LABELS") or "null") or []
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and "package-arm64" not in labels:
-              targets = [t for t in targets if t["runner_arch"] != "ARM64"]
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              if "package-arm64" in labels:
+                  pass
+              elif "package" in labels:
+                  targets = [t for t in targets if t["runner_arch"] != "ARM64"]
+              else:
+                  targets = []
           print("matrix=" + json.dumps(targets, separators=(",", ":")))
           EOF
 
@@ -571,7 +623,12 @@ jobs:
     needs:
       - verify
       - release-meta
-    if: needs.verify.result == 'success' && needs.release-meta.result == 'success'
+    # An empty matrix (an unlabelled pull request) skips the job instead of
+    # failing it with "Matrix vector does not contain any values".
+    if: >-
+      needs.verify.result == 'success' &&
+      needs.release-meta.result == 'success' &&
+      needs.release-meta.outputs.package_matrix != '[]'
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     # Keep each package job on an ephemeral architecture-matched runner so
     # native builds cannot compete with AARNN workloads on the cluster nodes.
@@ -986,6 +1043,133 @@ jobs:
           fi
 
           gh release create "${args[@]}"
+
+      # The rolling `latest` release holds only the newest package set, so a
+      # deployment pinned to an older build lost its packages from GitHub as
+      # soon as the next build published. Each published build therefore
+      # also gets its own prerelease, tagged build-<package version> (for
+      # example build-0.1.80.dev.938.266b7c4), with the same assets.
+      # Deployments resolve a pinned build from that tag before falling back
+      # to `latest`. GitHub never marks a prerelease as the latest release.
+      - name: Publish the per-build prerelease
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.release_mode == 'draft') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.X_GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT_VERSION: ${{ needs.release-meta.outputs.artifact_version }}
+          RELEASE_TAG: ${{ needs.release-meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # Debian versions put '~' before the build suffix and GitHub
+          # publishes it as '.', so artifact version 0.1.80-dev.938.266b7c4
+          # is published as aarnn-rust_0.1.80.dev.938.266b7c4_<series>_<arch>.deb.
+          package_version="${ARTIFACT_VERSION//-/.}"
+          build_tag="build-${package_version}"
+          if [[ ! "${build_tag}" =~ ^build-[0-9]+[.][0-9]+[.][0-9]+([.][0-9A-Za-z]+)*$ ]]; then
+            echo "::error::Unexpected per-build release tag '${build_tag}'"
+            exit 1
+          fi
+
+          release_assets_dir="$(mktemp -d "${RUNNER_TEMP}/aarnn-build-release-assets.XXXXXX")"
+          trap 'rm -rf -- "${release_assets_dir}"' EXIT
+          bash .github/scripts/prepare-release-assets.sh dist "${release_assets_dir}"
+          mapfile -d '' files < <(
+            find "${release_assets_dir}" -maxdepth 1 -type f \
+              \( -name '*.deb' -o -name '*.tar.gz' -o -name '*.sha256.txt' \) \
+              -print0 | sort -z
+          )
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::No packaged artifacts were downloaded"
+            exit 1
+          fi
+
+          if gh release view "${build_tag}" >/dev/null 2>&1; then
+            # A rerun of this job: replace the same build's assets.
+            gh release upload "${build_tag}" "${files[@]}" --clobber
+            exit 0
+          fi
+
+          notes="$(printf '%s\n\n%s\n\n%s\n' \
+            "AARNN Rust packages ${package_version}, built by run ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA} on ${GITHUB_REF_NAME}." \
+            "These are the files the '${RELEASE_TAG}' release published for this build. They stay here after newer builds replace that release, so deployments pinned to this build can still install them." \
+            "Only the newest 15 build prereleases are kept. To keep this one, add a line that reads exactly 'keep: pinned' (without the quotes) to these notes.")"
+          gh release create "${build_tag}" "${files[@]}" \
+            --target "${GITHUB_SHA}" \
+            --title "AARNN Rust build ${package_version}" \
+            --notes "${notes}" \
+            --prerelease
+
+      # Keep the newest BUILD_RELEASE_KEEP build-* prereleases by creation
+      # time. Older ones are deleted with their tags, unless their notes hold
+      # a line `keep: pinned`. Only build-* prereleases are ever deleted:
+      # `latest`, v* and every other release or tag are never touched. Set the
+      # repository variable AARNN_BUILD_RELEASE_PRUNE_DRY_RUN to true to log
+      # what would be deleted without deleting anything. Pruning is cleanup,
+      # so a failure here does not fail the release.
+      - name: Prune old per-build prereleases
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.release_mode == 'draft') }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.X_GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_RELEASE_KEEP: "15"
+          BUILD_RELEASE_PRUNE_DRY_RUN: ${{ vars.AARNN_BUILD_RELEASE_PRUNE_DRY_RUN || 'false' }}
+        run: |
+          set -euo pipefail
+          # One TSV row per build-* prerelease: created_at, tag, pinned.
+          select_builds='
+            .[]
+            | select(.prerelease and (.draft | not) and (.tag_name | startswith("build-")))
+            | [.created_at, .tag_name,
+               ((.body // "") | test("(^|\\n)[ \\t]*keep: pinned[ \\t]*\\r?(\\n|$)") | tostring)]
+            | @tsv'
+          listing="$(mktemp)"
+          trap 'rm -f -- "${listing}"' EXIT
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq "${select_builds}" >"${listing}"
+          total="$(wc -l <"${listing}")"
+          pinned="$(awk -F'\t' '$3 == "true"' "${listing}" | wc -l)"
+          mapfile -t prune < <(
+            sort -r "${listing}" |
+              awk -F'\t' -v keep="${BUILD_RELEASE_KEEP}" 'NR > keep && $3 == "false" {print $2}'
+          )
+          echo "Build prereleases: ${total} (${pinned} pinned); keeping the newest ${BUILD_RELEASE_KEEP} and every pinned one."
+          echo "Build prerelease prune would delete ${#prune[@]}: ${prune[*]:-none}"
+          if [[ ${#prune[@]} -eq 0 ]]; then
+            exit 0
+          fi
+          if [[ "${BUILD_RELEASE_PRUNE_DRY_RUN}" == "true" ]]; then
+            echo "Dry run: nothing deleted."
+            exit 0
+          fi
+
+          failed=0
+          for tag in "${prune[@]}"; do
+            if [[ "${tag}" != build-* ]]; then
+              echo "::error::Refusing to delete '${tag}': not a build-* release"
+              exit 1
+            fi
+            # Re-read the release just before deleting it, so a pin added
+            # after the listing is still honoured.
+            state="$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '[(.prerelease | tostring),
+              ((.body // "") | test("(^|\\n)[ \\t]*keep: pinned[ \\t]*\\r?(\\n|$)") | tostring)] | @tsv')" || {
+              echo "::warning::Could not re-read build prerelease ${tag}; kept"
+              failed=1
+              continue
+            }
+            if [[ "${state}" != $'true\tfalse' ]]; then
+              echo "Keeping ${tag}: it is no longer an unpinned prerelease."
+              continue
+            fi
+            if gh release delete "${tag}" --yes --cleanup-tag; then
+              echo "Deleted build prerelease ${tag}"
+            else
+              echo "::warning::Could not delete build prerelease ${tag}"
+              failed=1
+            fi
+          done
+          exit "${failed}"
 
       - name: Remove downloaded release artifacts from the persistent runner
         if: always()

@@ -132,6 +132,49 @@ pub fn process_parallelism() -> usize {
     *CPUS.get_or_init(detect_process_parallelism)
 }
 
+/// Widens the calling thread's CPU mask to the process's, read now: a
+/// cpuset changed while the process runs applies to the next thread that
+/// calls this. A new thread inherits the mask of the thread that spawned it,
+/// so a pool built from a pinned thread (`NM_CORE_AFFINITY_ROTATE`, a GA
+/// worker) would otherwise run on that thread's one core.
+///
+/// The process's mask is the main thread's, which this crate never pins
+/// (rotation pins runtime workers and step threads). With rotation on, the
+/// mask is narrowed to the cores it rotates over (`NM_CORE_AFFINITY_LIST`)
+/// when any of them are in it. A no-op off Linux.
+#[allow(dead_code)]
+pub fn widen_current_thread_to_process() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: `cpu_set_t` is plain data and all zeroes is an empty set;
+        // the kernel reads and writes at most `size` bytes of it, and 0 is
+        // the calling thread.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(libc::getpid(), size, &mut set) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(feature = "core_affinity")]
+            if affinity_rotation_enabled() {
+                let mut listed: libc::cpu_set_t = std::mem::zeroed();
+                for core in configured_core_ids() {
+                    if core.id < libc::CPU_SETSIZE as usize && libc::CPU_ISSET(core.id, &set) {
+                        libc::CPU_SET(core.id, &mut listed);
+                    }
+                }
+                if libc::CPU_COUNT(&listed) > 0 {
+                    set = listed;
+                }
+            }
+            if libc::sched_setaffinity(0, size, &set) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn detect_process_parallelism() -> usize {
     let here = std::thread::available_parallelism()
         .map(|n| n.get())

@@ -114,8 +114,10 @@ cargo test --locked --test web_ui_browser_compat --test run_examples_launcher
 
 The visual-only regeneration command leaves network JSON, brain configs and
 `.wbproj` editor state untouched. Do not run the full network import generators
-merely to refresh scenery. Date-stamped `*.combo-*.wbt` files are historical capture
-snapshots; the maintained references are the species worlds, `neuroworld.wbt`,
+merely to refresh scenery. The combo launchers write date-stamped `*.combo-*.wbt`
+runtime copies next to the worlds; they are ignored, not committed (the R2025a
+snapshots were removed in the Webots R2027a move). The maintained references are
+the species worlds, `neuroworld.wbt`,
 `nao_neuroworld.wbt`, `multi_neuroworld.wbt` and `multi_neuroworld_test.wbt`.
 `multi_neuroworld.wbt` remains generated from the shared catalogue; the curated
 NAO scenario lives in `nao_neuroworld.wbt` and uses

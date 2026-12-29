@@ -61,6 +61,28 @@ pub fn estimate_load_bytes(payload_bytes: u64, declared_peak_bytes: u64) -> u64 
     }
 }
 
+/// Admits building `Runner::new(net)` (a Reset, a preload's fallback) into
+/// the node's load budget now ([`LoadBudget::try_acquire_now`]), by
+/// [`crate::runner::estimate_configured_runner_bytes`]. Hold the permit
+/// until the build has replaced the runner it rebuilds. Refused: why, with
+/// the sizes.
+pub fn admit_configured_build(
+    what: &str,
+    net: &crate::config::NetworkConfig,
+    neuron_model: crate::sim::NeuronModel,
+) -> Result<LoadPermit, String> {
+    let bytes = crate::runner::estimate_configured_runner_bytes(net, neuron_model);
+    LoadBudget::node().try_acquire_now(bytes).map_err(|refused| {
+        format!(
+            "{what} refused: building its configured network ({} hidden layers of {} cells) needs about {} MB, and this node can allocate only {} MB beside what it runs and loads now",
+            net.num_hidden_layers,
+            net.num_hidden_per_layer_initial,
+            refused.bytes >> 20,
+            refused.available >> 20
+        )
+    })
+}
+
 /// A load the budget refused: its estimated peak is more than the node can
 /// still allocate for loads beside the networks it runs, with no other load
 /// running. Waiting would not help while those networks run, and starting
@@ -127,6 +149,22 @@ fn idle_capacity_now() -> u64 {
     usable_headroom_now().unwrap_or(0)
 }
 
+/// What a load is for, in the order a node's budget serves the loads
+/// waiting for it (M0d): owner restores of a protected network, other
+/// owner restores, then warm copies. Within a class, loads keep their place
+/// in line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LoadClass {
+    /// An owner load of a protected network (`NM_PLACEMENT_PROTECTED_NETWORKS`,
+    /// [`crate::node_sharing`]).
+    ProtectedOwner,
+    /// An owner load of any other network.
+    #[default]
+    Owner,
+    /// A warm (backup-only) copy.
+    WarmCopy,
+}
+
 /// A waiting load's place in line: when it first asked (kept across a
 /// retry of the same load), then its ticket.
 type Place = (Instant, u64);
@@ -146,9 +184,31 @@ struct BudgetState {
     /// Network -> (load fingerprint, first asked) of loads not yet done, so
     /// a load retried after a failed fetch keeps its place.
     seniority: HashMap<String, (u64, Instant)>,
+    /// The class of each waiting load not of the default class
+    /// ([`LoadClass::Owner`]).
+    classes: HashMap<Place, LoadClass>,
+    /// Owner loads (of a protected network or not) running.
+    owners_running: usize,
 }
 
 impl BudgetState {
+    fn class_of(&self, place: &Place) -> LoadClass {
+        self.classes.get(place).copied().unwrap_or_default()
+    }
+
+    /// Where a waiting load stands in line: its class first, then its place.
+    fn rank(&self, place: Place) -> (LoadClass, Place) {
+        (self.class_of(&place), place)
+    }
+
+    /// The waiting load served next when nothing else loads.
+    fn front(&self) -> Option<Place> {
+        self.waiting
+            .keys()
+            .copied()
+            .min_by_key(|place| self.rank(*place))
+    }
+
     /// Whether the load at `place` may start now. `usable_now` is what may
     /// still be allocated without reaching the Warn band, as of now. It
     /// already counts the runners finished loads left resident, which the
@@ -166,12 +226,25 @@ impl BudgetState {
         now: Instant,
         networks_running: usize,
     ) -> Admission {
+        // A warm copy starts only when no owner load is waiting or running
+        // (M0d): an owner restore is a network coming back, a warm copy
+        // only redundancy.
+        if self.class_of(&place) == LoadClass::WarmCopy
+            && (self.owners_running > 0
+                || self
+                    .waiting
+                    .keys()
+                    .any(|other| self.class_of(other) != LoadClass::WarmCopy))
+        {
+            return Admission::Wait;
+        }
         let capacity =
             usable_now.map_or(self.idle_capacity, |usable| self.idle_capacity.min(usable));
         if self.running == 0 {
-            // Nothing else is loading: the oldest waiting load is judged,
-            // and only it, so younger loads cannot keep overtaking it.
-            if self.waiting.keys().next() != Some(&place) {
+            // Nothing else is loading: the first waiting load of the highest
+            // class is judged, and only it, so loads behind it cannot keep
+            // overtaking it.
+            if self.front() != Some(place) {
                 return Admission::Wait;
             }
             // An oversize load starts only on a node that runs no network
@@ -186,10 +259,11 @@ impl BudgetState {
         if self.in_use.saturating_add(bytes) > capacity {
             return Admission::Wait;
         }
-        // A starved load that cannot fit beside the running ones holds back
-        // later loads until it has started.
+        // A starved load ahead of it in line that cannot fit beside the
+        // running ones holds it back until it has started.
+        let rank = self.rank(place);
         if self.waiting.iter().any(|(other, other_bytes)| {
-            *other < place
+            self.rank(*other) < rank
                 && now.saturating_duration_since(other.0) >= STARVATION_AFTER
                 && self.in_use.saturating_add(*other_bytes) > capacity
         }) {
@@ -216,6 +290,8 @@ pub struct LoadPermit {
     /// The load's network, when it keeps its place across retries.
     seniority: Option<String>,
     loaded: bool,
+    /// An owner load (counted in `owners_running` while it runs).
+    owner: bool,
 }
 
 impl LoadPermit {
@@ -238,6 +314,9 @@ impl Drop for LoadPermit {
                 let mut state = budget.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.in_use = state.in_use.saturating_sub(self.bytes);
                 state.running = state.running.saturating_sub(1);
+                if self.owner {
+                    state.owners_running = state.owners_running.saturating_sub(1);
+                }
                 if self.loaded
                     && let Some(network_id) = self.seniority.take()
                 {
@@ -276,6 +355,7 @@ impl LoadBudget {
     }
 
     /// Waits until a load of `bytes` (its estimated peak) fits.
+    #[cfg(test)]
     pub async fn acquire(self: &Arc<Self>, bytes: u64) -> LoadPermit {
         self.acquire_for(None, bytes).await
     }
@@ -285,6 +365,7 @@ impl LoadBudget {
     /// fetch) keeps the place in line it first had, so the starvation rule
     /// still protects it. For a node that runs no network: an oversize load
     /// is never refused, it runs alone.
+    #[cfg(test)]
     pub async fn acquire_for(
         self: &Arc<Self>,
         load: Option<(&str, u64)>,
@@ -296,15 +377,51 @@ impl LoadBudget {
         }
     }
 
-    /// [`Self::acquire_for`] on a node that runs networks:
-    /// `networks_running` tells how many it runs now, asked whenever the
-    /// load is judged. A load that does not fit in what the node can still
-    /// allocate, with no other load running, is refused while the node runs
-    /// a network: it would risk them (the network it reloads included,
-    /// whose running copy stays alive through the build).
+    /// Waits until a load of `bytes` and `class` fits; never refused, as
+    /// for a node that runs no network. For a node-local load: a warm
+    /// copy's refresh from a backup.
+    pub async fn acquire_as(self: &Arc<Self>, class: LoadClass, bytes: u64) -> LoadPermit {
+        match self
+            .acquire_classed(None, class, bytes, || async { 0 })
+            .await
+        {
+            Ok(permit) => permit,
+            Err(_) => unreachable!("a node that runs no network refuses no load"),
+        }
+    }
+
+    /// [`Self::acquire_classed`] for an owner load.
+    #[cfg(test)]
     pub async fn acquire_beside<F, Fut>(
         self: &Arc<Self>,
         load: Option<(&str, u64)>,
+        bytes: u64,
+        networks_running: F,
+    ) -> Result<LoadPermit, LoadRefused>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = usize>,
+    {
+        self.acquire_classed(load, LoadClass::Owner, bytes, networks_running)
+            .await
+    }
+
+    /// Waits until a load of `bytes` (its estimated peak) and `class` fits,
+    /// on a node that runs networks. `load`: the network and the load
+    /// fingerprint, so a retried load keeps its first place in line.
+    /// `networks_running` tells how many networks the node runs now, asked
+    /// whenever the load is judged. A load that does not fit in what the
+    /// node can still allocate, with no other load running, is refused while
+    /// the node runs a network: it would risk them (the network it reloads
+    /// included, whose running copy stays alive through the build).
+    ///
+    /// Waiting loads are served by class, then in line ([`LoadClass`]), and
+    /// a warm copy waits while an owner load waits or runs. A load already
+    /// running is never paused or stopped for another.
+    pub async fn acquire_classed<F, Fut>(
+        self: &Arc<Self>,
+        load: Option<(&str, u64)>,
+        class: LoadClass,
         bytes: u64,
         mut networks_running: F,
     ) -> Result<LoadPermit, LoadRefused>
@@ -320,8 +437,10 @@ impl LoadBudget {
                 waited: Duration::ZERO,
                 seniority: None,
                 loaded: false,
+                owner: false,
             });
         }
+        let owner = class != LoadClass::WarmCopy;
         let place = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state
@@ -344,6 +463,9 @@ impl LoadBudget {
             let place = (since, state.next_ticket);
             state.next_ticket += 1;
             state.waiting.insert(place, bytes);
+            if class != LoadClass::default() {
+                state.classes.insert(place, class);
+            }
             place
         };
         // Removes the place if this future is dropped while it waits.
@@ -351,12 +473,10 @@ impl LoadBudget {
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
                 if !self.2 {
-                    self.0
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .waiting
-                        .remove(&self.1);
+                    let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.waiting.remove(&self.1);
+                    state.classes.remove(&self.1);
+                    drop(state);
                     self.0.changed.notify_waiters();
                 }
             }
@@ -377,8 +497,12 @@ impl LoadBudget {
                 match state.admits(place, bytes, usable_now, Instant::now(), networks) {
                     Admission::Start => {
                         state.waiting.remove(&place);
+                        state.classes.remove(&place);
                         state.in_use = state.in_use.saturating_add(bytes);
                         state.running += 1;
+                        if owner {
+                            state.owners_running += 1;
+                        }
                         waiting.2 = true;
                         drop(state);
                         // The others look again: one may now fit beside this.
@@ -389,10 +513,12 @@ impl LoadBudget {
                             waited: started.elapsed(),
                             seniority: load.map(|(network_id, _)| network_id.to_owned()),
                             loaded: false,
+                            owner,
                         });
                     }
                     Admission::Refuse(available) => {
                         state.waiting.remove(&place);
+                        state.classes.remove(&place);
                         waiting.2 = true;
                         drop(state);
                         // The loads behind it look again.
@@ -412,6 +538,68 @@ impl LoadBudget {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
+    }
+
+    /// Takes `bytes` now if they fit beside the loads running, without
+    /// waiting: for a build that runs under a network's lock (a Reset), which
+    /// must not wait for loads. Unlike [`Self::acquire_beside`], an oversize
+    /// build is refused even on a node that runs no network: it is a
+    /// fallback or a control action, never the node's only way to run.
+    ///
+    /// It never overtakes the loads that come first in line: the room of a
+    /// starved load (waiting [`STARVATION_AFTER`]), and with no load running
+    /// that of the oldest waiting one (the next to start), is kept for them.
+    /// That room is kept even for a waiting load that will itself be
+    /// refused (larger than the node can give it) until it is judged, at
+    /// its next look (when a load ends, or within 5 s): a Reset in that
+    /// window is refused, and can be sent again. Accepted: judging the
+    /// waiter's own admission here would duplicate `acquire_beside`'s rules
+    /// under this lock.
+    pub fn try_acquire_now(self: &Arc<Self>, bytes: u64) -> Result<LoadPermit, LoadRefused> {
+        // Not a load in line (M0d's owner count is of those): it runs at
+        // once or is refused.
+        let permit = |budget: Option<Arc<LoadBudget>>, bytes: u64| LoadPermit {
+            budget,
+            bytes,
+            waited: Duration::ZERO,
+            seniority: None,
+            loaded: false,
+            owner: false,
+        };
+        if bytes <= SMALL_LOAD_BYTES {
+            return Ok(permit(None, 0));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running == 0 {
+            state.idle_capacity = (self.idle_capacity)();
+        }
+        let usable_now = (self.usable_now)();
+        let capacity = usable_now.map_or(state.idle_capacity, |usable| {
+            state.idle_capacity.min(usable)
+        });
+        let known = usable_now.is_some() || state.idle_capacity > 0;
+        let now = Instant::now();
+        let oldest = state.waiting.keys().next().copied();
+        let reserved = state
+            .waiting
+            .iter()
+            .filter(|(place, _)| {
+                now.saturating_duration_since(place.0) >= STARVATION_AFTER
+                    || (state.running == 0 && Some(**place) == oldest)
+            })
+            .fold(0u64, |sum, (_, waiting)| sum.saturating_add(*waiting));
+        let committed = state.in_use.saturating_add(reserved);
+        if known && committed.saturating_add(bytes) > capacity {
+            return Err(LoadRefused {
+                bytes,
+                available: capacity.saturating_sub(committed),
+                networks_running: 0,
+            });
+        }
+        state.in_use = state.in_use.saturating_add(bytes);
+        state.running += 1;
+        drop(state);
+        Ok(permit(Some(Arc::clone(self)), bytes))
     }
 
     /// (bytes in use, loads running, loads waiting).
@@ -559,20 +747,44 @@ fn import_threads() -> usize {
 /// never waits for another load's threads (a small load would otherwise
 /// queue behind a large import again), and on a node with N cores ten loads
 /// at once hold N/2 + 9 threads, not ten pools of N/2.
+///
+/// Warm-copy imports (M0d):
+/// - While an owner import runs, a warm-copy import that starts gets at most
+///   a quarter of the share.
+/// - An owner import counts the threads warm-copy imports hold up to that
+///   quarter: a warm import that started first, alone, with the whole share
+///   leaves an owner restore three quarters of it, not one thread, and the
+///   threads held stay under 1.75 times the share until it ends.
+/// - The threads of an import already running never change.
 pub struct ImportThreadShare {
     total: usize,
-    held: AtomicUsize,
+    held: Mutex<HeldThreads>,
+}
+
+#[derive(Default)]
+struct HeldThreads {
+    /// Threads every import holds, and those owner imports hold.
+    all: usize,
+    owners: usize,
+    /// Owner imports running.
+    owner_imports: usize,
 }
 
 /// Threads taken from an [`ImportThreadShare`]; given back when dropped.
 struct ImportThreads<'a> {
     share: &'a ImportThreadShare,
     threads: usize,
+    owner: bool,
 }
 
 impl Drop for ImportThreads<'_> {
     fn drop(&mut self) {
-        self.share.held.fetch_sub(self.threads, Ordering::SeqCst);
+        let mut held = self.share.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.all = held.all.saturating_sub(self.threads);
+        if self.owner {
+            held.owners = held.owners.saturating_sub(self.threads);
+            held.owner_imports = held.owner_imports.saturating_sub(1);
+        }
     }
 }
 
@@ -580,7 +792,7 @@ impl ImportThreadShare {
     pub fn new(total: usize) -> Self {
         Self {
             total: total.max(1),
-            held: AtomicUsize::new(0),
+            held: Mutex::new(HeldThreads::default()),
         }
     }
 
@@ -593,28 +805,37 @@ impl ImportThreadShare {
     /// Threads the node's loads hold now.
     #[cfg(test)]
     fn held(&self) -> usize {
-        self.held.load(Ordering::SeqCst)
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).all
     }
 
-    fn take(&self, want: usize) -> ImportThreads<'_> {
-        let want = want.max(1);
-        let mut held = self.held.load(Ordering::SeqCst);
-        loop {
-            let threads = want.min(self.total.saturating_sub(held)).max(1);
-            match self.held.compare_exchange_weak(
-                held,
-                held + threads,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    return ImportThreads {
-                        share: self,
-                        threads,
-                    };
-                }
-                Err(now) => held = now,
-            }
+    fn take(&self, want: usize, class: LoadClass) -> ImportThreads<'_> {
+        let owner = class != LoadClass::WarmCopy;
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let quarter = (self.total / 4).max(1);
+        let threads = if owner {
+            let warm = held.all.saturating_sub(held.owners);
+            want.min(
+                self.total
+                    .saturating_sub(held.owners)
+                    .saturating_sub(warm.min(quarter)),
+            )
+        } else {
+            let cap = match held.owner_imports {
+                0 => self.total,
+                _ => quarter,
+            };
+            want.min(cap).min(self.total.saturating_sub(held.all))
+        }
+        .max(1);
+        held.all += threads;
+        if owner {
+            held.owners += threads;
+            held.owner_imports += 1;
+        }
+        ImportThreads {
+            share: self,
+            threads,
+            owner,
         }
     }
 
@@ -622,7 +843,17 @@ impl ImportThreadShare {
     /// threads it gets from this share (`want` at most, at least one), and
     /// blocks until it returns.
     pub fn run<R: Send>(&self, want: usize, work: impl FnOnce() -> R + Send) -> R {
-        let threads = self.take(want);
+        self.run_as(LoadClass::Owner, want, work)
+    }
+
+    /// [`Self::run`] for an import of `class`.
+    pub fn run_as<R: Send>(
+        &self,
+        class: LoadClass,
+        want: usize,
+        work: impl FnOnce() -> R + Send,
+    ) -> R {
+        let threads = self.take(want, class);
         run_on_own_pool(threads.threads, work)
     }
 }
@@ -697,7 +928,19 @@ pub fn run_import<R: Send>(work: impl FnOnce() -> R + Send) -> R {
 pub async fn run_background<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || ImportThreadShare::node().run(import_threads(), work)).await
+    run_background_as(LoadClass::Owner, work).await
+}
+
+/// [`run_background`] for the import of a load of `class`
+/// ([`ImportThreadShare::run_as`]).
+pub async fn run_background_as<R: Send + 'static>(
+    class: LoadClass,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        ImportThreadShare::node().run_as(class, import_threads(), work)
+    })
+    .await
 }
 
 /// Tells the node's command loop that a network's load finished, however
@@ -924,6 +1167,50 @@ mod tests {
             .expect("starts after the oversize load")
             .unwrap();
         drop(next);
+    }
+
+    /// Second review of the stack, finding 9: a build admitted now (a
+    /// Reset, a preload's fallback) must not take the room a load that has
+    /// waited its turn is about to start in.
+    #[test]
+    fn a_build_taken_now_does_not_overtake_the_loads_first_in_line() {
+        let budget = LoadBudget::with_capacity(|| 4000 * MB);
+        let starved = (
+            Instant::now() - STARVATION_AFTER - Duration::from_secs(1),
+            1,
+        );
+        budget
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .insert(starved, 3000 * MB);
+        let refused = budget
+            .try_acquire_now(1500 * MB)
+            .err()
+            .expect("the starved load's 3000 MB is kept for it");
+        assert_eq!(refused.available, 1000 * MB);
+        let fits = budget.try_acquire_now(1000 * MB).expect("fits beside it");
+        assert_eq!(budget.usage(), (1000 * MB, 1, 1));
+        drop(fits);
+
+        // Nothing running: the oldest waiting load starts next, starved or
+        // not, and its room is kept too.
+        let mut state = budget.state.lock().unwrap();
+        state.waiting.clear();
+        state.waiting.insert((Instant::now(), 2), 3600 * MB);
+        drop(state);
+        assert_eq!(
+            budget
+                .try_acquire_now(600 * MB)
+                .err()
+                .expect("next in line")
+                .available,
+            400 * MB
+        );
+        budget.state.lock().unwrap().waiting.clear();
+        drop(budget.try_acquire_now(600 * MB).expect("no one in line"));
+        assert_eq!(budget.usage(), (0, 0, 0), "permits given back");
     }
 
     #[test]
@@ -1394,6 +1681,227 @@ mod tests {
         // Alone, a load gets what it asks for.
         #[cfg(feature = "parallel")]
         assert_eq!(share.run(4, rayon::current_num_threads), 4);
+    }
+
+    /// M0d (22 Dec 2026): after qc04's upgrade, its layer 0 owner restore
+    /// ran 52 min beside a tenant warm-copy import, and BANC's owner load
+    /// waited 3,050 s behind them. Owner restores go first: one queued after
+    /// a warm copy starts before it, and the warm copy waits while it runs
+    /// even where it would fit beside it.
+    #[tokio::test]
+    async fn an_owner_restore_queued_after_a_warm_copy_starts_first() {
+        let budget = LoadBudget::with_capacity(|| 2000 * MB);
+        let running = budget.acquire(1500 * MB).await;
+        let warm = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                budget
+                    .acquire_classed(
+                        Some(("tenant", 1)),
+                        LoadClass::WarmCopy,
+                        600 * MB,
+                        || async { 1 },
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let owner = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                budget
+                    .acquire_classed(Some(("banc", 2)), LoadClass::Owner, 600 * MB, || async {
+                        1
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(budget.usage(), (1500 * MB, 1, 2));
+        drop(running);
+        let owner = tokio::time::timeout(Duration::from_secs(1), owner)
+            .await
+            .expect("the owner restore starts first")
+            .unwrap()
+            .expect("admitted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !warm.is_finished(),
+            "the warm copy waits while an owner restore runs, though it would fit"
+        );
+        drop(owner);
+        let warm = tokio::time::timeout(Duration::from_secs(1), warm)
+            .await
+            .expect("then the warm copy starts")
+            .unwrap()
+            .expect("admitted");
+        drop(warm);
+    }
+
+    #[tokio::test]
+    async fn a_protected_owner_restore_goes_before_other_owner_restores() {
+        let budget = LoadBudget::with_capacity(|| 1000 * MB);
+        let running = budget.acquire(800 * MB).await;
+        let owner = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                budget
+                    .acquire_classed(Some(("banc", 1)), LoadClass::Owner, 600 * MB, || async {
+                        1
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let protected = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                budget
+                    .acquire_classed(
+                        Some(("shared", 2)),
+                        LoadClass::ProtectedOwner,
+                        600 * MB,
+                        || async { 1 },
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(running);
+        let protected = tokio::time::timeout(Duration::from_secs(1), protected)
+            .await
+            .expect("the protected network's restore starts first")
+            .unwrap()
+            .expect("admitted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!owner.is_finished(), "does not fit beside it: waits");
+        drop(protected);
+        let owner = tokio::time::timeout(Duration::from_secs(1), owner)
+            .await
+            .expect("then the other owner restore")
+            .unwrap()
+            .expect("admitted");
+        drop(owner);
+    }
+
+    /// Priority changes only the order of waiting loads and the threads a
+    /// starting import gets: a warm import already running keeps its permit
+    /// and its threads when an owner restore arrives.
+    #[tokio::test]
+    async fn a_running_warm_import_is_never_paused_or_aborted() {
+        let budget = LoadBudget::with_capacity(|| 1000 * MB);
+        let warm = budget
+            .acquire_classed(
+                Some(("tenant", 1)),
+                LoadClass::WarmCopy,
+                600 * MB,
+                || async { 1 },
+            )
+            .await
+            .expect("admitted alone");
+        let owner = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                budget
+                    .acquire_classed(Some(("banc", 2)), LoadClass::Owner, 600 * MB, || async {
+                        1
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            budget.usage(),
+            (600 * MB, 1, 1),
+            "the warm load keeps its permit; the owner waits for room"
+        );
+        assert!(!owner.is_finished());
+        // Its import keeps the threads it started with.
+        let share = Arc::new(ImportThreadShare::new(8));
+        let (started, release) = (
+            Arc::new(std::sync::Barrier::new(2)),
+            Arc::new(std::sync::Barrier::new(2)),
+        );
+        let warm_import = std::thread::spawn({
+            let (share, started, release) = (
+                Arc::clone(&share),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            move || {
+                share.run_as(LoadClass::WarmCopy, 8, move || {
+                    started.wait();
+                    release.wait();
+                    #[cfg(feature = "parallel")]
+                    return rayon::current_num_threads();
+                    #[cfg(not(feature = "parallel"))]
+                    8
+                })
+            }
+        });
+        started.wait();
+        #[cfg(feature = "parallel")]
+        assert_eq!(
+            share.run_as(LoadClass::Owner, 8, rayon::current_num_threads),
+            6,
+            "an owner import beside it gets three quarters of the share, not the one thread left"
+        );
+        release.wait();
+        assert_eq!(
+            warm_import.join().unwrap(),
+            8,
+            "the warm import kept its threads"
+        );
+        assert_eq!(share.held(), 0);
+        drop(warm);
+        let owner = tokio::time::timeout(Duration::from_secs(1), owner)
+            .await
+            .expect("starts when the warm load ends")
+            .unwrap()
+            .expect("admitted");
+        drop(owner);
+    }
+
+    /// While an owner restore imports, a warm-copy import starting beside it
+    /// takes at most a quarter of the node's import threads, so the owner
+    /// restore keeps most of the CPU and finishes first.
+    #[test]
+    fn a_warm_import_beside_an_owner_restore_gets_a_quarter_of_the_threads() {
+        let share = Arc::new(ImportThreadShare::new(8));
+        let (started, release) = (
+            Arc::new(std::sync::Barrier::new(2)),
+            Arc::new(std::sync::Barrier::new(2)),
+        );
+        let owner = std::thread::spawn({
+            let (share, started, release) = (
+                Arc::clone(&share),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            move || {
+                // It asks for half the share, as with NM_IMPORT_THREADS=4.
+                share.run_as(LoadClass::ProtectedOwner, 4, move || {
+                    started.wait();
+                    release.wait();
+                })
+            }
+        });
+        started.wait();
+        #[cfg(feature = "parallel")]
+        assert_eq!(
+            share.run_as(LoadClass::WarmCopy, 8, rayon::current_num_threads),
+            2,
+            "a quarter of the share while the owner restore runs, not the 4 left"
+        );
+        release.wait();
+        owner.join().unwrap();
+        #[cfg(feature = "parallel")]
+        assert_eq!(
+            share.run_as(LoadClass::WarmCopy, 8, rayon::current_num_threads),
+            8,
+            "alone, a warm import gets the whole share"
+        );
+        assert_eq!(share.held(), 0);
     }
 
     #[test]

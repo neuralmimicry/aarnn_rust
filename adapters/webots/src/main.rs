@@ -124,6 +124,13 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 fn normal(v: f64, r: [f64; 2]) -> f64 {
     ((v - r[0]) / (r[1] - r[0])).clamp(0., 1.)
 }
+/// Engine named in traces and results. Webots exports WEBOTS_VERSION (for
+/// example "R2027a") to every controller it starts.
+fn physics_label() -> String {
+    let version = std::env::var("WEBOTS_VERSION").unwrap_or_default();
+    let version = Some(version.trim()).filter(|v| !v.is_empty());
+    format!("Webots {} (ODE)", version.unwrap_or("R2027a"))
+}
 fn main() -> Result<(), String> {
     let path = std::env::args()
         .nth(1)
@@ -462,7 +469,7 @@ fn main() -> Result<(), String> {
                     .open(&path)
                     .map_err(|e| format!("trace {}: {e}", path.display()))?,
             );
-            let header = json!({"schema":"aarnn-webots-trace-v1","physics":"Webots R2025a (ODE)","instance_id":config.instance_id,"profile":model.profile_id,"brain_id":config.binding.as_ref().map(|b|&b.brain_id),"model_digest":model.digest,"io_digest":model.io.digest,"body_count":trace_nodes.len()+1,"actuated_joints":model.actuators.iter().map(|a|&a.joint).collect::<Vec<_>>(),"sensor_names":model.io.sensors.iter().map(|s|&s.name).collect::<Vec<_>>(),"output_names":model.io.output_names,"legacy_proxies":proxies,"lockstep":config.lockstep,"trace_every_steps":config.trace_every,"scope":"read-only physics/IO observation; no production commit or effect authority"});
+            let header = json!({"schema":"aarnn-webots-trace-v1","physics":physics_label(),"instance_id":config.instance_id,"profile":model.profile_id,"brain_id":config.binding.as_ref().map(|b|&b.brain_id),"model_digest":model.digest,"io_digest":model.io.digest,"body_count":trace_nodes.len()+1,"actuated_joints":model.actuators.iter().map(|a|&a.joint).collect::<Vec<_>>(),"sensor_names":model.io.sensors.iter().map(|s|&s.name).collect::<Vec<_>>(),"output_names":model.io.output_names,"legacy_proxies":proxies,"lockstep":config.lockstep,"trace_every_steps":config.trace_every,"scope":"read-only physics/IO observation; no production commit or effect authority"});
             writeln!(writer, "{header}").map_err(|e| e.to_string())?;
             Some((path, writer, 0u64))
         }
@@ -905,7 +912,7 @@ fn main() -> Result<(), String> {
     let transport = client.as_ref().map(Client::status);
     client.take();
     let final_root = engine.body(root)?.0;
-    let result = json!({"schema_version":1,"status":if outcome.is_ok()&&transport.as_ref().is_none_or(|s|s.fault.is_none()){"pass"}else{"fail"},"scope":"native articulated physics and optional AER1 reference; no learned task/production commitment/parity claim","profile":model.profile_id,"instance_id":config.instance_id,"brain_id":config.binding.as_ref().map(|b|&b.brain_id),"model_digest":model.digest,"io_digest":model.io.digest,"steps":step,"reset_epoch":reset_epoch,"disarmed_at_stop":true,"npc_policy":aarnn_embodiment::npc::POLICY,"npc_steps":actuation.npc_steps,"controller_mode":if actuation.npc_control{"programmed-NPC"}else if config.diagnostic.is_some(){"diagnostic-mechanics"}else if config.binding.is_some(){"AER1-reference-untrained"}else{"silent-mechanics"},"initial_root":initial_root,"final_root":final_root,"initial_joints":initial_q,"final_joints":final_q,"sensor_values":sensors,"transport":transport,"applied":actuation.applied,"active_steps":active_steps,"expired":actuation.expired,"energy_J":if crow{Some(energy)}else{None},"elapsed_s":start.elapsed().as_secs_f64(),"error":outcome.as_ref().err(),"physics":"Webots R2025a (ODE)","time_s":step as f64*0.002,"lockstep":config.lockstep,"legacy_proxies":proxies,"camera_unavailable":camera_unavailable,"trace":trace.as_mut().map(|(path,writer,records)|json!({"path":path,"records":records,"flush_error":writer.flush().err().map(|e|e.to_string())}))});
+    let result = json!({"schema_version":1,"status":if outcome.is_ok()&&transport.as_ref().is_none_or(|s|s.fault.is_none()){"pass"}else{"fail"},"scope":"native articulated physics and optional AER1 reference; no learned task/production commitment/parity claim","profile":model.profile_id,"instance_id":config.instance_id,"brain_id":config.binding.as_ref().map(|b|&b.brain_id),"model_digest":model.digest,"io_digest":model.io.digest,"steps":step,"reset_epoch":reset_epoch,"disarmed_at_stop":true,"npc_policy":aarnn_embodiment::npc::POLICY,"npc_steps":actuation.npc_steps,"controller_mode":if actuation.npc_control{"programmed-NPC"}else if config.diagnostic.is_some(){"diagnostic-mechanics"}else if config.binding.is_some(){"AER1-reference-untrained"}else{"silent-mechanics"},"initial_root":initial_root,"final_root":final_root,"initial_joints":initial_q,"final_joints":final_q,"sensor_values":sensors,"transport":transport,"applied":actuation.applied,"active_steps":active_steps,"expired":actuation.expired,"energy_J":if crow{Some(energy)}else{None},"elapsed_s":start.elapsed().as_secs_f64(),"error":outcome.as_ref().err(),"physics":physics_label(),"time_s":step as f64*0.002,"lockstep":config.lockstep,"legacy_proxies":proxies,"camera_unavailable":camera_unavailable,"trace":trace.as_mut().map(|(path,writer,records)|json!({"path":path,"records":records,"flush_error":writer.flush().err().map(|e|e.to_string())}))});
     if let Some(parent) = config.output.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

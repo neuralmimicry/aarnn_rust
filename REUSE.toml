@@ -93,3 +93,10 @@ path = [
 precedence = "aggregate"
 SPDX-FileCopyrightText = "masterkiga"
 SPDX-License-Identifier = "MIT"
+
+# Agent integrations: Claude plugin, marketplace manifest and repository skills.
+[[annotations]]
+path = [".claude-plugin/**", ".claude/skills/**", "integrations/claude-plugin/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "masterkiga"
+SPDX-License-Identifier = "MIT"

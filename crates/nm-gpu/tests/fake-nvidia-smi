@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# The fake `nvidia-smi` of tests/cli.rs. It replays the files in
+# $FAKE_SMI_DIR, which each test's fixture writes, and appends its arguments
+# to $FAKE_SMI_DIR/calls. Checked in, not written by the tests: an executable
+# a test writes can be held open for writing by a process another test thread
+# forks at that moment, and nm-gpu's exec of it then fails with ETXTBSY.
+d="$FAKE_SMI_DIR"
+echo "$*" >> "$d/calls"
+if [ -f "$d/sleep" ]; then sleep 10; fi
+if [ -f "$d/fail" ]; then cat "$d/fail"; exit 18; fi
+for a in "$@"; do
+  case "$a" in
+    --query-compute-apps=*) cat "$d/apps"; exit 0;;
+    --query-gpu=uuid,utilization.gpu) cat "$d/util"; exit 0;;
+    --query-gpu=*) cat "$d/gpus"; exit 0;;
+    pmon) cat "$d/pmon" 2>/dev/null; exit 0;;
+    -q) if [ -f "$d/xml" ]; then cat "$d/xml"; exit 0; fi; exit 6;;
+  esac
+done
+exit 1

@@ -1,8 +1,8 @@
-#VRML_SIM R2025a utf8
+#VRML_SIM R2027a utf8
 
-EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"
-EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
-EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/floors/protos/RectangleArena.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/backgrounds/protos/TexturedBackground.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/floors/protos/RectangleArena.proto"
 EXTERNPROTO "../protos/CelegansRobot.proto"
 
 WorldInfo {
@@ -36,22 +36,22 @@ TexturedBackground {
 }
 TexturedBackgroundLight {
   texture "noon_cloudy_countryside"
-  luminosity 0.62
+  luminosity 1.1532
 }
 # Soft directional key light — no visible glare orb, casts crisp shadows.
 DirectionalLight {
   color 1.0 0.96 0.88
   direction -0.38 -0.28 -0.88
-  intensity 1.05
+  intensity 1.1025
   castShadows TRUE
 }
 
 # Shared habitat agar; content 4d0d506e80f146acf04e34ee781f67ab465c6d1f336b73c799bc3e3904a6b2d8
-Solid { name "nm_agar_substrate" translation 0.000000 0.000000 -0.050625 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.36 0.42 0.26 roughness 0.65 metalness 0  } geometry Box { size 4.050000 4.050000 0.101250 } } ] } ] boundingObject Box { size 4.050000 4.050000 0.101250 } }
-Solid { name "nm_agar_rim_0" translation 0.000000 2.025000 0.121500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 4.050000 0.050625 0.243000 } } ] } ] boundingObject Box { size 4.050000 0.050625 0.243000 } }
-Solid { name "nm_agar_rim_1" translation 0.000000 -2.025000 0.070875 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 4.050000 0.050625 0.141750 } } ] } ] boundingObject Box { size 4.050000 0.050625 0.141750 } }
-Solid { name "nm_agar_rim_2" translation 2.025000 0.000000 0.121500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 0.050625 4.050000 0.243000 } } ] } ] boundingObject Box { size 0.050625 4.050000 0.243000 } }
-Solid { name "nm_agar_rim_3" translation -2.025000 0.000000 0.121500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 0.050625 4.050000 0.243000 } } ] } ] boundingObject Box { size 0.050625 4.050000 0.243000 } }
+Solid { name "nm_agar_substrate" translation 0.000000 0.000000 -0.050625 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.36 0.42 0.26 roughness 0.65 metalness 0  } geometry Box { size 4.050000 4.050000 0.101250 } } ] } ] boundingObject Box { size 4.050000 4.050000 0.101250 } }
+Solid { name "nm_agar_rim_0" translation 0.000000 2.025000 0.121500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 4.050000 0.050625 0.243000 } } ] } ] boundingObject Box { size 4.050000 0.050625 0.243000 } }
+Solid { name "nm_agar_rim_1" translation 0.000000 -2.025000 0.070875 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 4.050000 0.050625 0.141750 } } ] } ] boundingObject Box { size 4.050000 0.050625 0.141750 } }
+Solid { name "nm_agar_rim_2" translation 2.025000 0.000000 0.121500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 0.050625 4.050000 0.243000 } } ] } ] boundingObject Box { size 0.050625 4.050000 0.243000 } }
+Solid { name "nm_agar_rim_3" translation -2.025000 0.000000 0.121500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.42 0.5 0.47 roughness 0.65 metalness 0  } geometry Box { size 0.050625 4.050000 0.243000 } } ] } ] boundingObject Box { size 0.050625 4.050000 0.243000 } }
 Solid { name "nm_agar_grain_00" translation -1.863000 -1.863000 0.006075 rotation 0 0 1 0.000000 children [ Transform { scale 0.030375 0.022275 0.012150 children [ Shape { appearance PBRAppearance { baseColor 0.31679999999999997 0.3696 0.2288 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_agar_grain_01" translation -0.498030 0.343660 0.006075 rotation 0 0 1 0.000000 children [ Transform { scale 0.030375 0.022275 0.012150 children [ Shape { appearance PBRAppearance { baseColor 0.3312 0.3864 0.23920000000000002 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_agar_grain_02" translation 0.866941 -1.175680 0.006075 rotation 0 0 1 0.000000 children [ Transform { scale 0.030375 0.022275 0.012150 children [ Shape { appearance PBRAppearance { baseColor 0.34559999999999996 0.40319999999999995 0.2496 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
@@ -150,35 +150,35 @@ Solid { name "nm_agar_colony_2_9" translation 0.341728 -1.248332 0.038475 rotati
 Solid { name "nm_agar_colony_2_10" translation 0.585367 -1.485332 0.038475 rotation 0 0 1 0.000000 children [ Transform { scale 0.054675 0.034425 0.020250 children [ Shape { appearance PBRAppearance { baseColor 0.75 0.77 0.35 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_agar_colony_2_11" translation 0.564610 -1.130211 0.038475 rotation 0 0 1 0.000000 children [ Transform { scale 0.054675 0.034425 0.020250 children [ Shape { appearance PBRAppearance { baseColor 0.75 0.77 0.35 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
 Solid { name "nm_agar_colony_2_12" translation 0.330661 -1.417998 0.038475 rotation 0 0 1 0.000000 children [ Transform { scale 0.054675 0.034425 0.020250 children [ Shape { appearance PBRAppearance { baseColor 0.75 0.77 0.35 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_agar_warm_patch" translation -1.458000 1.053000 0.016200 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.72 0.35 0.2 roughness 0.65 metalness 0  } geometry Box { size 0.607500 0.708750 0.024300 } } ] } ]  }
+Solid { name "nm_agar_warm_patch" translation -1.458000 1.053000 0.016200 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.72 0.35 0.2 roughness 0.65 metalness 0  } geometry Box { size 0.607500 0.708750 0.024300 } } ] } ]  }
 Solid { name "nm_agar_cool_moist_refuge" translation 1.417500 -0.810000 0.030375 rotation 0 0 1 0.000000 children [ Transform { scale 0.810000 0.648000 0.050625 children [ Shape { appearance PBRAppearance { baseColor 0.25 0.44 0.4 roughness 0.65 metalness 0  } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-Solid { name "nm_agar_touch_ridge_0" translation -0.708750 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_touch_ridge_1" translation -0.516375 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_touch_ridge_2" translation -0.324000 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_touch_ridge_3" translation -0.131625 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_touch_ridge_4" translation 0.060750 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_touch_ridge_5" translation 0.253125 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_touch_ridge_6" translation 0.445500 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_touch_ridge_7" translation 0.637875 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
-Solid { name "nm_agar_optic_flow_panel_0" translation -1.822500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_1" translation -1.579500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_2" translation -1.336500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_3" translation -1.093500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_4" translation -0.850500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_5" translation -0.607500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_6" translation -0.364500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_7" translation -0.121500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_8" translation 0.121500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_9" translation 0.364500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_10" translation 0.607500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_11" translation 0.850500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_12" translation 1.093500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_13" translation 1.336500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_14" translation 1.579500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
-Solid { name "nm_agar_optic_flow_panel_15" translation 1.822500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Transform { scale 1 1 1 children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_touch_ridge_0" translation -0.708750 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_touch_ridge_1" translation -0.516375 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_touch_ridge_2" translation -0.324000 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_touch_ridge_3" translation -0.131625 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_touch_ridge_4" translation 0.060750 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_touch_ridge_5" translation 0.253125 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_touch_ridge_6" translation 0.445500 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_touch_ridge_7" translation 0.637875 1.174500 0.040500 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.43 0.39 0.25 roughness 0.65 metalness 0  } geometry Box { size 0.050625 0.445500 0.070875 } } ] } ] boundingObject Box { size 0.050625 0.445500 0.070875 } }
+Solid { name "nm_agar_optic_flow_panel_0" translation -1.822500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_1" translation -1.579500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_2" translation -1.336500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_3" translation -1.093500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_4" translation -0.850500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_5" translation -0.607500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_6" translation -0.364500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_7" translation -0.121500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_8" translation 0.121500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_9" translation 0.364500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_10" translation 0.607500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_11" translation 0.850500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_12" translation 1.093500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_13" translation 1.336500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_14" translation 1.579500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.075 0.1 0.13 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
+Solid { name "nm_agar_optic_flow_panel_15" translation 1.822500 1.982475 0.133650 rotation 0 0 1 0.000000 children [ Pose { children [ Shape { appearance PBRAppearance { baseColor 0.87 0.86 0.7 roughness 0.65 metalness 0  } geometry Box { size 0.121500 0.024300 0.157950 } } ] } ]  }
 Solid { name "nm_agar_light_beacon" translation 1.478250 1.478250 0.405000 rotation 0 0 1 0.000000 children [ Transform { scale 0.151875 0.151875 0.151875 children [ Shape { appearance PBRAppearance { baseColor 0.99 0.86 0.52 roughness 0.65 metalness 0 emissiveColor 0.99 0.86 0.52 } geometry Sphere { radius 0.5 subdivision 2 } } ] } ]  }
-PointLight { location 1.47825 1.47825 0.40500 color 1 0.86 0.52 intensity 0.8 radius 6.0750 attenuation 0 0 1 }
-Transform {
+PointLight { location 1.47825 1.47825 0.40500 color 1 0.86 0.52 intensity 0.64 radius 6.0750 attenuation 0 0 1 }
+Pose {
   translation -0.5250 0.0000 0.0040
   rotation 0.000000 0.000000 1.000000 0.00000
   children [
@@ -342,7 +342,7 @@ Solid {
 PointLight {
   location -0.3050 -0.1900 0.3100
   color 1.00 0.62 0.28
-  intensity 0.55
+  intensity 0.3025
   attenuation 0 0 4.5000
   radius 1.80
   castShadows FALSE
@@ -350,7 +350,7 @@ PointLight {
 PointLight {
   location -0.5850 0.2100 0.2900
   color 0.72 0.87 1.00
-  intensity 0.42
+  intensity 0.1764
   attenuation 0 0 5.2000
   radius 1.65
   castShadows FALSE
@@ -408,7 +408,7 @@ Solid {
     mass 0.02200
   }
 }
-Transform {
+Pose {
   translation 0.5250 0.0000 0.0040
   rotation 0.000000 0.000000 1.000000 3.14159
   children [
@@ -572,7 +572,7 @@ Solid {
 PointLight {
   location 0.3050 0.1900 0.3100
   color 1.00 0.62 0.28
-  intensity 0.55
+  intensity 0.3025
   attenuation 0 0 4.5000
   radius 1.80
   castShadows FALSE
@@ -580,7 +580,7 @@ PointLight {
 PointLight {
   location 0.5850 -0.2100 0.2900
   color 0.72 0.87 1.00
-  intensity 0.42
+  intensity 0.1764
   attenuation 0 0 5.2000
   radius 1.65
   castShadows FALSE

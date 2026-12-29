@@ -1,0 +1,40 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "aarnn",
+  "version": "0.1.0",
+  "description": "Plain-English experiments on AARNN biologically detailed neural networks and embodied robots.",
+  "author": {
+    "name": "NeuralMimicry",
+    "url": "https://neuralmimicry.ai"
+  },
+  "homepage": "https://neuralmimicry.ai",
+  "repository": "https://github.com/neuralmimicry/aarnn_rust",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "NeuralMimicry AARNN",
+        "shortDescription": "Experiment on living-style neural networks",
+        "longDescription": "Describe an experiment in plain English and run it on AARNN: biologically detailed neurons that grow, prune and use neuromodulators, from single cells to imported connectomes. Connect networks to simulated bodies in Webots, MuJoCo, Isaac, Unity or Unreal, or to a real Freenove hexapod with human approval. Every run is validated and estimated first, and nothing runs until you confirm.",
+        "category": "Scientific Research",
+        "websiteURL": "https://neuralmimicry.ai",
+        "defaultPrompt": [
+          "Which AARNN networks and bodies can I use?",
+          "Plot the F-I curve of a fast-spiking interneuron from rheobase to three times rheobase.",
+          "Drive the fly's sugar neurons at 50 and 150 Hz and see if MN9 fires."
+        ]
+      },
+      "onboardingSkill": "./skills/connect-neuralmimicry/SKILL.md",
+      "review": {
+        "prompts": [
+          "Which AARNN account am I connected to?",
+          "Estimate the cost of an IV curve on a regular-spiking cell, but do not run it.",
+          "Grow a C. elegans network for 10 minutes then test chemotaxis in MuJoCo."
+        ]
+      },
+      "publication": {
+        "release_notes": "First preview: AARNN experiment tools over a local MCP server, with skills for planning, scans, imports, morphology, analysis and embodied experiments."
+      }
+    }
+  }
+}

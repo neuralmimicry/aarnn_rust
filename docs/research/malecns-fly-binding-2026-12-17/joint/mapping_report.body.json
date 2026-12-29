@@ -1,0 +1,750 @@
+{
+ "schema": "aarnn-sonata-mapping-v1",
+ "counts": {
+  "chemical_rows": 11360006,
+  "electrical_rows": 0,
+  "hidden": 12000,
+  "outputs": 48,
+  "sensory": 424,
+  "stimulus_channels": 0,
+  "synapses": 11360006,
+  "unsigned_rows_defaulted_excitatory": 0,
+  "w_gap_entries": 0,
+  "w_hh_rec_entries": 1594795,
+  "w_in_entries": 1562
+ },
+ "fidelity": {
+  "budget": {
+   "cores": 4,
+   "fpaa_units": 0,
+   "gpu": false,
+   "memory_bytes": 12884901888,
+   "target_step_ms": 10.0
+  },
+  "costs": [
+   {
+    "depth": 0,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 1821510656,
+    "morph": 0,
+    "step_ms": 81.41003357283282
+   },
+   {
+    "depth": 1,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 1834281984,
+    "morph": 0,
+    "step_ms": 113.4175414881771
+   },
+   {
+    "depth": 2,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 1847053312,
+    "morph": 0,
+    "step_ms": 124.36099250434451
+   },
+   {
+    "depth": 3,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 1859824640,
+    "morph": 0,
+    "step_ms": 135.30444352051194
+   },
+   {
+    "depth": 0,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 2828476856,
+    "morph": 1,
+    "step_ms": 638813.7865456654
+   },
+   {
+    "depth": 1,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 2841248184,
+    "morph": 1,
+    "step_ms": 638845.7940535808
+   },
+   {
+    "depth": 2,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 2854019512,
+    "morph": 1,
+    "step_ms": 638856.7375045969
+   },
+   {
+    "depth": 3,
+    "executable": true,
+    "fits": false,
+    "memory_bytes": 2866790840,
+    "morph": 1,
+    "step_ms": 638867.6809556131
+   }
+  ],
+  "deepest_available": [
+   3,
+   1
+  ],
+  "depth": 1,
+  "minimum_learning": [
+   1,
+   0
+  ],
+  "morph": 0,
+  "reason": "nothing fits the budget: minimum learning level (depth 1, point neurons); the runtime controller lowers depth further only if it must, and the autoscaler adds compute first"
+ },
+ "body_binding": {
+  "graph": null,
+  "groups": {
+   "input:accel": {
+    "cells": 475,
+    "channels": 3,
+    "matched": 3,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 0
+   },
+   "input:acoustic": {
+    "cells": 114,
+    "channels": 6,
+    "matched": 6,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 0
+   },
+   "input:camera": {
+    "cells": 0,
+    "channels": 384,
+    "matched": 0,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 384
+   },
+   "input:contact": {
+    "cells": 768,
+    "channels": 4,
+    "matched": 4,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 0
+   },
+   "input:gyro": {
+    "cells": 205,
+    "channels": 3,
+    "matched": 3,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 0
+   },
+   "input:range": {
+    "cells": 0,
+    "channels": 24,
+    "matched": 0,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 24
+   },
+   "output:lf": {
+    "cells": 63,
+    "channels": 8,
+    "matched": 8,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 0
+   },
+   "output:lm": {
+    "cells": 42,
+    "channels": 8,
+    "matched": 7,
+    "unmatched": 1,
+    "unmatched_labels": [
+     "720575941470212471"
+    ],
+    "virtual": 0
+   },
+   "output:lr": {
+    "cells": 49,
+    "channels": 8,
+    "matched": 7,
+    "unmatched": 1,
+    "unmatched_labels": [
+     "720575941519463278"
+    ],
+    "virtual": 0
+   },
+   "output:rf": {
+    "cells": 58,
+    "channels": 8,
+    "matched": 8,
+    "unmatched": 0,
+    "unmatched_labels": [],
+    "virtual": 0
+   },
+   "output:rm": {
+    "cells": 42,
+    "channels": 8,
+    "matched": 7,
+    "unmatched": 1,
+    "unmatched_labels": [
+     "720575941478187841"
+    ],
+    "virtual": 0
+   },
+   "output:rr": {
+    "cells": 48,
+    "channels": 8,
+    "matched": 7,
+    "unmatched": 1,
+    "unmatched_labels": [
+     "720575941525308582"
+    ],
+    "virtual": 0
+   }
+  },
+  "inputs": {
+   "channels": 424,
+   "matched": 16,
+   "unmatched": [],
+   "virtual": 408
+  },
+  "match_attributes": [],
+  "matched_channels": [
+   {
+    "basis": "159 listed nodes",
+    "direction": "input",
+    "hidden_cells": 159,
+    "label": "720575941633862331",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "158 listed nodes",
+    "direction": "input",
+    "hidden_cells": 158,
+    "label": "720575941539358613",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "158 listed nodes",
+    "direction": "input",
+    "hidden_cells": 158,
+    "label": "720575941526929485",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "69 listed nodes",
+    "direction": "input",
+    "hidden_cells": 69,
+    "label": "720575941574984861",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "68 listed nodes",
+    "direction": "input",
+    "hidden_cells": 68,
+    "label": "720575941481065635",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "68 listed nodes",
+    "direction": "input",
+    "hidden_cells": 68,
+    "label": "720575941393983382",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "300 listed nodes",
+    "direction": "input",
+    "hidden_cells": 300,
+    "label": "720575941521520307",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "242 listed nodes",
+    "direction": "input",
+    "hidden_cells": 242,
+    "label": "720575941435549582",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "109 listed nodes",
+    "direction": "input",
+    "hidden_cells": 109,
+    "label": "720575941516280922",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "117 listed nodes",
+    "direction": "input",
+    "hidden_cells": 117,
+    "label": "720575941612297958",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "21 listed nodes",
+    "direction": "input",
+    "hidden_cells": 21,
+    "label": "dros_hear_johnston_left_150Hz",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "21 listed nodes",
+    "direction": "input",
+    "hidden_cells": 21,
+    "label": "dros_hear_johnston_left_300Hz",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "20 listed nodes",
+    "direction": "input",
+    "hidden_cells": 20,
+    "label": "dros_hear_johnston_left_600Hz",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "18 listed nodes",
+    "direction": "input",
+    "hidden_cells": 18,
+    "label": "dros_hear_johnston_right_150Hz",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "17 listed nodes",
+    "direction": "input",
+    "hidden_cells": 17,
+    "label": "dros_hear_johnston_right_300Hz",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "17 listed nodes",
+    "direction": "input",
+    "hidden_cells": 17,
+    "label": "dros_hear_johnston_right_600Hz",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941552142727",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941527162905",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "8 listed nodes",
+    "direction": "output",
+    "hidden_cells": 8,
+    "label": "720575941447863316",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "11 listed nodes",
+    "direction": "output",
+    "hidden_cells": 11,
+    "label": "720575941486612034",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941633206944",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "15 listed nodes",
+    "direction": "output",
+    "hidden_cells": 15,
+    "label": "720575941493231536",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941579876085",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "13 listed nodes",
+    "direction": "output",
+    "hidden_cells": 13,
+    "label": "720575941643100754",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941657879576",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "7 listed nodes",
+    "direction": "output",
+    "hidden_cells": 7,
+    "label": "720575941533704067",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "5 listed nodes",
+    "direction": "output",
+    "hidden_cells": 5,
+    "label": "720575941441623899",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "9 listed nodes",
+    "direction": "output",
+    "hidden_cells": 9,
+    "label": "720575941456897005",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941488287797",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "11 listed nodes",
+    "direction": "output",
+    "hidden_cells": 11,
+    "label": "720575941720479034",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941471839296",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941519464046",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941611791590",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "5 listed nodes",
+    "direction": "output",
+    "hidden_cells": 5,
+    "label": "720575941618366079",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "9 listed nodes",
+    "direction": "output",
+    "hidden_cells": 9,
+    "label": "720575941510475536",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941508453761",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "17 listed nodes",
+    "direction": "output",
+    "hidden_cells": 17,
+    "label": "720575941568553330",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "8 listed nodes",
+    "direction": "output",
+    "hidden_cells": 8,
+    "label": "720575941475745898",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "4 listed nodes",
+    "direction": "output",
+    "hidden_cells": 4,
+    "label": "720575941652633585",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941471955264",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "10 listed nodes",
+    "direction": "output",
+    "hidden_cells": 10,
+    "label": "720575941655597785",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "8 listed nodes",
+    "direction": "output",
+    "hidden_cells": 8,
+    "label": "720575941440280767",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "14 listed nodes",
+    "direction": "output",
+    "hidden_cells": 14,
+    "label": "720575941572713886",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941551991295",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "11 listed nodes",
+    "direction": "output",
+    "hidden_cells": 11,
+    "label": "720575941593843589",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "3 listed nodes",
+    "direction": "output",
+    "hidden_cells": 3,
+    "label": "720575941626500746",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "7 listed nodes",
+    "direction": "output",
+    "hidden_cells": 7,
+    "label": "720575941570128498",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941569529458",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "9 listed nodes",
+    "direction": "output",
+    "hidden_cells": 9,
+    "label": "720575941595517735",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "5 listed nodes",
+    "direction": "output",
+    "hidden_cells": 5,
+    "label": "720575941491992807",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "11 listed nodes",
+    "direction": "output",
+    "hidden_cells": 11,
+    "label": "720575941547394081",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941531180261",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941553670791",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941516874094",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941455787245",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "9 listed nodes",
+    "direction": "output",
+    "hidden_cells": 9,
+    "label": "720575941593715569",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "6 listed nodes",
+    "direction": "output",
+    "hidden_cells": 6,
+    "label": "720575941553516167",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "16 listed nodes",
+    "direction": "output",
+    "hidden_cells": 16,
+    "label": "720575941595193558",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "2 listed nodes",
+    "direction": "output",
+    "hidden_cells": 2,
+    "label": "720575941638407199",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   },
+   {
+    "basis": "7 listed nodes",
+    "direction": "output",
+    "hidden_cells": 7,
+    "label": "720575941558861839",
+    "virtual_cells": 0,
+    "virtual_cells_ignored": 0
+   }
+  ],
+  "output_weight": 1.0,
+  "outputs": {
+   "channels": 48,
+   "matched": 44,
+   "unmatched": [
+    "720575941470212471",
+    "720575941519463278",
+    "720575941478187841",
+    "720575941525308582"
+   ]
+  },
+  "profile": "drosophila_banc",
+  "provenance": {
+   "generator": "aarnn-connectome-import sonata-fly-binding",
+   "graph": "sim/content/embodiments/graphs/drosophila_banc.json",
+   "input_rule": "afferents dealt round-robin by node id; camera and range are virtual populations",
+   "output_mode": "joint",
+   "output_rule": "each output channel = the leg MNs whose muscle (MANC cell type -> muscle, fly_motor.rs) turns the channel's actuator joint in the channel's readout direction; leg from cell_sub_class, side from root_side/side; the body's output labels (BANC ids of a legacy network) name channels only"
+  },
+  "virtual_cells": 0,
+  "virtual_cells_unbound": 0,
+  "virtual_populations": [
+   {
+    "channels": 384,
+    "kind": "virtual sensory population (not connectome data)",
+    "name": "virtual_compound_eye",
+    "reason": "the male CNS v1.0 has no R1-R6 photoreceptors and no virtual input population, and the eye's optic lobe is outside this VNC subset: the 384 eye channels are a virtual photoreceptor population with no projection (not connectome data)",
+    "target_cells": 0,
+    "targets": null
+   },
+   {
+    "channels": 24,
+    "kind": "virtual sensory population (not connectome data)",
+    "name": "virtual_range_finder",
+    "reason": "a range finder has no fly sense organ: the 24 proximity channels are a virtual population with no projection",
+    "target_cells": 0,
+    "targets": null
+   }
+  ]
+ },
+ "weights": {
+  "above_one": 125188,
+  "max_abs": 43.19999999999968,
+  "reference_strength": 0.10000000149011612
+ },
+ "delays_ms": {
+  "max": 11.25,
+  "median": 1.3642857245036535,
+  "min": 0.05000000074505806,
+  "n": 1594795
+ }
+}

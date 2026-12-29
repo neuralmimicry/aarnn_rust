@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
-//! Minimal audited Webots R2025a C boundary, confined to its controller thread.
+//! Minimal audited Webots C boundary (R2027a), confined to its controller thread.
+//!
+//! Webots C `bool` is `<stdbool.h>` `_Bool` since R2025b (webots#6980), which
+//! Rust `bool` matches; the earlier `char` macro took the same 0/1 byte.
 use std::{
     ffi::{CString, c_char, c_void},
     marker::PhantomData,
@@ -40,26 +43,27 @@ unsafe extern "C" {
     fn wb_supervisor_node_get_center_of_mass(node: *mut c_void) -> *const f64;
     fn wb_supervisor_node_get_contact_points(
         node: *mut c_void,
-        descendants: c_char,
+        descendants: bool,
         count: *mut i32,
     ) -> *const c_void;
     fn wb_supervisor_node_enable_contact_points_tracking(
         node: *mut c_void,
         ms: i32,
-        descendants: c_char,
+        descendants: bool,
     );
     fn wb_supervisor_node_add_force_with_offset(
         node: *mut c_void,
         force: *const f64,
         offset: *const f64,
-        relative: c_char,
+        relative: bool,
     );
-    fn wb_supervisor_node_add_torque(node: *mut c_void, torque: *const f64, relative: c_char);
+    fn wb_supervisor_node_add_torque(node: *mut c_void, torque: *const f64, relative: bool);
     fn wb_supervisor_node_save_state(node: *mut c_void, name: *const c_char);
     fn wb_supervisor_node_load_state(node: *mut c_void, name: *const c_char);
     fn wb_supervisor_simulation_quit(status: i32);
 }
-/// Webots R2025a `WbContactPoint` (contact_point.h): world point, node id.
+/// Webots `WbContactPoint` (contact_point.h, unchanged R2025a-R2027a): world
+/// point, node id.
 #[repr(C)]
 struct ContactPoint {
     point: [f64; 3],
@@ -254,8 +258,10 @@ impl Controller {
         // node deletion or world reload occurs through this adapter.
         let node = NonNull::new(unsafe { wb_supervisor_node_get_from_def(name.as_ptr()) })
             .ok_or("missing named body")?;
+        // Since R2025b (webots#7066) tracking honours this 2 ms period instead
+        // of refreshing every step; it equals the embodiment worlds' basic step.
         unsafe {
-            wb_supervisor_node_enable_contact_points_tracking(node.as_ptr(), 2, 1);
+            wb_supervisor_node_enable_contact_points_tracking(node.as_ptr(), 2, true);
         }
         Ok(Node(node, PhantomData))
     }
@@ -275,7 +281,7 @@ impl Controller {
         // SAFETY: live node; descendants reports actual external contacts.
         let mut count = 0;
         unsafe {
-            wb_supervisor_node_get_contact_points(node.0.as_ptr(), 1, &mut count);
+            wb_supervisor_node_get_contact_points(node.0.as_ptr(), true, &mut count);
         }
         count > 0
     }
@@ -283,9 +289,9 @@ impl Controller {
     pub fn contact_points(&self, node: Node) -> Vec<[f64; 3]> {
         let mut count = 0;
         // SAFETY: live tracked node; the native array holds `count` records
-        // of the documented R2025a layout and is copied before the next step.
+        // of the documented layout and is copied before the next step.
         unsafe {
-            let ptr = wb_supervisor_node_get_contact_points(node.0.as_ptr(), 1, &mut count)
+            let ptr = wb_supervisor_node_get_contact_points(node.0.as_ptr(), true, &mut count)
                 as *const ContactPoint;
             if ptr.is_null() || count <= 0 {
                 return Vec::new();
@@ -307,7 +313,7 @@ impl Controller {
         }
         // SAFETY: live Solid; world-relative (relative=false) 3-vector.
         unsafe {
-            wb_supervisor_node_add_torque(node.0.as_ptr(), torque.as_ptr(), 0);
+            wb_supervisor_node_add_torque(node.0.as_ptr(), torque.as_ptr(), false);
         }
         Ok(())
     }
@@ -325,13 +331,13 @@ impl Controller {
             return Err("nonfinite aerodynamic input".into());
         }
         // SAFETY: live Solid. API offset is in local node coordinates even
-        // when the force is world-relative (relative=false), per R2025a docs.
+        // when the force is world-relative (relative=false), per the Webots docs.
         unsafe {
             wb_supervisor_node_add_force_with_offset(
                 node.0.as_ptr(),
                 force.as_ptr(),
                 local_point.as_ptr(),
-                0,
+                false,
             );
         }
         Ok(())

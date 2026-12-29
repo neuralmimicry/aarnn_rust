@@ -128148,7 +128148,7 @@
       "sensory": "exact",
       "output": "exact"
     },
-    "nao_proto_path": "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto",
+    "nao_proto_path": "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto",
     "parsed_counts": {
       "sensory": 250,
       "output": 40
@@ -128212,9 +128212,9 @@
       "nao_v6_devices_absent_in_webots": {
         "microphones": "4 (Webots has no microphone device)",
         "loudspeakers": "2 (Nao.proto has no Speaker node)",
-        "head_tactile": "3 (not in Nao.proto R2025a)",
-        "hand_tactile": "6 (not in Nao.proto R2025a)",
-        "chest_button": "1 (not in Nao.proto R2025a)",
+        "head_tactile": "3 (not in Nao.proto R2027a)",
+        "hand_tactile": "6 (not in Nao.proto R2027a)",
+        "chest_button": "1 (not in Nao.proto R2027a)",
         "foot_fsr_cells": "4 per foot (Nao.proto models one 3-axis force sensor per foot, read as <foot>Fsr.x/y/z)"
       },
       "topographic_segments": {

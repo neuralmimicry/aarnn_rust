@@ -1,0 +1,13 @@
+NeuralMimicry AARNN plugin for Claude
+Copyright (c) masterkiga
+Copyright (c) NEURALMIMICRY LTD
+
+Licensed under the MIT License (see LICENSE).
+
+The layout of this plugin (a marketplace manifest, a plugin manifest, an MCP
+connection file, portable plugin.json and mcp.json manifests, and one
+directory per skill with optional references) follows the public conventions
+used by Claude plugins and by the Open Brain Institute's obi-skills plugin
+(https://github.com/openbraininstitute/obi-skills, Apache-2.0). No text, code
+or assets from obi-skills are included; the skills here were written for
+AARNN.

@@ -2367,12 +2367,16 @@ function attachPlacementControls() {
 function setSurfaceTab(name) {
   const placement = name === "placement";
   const fpv = name === "fpv";
+  const neuro = name === "neuro";
   state.placement.visible = placement;
   state.fpv.visible = fpv;
   surfaceTabs.forEach(tab => tab.classList.toggle("active", tab.dataset.surfaceTab === name));
-  if (dashboardSurface) dashboardSurface.hidden = placement || fpv;
+  if (dashboardSurface) dashboardSurface.hidden = placement || fpv || neuro;
   if (placementSurface) placementSurface.hidden = !placement;
   if (fpvSurface) fpvSurface.hidden = !fpv;
+  const neuroSurface = document.getElementById("neuro-surface");
+  if (neuroSurface) neuroSurface.hidden = !neuro;
+  if (neuro && window.NeuroExplorer) window.NeuroExplorer.show();
   if (placement) renderPlacement();
   if (fpv) {
     drawFpvMap();

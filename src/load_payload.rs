@@ -63,6 +63,14 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
         // The worker admits the load against this peak; without it the
         // worker assumes 6x the payload.
         load_memory_bytes: command.load_memory_bytes,
+        load_memory_model: command.load_memory_model,
+        legacy_load_memory_bytes: command.legacy_load_memory_bytes,
+        control_issued_at_ms: command.control_issued_at_ms,
+        // The worker charges itself what its own budget routes beyond this.
+        point_reconstruction: command.point_reconstruction.clone(),
+        // Whether the worker rebuilds what it loads as the network's Reset.
+        reset_issued_at_ms: command.reset_issued_at_ms,
+        reset_hold: command.reset_hold,
     }
 }
 
@@ -301,6 +309,12 @@ mod tests {
             payload_bytes: 0,
             load_fingerprint: 0,
             load_memory_bytes: 0,
+            load_memory_model: 0,
+            legacy_load_memory_bytes: 0,
+            control_issued_at_ms: 0,
+            point_reconstruction: None,
+            reset_issued_at_ms: 0,
+            reset_hold: 0,
         }
     }
 

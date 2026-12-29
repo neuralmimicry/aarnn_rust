@@ -30,7 +30,9 @@ use crate::error::{ErrorKind, err};
 
 /// Which cells a body channel reaches. Every field given must hold (they
 /// intersect): `{"node_set": "leg", "attribute": "side", "values": ["L"]}`
-/// is the left cells of the `leg` node set.
+/// is the left cells of the `leg` node set, and
+/// `{"where": {"cell_sub_class": ["fl"], "side": ["left"]}}` the cells whose
+/// `cell_sub_class` is `fl` and whose `side` is `left`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Selector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +42,10 @@ pub struct Selector {
     pub attribute: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
+    /// Further attribute conditions, all of which must hold: attribute ->
+    /// accepted values (any one of them).
+    #[serde(default, rename = "where", skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditions: BTreeMap<String, Vec<String>>,
     /// Nodes as `"population:node_id"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
@@ -47,7 +53,23 @@ pub struct Selector {
 
 impl Selector {
     pub fn is_empty(&self) -> bool {
-        self.node_set.is_none() && self.attribute.is_none() && self.nodes.is_empty()
+        self.node_set.is_none()
+            && self.attribute.is_none()
+            && self.conditions.is_empty()
+            && self.nodes.is_empty()
+    }
+
+    /// Every (attribute, accepted values) condition: `attribute`/`values`
+    /// first, then `where`.
+    pub fn attribute_conditions(&self) -> Vec<(&str, &[String])> {
+        let mut out: Vec<(&str, &[String])> = Vec::new();
+        if let Some(a) = &self.attribute {
+            out.push((a.as_str(), self.values.as_slice()));
+        }
+        for (a, v) in &self.conditions {
+            out.push((a.as_str(), v.as_slice()));
+        }
+        out
     }
 
     /// Short description for the report.
@@ -56,14 +78,33 @@ impl Selector {
         if let Some(s) = &self.node_set {
             parts.push(format!("node set {s}"));
         }
-        if let Some(a) = &self.attribute {
-            parts.push(format!("{a} in {:?}", self.values));
+        for (a, v) in self.attribute_conditions() {
+            parts.push(format!("{a} in {v:?}"));
         }
         if !self.nodes.is_empty() {
             parts.push(format!("{} listed nodes", self.nodes.len()));
         }
         parts.join(" and ")
     }
+}
+
+/// Body channels the circuit has no cells for (a sense organ that is not
+/// in the connectome, or a device with no organ at all), kept as a named
+/// virtual sensory population so the body's channel list stays whole. The
+/// channels are the body's sensory neurons; without `targets` they project
+/// onto nothing, and the mapping report lists them as virtual rather than
+/// matched. With `targets`, each channel reaches those real cells at the
+/// stimulus weight, which the report records as a virtual projection, not
+/// as connectome data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VirtualPopulation {
+    pub name: String,
+    /// Why the circuit has no cells for these channels.
+    pub reason: String,
+    /// Sensory channel labels of the population.
+    pub channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Selector>,
 }
 
 fn default_match_attributes() -> Vec<String> {
@@ -111,6 +152,16 @@ pub struct BodyBinding {
     /// Weight of a motor output from each cell bound to it.
     #[serde(default = "one")]
     pub output_weight: f64,
+    /// Channel groups for the coverage report (group name -> labels).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<String>>,
+    /// Sensory channels with no counterpart cells in the circuit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_populations: Vec<VirtualPopulation>,
+    /// Free-form provenance (generator, sources, rules), copied into the
+    /// mapping report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Value>,
 }
 
 impl Default for BodyBinding {
@@ -123,6 +174,9 @@ impl Default for BodyBinding {
             map: BTreeMap::new(),
             match_attributes: default_match_attributes(),
             output_weight: 1.0,
+            groups: BTreeMap::new(),
+            virtual_populations: Vec::new(),
+            provenance: None,
         }
     }
 }
@@ -251,23 +305,44 @@ impl BodyBinding {
                 }
             }
         }
+        let mut virtual_seen = std::collections::HashSet::new();
+        for vp in &self.virtual_populations {
+            for l in &vp.channels {
+                if !self.inputs.contains(l) {
+                    return Err(err(
+                        ErrorKind::InvalidConfig,
+                        format!(
+                            "body binding: virtual population {:?} lists {l:?}, which is not one of the body's sensory channels",
+                            vp.name
+                        ),
+                    ));
+                }
+                if self.map.contains_key(l) || !virtual_seen.insert(l) {
+                    return Err(err(
+                        ErrorKind::InvalidConfig,
+                        format!(
+                            "body binding: {l:?} is in a virtual population and also has another binding"
+                        ),
+                    ));
+                }
+            }
+            if let Some(t) = &vp.targets {
+                Self::check_selector(&format!("virtual population {:?}", vp.name), t)?;
+            }
+        }
+        for (group, labels) in &self.groups {
+            if let Some(l) = labels
+                .iter()
+                .find(|l| !self.inputs.contains(l) && !self.outputs.contains(l))
+            {
+                return Err(err(
+                    ErrorKind::InvalidConfig,
+                    format!("body binding: group {group:?} lists {l:?}, which is not a channel"),
+                ));
+            }
+        }
         for (label, sel) in &self.map {
-            if sel.is_empty() {
-                return Err(err(
-                    ErrorKind::InvalidConfig,
-                    format!(
-                        "body binding: the selector of {label:?} names no node set, attribute or node"
-                    ),
-                ));
-            }
-            if sel.attribute.is_some() && sel.values.is_empty() {
-                return Err(err(
-                    ErrorKind::InvalidConfig,
-                    format!(
-                        "body binding: the selector of {label:?} names an attribute but no values"
-                    ),
-                ));
-            }
+            Self::check_selector(&format!("the selector of {label:?}"), sel)?;
             if !self.inputs.contains(label) && !self.outputs.contains(label) {
                 return Err(err(
                     ErrorKind::InvalidConfig,
@@ -279,6 +354,35 @@ impl BodyBinding {
             return Err(err(
                 ErrorKind::InvalidConfig,
                 "body binding has no channels (give inputs/outputs or an embodiment graph)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The virtual population a sensory channel belongs to.
+    pub fn virtual_population(&self, label: &str) -> Option<&VirtualPopulation> {
+        self.virtual_populations
+            .iter()
+            .find(|vp| vp.channels.iter().any(|c| c == label))
+    }
+
+    fn check_selector(what: &str, sel: &Selector) -> Result<()> {
+        if sel.is_empty() {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                format!("body binding: {what} names no node set, attribute or node"),
+            ));
+        }
+        if sel.attribute.is_some() && sel.values.is_empty() {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                format!("body binding: {what} names an attribute but no values"),
+            ));
+        }
+        if let Some((a, _)) = sel.conditions.iter().find(|(_, v)| v.is_empty()) {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                format!("body binding: {what} has a `where` condition on {a:?} with no values"),
             ));
         }
         Ok(())
@@ -315,5 +419,43 @@ mod tests {
         let b = BodyBinding::from_value(&v, &|g| Ok(PathBuf::from(g))).unwrap();
         assert_eq!(b.output_weight, 1.0);
         assert!(b.match_attributes.contains(&"cell_type".to_string()));
+    }
+
+    #[test]
+    fn where_conditions_and_virtual_populations_are_checked() {
+        let r = |v: serde_json::Value| BodyBinding::from_value(&v, &|g| Ok(PathBuf::from(g)));
+        let b = r(json!({"inputs": ["eye0", "jo"], "outputs": ["m"],
+            "map": {"m": {"where": {"cell_sub_class": ["fl"], "side": ["left"]}}},
+            "virtual_populations": [{"name": "virtual_photoreceptors", "reason": "no R1-R6",
+                                     "channels": ["eye0"]}],
+            "groups": {"camera": ["eye0"], "legs": ["m"]}}))
+        .unwrap();
+        let sel = &b.map["m"];
+        assert!(!sel.is_empty());
+        assert_eq!(sel.attribute_conditions().len(), 2);
+        assert_eq!(
+            sel.describe(),
+            "cell_sub_class in [\"fl\"] and side in [\"left\"]"
+        );
+        assert_eq!(
+            b.virtual_population("eye0").map(|v| v.name.as_str()),
+            Some("virtual_photoreceptors")
+        );
+        assert!(b.virtual_population("jo").is_none());
+        // A `where` condition needs values.
+        assert!(r(json!({"outputs": ["m"], "map": {"m": {"where": {"side": []}}}})).is_err());
+        // A virtual channel is a sensory channel with no other binding.
+        assert!(
+            r(json!({"inputs": ["a"], "outputs": ["m"],
+            "virtual_populations": [{"name": "v", "reason": "", "channels": ["m"]}]}))
+            .is_err()
+        );
+        assert!(
+            r(json!({"inputs": ["a"], "map": {"a": {"node_set": "x"}},
+            "virtual_populations": [{"name": "v", "reason": "", "channels": ["a"]}]}))
+            .is_err()
+        );
+        // Groups list channels.
+        assert!(r(json!({"inputs": ["a"], "groups": {"g": ["zz"]}})).is_err());
     }
 }

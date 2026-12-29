@@ -649,6 +649,17 @@ pub struct CapacityPolicy {
 }
 
 impl CapacityPolicy {
+    /// Forget a retired network's policy state (its decisions stay in the
+    /// event history).
+    pub fn forget_network(&mut self, network: &str) {
+        self.over_since.remove(network);
+        self.hold.remove(network);
+        self.permitted.remove(network);
+        self.offloaded.remove(network);
+        self.migrating.remove(network);
+        self.overloaded.remove(network);
+    }
+
     pub fn record(&mut self, action: &str, network: &str, node: &str, reason: &str) {
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

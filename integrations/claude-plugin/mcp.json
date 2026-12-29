@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "aarnn": {
+      "type": "stdio",
+      "command": "aarnn-mcp",
+      "args": ["--stdio"]
+    }
+  }
+}

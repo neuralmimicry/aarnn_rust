@@ -25,6 +25,12 @@ spec:
         - name: neuromorphic
           image: ghcr.io/neuralmimicry/aarnn_rust:main-node
           args: ["--node", "--orchestrator-addr", "http://orchestrator:50051"]
+          env:
+            - name: NM_ORCHESTRATOR_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: aarnn-cluster-auth
+                  key: NM_ORCHESTRATOR_BEARER_TOKEN
           resources:
             requests:
               cpu: "1000m"

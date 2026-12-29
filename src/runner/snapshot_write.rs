@@ -147,6 +147,7 @@ impl Runner {
             t: self.t,
             t_ms: self.t_ms,
             rng_seed: Some(self.rng.get_seed()),
+            reset_lineage_ms: self.reset_lineage_ms,
             #[cfg(feature = "growth3d")]
             topo: Some(&self.topo),
             #[cfg(feature = "growth3d")]
@@ -189,8 +190,10 @@ impl Runner {
             runtime_state: Some(self.snapshot_runtime_state_view()),
             connectome_labels: self.connectome_labels.as_ref(),
             format_version: 0,
+            present_synapses: None,
         };
         view.format_version = view.format();
+        view.present_synapses = Some(view.present_synapses_counted());
         view
     }
 
@@ -339,6 +342,8 @@ pub(crate) struct SnapshotView<'a> {
     t: usize,
     t_ms: f64,
     rng_seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_lineage_ms: Option<u64>,
     #[cfg(feature = "growth3d")]
     topo: Option<&'a crate::topology::Topology3D>,
     #[cfg(feature = "growth3d")]
@@ -371,9 +376,23 @@ pub(crate) struct SnapshotView<'a> {
     connectome_labels: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "sparse::is_unversioned_format")]
     format_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    present_synapses: Option<PresentSynapses>,
 }
 
 impl SnapshotView<'_> {
+    /// [`PresentSynapses::of_snapshot`] of the snapshot this view writes.
+    fn present_synapses_counted(&self) -> PresentSynapses {
+        let each = |ms: &[MatrixView<'_>]| ms.iter().map(MatrixView::present_synapses).collect();
+        PresentSynapses {
+            w_in: self.w_in.present_synapses(),
+            w_hh_fwd: each(&self.w_hh_fwd),
+            w_hh_bwd: each(&self.w_hh_bwd),
+            w_hh_rec: each(&self.w_hh_rec),
+            w_out: self.w_out.present_synapses(),
+        }
+    }
+
     /// `sparse::snapshot_format_of` of the snapshot this view writes.
     fn format(&self) -> u32 {
         let weights = std::iter::once(&self.w_in)
@@ -549,6 +568,7 @@ fn snapshot_fields_are_viewed(snapshot: Snapshot, state: SnapshotRuntimeState) {
         t: _,
         t_ms: _,
         rng_seed: _,
+        reset_lineage_ms: _,
         #[cfg(feature = "growth3d")]
             topo: _,
         #[cfg(feature = "growth3d")]
@@ -576,6 +596,7 @@ fn snapshot_fields_are_viewed(snapshot: Snapshot, state: SnapshotRuntimeState) {
         runtime_state: _,
         connectome_labels: _,
         format_version: _,
+        present_synapses: _,
     } = snapshot;
     let SnapshotRuntimeState {
         v_h: _,
@@ -767,6 +788,15 @@ enum MatrixView<'a> {
 impl MatrixView<'_> {
     fn is_csr(&self) -> bool {
         matches!(self, Self::Sparse(_))
+    }
+
+    /// [`Matrix2::present_synapses`] of the matrix it writes: a dense
+    /// matrix's values other than zero, a sparse one's CSR entries.
+    fn present_synapses(&self) -> u64 {
+        match *self {
+            Self::Dense(a) => a.iter().filter(|&&w| w != 0.0).count() as u64,
+            Self::Sparse(m) => m.rows.iter().map(|row| row.iter().count() as u64).sum(),
+        }
     }
 }
 

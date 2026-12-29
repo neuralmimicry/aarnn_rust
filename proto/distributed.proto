@@ -377,6 +377,11 @@ message NetworkResources {
   // 99th percentile and longest wall time between two completed steps (ms).
   float step_gap_p99_ms = 13;
   float step_gap_max_ms = 14;
+  // The Reset the shard's state descends from (its runner's reset lineage,
+  // carried in its snapshots; 0: none). Absent: not recorded (an older
+  // worker, or state an older release wrote). The orchestrator resolves a
+  // Reset it recorded but did not confirm issuing by it.
+  optional uint64 reset_lineage_ms = 15;
 }
 message JoinRequest {
   string node_id = 1;
@@ -496,6 +501,29 @@ message Resources {
   // drops the refused load, places the network elsewhere and keeps it off
   // this node while the node lacks room for it. Absent from older workers.
   repeated LoadRefusal load_refusals = 65;
+  // Control commands this node refused (a Reset whose configured network did
+  // not fit in its load budget beside what it runs), reported like
+  // load_refusals. A refused Reset leaves this shard as it was while the
+  // others reset: the orchestrator stops the network on every node. Absent
+  // from older workers; older orchestrators ignore it.
+  repeated ControlRefusal control_refusals = 66;
+}
+
+// A control command a worker refused, rather than risk the networks it runs.
+message ControlRefusal {
+  string network_id = 1;
+  NetworkCommand.CommandType command_type = 2;
+  // Why, with the sizes, as the worker logged it.
+  string reason = 3;
+  // When it refused, in milliseconds since the Unix epoch: the orchestrator
+  // acts once per refusal.
+  uint64 refused_at_ms = 4;
+  // The refused command's NetworkCommand.control_issued_at_ms. The
+  // orchestrator ignores a refused Reset older than its own last rebuild
+  // of the network (a Reset or a New). A later Start, Stop or Repeat never
+  // supersedes one, and nor does a checkpoint a configuration update sends
+  // every node.
+  uint64 command_issued_at_ms = 5;
 }
 
 // A load a worker refused, rather than risk the networks it runs.
@@ -543,6 +571,19 @@ message HeartbeatRequest {
   // sending it again. Older workers never send it and always get the whole
   // view.
   uint64 known_view_generation = 8;
+  // The LoadNetwork path this worker takes, as bits of the memory model the
+  // orchestrator charges loads by (LOAD_MEMORY_MODEL_* in the runner): 1 =
+  // every snapshot imports into an import shell, without building the
+  // configured network first; 2 = a nearly empty dense matrix loads sparse
+  // by its density. Zero or absent: an older worker, which is declared the
+  // legacy charge (the costliest path).
+  uint32 load_memory_model = 9;
+  // The worker records reset lineage in its snapshots and holds every load
+  // to the Reset it carries (NetworkCommand.reset_issued_at_ms and
+  // reset_hold). False or absent: an older worker. While a Reset of a
+  // network is in force no load of it is sent to such a node, and no Reset
+  // of a network one of them runs is recorded.
+  bool reset_lineage = 10;
 }
 
 message HeartbeatResponse {
@@ -636,6 +677,94 @@ message NetworkCommand {
   // loads against its node-wide load budget with it. Zero: unknown, the
   // worker estimates it from payload_bytes.
   uint64 load_memory_bytes = 11;
+  // The load path load_memory_bytes was estimated for (the bits of
+  // HeartbeatRequest.load_memory_model); zero: the legacy path.
+  uint32 load_memory_model = 12;
+  // The estimate for the legacy path, the costliest: a worker whose path
+  // lacks a bit of load_memory_model charges at least this. Zero: unknown.
+  uint64 legacy_load_memory_bytes = 13;
+  // A START, STOP, RESET or REPEAT the orchestrator issued to every node of
+  // the network, or a LOAD_NETWORK of a NEW: when, by the issuing
+  // orchestrator's clock, in milliseconds since the Unix epoch, strictly
+  // increasing per network. A worker echoes it in a ControlRefusal. It
+  // clears that refusal once it applies a later RESET (by receipt order),
+  // or a NEW's load stamped later than the refused command that replaces
+  // the shard's runner (by this stamp: loads may arrive out of issue
+  // order). Zero: a node-local control (a migration's pause or resume), any
+  // other load, or an older orchestrator.
+  uint64 control_issued_at_ms = 14;
+  // The point-only reconstruction the checkpoint's import routes, and what
+  // load_memory_bytes and legacy_load_memory_bytes charge for it. A worker
+  // whose own NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS routes more charges
+  // itself the difference. Absent: it routes none, or the figure is not
+  // known (an older orchestrator or catalog entry), and the declared peaks
+  // stand.
+  PointReconstructionDemand point_reconstruction = 15;
+  // A LOAD_NETWORK the orchestrator issues while a RESET of the network is
+  // in force: that Reset's control_issued_at_ms, as its owner backup store
+  // records it (owner-backups/<network>/reset.json, issued). With
+  // reset_hold, it says what the worker runs once the load is applied: no
+  // load brings back state from before a Reset, and none rebuilds state
+  // whose descent is not known. A rebuild that does not fit the node's load
+  // budget, and a shard whose descent is not known, are refused as that
+  // Reset (a ControlRefusal) and the shard is stopped, its state kept. Zero:
+  // no Reset in force, or an older orchestrator.
+  //
+  // A RESET carrying it is that Reset delivered again to a node that
+  // reports state it did not build (it missed it): the worker holds the
+  // shard it runs to it by reset_hold, as after a load, and keeps whether
+  // it plays. Zero on a RESET: the operator's Reset, applied as it is.
+  uint64 reset_issued_at_ms = 16;
+  // How the worker holds the load (or the Reset delivered again) to
+  // reset_issued_at_ms.
+  ResetHold reset_hold = 17;
+}
+
+// How a worker holds a load to the Reset in force (reset_issued_at_ms): by
+// the reset lineage its runner records (Snapshot.reset_lineage_ms, the
+// Reset its state descends from).
+enum ResetHold {
+  // By the shard's lineage: one that descends from the Reset (or a later
+  // one) is kept; one known to descend from an earlier one is rebuilt as
+  // the Reset did, keeping whether it plays; one whose lineage is not
+  // recorded (an older release wrote it) is stopped and kept, never
+  // rebuilt. The only hold an older orchestrator sends (zero).
+  RESET_HOLD_BY_LINEAGE = 0;
+  // An operator's forced restore: kept as it is and taken to descend from
+  // the Reset, so its later backups are restore points. With no Reset known
+  // in force (zero), it records none (lineage 0), whatever its file says;
+  // the orchestrator later delivers a Reset issued before it (the one a
+  // hold resolved to, or a withdrawn one issued again: below the bound it
+  // recorded with the load) as a RESET carrying it, ADOPT. An operator's
+  // replacement (a configuration's checkpoint, a New) is sent as ADOPT with
+  // zero: of no Reset. A load that did not apply is not adopted.
+  RESET_HOLD_ADOPT = 1;
+  // The payload is known to predate the Reset (the held payload, or a
+  // backup registered before it): rebuilt as the Reset did unless it
+  // records that it descends from it. With no Reset (zero: the held
+  // payload, a replacement, an import, or a backup that records no Reset),
+  // the state it leaves records none (lineage 0), whatever its file says;
+  // a load that did not apply leaves the state there, only one that
+  // records no lineage taken to descend from none. With no Reset, a backup
+  // of the network's own state that records one is sent BY_LINEAGE with
+  // zero, and keeps it.
+  RESET_HOLD_PREDATES = 2;
+}
+
+// The point-only reconstruction a checkpoint's import routes (derived
+// anatomy, kept for display and export): runner::PointReconstructionCharge.
+message PointReconstructionDemand {
+  // Connections it routes with no limit: its non-zero weights between
+  // known cells (every cell of a matrix whose synapses are not counted).
+  uint64 connections = 1;
+  // Whether every matrix's synapses are counted: above a budget, the
+  // import then routes none.
+  bool counted = 2;
+  // The budget its network recorded (connections; 0, no limit), if any.
+  optional uint64 recorded_budget = 3;
+  // The connections the declared peaks charge: what the estimating
+  // process's own budget routes.
+  uint64 charged = 4;
 }
 
 message LoadPayloadRequest {
@@ -769,8 +898,21 @@ message ControlUpdate {
     REPEAT = 2;
     RESET = 3;
     NEW = 4;
+    // Retire the network for good (orchestrator only). It needs a confirmed
+    // central owner backup; then every node holding the network is sent
+    // UNLOAD_NETWORK, the orchestrator forgets it and writes the tombstone
+    // owner-backups/<network>/retired.json, so no restart and no worker
+    // report brings it back. Additive: an orchestrator that predates it
+    // refuses it as an invalid control action (prost keeps the unknown
+    // value and `Action::try_from` fails), and no worker is ever sent a
+    // command it does not know (a worker reads an unknown command type as
+    // STOP, never as an unload).
+    RETIRE = 5;
   }
   Action action = 1;
+  // RETIRE: why the network is retired, recorded in its tombstone. Older
+  // orchestrators ignore it.
+  string reason = 2;
 }
 
 message ConfigUpdate {
@@ -792,6 +934,29 @@ message WeightUpdate {
 
 message NetworkUpdateResponse {
   bool success = 1;
+  // What the update did, for the operator (empty from older orchestrators).
+  string detail = 2;
+  // RETIRE only: how the network was retired.
+  NetworkRetirement retirement = 3;
+}
+
+// The outcome of a RETIRE (`ControlUpdate.Action.RETIRE`).
+message NetworkRetirement {
+  // "final": a backup this retire took and confirmed (or the owner was found
+  // still at its last backup's step); "latest": the newest confirmed backups
+  // already in the store, because no final backup covered every layer.
+  string backup_used = 1;
+  // The newest restore point recorded in the tombstone.
+  uint64 last_backup_seq = 2;
+  string last_backup_sha256 = 3;
+  // Nodes sent UNLOAD_NETWORK (owners, warm copies, replicas and any node
+  // that reported the network).
+  repeated string unloaded_nodes = 4;
+  // The tombstone the orchestrator wrote.
+  string tombstone_path = 5;
+  // The network was already retired: no backup was taken and its tombstone
+  // is unchanged (any node still holding it is sent the unload again).
+  bool already_retired = 6;
 }
 
 message StatusRequest {}
@@ -803,6 +968,40 @@ message StatusResponse {
   AutoscaleStatus autoscale = 3;
   // Orchestrator: startup networks not registered yet, and why.
   repeated StartupPendingNetwork startup_pending = 4;
+  // Control updates (UpdateNetwork) received without a valid bearer, by
+  // action and verdict. Audit only: RETIRE alone is refused without one.
+  repeated ControlAuthAudit control_auth_audit = 5;
+  // Whether this node has a control bearer configured
+  // (NM_ORCHESTRATOR_BEARER_TOKEN or NM_MANAGEMENT_BEARER_TOKEN).
+  bool control_bearer_configured = 6;
+  // Orchestrator: networks retired here (each has a tombstone). A web UI
+  // never steps or saves its own copy of one, as for a network the
+  // cluster runs.
+  repeated string retired_networks = 7;
+  // Orchestrator: every startup network is registered or pending, so
+  // `networks` and `startup_pending` together name them all. False while it
+  // starts, before it has read them (a web UI decides nothing from such an
+  // answer). Absent from other nodes and from releases before it.
+  optional bool startup_networks_known = 8;
+  // Orchestrator: networks it holds owner-backup catalogs of (retired ones
+  // excluded), registered yet or not: one that is not registers when a
+  // worker reports it. A web UI leaves them to the cluster too.
+  repeated string backed_up_networks = 9;
+}
+
+// Control updates of one action that lacked a valid bearer.
+message ControlAuthAudit {
+  // start, stop, reset, repeat, new, retire, unknown_control, growth,
+  // weights, config or empty.
+  string action = 1;
+  // missing (no authorization metadata), invalid (not a configured bearer)
+  // or unconfigured (this node has no bearer configured).
+  string verdict = 2;
+  uint64 count = 3;
+  // The last such caller: its address and its node id header, if any.
+  string last_peer = 4;
+  string last_node_id = 5;
+  uint64 last_seen_ms = 6;
 }
 
 // A startup network the orchestrator has not registered yet: still being

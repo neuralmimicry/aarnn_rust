@@ -41,6 +41,9 @@ pub enum Capability {
     Export,
     PeripheralInput,
     PeripheralOutput,
+    /// Control level: retire a brain's network for good. Operate does not
+    /// imply it; it is granted on its own.
+    Retire,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +61,44 @@ pub struct Policy {
     brain_grants: BTreeMap<String, BTreeMap<String, BTreeSet<Capability>>>,
 }
 
+/// Comma-separated principals granted the whole cluster-wide operator set
+/// (read, operate, reset, export): `NM_MANAGEMENT_PRINCIPALS`.
+pub const MANAGEMENT_PRINCIPALS_ENV: &str = "NM_MANAGEMENT_PRINCIPALS";
+/// Comma-separated principals granted [`Capability::Retire`] (and nothing
+/// else): `NM_MANAGEMENT_RETIRE_PRINCIPALS`. Empty by default, so no
+/// operator can retire a network through the management API until one is
+/// named here.
+pub const MANAGEMENT_RETIRE_PRINCIPALS_ENV: &str = "NM_MANAGEMENT_RETIRE_PRINCIPALS";
+
 impl Policy {
+    /// The cluster-wide policy from the two principal lists (see
+    /// [`MANAGEMENT_PRINCIPALS_ENV`] and [`MANAGEMENT_RETIRE_PRINCIPALS_ENV`]).
+    /// An operator is never a retirer by being an operator.
+    pub fn from_principal_lists(operators: &str, retirers: &str) -> Self {
+        let names = |list: &str| {
+            list.split(',')
+                .map(str::trim)
+                .filter(|principal| !principal.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let mut policy = Self::default();
+        for principal in names(operators) {
+            for capability in [
+                Capability::Operate,
+                Capability::Read,
+                Capability::Reset,
+                Capability::Export,
+            ] {
+                policy.grant(principal.clone(), capability);
+            }
+        }
+        for principal in names(retirers) {
+            policy.grant(principal, Capability::Retire);
+        }
+        policy
+    }
+
     pub fn grant(&mut self, principal: impl Into<String>, capability: Capability) {
         self.grants
             .entry(principal.into())
@@ -169,6 +209,19 @@ pub enum OperationKind {
     Stop,
     Reset,
     Export,
+    /// Needs [`Capability::Retire`].
+    Retire,
+}
+
+/// The capability an operation needs: Reset, Export and Retire each their
+/// own; Start and Stop need Operate.
+pub fn operation_capability(kind: &OperationKind) -> Capability {
+    match kind {
+        OperationKind::Start | OperationKind::Stop => Capability::Operate,
+        OperationKind::Reset => Capability::Reset,
+        OperationKind::Export => Capability::Export,
+        OperationKind::Retire => Capability::Retire,
+    }
 }
 
 /// Orchestrator-owned execution hook for the secured generated API. The
@@ -3284,15 +3337,10 @@ impl crate::generated_management::proto::management_server::Management for Manag
             2 => OperationKind::Stop,
             3 => OperationKind::Reset,
             4 => OperationKind::Export,
+            5 => OperationKind::Retire,
             _ => return Err(Status::invalid_argument("operation kind is invalid")),
         };
-        let capability = if kind == OperationKind::Reset {
-            Capability::Reset
-        } else if kind == OperationKind::Export {
-            Capability::Export
-        } else {
-            Capability::Operate
-        };
+        let capability = operation_capability(&kind);
         let mut orchestrator = self
             .orchestrator
             .lock()
@@ -4228,15 +4276,10 @@ impl crate::generated_management::proto::management_server::Management
             2 => OperationKind::Stop,
             3 => OperationKind::Reset,
             4 => OperationKind::Export,
+            5 => OperationKind::Retire,
             _ => return Err(Status::invalid_argument("operation kind is invalid")),
         };
-        let capability = if kind == OperationKind::Reset {
-            Capability::Reset
-        } else if kind == OperationKind::Export {
-            Capability::Export
-        } else {
-            Capability::Operate
-        };
+        let capability = operation_capability(&kind);
         let operation = {
             let mut orchestrator = self
                 .orchestrator
@@ -4891,6 +4934,85 @@ mod tests {
             Some(&OperationState::Pending)
         );
         assert_eq!(manager.audit().len(), 1);
+    }
+
+    #[test]
+    fn only_the_retire_principals_may_retire() {
+        let principal = |id: &str| Principal { id: id.to_owned() };
+        let policy = Policy::from_principal_lists("alice, bob", "");
+        for id in ["alice", "bob"] {
+            assert!(policy.allows(&principal(id), &Capability::Operate));
+            assert!(policy.allows(&principal(id), &Capability::Export));
+            assert!(
+                !policy.allows(&principal(id), &Capability::Retire),
+                "{id}: an operator is not a retirer"
+            );
+        }
+        let policy = Policy::from_principal_lists("alice,bob", " carol ,");
+        assert!(!policy.allows(&principal("alice"), &Capability::Retire));
+        assert!(policy.allows(&principal("carol"), &Capability::Retire));
+        assert!(
+            !policy.allows(&principal("carol"), &Capability::Operate),
+            "a retirer is granted the retire only"
+        );
+        assert!(!policy.allows(&principal(""), &Capability::Retire));
+    }
+
+    #[test]
+    fn retire_needs_its_own_capability_which_operate_does_not_imply() {
+        assert_eq!(
+            operation_capability(&OperationKind::Retire),
+            Capability::Retire
+        );
+        assert_eq!(
+            operation_capability(&OperationKind::Stop),
+            Capability::Operate
+        );
+        let mut policy = Policy::default();
+        for capability in [
+            Capability::Read,
+            Capability::Operate,
+            Capability::Reset,
+            Capability::Export,
+        ] {
+            policy.grant("operator", capability);
+        }
+        policy.grant("controller", Capability::Retire);
+        let mut manager = ManagementOrchestrator::new(LeaseTerm::INITIAL, policy);
+        let refused = manager.submit(
+            Principal {
+                id: "operator".to_owned(),
+            },
+            operation_capability(&OperationKind::Retire),
+            context(LeaseTerm::INITIAL),
+            OperationKind::Retire,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(ManagementError::Forbidden {
+                    capability: Capability::Retire,
+                    ..
+                })
+            ),
+            "every other grant together does not allow a retire: {refused:?}"
+        );
+        let accepted = manager
+            .submit(
+                Principal {
+                    id: "controller".to_owned(),
+                },
+                operation_capability(&OperationKind::Retire),
+                MutationContext {
+                    idempotency_key: "retire-1".to_owned(),
+                    request_id: "retire-request-1".to_owned(),
+                    ..context(LeaseTerm::INITIAL)
+                },
+                OperationKind::Retire,
+            )
+            .expect("a principal granted Retire may retire");
+        assert_eq!(accepted.kind, OperationKind::Retire);
+        assert_eq!(accepted.state, OperationState::Pending);
     }
 
     #[test]

@@ -488,10 +488,27 @@ fn write_snapshot_impl<W: Write>(
                     "a body binding replaces the input and output node sets: select those cells in the binding's map",
                 ));
             }
+            // A binding names cells by the circuit's node ids (its node
+            // sets and `nodes` lists); a store of a selection renumbers
+            // them, so compare with the ids the selection came from.
+            let source_ids: Vec<Vec<u64>> = node_pops
+                .iter()
+                .zip(&ids)
+                .map(|(p, own)| {
+                    store
+                        .selection
+                        .populations
+                        .iter()
+                        .find(|s| s.kind == "nodes" && s.name == p.name)
+                        .and_then(|s| s.source_ids.clone())
+                        .filter(|v| v.len() == own.len())
+                        .unwrap_or_else(|| own.clone())
+                })
+                .collect();
             let rows: Vec<PopRows<'_>> = node_pops
                 .iter()
                 .zip(&views)
-                .zip(&ids)
+                .zip(&source_ids)
                 .map(|((p, v), ids)| PopRows {
                     name: p.name,
                     view: v,
@@ -1495,7 +1512,21 @@ fn bind_body(
     let mut by_attr: HashMap<&str, HashMap<String, Vec<usize>>> = HashMap::new();
     let mut set_masks: HashMap<&str, nodeset::Masks> = HashMap::new();
     let mut select = |label: &str, inputs: bool| -> Result<(Vec<usize>, String)> {
-        if let Some(sel) = b.map.get(label) {
+        let virtual_pop = if inputs {
+            b.virtual_population(label)
+        } else {
+            None
+        };
+        if let Some(vp) = virtual_pop
+            && vp.targets.is_none()
+        {
+            return Ok((Vec::new(), format!("virtual population {}", vp.name)));
+        }
+        let explicit = match virtual_pop {
+            Some(vp) => vp.targets.as_ref(),
+            None => b.map.get(label),
+        };
+        if let Some(sel) = explicit {
             let mut keep: Vec<bool> = vec![true; cells.len()];
             if let Some(name) = &sel.node_set {
                 let Some(sets) = sets else {
@@ -1516,12 +1547,12 @@ fn bind_body(
                         .is_some_and(|m| m.get(cell.row).copied().unwrap_or(false));
                 }
             }
-            if let Some(attr) = &sel.attribute {
+            for (attr, values) in sel.attribute_conditions() {
                 for (c, cell) in cells.iter().enumerate() {
                     if keep[c] {
                         keep[c] = views[cell.pop]
                             .exact_text(cell.row, attr)
-                            .is_some_and(|v| sel.values.iter().any(|x| *x == v));
+                            .is_some_and(|v| values.iter().any(|x| *x == v));
                     }
                 }
             }
@@ -1535,8 +1566,26 @@ fn bind_body(
                     })
                     .collect();
                 for (c, cell) in cells.iter().enumerate() {
-                    keep[c] &= listed.contains(&(pop_names[cell.pop], cell.id));
+                    let id = rows
+                        .get(cell.pop)
+                        .and_then(|r| r.ids.get(cell.row).copied())
+                        .unwrap_or(cell.id);
+                    keep[c] &= listed.contains(&(pop_names[cell.pop], id));
                 }
+            }
+            if let Some(vp) = virtual_pop {
+                // A virtual projection reaches real cells only.
+                let picked = (0..cells.len())
+                    .filter(|&c| keep[c] && cells[c].role == Role::Hidden)
+                    .collect();
+                return Ok((
+                    picked,
+                    format!(
+                        "virtual population {} projecting onto {}",
+                        vp.name,
+                        sel.describe()
+                    ),
+                ));
             }
             let picked = (0..cells.len()).filter(|&c| keep[c]).collect();
             return Ok((picked, sel.describe()));
@@ -1565,11 +1614,14 @@ fn bind_body(
         Ok((Vec::new(), "unmatched".into()))
     };
     let mut channel_report: Vec<Value> = Vec::new();
+    // Cells bound per channel label (inputs and outputs), for the groups.
+    let mut bound_cells: HashMap<String, usize> = HashMap::new();
     let mut side = |labels: &[String], inputs: bool| -> Result<(Vec<BoundChannel>, Vec<String>)> {
         let mut out = Vec::with_capacity(labels.len());
         let mut unmatched = Vec::new();
         for label in labels {
             let (picked, basis) = select(label, inputs)?;
+            let is_virtual = inputs && b.virtual_population(label).is_some();
             let mut ch = BoundChannel {
                 label: label.clone(),
                 virtual_cells: Vec::new(),
@@ -1584,7 +1636,13 @@ fn bind_body(
                     (Role::Hidden, _) => ch.hidden_cells.push(cells[c].index),
                 }
             }
-            if ch.virtual_cells.is_empty() && ch.hidden_cells.is_empty() {
+            bound_cells.insert(
+                label.clone(),
+                ch.virtual_cells.len() + ch.hidden_cells.len(),
+            );
+            if is_virtual {
+                // Reported with its population, not as matched or unmatched.
+            } else if ch.virtual_cells.is_empty() && ch.hidden_cells.is_empty() {
                 unmatched.push(label.clone());
             } else {
                 channel_report.push(json!({
@@ -1607,9 +1665,65 @@ fn bind_body(
         }
     }
     let unbound_virtual = channels_of_virtual.iter().filter(|c| c.is_empty()).count();
+    let virtual_channels: usize = b.virtual_populations.iter().map(|v| v.channels.len()).sum();
+    let virtual_report: Vec<Value> = b
+        .virtual_populations
+        .iter()
+        .map(|vp| {
+            let cells: usize = vp
+                .channels
+                .iter()
+                .map(|l| bound_cells.get(l).copied().unwrap_or(0))
+                .sum();
+            json!({
+                "name": vp.name, "reason": vp.reason, "channels": vp.channels.len(),
+                "kind": "virtual sensory population (not connectome data)",
+                "targets": vp.targets.as_ref().map(|t| t.describe()),
+                "target_cells": cells,
+            })
+        })
+        .collect();
+    let in_set: BTreeSet<&str> = b.inputs.iter().map(String::as_str).collect();
+    let unmatched_set: BTreeSet<&str> = in_unmatched
+        .iter()
+        .chain(&out_unmatched)
+        .map(String::as_str)
+        .collect();
+    let groups: BTreeMap<&str, Value> = b
+        .groups
+        .iter()
+        .map(|(g, labels)| {
+            let virtual_n = labels
+                .iter()
+                .filter(|l| in_set.contains(l.as_str()) && b.virtual_population(l).is_some())
+                .count();
+            let unmatched: Vec<&str> = labels
+                .iter()
+                .map(String::as_str)
+                .filter(|l| unmatched_set.contains(l))
+                .collect();
+            let cells: usize = labels
+                .iter()
+                .map(|l| bound_cells.get(l).copied().unwrap_or(0))
+                .sum();
+            (
+                g.as_str(),
+                json!({
+                    "channels": labels.len(),
+                    "matched": labels.len() - virtual_n - unmatched.len(),
+                    "virtual": virtual_n,
+                    "unmatched": unmatched.len(),
+                    "unmatched_labels": unmatched,
+                    "cells": cells,
+                }),
+            )
+        })
+        .collect();
     let report = json!({
         "profile": b.profile, "graph": b.graph,
-        "inputs": {"channels": inputs.len(), "matched": inputs.len() - in_unmatched.len(),
+        "inputs": {"channels": inputs.len(),
+                   "matched": inputs.len() - in_unmatched.len() - virtual_channels,
+                   "virtual": virtual_channels,
                    "unmatched": in_unmatched},
         "outputs": {"channels": outputs.len(), "matched": outputs.len() - out_unmatched.len(),
                     "unmatched": out_unmatched},
@@ -1618,6 +1732,9 @@ fn bind_body(
         "virtual_cells_unbound": unbound_virtual,
         "match_attributes": b.match_attributes,
         "output_weight": b.output_weight,
+        "groups": groups,
+        "virtual_populations": virtual_report,
+        "provenance": b.provenance,
     });
     Ok(BoundBody {
         inputs,

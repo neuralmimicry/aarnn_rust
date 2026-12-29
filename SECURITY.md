@@ -8,7 +8,10 @@ This repository provides security controls that can support ISO 27001 and SOC 2 
 - Distributed gRPC orchestration endpoints.
 
 ## Authentication and Access Control
-- Web UI supports `auth_mode=none|local|oidc`.
+- Web UI supports `auth_mode=none|local|oidc`. Any other value is refused at startup; it used to fall back to `none`.
+- `none` gives every caller `aarnn:control`, so the web UI refuses to start with it on a non-loopback `--listen`. The default listener, `0.0.0.0:8080`, counts as non-loopback.
+  - For local development or a lab network, opt in with `--insecure-allow-unauthenticated` (or `NM_WEB_UI_INSECURE_ALLOW_UNAUTHENTICATED=1`). The web UI then logs a warning at startup.
+  - Loopback listeners (`127.0.0.1`, `[::1]`, `localhost`) need no opt-in.
 - OIDC login uses the provider metadata and standard OAuth2/OIDC flows.
 - For cross-project compatibility, the web UI also honors `NM_AUTH_MODE` and `NM_OIDC_*` environment variables when CLI flags are not provided.
 - Browser-origin allowlists for cross-site auth discovery and OIDC handoff can be set with `NM_CORS_ORIGINS` (or `AARNN_CORS_ORIGINS`) as a comma-separated list. Leave it unset to keep those routes same-origin only.

@@ -2,7 +2,7 @@ package com.neuralmimicry.aarnn
 
 /**
  * Generated from proto/management.proto; policy stays on the gateway.
- * management-schema-source-digest:cc4bd877a876500d
+ * management-schema-source-digest:cda6523c8d383cbb
  */
 object GeneratedManagementClient {
     const val SCHEMA_VERSION: Int = 2

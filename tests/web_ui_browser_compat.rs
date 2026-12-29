@@ -16,7 +16,12 @@ fn read_asset(relative: &str) -> String {
 
 #[test]
 fn shipped_web_ui_scripts_avoid_mobile_hostile_optional_syntax() {
-    for relative in ["web_ui/app.js", "web_ui/shell.js"] {
+    for relative in [
+        "web_ui/app.js",
+        "web_ui/shell.js",
+        "web_ui/experiment-chat.js",
+        "web_ui/neuro-explorer.js",
+    ] {
         let source = read_asset(relative);
         assert!(
             !source.contains("?."),
@@ -389,4 +394,36 @@ fn android_refresh_is_off_main_thread_and_coalesced() {
     assert!(controller.contains("AtomicBoolean"));
     assert!(controller.contains("refreshInFlight.compareAndSet(false, true)"));
     assert!(controller.contains("refreshInFlight.set(false)"));
+}
+
+#[test]
+fn experiment_chat_is_shipped_safely_for_web_and_native_clients() {
+    let html = read_asset("web_ui/index.html");
+    let chat = read_asset("web_ui/experiment-chat.js");
+    let gateway = read_asset("src/bin/web_ui.rs");
+    assert!(html.contains("/experiment-chat.js"));
+    assert!(gateway.contains("/experiment-chat.js") && gateway.contains("experiment_chat_js"));
+    // Model and tool output is untrusted: it is inserted as text only.
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+    ] {
+        assert!(
+            !chat.contains(sink),
+            "experiment-chat.js must not use {sink}"
+        );
+    }
+    // Running is bound to the estimate the person saw.
+    assert!(chat.contains("confirm_estimate_digest"));
+    assert!(chat.contains("/api/agentic/approvals"));
+    // Approvals are bound to the chat session the run comes from.
+    assert!(chat.contains("session: state.session"));
+    // The desktop panel does its HTTP on worker threads.
+    let native = read_asset("src/ui/experiment_chat.rs");
+    assert!(native.contains("std::thread::Builder::new()"));
+    assert!(native.contains("try_send"));
+    assert!(read_asset("src/ui.rs").contains("experiment_chat::show(&ctx)"));
 }

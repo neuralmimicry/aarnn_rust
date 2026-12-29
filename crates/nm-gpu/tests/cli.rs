@@ -19,22 +19,9 @@ const INFO: &str = "Model: \t\t NVIDIA GeForce RTX 3060\nIRQ:   \t\t 66\nGPU UUI
 const VERSION: &str = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  610.43.02  Release Build  (dvs-builder@U22)  Thu Nov 26 2026\n";
 const QWEN: &str = "/opt/llama.cpp/build-sm00/bin/llama-server\0--model\0/m\0--port\x0018080\0--ctx-size\x0016384\0--n-gpu-layers\0999\0--split-mode\0none\0";
 
-const FAKE_SMI: &str = r#"#!/bin/sh
-d="$FAKE_SMI_DIR"
-echo "$*" >> "$d/calls"
-if [ -f "$d/sleep" ]; then sleep 10; fi
-if [ -f "$d/fail" ]; then cat "$d/fail"; exit 18; fi
-for a in "$@"; do
-  case "$a" in
-    --query-compute-apps=*) cat "$d/apps"; exit 0;;
-    --query-gpu=uuid,utilization.gpu) cat "$d/util"; exit 0;;
-    --query-gpu=*) cat "$d/gpus"; exit 0;;
-    pmon) cat "$d/pmon" 2>/dev/null; exit 0;;
-    -q) if [ -f "$d/xml" ]; then cat "$d/xml"; exit 0; fi; exit 6;;
-  esac
-done
-exit 1
-"#;
+/// The fake `nvidia-smi` (checked in, see its header): it replays the files
+/// in the fixture's `smi` directory (`FAKE_SMI_DIR`).
+const FAKE_SMI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-nvidia-smi");
 
 struct Fixture {
     root: PathBuf,
@@ -51,9 +38,6 @@ impl Fixture {
         let f = Self { root };
         std::fs::create_dir_all(f.proc()).unwrap();
         std::fs::create_dir_all(f.smi_dir()).unwrap();
-        let smi = f.smi_dir().join("nvidia-smi");
-        std::fs::write(&smi, FAKE_SMI).unwrap();
-        std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
         f.write_smi("gpus", GPUS);
         f.write_smi("apps", APPS);
         f.write_smi("util", &format!("{UUID}, 10\n"));
@@ -119,7 +103,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nm-gpu"));
         command
             .env("NM_GPU_PROC_ROOT", self.proc())
-            .env("NM_GPU_NVIDIA_SMI", self.smi_dir().join("nvidia-smi"))
+            .env("NM_GPU_NVIDIA_SMI", FAKE_SMI)
             .env("NM_GPU_RUN_DIR", run_dir)
             .env("NM_GPU_CONFIG", self.root.join("nm-gpu.toml"))
             .env("NM_GPU_SMI_TIMEOUT_MS", "2000")

@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-experiment"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Typed AARNN experiment spec (scan campaigns), JSON Schema with UI hints, validation, scan expansion, data-driven resource and credit estimates, stimulus compiler, typed artefacts and the asynchronous run service"
+
+[dependencies]
+hex = "0.4"
+libm = "0.2"
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_path_to_error = "0.1"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
+tracing = "0.1"
+
+[features]
+# A deterministic in-process executor for tests, demos and the stdio MCP
+# server's `--mock` mode. It runs no neural engine.
+mock = []
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }

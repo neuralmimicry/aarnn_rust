@@ -1,0 +1,43 @@
+{
+  "version": "2026-12-17.e0",
+  "provenance": "Network step and memory coefficients fitted to the E0 single-network measurements in docs/distributed-multinetwork-scaling.md (qc04, one worker, 4 CPUs: celegans 302 cells 10.0 ms mean step and 56 MB; zebrafish 2,032 cells seconds per step and 364 MB). Step cost is overhead + a*N + b*N^2 because growth, contact detection and the dense weight matrices scale with N^2. Physics, GPU and credit coefficients are provisional until measured; every finished run records its actual CPU time and the service recalibrates from them.",
+  "reference_cores": 4,
+  "step_overhead_ns": 200000,
+  "ns_per_neuron_step": 5000,
+  "ns_per_neuron_squared_step": 100,
+  "ns_per_synapse_step": 2,
+  "ns_per_recorded_value": 20,
+  "depth_multiplier_per_tier": 1.5,
+  "run_overhead_bytes": 31457280,
+  "bytes_per_neuron": 153600,
+  "bytes_per_neuron_squared": 8,
+  "bytes_per_synapse": 48,
+  "bytes_per_spike": 8,
+  "bytes_per_trace_sample": 4,
+  "assumed_rate_hz": 20,
+  "parallel_efficiency": 0.6,
+  "gpu_speedup": 3,
+  "physics_cpu_s_per_sim_s": {
+    "mujoco": 0.5,
+    "webots": 1.5,
+    "isaac": 1.0,
+    "unity": 1.5,
+    "unreal": 2.0,
+    "real_hexapod": 0.1
+  },
+  "physics_gpu_s_per_sim_s": {
+    "isaac": 1.0,
+    "unreal": 0.5,
+    "unity": 0.3
+  },
+  "credits": {
+    "unit": "credit (1 credit = 1 reference CPU-hour; Billing converts credits to tokens)",
+    "per_cpu_hour": 1.0,
+    "per_gb_hour": 0.05,
+    "per_gpu_hour": 8.0,
+    "per_real_robot_minute": 0.5,
+    "minimum_per_run": 0.001
+  },
+  "quota_headroom": 2.0,
+  "quota_floor_s": 30
+}

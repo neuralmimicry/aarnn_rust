@@ -21,6 +21,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from webots_content_upgrade import UPSTREAM_ASSETS, WORLD_HEADER, background_luminosity
+
 
 DISTANCE_SENSOR_COUNT = 24
 TOUCH_SENSOR_CHANNELS = 4
@@ -154,7 +156,7 @@ def build_sensor_block() -> str:
 def build_visual_body_block() -> str:
     # More drosophila-like shape: compact thorax, tapered abdomen, big red eyes, long legs.
     return """      # Head-thorax-abdomen body axis
-      Transform {
+      Pose {
         translation 0.0062 0.0029 0
         children [
           Shape {
@@ -169,7 +171,7 @@ def build_visual_body_block() -> str:
           }
         ]
       }
-      Transform {
+      Pose {
         translation 0.0002 0.0027 0
         rotation 0 0 1 1.5708
         children [
@@ -186,7 +188,7 @@ def build_visual_body_block() -> str:
           }
         ]
       }
-      Transform {
+      Pose {
         translation -0.0064 0.0026 0
         rotation 0 0 1 1.5708
         children [
@@ -203,7 +205,7 @@ def build_visual_body_block() -> str:
           }
         ]
       }
-      Transform {
+      Pose {
         translation -0.0122 0.0023 0
         children [
           Shape {
@@ -218,20 +220,20 @@ def build_visual_body_block() -> str:
         ]
       }
       # Abdomen striping
-      Transform {
+      Pose {
         translation -0.0093 0.0028 0
         children [ Shape { appearance PBRAppearance { baseColor 0.22 0.17 0.13 roughness 0.62 } geometry Box { size 0.0007 0.0058 0.0062 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0071 0.0028 0
         children [ Shape { appearance PBRAppearance { baseColor 0.22 0.17 0.13 roughness 0.62 } geometry Box { size 0.0007 0.0062 0.0065 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0049 0.0028 0
         children [ Shape { appearance PBRAppearance { baseColor 0.22 0.17 0.13 roughness 0.62 } geometry Box { size 0.0007 0.0064 0.0068 } } ]
       }
       # Compound eyes
-      Transform {
+      Pose {
         translation 0.0072 0.0031 0.0022
         children [
           Shape {
@@ -246,7 +248,7 @@ def build_visual_body_block() -> str:
           }
         ]
       }
-      Transform {
+      Pose {
         translation 0.0072 0.0031 -0.0022
         children [
           Shape {
@@ -262,30 +264,30 @@ def build_visual_body_block() -> str:
         ]
       }
       # Ocelli
-      Transform {
+      Pose {
         translation 0.0068 0.0048 0
         children [ Shape { appearance PBRAppearance { baseColor 0.10 0.07 0.05 roughness 0.35 } geometry Sphere { radius 0.00024 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0065 0.0046 0.00045
         children [ Shape { appearance PBRAppearance { baseColor 0.10 0.07 0.05 roughness 0.35 } geometry Sphere { radius 0.00020 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0065 0.0046 -0.00045
         children [ Shape { appearance PBRAppearance { baseColor 0.10 0.07 0.05 roughness 0.35 } geometry Sphere { radius 0.00020 } } ]
       }
       # Antennae and proboscis
-      Transform {
+      Pose {
         translation 0.0081 0.0033 0.00095
         rotation 0 0 1 0.56
         children [ Shape { appearance PBRAppearance { baseColor 0.66 0.53 0.38 roughness 0.74 } geometry Capsule { radius 0.00014 height 0.0030 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0081 0.0033 -0.00095
         rotation 0 0 1 -0.56
         children [ Shape { appearance PBRAppearance { baseColor 0.66 0.53 0.38 roughness 0.74 } geometry Capsule { radius 0.00014 height 0.0030 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0078 0.0012 0
         rotation 0 0 1 0.12
         children [ Shape { appearance PBRAppearance { baseColor 0.70 0.56 0.40 roughness 0.77 } geometry Capsule { radius 0.00022 height 0.0028 } } ]
@@ -328,121 +330,121 @@ def build_visual_body_block() -> str:
         ]
       }
       # Wing veins
-      Transform {
+      Pose {
         translation -0.0001 0.0052 0.0032
         rotation 0 0 1 1.30
         children [ Shape { appearance PBRAppearance { baseColor 0.58 0.51 0.39 roughness 0.74 transparency 0.34 } geometry Capsule { radius 0.00005 height 0.0070 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0029 0.0053 0.0028
         rotation 0 0 1 1.74
         children [ Shape { appearance PBRAppearance { baseColor 0.58 0.51 0.39 roughness 0.74 transparency 0.36 } geometry Capsule { radius 0.000045 height 0.0044 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0001 0.0052 -0.0032
         rotation 0 0 1 -1.30
         children [ Shape { appearance PBRAppearance { baseColor 0.58 0.51 0.39 roughness 0.74 transparency 0.34 } geometry Capsule { radius 0.00005 height 0.0070 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0029 0.0053 -0.0028
         rotation 0 0 1 -1.74
         children [ Shape { appearance PBRAppearance { baseColor 0.58 0.51 0.39 roughness 0.74 transparency 0.36 } geometry Capsule { radius 0.000045 height 0.0044 } } ]
       }
       # Halteres
-      Transform {
+      Pose {
         translation -0.0035 0.0039 0.0018
         rotation 0 0 1 0.66
         children [ Shape { appearance PBRAppearance { baseColor 0.79 0.70 0.52 roughness 0.63 } geometry Capsule { radius 0.00016 height 0.0018 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0035 0.0039 -0.0018
         rotation 0 0 1 -0.66
         children [ Shape { appearance PBRAppearance { baseColor 0.79 0.70 0.52 roughness 0.63 } geometry Capsule { radius 0.00016 height 0.0018 } } ]
       }
       # Front legs
-      Transform {
+      Pose {
         translation 0.0034 0.0011 0.0024
         rotation 0 0 1 1.03
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.76 } geometry Capsule { radius 0.00017 height 0.0048 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0058 -0.0019 0.0037
         rotation 0 0 1 0.34
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.78 } geometry Capsule { radius 0.00013 height 0.0052 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0075 -0.0048 0.0045
         children [ Shape { appearance PBRAppearance { baseColor 0.12 0.10 0.08 roughness 0.57 } geometry Sphere { radius 0.00016 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0034 0.0011 -0.0024
         rotation 0 0 1 -1.03
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.76 } geometry Capsule { radius 0.00017 height 0.0048 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0058 -0.0019 -0.0037
         rotation 0 0 1 -0.34
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.78 } geometry Capsule { radius 0.00013 height 0.0052 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0075 -0.0048 -0.0045
         children [ Shape { appearance PBRAppearance { baseColor 0.12 0.10 0.08 roughness 0.57 } geometry Sphere { radius 0.00016 } } ]
       }
       # Middle legs
-      Transform {
+      Pose {
         translation -0.0003 0.0010 0.0029
         rotation 0 0 1 0.88
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.76 } geometry Capsule { radius 0.00017 height 0.0052 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0020 -0.0022 0.0044
         rotation 0 0 1 0.24
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.78 } geometry Capsule { radius 0.00013 height 0.0054 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0036 -0.0052 0.0053
         children [ Shape { appearance PBRAppearance { baseColor 0.12 0.10 0.08 roughness 0.57 } geometry Sphere { radius 0.00016 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0003 0.0010 -0.0029
         rotation 0 0 1 -0.88
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.76 } geometry Capsule { radius 0.00017 height 0.0052 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0020 -0.0022 -0.0044
         rotation 0 0 1 -0.24
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.78 } geometry Capsule { radius 0.00013 height 0.0054 } } ]
       }
-      Transform {
+      Pose {
         translation 0.0036 -0.0052 -0.0053
         children [ Shape { appearance PBRAppearance { baseColor 0.12 0.10 0.08 roughness 0.57 } geometry Sphere { radius 0.00016 } } ]
       }
       # Rear legs
-      Transform {
+      Pose {
         translation -0.0040 0.0010 0.0027
         rotation 0 0 1 0.71
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.76 } geometry Capsule { radius 0.00017 height 0.0057 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0020 -0.0027 0.0042
         rotation 0 0 1 0.10
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.78 } geometry Capsule { radius 0.00013 height 0.0058 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0007 -0.0058 0.0051
         children [ Shape { appearance PBRAppearance { baseColor 0.12 0.10 0.08 roughness 0.57 } geometry Sphere { radius 0.00016 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0040 0.0010 -0.0027
         rotation 0 0 1 -0.71
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.76 } geometry Capsule { radius 0.00017 height 0.0057 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0020 -0.0027 -0.0042
         rotation 0 0 1 -0.10
         children [ Shape { appearance PBRAppearance { baseColor 0.83 0.69 0.48 roughness 0.78 } geometry Capsule { radius 0.00013 height 0.0058 } } ]
       }
-      Transform {
+      Pose {
         translation -0.0007 -0.0058 -0.0051
         children [ Shape { appearance PBRAppearance { baseColor 0.12 0.10 0.08 roughness 0.57 } geometry Sphere { radius 0.00016 } } ]
       }
@@ -460,7 +462,7 @@ def generate_proto(
     )
     sensor_block = build_sensor_block()
     visual_body_block = build_visual_body_block()
-    proto = f"""#VRML_SIM R2025a utf8
+    proto = f"""{WORLD_HEADER}
 
 PROTO DrosophilaRobot [
   field SFVec3f     translation 0 0.008 0
@@ -490,7 +492,7 @@ PROTO DrosophilaRobot [
     ]
     boundingObject Group {{
       children [
-        Transform {{
+        Pose {{
           translation 0.0002 0.0027 0
           rotation 0 0 1 1.5708
           children [
@@ -500,7 +502,7 @@ PROTO DrosophilaRobot [
             }}
           ]
         }}
-        Transform {{
+        Pose {{
           translation 0.0062 0.0029 0
           children [
             Sphere {{
@@ -508,7 +510,7 @@ PROTO DrosophilaRobot [
             }}
           ]
         }}
-        Transform {{
+        Pose {{
           translation -0.0064 0.0026 0
           rotation 0 0 1 1.5708
           children [
@@ -518,7 +520,7 @@ PROTO DrosophilaRobot [
             }}
           ]
         }}
-        Transform {{
+        Pose {{
           translation -0.0122 0.0023 0
           children [
             Sphere {{
@@ -539,12 +541,12 @@ PROTO DrosophilaRobot [
 
 
 def generate_world(world_path: Path) -> None:
-    world = """#VRML_SIM R2025a utf8
+    world = f"""{WORLD_HEADER}
 
-EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"
-EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
+EXTERNPROTO "{UPSTREAM_ASSETS}/projects/objects/backgrounds/protos/TexturedBackground.proto"
+EXTERNPROTO "{UPSTREAM_ASSETS}/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
 EXTERNPROTO "../protos/DrosophilaRobot.proto"
-
+""" + """
 WorldInfo {
   basicTimeStep 16
 }
@@ -557,6 +559,7 @@ Viewpoint {
 TexturedBackground {
 }
 TexturedBackgroundLight {
+  luminosity """ + background_luminosity("mountains", 1.0) + """
 }
 # Ground and floor detail.
 Solid {
@@ -684,30 +687,30 @@ Solid {
   translation -0.62 0  -0.46
   name "tree_a"
   children [
-    Transform {
+    Pose {
       translation 0 0.21 0
       children [ Shape { appearance PBRAppearance { baseColor 0.36 0.24 0.15 roughness 0.72 } geometry Cylinder { radius 0.035 height 0.42 } } ]
     }
-    Transform {
+    Pose {
       translation 0 0.50 0
       children [ Shape { appearance PBRAppearance { baseColor 0.21 0.44 0.17 roughness 0.56 } geometry Sphere { radius 0.18 } } ]
     }
-    Transform {
+    Pose {
       translation 0.10 0.46 -0.04
       children [ Shape { appearance PBRAppearance { baseColor 0.22 0.49 0.20 roughness 0.56 } geometry Sphere { radius 0.12 } } ]
     }
-    Transform {
+    Pose {
       translation 0.07 0.40 0.01
       children [ Shape { appearance PBRAppearance { baseColor 0.80 0.16 0.10 roughness 0.36 } geometry Sphere { radius 0.020 } } ]
     }
-    Transform {
+    Pose {
       translation -0.08 0.38 -0.03
       children [ Shape { appearance PBRAppearance { baseColor 0.83 0.19 0.12 roughness 0.36 } geometry Sphere { radius 0.018 } } ]
     }
   ]
   boundingObject Group {
     children [
-      Transform {
+      Pose {
         translation 0 0.21 0
         children [ Cylinder { radius 0.045 height 0.42 } ]
       }
@@ -718,30 +721,30 @@ Solid {
   translation 0.66 0 -0.34
   name "tree_b"
   children [
-    Transform {
+    Pose {
       translation 0 0.22 0
       children [ Shape { appearance PBRAppearance { baseColor 0.37 0.25 0.16 roughness 0.72 } geometry Cylinder { radius 0.037 height 0.44 } } ]
     }
-    Transform {
+    Pose {
       translation 0 0.52 0
       children [ Shape { appearance PBRAppearance { baseColor 0.22 0.45 0.18 roughness 0.56 } geometry Sphere { radius 0.19 } } ]
     }
-    Transform {
+    Pose {
       translation -0.11 0.47 0.05
       children [ Shape { appearance PBRAppearance { baseColor 0.22 0.50 0.20 roughness 0.56 } geometry Sphere { radius 0.12 } } ]
     }
-    Transform {
+    Pose {
       translation 0.08 0.42 -0.05
       children [ Shape { appearance PBRAppearance { baseColor 0.80 0.17 0.10 roughness 0.36 } geometry Sphere { radius 0.020 } } ]
     }
-    Transform {
+    Pose {
       translation -0.03 0.39 0.08
       children [ Shape { appearance PBRAppearance { baseColor 0.83 0.20 0.12 roughness 0.36 } geometry Sphere { radius 0.018 } } ]
     }
   ]
   boundingObject Group {
     children [
-      Transform {
+      Pose {
         translation 0 0.22 0
         children [ Cylinder { radius 0.047 height 0.44 } ]
       }
@@ -752,26 +755,26 @@ Solid {
   translation 0.02 0 0.72
   name "tree_c"
   children [
-    Transform {
+    Pose {
       translation 0 0.23 0
       children [ Shape { appearance PBRAppearance { baseColor 0.35 0.24 0.15 roughness 0.72 } geometry Cylinder { radius 0.039 height 0.46 } } ]
     }
-    Transform {
+    Pose {
       translation 0 0.54 0
       children [ Shape { appearance PBRAppearance { baseColor 0.21 0.44 0.17 roughness 0.56 } geometry Sphere { radius 0.20 } } ]
     }
-    Transform {
+    Pose {
       translation 0.12 0.49 -0.01
       children [ Shape { appearance PBRAppearance { baseColor 0.23 0.50 0.21 roughness 0.56 } geometry Sphere { radius 0.13 } } ]
     }
-    Transform {
+    Pose {
       translation -0.08 0.43 0.05
       children [ Shape { appearance PBRAppearance { baseColor 0.81 0.17 0.11 roughness 0.36 } geometry Sphere { radius 0.021 } } ]
     }
   ]
   boundingObject Group {
     children [
-      Transform {
+      Pose {
         translation 0 0.23 0
         children [ Cylinder { radius 0.050 height 0.46 } ]
       }
@@ -787,11 +790,11 @@ Solid {
       appearance PBRAppearance { baseColor 0.84 0.52 0.21 roughness 0.44 }
       geometry Cylinder { radius 0.08 height 0.044 }
     }
-    Transform {
+    Pose {
       translation 0.05 0.021 0.02
       children [ Shape { appearance PBRAppearance { baseColor 0.80 0.16 0.10 roughness 0.36 } geometry Sphere { radius 0.027 } } ]
     }
-    Transform {
+    Pose {
       translation -0.04 0.018 -0.03
       children [ Shape { appearance PBRAppearance { baseColor 0.88 0.68 0.25 roughness 0.40 } geometry Sphere { radius 0.024 } } ]
     }
@@ -806,11 +809,11 @@ Solid {
       appearance PBRAppearance { baseColor 0.76 0.46 0.20 roughness 0.46 }
       geometry Cylinder { radius 0.075 height 0.042 }
     }
-    Transform {
+    Pose {
       translation 0.03 0.019 -0.03
       children [ Shape { appearance PBRAppearance { baseColor 0.73 0.16 0.09 roughness 0.38 } geometry Sphere { radius 0.022 } } ]
     }
-    Transform {
+    Pose {
       translation -0.04 0.018 0.02
       children [ Shape { appearance PBRAppearance { baseColor 0.87 0.71 0.26 roughness 0.40 } geometry Sphere { radius 0.021 } } ]
     }
@@ -842,7 +845,7 @@ Solid {
   name "flower_cluster_a"
   children [
     Shape { appearance PBRAppearance { baseColor 0.27 0.59 0.25 roughness 0.58 } geometry Cylinder { radius 0.012 height 0.092 } }
-    Transform {
+    Pose {
       translation 0 0.060 0
       children [ Shape { appearance PBRAppearance { baseColor 0.90 0.82 0.20 roughness 0.33 } geometry Sphere { radius 0.023 } } ]
     }
@@ -854,7 +857,7 @@ Solid {
   name "flower_cluster_b"
   children [
     Shape { appearance PBRAppearance { baseColor 0.25 0.56 0.27 roughness 0.58 } geometry Cylinder { radius 0.012 height 0.096 } }
-    Transform {
+    Pose {
       translation 0 0.062 0
       children [ Shape { appearance PBRAppearance { baseColor 0.92 0.74 0.22 roughness 0.33 } geometry Sphere { radius 0.022 } } ]
     }
@@ -897,7 +900,7 @@ Solid {
   ]
   boundingObject Cylinder { radius 0.036 height 0.006 }
 }
-Transform {
+Pose {
   translation 0.26 0.064 0.24
   children [
     Shape {
@@ -914,7 +917,7 @@ Transform {
     }
   ]
 }
-Transform {
+Pose {
   translation -0.28 0.064 -0.28
   children [
     Shape {

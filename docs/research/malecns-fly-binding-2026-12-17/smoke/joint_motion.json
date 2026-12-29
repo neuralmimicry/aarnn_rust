@@ -1,0 +1,213 @@
+{
+ "frames": 40,
+ "last_step": 200,
+ "time_s": 0.4000000000000003,
+ "frames_with_output_spikes": 39,
+ "output_spikes_sampled": 3956,
+ "outputs_with_spikes": [
+  "dros_o_000_720575941552142727",
+  "dros_o_002_720575941447863316",
+  "dros_o_003_720575941486612034",
+  "dros_o_005_720575941493231536",
+  "dros_o_006_720575941579876085",
+  "dros_o_007_720575941643100754",
+  "dros_o_009_720575941533704067",
+  "dros_o_010_720575941441623899",
+  "dros_o_011_720575941456897005",
+  "dros_o_013_720575941720479034",
+  "dros_o_015_720575941471839296",
+  "dros_o_017_720575941611791590",
+  "dros_o_018_720575941618366079",
+  "dros_o_019_720575941510475536",
+  "dros_o_021_720575941568553330",
+  "dros_o_023_720575941475745898",
+  "dros_o_025_720575941471955264",
+  "dros_o_026_720575941655597785",
+  "dros_o_027_720575941440280767",
+  "dros_o_028_720575941572713886",
+  "dros_o_030_720575941593843589",
+  "dros_o_031_720575941626500746",
+  "dros_o_032_720575941570128498",
+  "dros_o_034_720575941595517735",
+  "dros_o_035_720575941491992807",
+  "dros_o_036_720575941547394081",
+  "dros_o_038_720575941553670791",
+  "dros_o_040_720575941516874094",
+  "dros_o_042_720575941593715569",
+  "dros_o_043_720575941553516167",
+  "dros_o_044_720575941595193558",
+  "dros_o_046_720575941558861839"
+ ],
+ "joints_moved_vs_silent_gt_0.01rad": 24,
+ "max_dev_from_silent_rad": 0.5037220603536053,
+ "joints": [
+  {
+   "joint": "lf_coxa",
+   "range_rad": 0.0972669049513799,
+   "silent_range_rad": 0.21207214922491074,
+   "max_dev_from_silent_rad": 0.1805668907844497,
+   "final_dev_from_silent_rad": 0.14012291861977805
+  },
+  {
+   "joint": "lf_femur",
+   "range_rad": 0.09939155714091624,
+   "silent_range_rad": 0.4339672448590261,
+   "max_dev_from_silent_rad": 0.4379775534224282,
+   "final_dev_from_silent_rad": 0.3971121427073476
+  },
+  {
+   "joint": "lf_tibia",
+   "range_rad": 0.16269817328994718,
+   "silent_range_rad": 0.1324338752057007,
+   "max_dev_from_silent_rad": 0.21586000126760962,
+   "final_dev_from_silent_rad": 0.06935668306514686
+  },
+  {
+   "joint": "lf_tarsus",
+   "range_rad": 0.10464832571953697,
+   "silent_range_rad": 0.1973596328839194,
+   "max_dev_from_silent_rad": 0.15916903551777978,
+   "final_dev_from_silent_rad": 0.13006850670100634
+  },
+  {
+   "joint": "lm_coxa",
+   "range_rad": 0.04620551280939189,
+   "silent_range_rad": 0.15024186660392147,
+   "max_dev_from_silent_rad": 0.169139649297882,
+   "final_dev_from_silent_rad": 0.1618773966776451
+  },
+  {
+   "joint": "lm_femur",
+   "range_rad": 0.06073221933645967,
+   "silent_range_rad": 0.26318827996683114,
+   "max_dev_from_silent_rad": 0.25107587575520596,
+   "final_dev_from_silent_rad": 0.25107587575520596
+  },
+  {
+   "joint": "lm_tibia",
+   "range_rad": 0.2082170989365083,
+   "silent_range_rad": 0.09448223087324847,
+   "max_dev_from_silent_rad": 0.2855133016192586,
+   "final_dev_from_silent_rad": 0.26074152061122535
+  },
+  {
+   "joint": "lm_tarsus",
+   "range_rad": 0.08177546746210501,
+   "silent_range_rad": 0.20441102618238566,
+   "max_dev_from_silent_rad": 0.16978935659109923,
+   "final_dev_from_silent_rad": 0.15610009493360433
+  },
+  {
+   "joint": "lr_coxa",
+   "range_rad": 0.1032290601336941,
+   "silent_range_rad": 0.13533486596783967,
+   "max_dev_from_silent_rad": 0.09023229625517587,
+   "final_dev_from_silent_rad": 0.06805177761607245
+  },
+  {
+   "joint": "lr_femur",
+   "range_rad": 0.1742077056942105,
+   "silent_range_rad": 0.16279302358475028,
+   "max_dev_from_silent_rad": 0.24975120112982158,
+   "final_dev_from_silent_rad": 0.21103207709490585
+  },
+  {
+   "joint": "lr_tibia",
+   "range_rad": 0.30567735971211074,
+   "silent_range_rad": 0.060452229568760285,
+   "max_dev_from_silent_rad": 0.3480550226015868,
+   "final_dev_from_silent_rad": 0.267222661154097
+  },
+  {
+   "joint": "lr_tarsus",
+   "range_rad": 0.08549080091819455,
+   "silent_range_rad": 0.16186301275185888,
+   "max_dev_from_silent_rad": 0.12904266594352293,
+   "final_dev_from_silent_rad": 0.12210166868415934
+  },
+  {
+   "joint": "rf_coxa",
+   "range_rad": 0.11893279606507104,
+   "silent_range_rad": 0.21207214922491072,
+   "max_dev_from_silent_rad": 0.15957268183026602,
+   "final_dev_from_silent_rad": 0.08746940807451004
+  },
+  {
+   "joint": "rf_femur",
+   "range_rad": 0.1520962597795057,
+   "silent_range_rad": 0.4339672448590261,
+   "max_dev_from_silent_rad": 0.5037220603536053,
+   "final_dev_from_silent_rad": 0.42430025233114066
+  },
+  {
+   "joint": "rf_tibia",
+   "range_rad": 0.35802554002999476,
+   "silent_range_rad": 0.13243387520570082,
+   "max_dev_from_silent_rad": 0.3880647929759061,
+   "final_dev_from_silent_rad": 0.2234766303903667
+  },
+  {
+   "joint": "rf_tarsus",
+   "range_rad": 0.11909769321456071,
+   "silent_range_rad": 0.1973596328839194,
+   "max_dev_from_silent_rad": 0.13837805179877816,
+   "final_dev_from_silent_rad": 0.10685517559846919
+  },
+  {
+   "joint": "rm_coxa",
+   "range_rad": 0.08102017765721675,
+   "silent_range_rad": 0.15024186660392147,
+   "max_dev_from_silent_rad": 0.19792563991123355,
+   "final_dev_from_silent_rad": 0.1904248157803453
+  },
+  {
+   "joint": "rm_femur",
+   "range_rad": 0.04752753389175113,
+   "silent_range_rad": 0.26318827996683103,
+   "max_dev_from_silent_rad": 0.27783705700537187,
+   "final_dev_from_silent_rad": 0.26117260238000994
+  },
+  {
+   "joint": "rm_tibia",
+   "range_rad": 0.2157769101139403,
+   "silent_range_rad": 0.09448223087324847,
+   "max_dev_from_silent_rad": 0.29307311279669057,
+   "final_dev_from_silent_rad": 0.26359068040314493
+  },
+  {
+   "joint": "rm_tarsus",
+   "range_rad": 0.07442338557200234,
+   "silent_range_rad": 0.20441102618238577,
+   "max_dev_from_silent_rad": 0.1793540417156646,
+   "final_dev_from_silent_rad": 0.14828755751876127
+  },
+  {
+   "joint": "rr_coxa",
+   "range_rad": 0.08501037104394227,
+   "silent_range_rad": 0.13533486596783967,
+   "max_dev_from_silent_rad": 0.1831855991813645,
+   "final_dev_from_silent_rad": 0.1558442518597858
+  },
+  {
+   "joint": "rr_femur",
+   "range_rad": 0.2073027614648213,
+   "silent_range_rad": 0.16279302358475028,
+   "max_dev_from_silent_rad": 0.30658580227204063,
+   "final_dev_from_silent_rad": 0.2572093473842632
+  },
+  {
+   "joint": "rr_tibia",
+   "range_rad": 0.3717262241736575,
+   "silent_range_rad": 0.060452229568760174,
+   "max_dev_from_silent_rad": 0.41264392575642794,
+   "final_dev_from_silent_rad": 0.33954138603240225
+  },
+  {
+   "joint": "rr_tarsus",
+   "range_rad": 0.12925998456813126,
+   "silent_range_rad": 0.161863012751859,
+   "max_dev_from_silent_rad": 0.09937180289244563,
+   "final_dev_from_silent_rad": 0.08012269217817469
+  }
+ ]
+}

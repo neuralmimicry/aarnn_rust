@@ -5,7 +5,7 @@
 # Licensed under the MIT License. See LICENSE in the project root.
 """Load each robot's habitat in a separate Webots process without a brain.
 
-Requires an installed Webots R2025a and its supported display/OpenGL environment.
+Requires an installed Webots R2027a and its supported display/OpenGL environment.
 This is a scene-construction probe, not a dynamics or biological acceptance test.
 """
 import argparse
