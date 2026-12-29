@@ -2151,9 +2151,12 @@ impl PlannedBackedLoad {
             }
         );
         if let Some(warning) = issue.warning {
-            match warning.strip_prefix(crate::central_backup::ALERT_PREFIX) {
-                Some(alert) => nm_err!("[alert] Network {} on {}: {}", network_id, node_id, alert),
-                None => nm_err!("[warn] Network {} on {}: {}", network_id, node_id, warning),
+            if let Some(alert) = warning.strip_prefix(crate::central_backup::ALERT_PREFIX) {
+                nm_err!("[alert] Network {} on {}: {}", network_id, node_id, alert);
+            } else if let Some(note) = warning.strip_prefix(crate::central_backup::NOTE_PREFIX) {
+                nm_log!("[info] Network {} on {}: {}", network_id, node_id, note);
+            } else {
+                nm_err!("[warn] Network {} on {}: {}", network_id, node_id, warning);
             }
         }
         store.set_record(network_id, node_id, issue.record);
@@ -8423,6 +8426,30 @@ fn load_refusal_report_window() -> Duration {
     })
 }
 
+/// Whether a node's refusal of a warm (backup-only) load of a network, which
+/// still holds ([`crate::node_sharing::refusal_holds`]), holds `command` as
+/// well: another warm load of the network that needs at least the refused
+/// peak, or more than the node can now take. Each owner backup gives a
+/// warm load a new fingerprint (a new restore point), and the fingerprint
+/// alone let a node refuse every newer backup of a network as it was
+/// written: two owners' backups of the shared network every ~18 min each
+/// sent its warm copies a load they refused for memory every few minutes,
+/// each logged as a load from different restore points (29 Dec 2026). An
+/// owner load is judged by its fingerprint as before (its refusal moves a
+/// pinned layer elsewhere).
+fn refusal_covers_warm_load(
+    resources: &proto::Resources,
+    refusal: &proto::LoadRefusal,
+    command: &NetworkCommand,
+) -> bool {
+    if refusal.owner_load || load_makes_owner(command) {
+        return false;
+    }
+    let need = load_command_bytes(command);
+    need >= refusal.peak_bytes
+        || crate::node_sharing::usable_memory(resources).is_some_and(|usable| need > usable)
+}
+
 /// The memory a `LoadNetwork` command's import will take on its worker, as
 /// the worker's load budget charges it: the declared peak, else a multiple of
 /// the payload. Every node of a network gets the whole payload, whatever its
@@ -12702,6 +12729,12 @@ struct OwnerBackupSchedule {
     due: HashMap<(String, String), std::time::Instant>,
     /// Last wall time (ms) each network was seen playing.
     last_playing_ms: HashMap<String, u64>,
+    /// Networks with several owners whose backup round is under way: when
+    /// one owner's backup is due, the others follow it at once, so the
+    /// restore points of the network's layers are one round's export
+    /// apart, not up to an interval (the two owners of the shared network
+    /// had independent cadences, 29 Dec 2026).
+    rounds: HashMap<String, OwnerBackupRound>,
 }
 
 /// One owner's layers of one network, to back up.
@@ -12724,6 +12757,20 @@ struct OwnerBackupJob {
     /// A retire's final backup: it runs while its network is marked as
     /// being retired, which stops every other backup of it.
     for_retire: bool,
+    /// The backup round of a network with several owners, recorded in its
+    /// entry ([`crate::central_backup::BackupEntry::round`]): the scheduler
+    /// backs its other owners up next ([`OwnerBackupSchedule::rounds`]).
+    round: Option<u64>,
+}
+
+/// A network's owners being backed up back to back.
+#[derive(Debug)]
+struct OwnerBackupRound {
+    /// Wall time it started (ms since the Unix epoch): its id.
+    id: u64,
+    started: std::time::Instant,
+    /// Owners not backed up in it yet.
+    left: BTreeSet<String>,
 }
 
 /// The owner backup jobs of one network: every reachable (`fresh`) active
@@ -12767,6 +12814,7 @@ fn owner_backup_jobs_of(
             neuron_model: status.neuron_model.clone(),
             prune: true,
             for_retire: false,
+            round: None,
         });
     }
     (jobs, from_copies)
@@ -12809,6 +12857,12 @@ struct OwnerBackupReservation {
     /// When the file was reserved: an operator replacement of the network
     /// since then makes the export the replaced payload's state.
     reserved_at_ms: u64,
+    /// The full backup this one is written as a delta against (an
+    /// incremental backup), when the catalog's delta policy found one.
+    delta_base: Option<crate::central_backup::DeltaOf>,
+    /// Set once the export was written as a delta: its path, its file name
+    /// and its base (with the delta's size).
+    written_delta: std::sync::OnceLock<(PathBuf, String, crate::central_backup::DeltaOf)>,
     client: Option<
         proto::distributed_neuromorphic_client::DistributedNeuromorphicClient<
             tonic::transport::Channel,
@@ -12825,7 +12879,9 @@ enum OwnerBackupStart {
 }
 
 /// Stream an owner's export into its reserved file; an export still at the
-/// step of the owner's current restore point is not written again.
+/// step of the owner's current restore point is not written again. With a
+/// delta base it is written as an incremental backup (a delta against the
+/// base, beside it: [`OwnerBackupReservation::written_delta`]).
 async fn write_owner_backup<S>(
     reservation: &OwnerBackupReservation,
     stream: S,
@@ -12834,13 +12890,46 @@ where
     S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
 {
     let previous_step = reservation.previous.map(|(_, step)| step);
+    let target = reservation.delta_base.as_ref().map(|base| {
+        let directory = reservation
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        crate::snapshot_transfer::DeltaTarget {
+            base_path: directory.join(&base.base_file),
+            base_bytes: base.base_bytes,
+            base_sha256: base.base_sha256.clone(),
+            delta_path: directory.join(owner_backup_delta_file(&reservation.file)),
+        }
+    });
     // Never over an existing file: no backup file is ever replaced.
-    crate::snapshot_transfer::write_snapshot_stream_to_new_file_seeded(
+    let written = crate::snapshot_transfer::write_snapshot_stream_to_new_file_or_delta(
         stream,
         &reservation.path,
+        target.clone(),
         |metadata| previous_step == Some(metadata.step),
     )
-    .await
+    .await?;
+    Ok(written.map(|(metadata, seed, stats)| {
+        if let (Some(stats), Some(target), Some(base)) =
+            (stats, target, reservation.delta_base.as_ref())
+        {
+            let _ = reservation.written_delta.set((
+                target.delta_path,
+                owner_backup_delta_file(&reservation.file),
+                crate::central_backup::DeltaOf {
+                    file_bytes: stats.file_bytes,
+                    ..base.clone()
+                },
+            ));
+        }
+        (metadata, seed)
+    }))
+}
+
+/// The file name of owner backup `file` written as a delta.
+fn owner_backup_delta_file(file: &str) -> String {
+    crate::backup_delta::delta_file_name(file)
 }
 
 /// Write a final state the orchestrator holds into a reserved owner-backup
@@ -16572,6 +16661,11 @@ mod nonblocking_tests;
 #[path = "distributed_retire_tests.rs"]
 mod retire_tests;
 
+/// Incremental owner backups through the orchestrator's backup path.
+#[cfg(test)]
+#[path = "distributed_delta_tests.rs"]
+mod delta_tests;
+
 /// Opt-in fault injection for isolation tests: the named network's worker
 /// panics when it is about to compute a step. `NM_FAULT_PANIC_AT=network:step`
 /// fires at that step; `NM_FAULT_PANIC_FILE=path` fires once when that file
@@ -19369,7 +19463,17 @@ impl DistributedNode {
             .map(|job| (job.network_id.clone(), job.owner.clone()))
             .collect::<HashSet<_>>();
         schedule.due.retain(|key, _| live.contains(key));
+        // A round goes on with the owners still backed up from (an owner
+        // that left, or a round older than an interval, ends it).
+        let interval = store.config.interval;
+        schedule.rounds.retain(|network_id, round| {
+            round
+                .left
+                .retain(|owner| live.contains(&(network_id.clone(), owner.clone())));
+            !round.left.is_empty() && now.duration_since(round.started) < interval
+        });
         let mut chosen: Option<(std::time::Instant, OwnerBackupJob)> = None;
+        let mut next_in_round = None;
         for job in jobs {
             let key = (job.network_id.clone(), job.owner.clone());
             let due = *schedule.due.entry(key).or_insert_with(|| {
@@ -19392,11 +19496,52 @@ impl DistributedNode {
                         .max(OWNER_BACKUP_FIRST_DELAY)
                 })
             });
+            if next_in_round.is_none()
+                && schedule
+                    .rounds
+                    .get(&job.network_id)
+                    .is_some_and(|round| round.left.contains(&job.owner))
+            {
+                next_in_round = Some(job);
+                continue;
+            }
             if due <= now && chosen.as_ref().is_none_or(|(best, _)| due < *best) {
                 chosen = Some((due, job));
             }
         }
-        let (_, mut job) = chosen?;
+        // The next owner of a round under way goes first, due or not; a
+        // job of a network with other owners starts a round of them.
+        let mut job = match next_in_round {
+            Some(mut job) => {
+                if let Some(round) = schedule.rounds.get_mut(&job.network_id) {
+                    round.left.remove(&job.owner);
+                    job.round = Some(round.id);
+                }
+                job
+            }
+            None => {
+                let (_, mut job) = chosen?;
+                let others = live
+                    .iter()
+                    .filter(|(network_id, owner)| {
+                        *network_id == job.network_id && *owner != job.owner
+                    })
+                    .map(|(_, owner)| owner.clone())
+                    .collect::<BTreeSet<_>>();
+                if !others.is_empty() {
+                    schedule.rounds.insert(
+                        job.network_id.clone(),
+                        OwnerBackupRound {
+                            id: now_wall,
+                            started: now,
+                            left: others,
+                        },
+                    );
+                    job.round = Some(now_wall);
+                }
+                job
+            }
+        };
         // A paused network does not change: confirm its last backup instead
         // of exporting the same state again, unless it ran since.
         if !job.playing {
@@ -19472,12 +19617,23 @@ impl DistributedNode {
         let mut reservation = reservation;
         for _ in 0..OWNER_BACKUP_NAME_ATTEMPTS {
             let path = reservation.path.clone();
+            // An incremental backup takes the delta's name instead.
+            let delta_path = reservation
+                .delta_base
+                .is_some()
+                .then(|| path.with_file_name(owner_backup_delta_file(&reservation.file)));
             // Only a name that does not exist is free: a check that fails
             // any other way (EIO, ESTALE, EACCES) fails the backup.
-            let probed = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(path))
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))
-                .and_then(|probed| probed);
+            let probed = tokio::task::spawn_blocking(move || {
+                match delta_path.map(std::fs::symlink_metadata) {
+                    Some(Ok(found)) => Ok(found),
+                    Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                    _ => std::fs::symlink_metadata(path),
+                }
+            })
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))
+            .and_then(|probed| probed);
             match probed {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -19685,6 +19841,12 @@ impl DistributedNode {
             return OwnerBackupStart::Done(true);
         }
         let (seq, file) = catalog.reserve(&job.layers);
+        // Incremental: a delta against the line's newest full backup while
+        // the policy keeps it as the base.
+        let delta_base =
+            store.config.delta.as_ref().and_then(|policy| {
+                catalog.delta_base_for(&job.layers, &job.owner, now_ms(), policy)
+            });
         OwnerBackupStart::Export(OwnerBackupReservation {
             path: crate::central_backup::network_dir(&root, &job.network_id).join(&file),
             root,
@@ -19692,6 +19854,8 @@ impl DistributedNode {
             file,
             previous,
             reserved_at_ms: now_ms(),
+            delta_base,
+            written_delta: std::sync::OnceLock::new(),
             client,
             addr,
             sender,
@@ -19711,9 +19875,15 @@ impl DistributedNode {
         // descends from, from its metadata (streamed, never read whole):
         // for the worker's load budget, and whether it is a restore point
         // while a Reset is in force (unknown, 0, it is not one).
+        // An incremental backup's file is its delta (read as the snapshot it
+        // composes with its base).
+        let (written_path, written_name, written_delta) = match reservation.written_delta.get() {
+            Some((path, name, delta)) => (path.clone(), name.clone(), Some(delta.clone())),
+            None => (reservation.path.clone(), reservation.file.clone(), None),
+        };
         let (aarnn_depth, load_peaks, reset_lineage_ms) = match &transfer {
             Ok(Some((metadata, _))) => {
-                let path = reservation.path.clone();
+                let path = written_path.clone();
                 let bytes = metadata.snapshot_bytes;
                 let build = legacy_build_of_load(&job.neuron_model);
                 tokio::task::spawn_blocking(move || {
@@ -19735,15 +19905,15 @@ impl DistributedNode {
             }
             _ => (None, None, None),
         };
-        let written_file = matches!(transfer, Ok(Some(_))).then(|| reservation.path.clone());
+        let written_file = matches!(transfer, Ok(Some(_))).then(|| written_path.clone());
         let OwnerBackupReservation {
             root,
             seq,
-            file,
             previous,
             reserved_at_ms,
             ..
         } = reservation;
+        let file = written_name;
         let mut state = self.state.write().await;
         let pinned_by_pending = state
             .pending_commands
@@ -19830,6 +20000,8 @@ impl DistributedNode {
                     load_memory_model: None,
                     point_reconstruction: None,
                     reset_lineage_ms,
+                    delta: written_delta,
+                    round: job.round,
                     extra: BTreeMap::new(),
                 };
                 entry.set_load_memory(load_peaks);
@@ -19867,15 +20039,22 @@ impl DistributedNode {
                             layers
                         );
                     }
+                    let stored = entry.delta.as_ref().map_or_else(String::new, |delta| {
+                        format!(
+                            ", stored as a {}-byte delta of backup {}",
+                            delta.file_bytes, delta.base_seq
+                        )
+                    });
                     nm_log!(
-                        "[info] Owner backup {} of network {}: layers {:?} from {} at step {} ({} bytes in {:.1} s)",
+                        "[info] Owner backup {} of network {}: layers {:?} from {} at step {} ({} bytes in {:.1} s{})",
                         seq,
                         job.network_id,
                         layers,
                         job.owner,
                         entry.step,
                         entry.bytes,
-                        started.elapsed().as_secs_f64()
+                        started.elapsed().as_secs_f64(),
+                        stored
                     );
                     catalog.record(entry);
                     let outcome = OwnerBackupOutcome {
@@ -23957,6 +24136,7 @@ impl DistributedNode {
             neuron_model,
             prune: true,
             for_retire: false,
+            round: None,
         };
         let started = std::time::Instant::now();
         let reservation = match self.start_owner_backup(&job).await {
@@ -26574,14 +26754,30 @@ impl DistributedNode {
                     );
                     // The node refused this load for lack of memory and still
                     // lacks room for it: it is not sent again (a node that
-                    // runs the network keeps its running copy as it is).
+                    // runs the network keeps its running copy as it is). A
+                    // warm load from a newer backup is another fingerprint
+                    // but needs the room all the same
+                    // ([`refusal_covers_warm_load`]).
                     let refused_here = node_statuses_snapshot
                         .get(&node_id)
                         .and_then(|node| node.resources.as_ref())
-                        .and_then(|resources| crate::node_sharing::refusal_holds(resources, net_id))
-                        .is_some_and(|refusal| {
+                        .and_then(|resources| {
+                            crate::node_sharing::refusal_holds(resources, net_id)
+                                .map(|refusal| (resources, refusal))
+                        })
+                        .is_some_and(|(resources, refusal)| {
                             refusal.load_fingerprint == 0
                                 || refusal.load_fingerprint == expected_load_fingerprint
+                                || backed_load
+                                    .as_ref()
+                                    .and_then(|(_, planned)| planned.as_ref())
+                                    .is_some_and(|planned| {
+                                        refusal_covers_warm_load(
+                                            resources,
+                                            refusal,
+                                            planned.command.command(),
+                                        )
+                                    })
                         });
                     if let Some((_, planned)) = backed_load {
                         if let Some(planned) = planned
@@ -34223,6 +34419,8 @@ mod tests {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: None,
+            delta: None,
+            round: None,
             extra: Default::default(),
         };
         entry.set_load_memory(Some(crate::central_backup::SnapshotLoadPeaks {
@@ -37446,6 +37644,70 @@ mod tests {
             .clone()
             .expect("resources");
         assert!(crate::node_sharing::refusal_holds(&resources, "nao").is_none());
+    }
+
+    /// 29 Dec 2026: a node that refused a warm copy of a network for lack of
+    /// memory is not sent a newer backup's warm load of it (another
+    /// fingerprint) while it still lacks the room; a warm load it can take
+    /// now, or an owner load, is judged as before.
+    #[test]
+    fn a_warm_refusal_holds_newer_warm_loads_of_the_network() {
+        let warm = |bytes: u64| NetworkCommand {
+            network_id: "brain".to_owned(),
+            layers: vec![0, 1, 2],
+            redundant_layers: vec![0, 1, 2],
+            load_fingerprint: 7,
+            load_memory_bytes: bytes,
+            ..Default::default()
+        };
+        let refusal = proto::LoadRefusal {
+            network_id: "brain".to_owned(),
+            load_fingerprint: 5,
+            peak_bytes: 14 << 30,
+            available_bytes: 5 << 30,
+            networks_running: 1,
+            refused_at_ms: 1,
+            ..Default::default()
+        };
+        let resources = Resources {
+            capacity_score: 8.0,
+            memory_limit_bytes: 32 << 30,
+            memory_headroom_bytes: headroom_for_usable(5 << 30),
+            load_refusals: vec![refusal.clone()],
+            ..Default::default()
+        };
+        assert!(crate::node_sharing::refusal_holds(&resources, "brain").is_some());
+        // A newer backup as large, or smaller than the refused peak but more
+        // than the node can take.
+        assert!(refusal_covers_warm_load(
+            &resources,
+            &refusal,
+            &warm(14 << 30)
+        ));
+        assert!(refusal_covers_warm_load(
+            &resources,
+            &refusal,
+            &warm(12 << 30)
+        ));
+        // A warm load that fits now.
+        assert!(!refusal_covers_warm_load(
+            &resources,
+            &refusal,
+            &warm(2 << 30)
+        ));
+        // Owner loads and owner refusals keep the fingerprint rule.
+        let mut owner = warm(14 << 30);
+        owner.redundant_layers = vec![1, 2];
+        assert!(!refusal_covers_warm_load(&resources, &refusal, &owner));
+        let owner_refusal = proto::LoadRefusal {
+            owner_load: true,
+            ..refusal.clone()
+        };
+        assert!(!refusal_covers_warm_load(
+            &resources,
+            &owner_refusal,
+            &warm(14 << 30)
+        ));
     }
 
     /// Review of #155, round 2, item 1: an import under way has taken part
@@ -49604,6 +49866,8 @@ mod control_refusal_tests {
                     load_memory_model: None,
                     point_reconstruction: None,
                     reset_lineage_ms: Some(9_000),
+                    delta: None,
+                    round: None,
                     extra: Default::default(),
                 };
                 // An import of another network's state is not evidence.
@@ -50024,6 +50288,8 @@ mod control_refusal_tests {
                 load_memory_model: None,
                 point_reconstruction: None,
                 reset_lineage_ms: Some(lineage),
+                delta: None,
+                round: None,
                 extra: Default::default(),
             };
             // An import whose file records a later Reset (another
@@ -50128,6 +50394,8 @@ mod control_refusal_tests {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: Some(50_000),
+            delta: None,
+            round: None,
             extra: Default::default(),
         };
         let root = std::env::temp_dir().join(format!("nm-pre-replacement-{}", fastrand::u64(..)));
@@ -50466,6 +50734,8 @@ mod control_refusal_tests {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: Some(9_000),
+            delta: None,
+            round: None,
             extra: Default::default(),
         };
         // 3. Placement restores x's layers on y from it, before the next
@@ -51413,6 +51683,8 @@ mod control_refusal_tests {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: None,
+            delta: None,
+            round: None,
             extra: Default::default(),
         };
         let peaks = |reconstruction| crate::central_backup::SnapshotLoadPeaks {
@@ -52577,6 +52849,7 @@ mod central_backup_tests {
             neuron_model: String::new(),
             prune: true,
             for_retire: false,
+            round: None,
         };
         let OwnerBackupStart::Export(reservation) = orchestrator.start_owner_backup(&job).await
         else {
@@ -53441,6 +53714,7 @@ mod central_backup_tests {
             neuron_model: String::new(),
             prune: true,
             for_retire: false,
+            round: None,
         };
         let OwnerBackupStart::Export(reservation) = orchestrator.start_owner_backup(&job).await
         else {
@@ -53953,6 +54227,8 @@ mod central_backup_tests {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: None,
+            delta: None,
+            round: None,
             extra: Default::default(),
         };
         let status = |orchestrator: &DistributedNode| {
@@ -55074,6 +55350,8 @@ mod central_backup_tests {
                 load_memory_model: None,
                 point_reconstruction: None,
                 reset_lineage_ms: None,
+                delta: None,
+                round: None,
                 extra: Default::default(),
             });
         }
@@ -55298,6 +55576,8 @@ mod central_backup_tests {
                 load_memory_model: None,
                 point_reconstruction: None,
                 reset_lineage_ms: None,
+                delta: None,
+                round: None,
                 extra: Default::default(),
             });
         }
@@ -56920,6 +57200,58 @@ mod central_backup_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// 29 Dec 2026: the owners of a network are backed up in one round,
+    /// back to back: when one is due the other follows at once, though not
+    /// due yet, with the same round id; then neither is until it is due.
+    #[tokio::test]
+    async fn the_owners_of_a_network_are_backed_up_in_one_round() {
+        const NET: &str = "net";
+        let (orchestrator, root) = settled_restorable_network(
+            "backup-rounds",
+            NET,
+            3,
+            RESTART_PLACEMENT,
+            RESTART_BACKUPS,
+            1,
+        )
+        .await;
+        let (one, other) = (RESTART_PLACEMENT[1].0, RESTART_PLACEMENT[0].0);
+        let mut schedule = OwnerBackupSchedule::default();
+        let _ = orchestrator.next_owner_backup(&mut schedule).await;
+        assert_eq!(schedule.due.len(), 2, "two owners: {:?}", schedule.due);
+        let later = std::time::Instant::now() + Duration::from_secs(3_600);
+        for due in schedule.due.values_mut() {
+            *due = later;
+        }
+        schedule
+            .due
+            .insert((NET.to_owned(), one.to_owned()), std::time::Instant::now());
+        let first = orchestrator
+            .next_owner_backup(&mut schedule)
+            .await
+            .expect("due");
+        assert_eq!((first.owner.as_str(), first.layers.clone()), (one, vec![2]));
+        let round = first.round.expect("a round of both owners");
+        schedule.due.insert((NET.to_owned(), one.to_owned()), later);
+        let second = orchestrator
+            .next_owner_backup(&mut schedule)
+            .await
+            .expect("next in its round");
+        assert_eq!(
+            (second.owner.as_str(), second.layers.clone(), second.round),
+            (other, vec![0, 1], Some(round))
+        );
+        assert!(
+            orchestrator
+                .next_owner_backup(&mut schedule)
+                .await
+                .is_none(),
+            "the round is over"
+        );
+        assert!(schedule.rounds.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     // Review, item 3: qc09's live layers have different restore points
     // (layer 1 was promoted on it after qc05's backup and before its own
     // next one). A restore would load one entry and run layer 1 from its
@@ -57163,6 +57495,8 @@ mod central_backup_tests {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: None,
+            delta: None,
+            round: None,
             extra: Default::default(),
         }
     }

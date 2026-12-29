@@ -110,19 +110,19 @@ fn frames_of(
 
 /// Streams a payload file in bounded frames (blocking: run it on a blocking
 /// thread). The file must still have `expected_bytes`; frames stop quietly
-/// when the receiver goes away.
+/// when the receiver goes away. An incremental owner backup streams the
+/// snapshot it composes with its base
+/// ([`crate::backup_delta::open_snapshot`]), never the delta itself.
 pub fn stream_file_chunks(
     path: &std::path::Path,
     expected_bytes: u64,
     sender: &tokio::sync::mpsc::Sender<Result<LoadPayloadChunk, Status>>,
 ) -> Result<(), String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)
+    let opened = crate::backup_delta::open_snapshot(path)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let len = file
-        .metadata()
-        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
-        .len();
+    let len = opened.len;
+    let mut file = opened.reader;
     if len != expected_bytes {
         return Err(format!(
             "{} has {len} bytes, not the {expected_bytes} recorded",

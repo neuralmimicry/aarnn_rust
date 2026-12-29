@@ -24,6 +24,7 @@ mod aer_transport;
 mod affinity;
 mod authoritative_shard;
 mod autoscale;
+mod backup_delta;
 mod brain_migration_session;
 #[cfg(feature = "robot_io")]
 mod bridge;

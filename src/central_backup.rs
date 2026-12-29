@@ -166,10 +166,41 @@ pub struct BackupEntry {
     /// read again ([`BackupCatalog::uncertain_entries`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_lineage_ms: Option<u64>,
+    /// An incremental backup: the file is a delta against a full backup of
+    /// the same line ([`crate::backup_delta`]), and `bytes`, `sha256` and
+    /// `load_seed` describe the snapshot it composes, as for a full file.
+    /// Kept in the catalog's own list of deltas ([`BackupCatalog`]
+    /// serialisation), so a release that predates them never reads one as
+    /// a full file. `None`: a full backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<DeltaOf>,
+    /// The backup round the file was written in, for a network with
+    /// several owners: its owners are backed up back to back, each entry of
+    /// one round recording the same id (the wall time it started, in ms).
+    /// The restore points of a network's layers are then minutes apart, not
+    /// as much as an interval. `None`: a network with one owner, or an
+    /// older entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u64>,
     /// Fields a newer release wrote, kept as they are when this one
     /// rewrites the catalog.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// The full backup an incremental one is a delta against.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaOf {
+    /// The base's sequence and file (in the same directory): it is kept as
+    /// long as the delta is ([`BackupCatalog::prune`]), and the delta is no
+    /// restore point without it ([`BackupCatalog::valid`]).
+    pub base_seq: u64,
+    pub base_file: String,
+    pub base_bytes: u64,
+    pub base_sha256: String,
+    /// Size of the delta file itself.
+    #[serde(default)]
+    pub file_bytes: u64,
 }
 
 impl BackupEntry {
@@ -253,7 +284,13 @@ fn is_zero(value: &u64) -> bool {
 }
 
 /// All backups of one network.
+///
+/// Serialised through [`BackupCatalogRepr`]: incremental backups go in a
+/// list of their own (`delta_entries`), which a release that predates them
+/// keeps unread among the fields it does not know, so it only ever sees
+/// full files (their bases).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BackupCatalogRepr", into = "BackupCatalogRepr")]
 pub struct BackupCatalog {
     pub version: u32,
     pub network_id: String,
@@ -301,6 +338,78 @@ pub struct BackupCatalog {
     /// rewrites the catalog.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// [`BackupCatalog`] as it is written: full backups in `entries`,
+/// incremental ones in `delta_entries`.
+#[derive(Serialize, Deserialize)]
+struct BackupCatalogRepr {
+    version: u32,
+    network_id: String,
+    next_seq: u64,
+    entries: Vec<BackupEntry>,
+    #[serde(default)]
+    replaced_at_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    replaced_at_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    forced_restores: Vec<AppliedForcedRestore>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<ImportedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delta_entries: Vec<BackupEntry>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl From<BackupCatalogRepr> for BackupCatalog {
+    fn from(repr: BackupCatalogRepr) -> Self {
+        let mut entries = repr.entries;
+        // A delta listed without its base is no restore point: one that
+        // names none cannot be composed at all.
+        entries.extend(repr.delta_entries.into_iter().map(|mut entry| {
+            if entry.delta.is_none() {
+                entry.invalid = true;
+            }
+            entry
+        }));
+        entries.sort_by_key(|entry| entry.seq);
+        entries.dedup_by_key(|entry| entry.seq);
+        Self {
+            version: repr.version,
+            network_id: repr.network_id,
+            next_seq: repr.next_seq,
+            entries,
+            replaced_at_ms: repr.replaced_at_ms,
+            replaced_at_seq: repr.replaced_at_seq,
+            reset: ResetStatus::default(),
+            hold_from_seq: None,
+            forced_restores: repr.forced_restores,
+            imports: repr.imports,
+            extra: repr.extra,
+        }
+    }
+}
+
+impl From<BackupCatalog> for BackupCatalogRepr {
+    fn from(catalog: BackupCatalog) -> Self {
+        let (delta_entries, entries) = catalog
+            .entries
+            .into_iter()
+            .partition(|entry| entry.delta.is_some());
+        Self {
+            version: catalog.version,
+            network_id: catalog.network_id,
+            next_seq: catalog.next_seq,
+            entries,
+            replaced_at_ms: catalog.replaced_at_ms,
+            replaced_at_seq: catalog.replaced_at_seq,
+            forced_restores: catalog.forced_restores,
+            imports: catalog.imports,
+            delta_entries,
+            extra: catalog.extra,
+        }
+    }
 }
 
 /// A network's Reset as the orchestrator knows it ([`RESET_FILE`]).
@@ -555,6 +664,8 @@ impl BackupCatalog {
     /// Entries that can be restored: intact, newer than the last operator
     /// replacement of the network and, while a Reset is in force (or
     /// recorded and not known to be issued), of state that Reset built.
+    ///
+    /// An incremental backup also needs its base: listed, intact and full.
     fn valid(&self) -> impl Iterator<Item = &BackupEntry> {
         let basis = self.reset_basis();
         self.entries.iter().filter(move |entry| {
@@ -562,6 +673,73 @@ impl BackupCatalog {
                 && entry.written_at_ms > self.replaced_at_ms
                 && basis
                     .is_none_or(|basis| Self::lineage_under(entry, basis) == ResetLineage::Built)
+                && self.composes(entry)
+        })
+    }
+
+    /// Whether `entry` is a full backup, or a delta whose base is listed,
+    /// intact and full (so the two compose its snapshot).
+    pub fn composes(&self, entry: &BackupEntry) -> bool {
+        entry.delta.as_ref().is_none_or(|delta| {
+            self.entries.iter().any(|base| {
+                base.seq == delta.base_seq
+                    && base.file == delta.base_file
+                    && base.delta.is_none()
+                    && !base.invalid
+            })
+        })
+    }
+
+    /// The full backup a new backup of `layers` from `source_node` is
+    /// written as a delta against at `now_ms` under `policy`, or `None` to
+    /// write a full one (a new base): the newest valid full backup of the
+    /// same line (layer group and node), unless it is older than
+    /// [`DeltaPolicy::rebase_after`] or the line's latest delta outgrew
+    /// [`DeltaPolicy::max_ratio`] of its snapshot. An operator replacement
+    /// or a Reset in force leaves no valid base, so the next backup is
+    /// full: a delta never spans one.
+    pub fn delta_base_for(
+        &self,
+        layers: &[u32],
+        source_node: &str,
+        now_ms: u64,
+        policy: &DeltaPolicy,
+    ) -> Option<DeltaOf> {
+        let mut group = layers.to_vec();
+        group.sort_unstable();
+        let same_line = |entry: &&BackupEntry| {
+            let mut layers = entry.layers.clone();
+            layers.sort_unstable();
+            layers == group && entry.source_node == source_node
+        };
+        let latest = self
+            .valid()
+            .filter(same_line)
+            .max_by_key(|entry| entry.seq)?;
+        let base = self
+            .valid()
+            .filter(same_line)
+            .filter(|entry| entry.delta.is_none() && !self.is_import(entry.seq))
+            .max_by_key(|entry| entry.seq)?;
+        if let Some(delta) = &latest.delta {
+            let outgrown = delta.file_bytes as f64 > policy.max_ratio * latest.bytes as f64;
+            if delta.base_seq != base.seq || outgrown {
+                return None;
+            }
+        }
+        let age_ms = now_ms.saturating_sub(base.written_at_ms);
+        if age_ms >= policy.rebase_after.as_millis() as u64
+            || base.bytes == 0
+            || base.sha256.is_empty()
+        {
+            return None;
+        }
+        Some(DeltaOf {
+            base_seq: base.seq,
+            base_file: base.file.clone(),
+            base_bytes: base.bytes,
+            base_sha256: base.sha256.clone(),
+            file_bytes: 0,
         })
     }
 
@@ -871,6 +1049,39 @@ impl BackupCatalog {
         Some((entry, replicas))
     }
 
+    /// The restore points of `layers`, for a log line: each entry with the
+    /// layers it is the restore point of, and whether they are of one
+    /// backup round ([`BackupEntry::round`]).
+    pub fn describe_restore_points(&self, layers: &[u32]) -> String {
+        let mut points = BTreeMap::<u64, (Vec<u32>, Option<u64>)>::new();
+        for layer in layers {
+            if let Some(point) = self.latest_for_layer(*layer) {
+                points
+                    .entry(point.seq)
+                    .or_insert_with(|| (Vec::new(), point.round))
+                    .0
+                    .push(*layer);
+            }
+        }
+        let rounds = points
+            .values()
+            .map(|(_, round)| *round)
+            .collect::<BTreeSet<_>>();
+        let mut described = points
+            .iter()
+            .map(|(seq, (layers, _))| format!("{layers:?} backup {seq}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match rounds.first() {
+            Some(Some(round)) if rounds.len() == 1 => {
+                described.push_str(&format!(", one backup round ({round})"));
+            }
+            _ if points.len() > 1 => described.push_str(", not of one backup round"),
+            _ => {}
+        }
+        described
+    }
+
     /// Active layers per node for a network without issued loads: each layer
     /// on its restore point's source node (an entry's layers stay
     /// together); layers without a restore point go to the node holding most
@@ -989,6 +1200,7 @@ impl BackupCatalog {
                     .filter(|entry| entry.seq >= from && !entry.invalid),
                 generations,
             ));
+            self.keep_delta_bases(&mut keep);
             let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
                 .into_iter()
                 .partition(|entry| keep.contains(&entry.seq));
@@ -1018,11 +1230,24 @@ impl BackupCatalog {
             seqs.sort_unstable_by(|a, b| b.cmp(a));
             keep.extend(seqs.iter().take(generations.max(1)).copied());
         }
+        self.keep_delta_bases(&mut keep);
         let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
             .into_iter()
             .partition(|entry| keep.contains(&entry.seq));
         self.entries = kept;
         dropped
+    }
+
+    /// Add to `keep` the base of every incremental backup in it: a delta is
+    /// never left without its base (the full restore it composes).
+    fn keep_delta_bases(&self, keep: &mut HashSet<u64>) {
+        let bases = self
+            .entries
+            .iter()
+            .filter(|entry| keep.contains(&entry.seq))
+            .filter_map(|entry| entry.delta.as_ref().map(|delta| delta.base_seq))
+            .collect::<Vec<_>>();
+        keep.extend(bases);
     }
 }
 
@@ -2531,6 +2756,10 @@ pub const DESIRED_DEPTH_ENV: &str = "NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH";
 /// A plan warning starting with this is logged as an `[alert]`.
 pub const ALERT_PREFIX: &str = "[alert] ";
 
+/// A plan warning starting with this is logged as `[info]`: what the load
+/// does is expected, and loses nothing.
+pub const NOTE_PREFIX: &str = "[info] ";
+
 /// `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH`: `Ok(None)` when unset or empty,
 /// an error for anything but a whole number.
 pub fn desired_depth_env_pin() -> Result<Option<u32>, String> {
@@ -2598,7 +2827,8 @@ pub fn snapshot_aarnn_depth(path: &Path) -> Option<u32> {
             Err(serde::de::Error::custom("stop after net"))
         }
     }
-    let file = std::fs::File::open(path).ok()?;
+    // An incremental backup's composed snapshot, read from its start.
+    let file = crate::backup_delta::open_snapshot(path).ok()?.reader;
     let reader = std::io::BufReader::with_capacity(64 * 1024, file).take(NET_PREFIX_MAX_BYTES);
     let mut depth = None;
     let mut deserializer = serde_json::Deserializer::from_reader(reader);
@@ -2730,14 +2960,14 @@ impl LoadSeed {
     }
 }
 
-/// Size, SHA-256 and load seed of a file, read once in bounded chunks.
+/// Size, SHA-256 and load seed of a snapshot file, read once in bounded
+/// chunks: of the snapshot an incremental backup composes with its base
+/// ([`crate::backup_delta::open_snapshot`]), of any other file its bytes.
 pub fn digest_file(path: &Path) -> Result<(u64, String, u64), String> {
-    let mut file = std::fs::File::open(path)
+    let opened = crate::backup_delta::open_snapshot(path)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let len = file
-        .metadata()
-        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
-        .len();
+    let len = opened.len;
+    let mut file = opened.reader;
     let mut seed = LoadSeed::new(len);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
@@ -2840,8 +3070,22 @@ pub struct CopiedSnapshot {
     reset_lineage_ms: Option<u64>,
 }
 
+/// An operator's file is imported only as a full snapshot: an incremental
+/// backup is a delta against a base in its own directory, which the import
+/// does not bring along.
+fn refuse_delta_import(source: &Path) -> Result<(), String> {
+    if crate::backup_delta::is_delta_file(source) {
+        return Err(format!(
+            "{} is an incremental backup (a delta against its base); import the snapshot it composes instead",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
 impl CopiedSnapshot {
     fn copy(root: &Path, network_id: &str, source: &Path) -> Result<Self, String> {
+        refuse_delta_import(source)?;
         let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
             .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
         let dir = network_dir(root, network_id);
@@ -2912,6 +3156,7 @@ impl CopiedSnapshot {
         if shared || !same_filesystem(source, &dir) {
             return Self::copy(root, network_id, source);
         }
+        refuse_delta_import(source)?;
         let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
             .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
         let (bytes, sha256, load_seed) = digest_file(source)?;
@@ -2981,6 +3226,8 @@ impl CopiedSnapshot {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: self.reset_lineage_ms,
+            delta: None,
+            round: None,
             extra: BTreeMap::new(),
         };
         entry.set_load_memory(Some(self.load_peaks));
@@ -3012,6 +3259,61 @@ pub struct OwnerBackupConfig {
     /// placed layers and a restarted orchestrator from the backups. Off
     /// keeps taking backups but loads from the held payload as before.
     pub restore: bool,
+    /// `NM_OWNER_BACKUP_DELTA` (default on): incremental backups. A backup
+    /// is written as a delta against its line's newest full backup (its
+    /// base) when [`BackupCatalog::delta_base_for`] finds one; `None`
+    /// writes every backup full.
+    pub delta: Option<DeltaPolicy>,
+}
+
+/// When incremental backups start a new base ([`BackupCatalog::delta_base_for`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaPolicy {
+    /// `NM_OWNER_BACKUP_DELTA_REBASE_SECS` (default 21600, at least the
+    /// backup interval): a base older than this is not used; the next
+    /// backup is full. It bounds how much a delta grows, and what a
+    /// rollback to a release without deltas restores (the newest base).
+    pub rebase_after: std::time::Duration,
+    /// `NM_OWNER_BACKUP_DELTA_MAX_RATIO` (default 0.5, 0.01 to 1): a delta
+    /// larger than this share of its snapshot makes the next backup full.
+    pub max_ratio: f64,
+}
+
+pub const DEFAULT_DELTA_REBASE_SECS: u64 = 6 * 3600;
+pub const DEFAULT_DELTA_MAX_RATIO: f64 = 0.5;
+
+impl DeltaPolicy {
+    /// The defaults for backups every `interval`.
+    pub fn with_interval(interval: std::time::Duration) -> Self {
+        Self {
+            rebase_after: std::time::Duration::from_secs(DEFAULT_DELTA_REBASE_SECS).max(interval),
+            max_ratio: DEFAULT_DELTA_MAX_RATIO,
+        }
+    }
+
+    fn from_env(interval: std::time::Duration) -> Option<Self> {
+        let on = std::env::var("NM_OWNER_BACKUP_DELTA").map_or(true, |value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+        if !on {
+            return None;
+        }
+        let mut policy = Self::with_interval(interval);
+        if let Some(secs) = env_u64("NM_OWNER_BACKUP_DELTA_REBASE_SECS") {
+            policy.rebase_after = std::time::Duration::from_secs(secs).max(interval);
+        }
+        if let Some(ratio) = std::env::var("NM_OWNER_BACKUP_DELTA_MAX_RATIO")
+            .ok()
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|ratio| ratio.is_finite())
+        {
+            policy.max_ratio = ratio.clamp(0.01, 1.0);
+        }
+        Some(policy)
+    }
 }
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 900;
@@ -3055,6 +3357,7 @@ impl OwnerBackupConfig {
             generations: env_u64("NM_OWNER_BACKUP_GENERATIONS")
                 .map_or(DEFAULT_GENERATIONS, |value| value.clamp(1, 64) as usize),
             restore,
+            delta: DeltaPolicy::from_env(std::time::Duration::from_secs(interval)),
         })
     }
 
@@ -3069,6 +3372,8 @@ impl OwnerBackupConfig {
             copy_refresh: Some(std::time::Duration::from_secs(DEFAULT_COPY_REFRESH_SECS)),
             generations: DEFAULT_GENERATIONS,
             restore: true,
+            // Full backups only, as before deltas: a test turns them on.
+            delta: None,
         }
     }
 }
@@ -4851,7 +5156,15 @@ pub fn startup_restore_path(
             ),
         }
     }
-    let path = entry_path(&config.root, network_id, &entry);
+    let path = held_snapshot_path(&config.root, network_id, &entry).map_err(|error| {
+        nm_err!(
+            "[alert] network {}: owner backup {} cannot be held ({}); it waits",
+            network_id,
+            entry.seq,
+            error
+        );
+        CatalogUnavailable::Unreadable(error)
+    })?;
     nm_err!(
         "[startup] network {}: holding owner backup {} ({}) instead of the configured file",
         network_id,
@@ -4859,6 +5172,105 @@ pub fn startup_restore_path(
         path.display()
     );
     Ok(Some(path))
+}
+
+/// Name prefix of a composed copy of an incremental backup a restarted
+/// orchestrator holds ([`held_snapshot_path`]).
+pub const RESTORE_COPY_PREFIX: &str = ".restore-";
+
+/// The file a restarted orchestrator holds for `entry`: its own file, or,
+/// for an incremental backup, the snapshot it composes with its base,
+/// written once beside it (`.restore-<name>.snapshot.json`, checked against
+/// the entry's size and SHA-256): the startup build reads the held file in
+/// several ways, all of them as a plain snapshot. Composed copies held for
+/// other entries are removed (copies, never backups). Blocking.
+pub fn held_snapshot_path(
+    root: &Path,
+    network_id: &str,
+    entry: &BackupEntry,
+) -> Result<PathBuf, String> {
+    let dir = network_dir(root, network_id);
+    let name = entry.delta.as_ref().map(|_| {
+        format!(
+            "{RESTORE_COPY_PREFIX}{}",
+            entry
+                .file
+                .strip_suffix(crate::backup_delta::DELTA_EXTENSION)
+                .map_or_else(
+                    || entry.file.clone(),
+                    |stem| format!("{stem}.snapshot.json")
+                )
+        )
+    });
+    if let Ok(files) = std::fs::read_dir(&dir) {
+        for file in files.flatten() {
+            let file_name = file.file_name().to_string_lossy().into_owned();
+            if file_name.starts_with(RESTORE_COPY_PREFIX)
+                && file_name.ends_with(".snapshot.json")
+                && name.as_deref() != Some(file_name.as_str())
+            {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+    let Some(name) = name else {
+        return Ok(entry_path(root, network_id, entry));
+    };
+    let held = dir.join(&name);
+    if digest_file(&held).is_ok_and(|(len, sha256, _)| len == entry.bytes && sha256 == entry.sha256)
+    {
+        return Ok(held);
+    }
+    let source = entry_path(root, network_id, entry);
+    let temp = dir.join(format!(
+        ".{name}.partial-{}-{}",
+        std::process::id(),
+        fastrand::u32(..)
+    ));
+    let written = (|| -> Result<(), String> {
+        let mut opened = crate::backup_delta::open_snapshot(&source)
+            .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
+        let mut output = std::fs::File::create_new(&temp)
+            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = opened
+                .reader
+                .read(&mut buffer)
+                .map_err(|error| format!("cannot compose {}: {error}", source.display()))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            std::io::Write::write_all(&mut output, &buffer[..read])
+                .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+            total += read as u64;
+        }
+        let sha256 = crate::snapshot_transfer::hex_digest(&hasher.finalize());
+        if total != entry.bytes || sha256 != entry.sha256 {
+            return Err(format!(
+                "{} composes {total} bytes that do not match its catalog entry ({} bytes)",
+                source.display(),
+                entry.bytes
+            ));
+        }
+        output
+            .sync_all()
+            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+        std::fs::rename(&temp, &held)
+            .map_err(|error| format!("cannot rename to {}: {error}", held.display()))?;
+        if let Ok(directory) = std::fs::File::open(&dir) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(held)
 }
 
 /// The Reset lineage `entry`'s file records (blocking: its metadata is
@@ -5489,7 +5901,8 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
             return input.placement_only(record, base, LoadReason::KeepLiveState, None);
         }
     }
-    let load_layers = if active.is_empty() {
+    let warm_only = active.is_empty();
+    let load_layers = if warm_only {
         input.hosted.to_vec()
     } else {
         active
@@ -5504,13 +5917,28 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
         }
         if let Some((entry, replicas)) = catalog.best_partial_restore_point(&load_layers) {
             let note = format!(
-                "layers {load_layers:?} have different restore points: loading backup {} (authoritative for {:?}); layers {replicas:?} come from its replicas (per-layer assembly into one runner is M4)",
-                entry.seq, entry.layers
+                "layers {load_layers:?} have different restore points ({}): loading backup {} (authoritative for {:?}); layers {replicas:?} come from its replicas (per-layer assembly into one runner is M4){}",
+                catalog.describe_restore_points(&load_layers),
+                entry.seq,
+                entry.layers,
+                if warm_only {
+                    "; a warm copy, which is never a restore point"
+                } else {
+                    ""
+                }
             );
+            // A warm copy of a network with several owners always spans
+            // their lines: expected, and nothing is lost (it is never backed
+            // up). Active layers from replicas lose their line: a warning.
+            let warning = match warning {
+                Some(warning) => format!("{warning}; {note}"),
+                None if warm_only => format!("{NOTE_PREFIX}{note}"),
+                None => note,
+            };
             return input.record_for(
                 PlannedSource::Backup(entry.clone()),
                 LoadReason::Restore,
-                Some(warning.map_or(note.clone(), |warning| format!("{warning}; {note}"))),
+                Some(warning),
             );
         }
         let note = format!(
@@ -5593,6 +6021,8 @@ mod tests {
             load_memory_model: None,
             point_reconstruction: None,
             reset_lineage_ms: None,
+            delta: None,
+            round: None,
             extra: BTreeMap::new(),
         }
     }
@@ -7292,6 +7722,57 @@ mod tests {
             warning
                 .unwrap()
                 .contains("layers [2] come from its replicas")
+        );
+    }
+
+    /// 29 Dec 2026: a warm copy of every layer of a network with two owners
+    /// loads one owner's file and runs the other's layers from its
+    /// replicas, as an active load does, but logged as information (it is
+    /// never a restore point and never backed up), naming each layer's
+    /// restore point and whether they are of one backup round.
+    #[test]
+    fn a_warm_copy_spanning_owner_lines_is_noted_with_its_restore_points() {
+        let mut catalog = two_owner_catalog();
+        let (source, _, _, warning) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[0, 1, 2],
+            None,
+            None,
+            Some(&catalog),
+            9,
+        )));
+        assert_eq!(seq_of(&source), Some(3));
+        let warning = warning.expect("noted");
+        let note = warning.strip_prefix(NOTE_PREFIX).expect("information");
+        assert!(
+            note.contains("([0, 1] backup 3, [2] backup 4, not of one backup round)"),
+            "{note}"
+        );
+        assert!(note.contains("layers [2] come from its replicas"), "{note}");
+        // Backed up in one round: said so.
+        for entry in &mut catalog.entries {
+            if entry.seq >= 3 {
+                entry.round = Some(5_000);
+            }
+        }
+        assert_eq!(
+            catalog.describe_restore_points(&[0, 1, 2]),
+            "[0, 1] backup 3, [2] backup 4, one backup round (5000)"
+        );
+        // An owner of every layer from replicas: still a warning.
+        let (_, _, _, warning) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            9,
+        )));
+        let warning = warning.expect("warned");
+        assert!(!warning.starts_with(NOTE_PREFIX) && !warning.starts_with(ALERT_PREFIX));
+        assert!(
+            warning.contains("have different restore points"),
+            "{warning}"
         );
     }
 
@@ -9037,6 +9518,270 @@ mod tests {
         // Nothing to move: an error, and nothing changed.
         assert!(archive_retired_generation(&root, "net", at).is_err());
         assert!(first.exists() && second.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An entry of one line (layers [0], node "qc02"), full or a delta of
+    /// `base`.
+    fn line_entry(seq: u64, written_at_ms: u64, base: Option<&BackupEntry>) -> BackupEntry {
+        let mut entry = entry(seq, &[0], written_at_ms);
+        entry.source_node = "qc02".to_owned();
+        entry.sha256 = format!("{seq:064x}");
+        entry.bytes = 1_000;
+        if let Some(base) = base {
+            entry.file = crate::backup_delta::delta_file_name(&entry.file);
+            entry.delta = Some(DeltaOf {
+                base_seq: base.seq,
+                base_file: base.file.clone(),
+                base_bytes: base.bytes,
+                base_sha256: base.sha256.clone(),
+                file_bytes: 100,
+            });
+        }
+        entry
+    }
+
+    fn policy() -> DeltaPolicy {
+        DeltaPolicy::with_interval(std::time::Duration::from_secs(900))
+    }
+
+    /// Deltas are written in a list of their own: a release that predates
+    /// them reads the full entries only (their bases), keeps the deltas
+    /// among the fields it does not know, and this one reads them back.
+    #[test]
+    fn deltas_are_listed_apart_so_older_releases_see_only_full_backups() {
+        let base = line_entry(1, 1_000, None);
+        let delta = line_entry(2, 2_000, Some(&base));
+        let catalog = catalog(vec![base.clone(), delta.clone()]);
+        let value = serde_json::to_value(&catalog).unwrap();
+        let full = value["entries"].as_array().unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0]["seq"], 1);
+        assert!(full[0].get("delta").is_none());
+        let deltas = value["delta_entries"].as_array().unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0]["delta"]["base_seq"], 1);
+
+        // An older release: the same struct without delta support.
+        #[derive(Serialize, Deserialize)]
+        struct OlderCatalog {
+            version: u32,
+            network_id: String,
+            next_seq: u64,
+            entries: Vec<serde_json::Value>,
+            #[serde(flatten)]
+            extra: BTreeMap<String, serde_json::Value>,
+        }
+        let older: OlderCatalog = serde_json::from_value(value).unwrap();
+        assert_eq!(older.entries.len(), 1, "an older release sees the base");
+        assert_eq!(older.next_seq, 3);
+        let rewritten = serde_json::to_vec(&older).unwrap();
+        let back: BackupCatalog = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            back.entries, catalog.entries,
+            "its rewrite keeps the deltas"
+        );
+        assert_eq!(back.restore_point_for(&[0]).map(|entry| entry.seq), Some(2));
+
+        // A catalog without deltas is written as before.
+        let plain = serde_json::to_value(super::tests::catalog(vec![base])).unwrap();
+        assert!(plain.get("delta_entries").is_none());
+    }
+
+    /// A delta is a restore point only with its base listed, intact and
+    /// full; retention keeps the base of every delta it keeps.
+    #[test]
+    fn a_delta_needs_its_base_and_retention_always_keeps_it() {
+        let base = line_entry(1, 1_000, None);
+        let mut catalog = catalog(vec![base.clone()]);
+        for seq in 2..=5 {
+            catalog.record(line_entry(seq, seq * 1_000, Some(&base)));
+            let dropped = catalog.prune(2, &HashSet::new());
+            assert!(
+                dropped.iter().all(|entry| entry.seq != 1),
+                "the base of kept deltas is never dropped"
+            );
+            assert!(catalog.entries.iter().any(|entry| entry.seq == 1));
+            assert_eq!(
+                catalog.restore_point_for(&[0]).map(|entry| entry.seq),
+                Some(seq)
+            );
+        }
+        // A new base: the old one goes once no kept delta needs it.
+        let rebased = line_entry(6, 6_000, None);
+        catalog.record(rebased.clone());
+        catalog.prune(2, &HashSet::new());
+        let kept = catalog
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec![1, 5, 6], "delta 5 (a generation) keeps base 1");
+        catalog.record(line_entry(7, 7_000, Some(&rebased)));
+        catalog.prune(2, &HashSet::new());
+        let kept = catalog
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec![6, 7]);
+
+        // A damaged or missing base makes its deltas no restore points:
+        // the newest backup that composes is.
+        let mut damaged = catalog.clone();
+        damaged.invalidate(6);
+        assert_eq!(damaged.restore_point_for(&[0]), None);
+        let mut missing = catalog.clone();
+        missing.entries.retain(|entry| entry.seq != 6);
+        assert_eq!(missing.restore_point_for(&[0]), None);
+        // A pinned delta pins its base too.
+        let mut pinned = catalog.clone();
+        pinned.record(line_entry(8, 8_000, None));
+        pinned.record(line_entry(9, 9_000, None));
+        pinned.prune(1, &HashSet::from([7]));
+        let kept = pinned
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec![6, 7, 9]);
+    }
+
+    /// The delta policy: the newest full backup of the same line is the
+    /// base until it ages past the rebase interval or the line's latest
+    /// delta outgrows the ratio; another line, a replacement or a Reset in
+    /// force start a new base.
+    #[test]
+    fn the_delta_policy_rebases_by_age_size_line_and_replacement() {
+        let policy = policy();
+        let mut catalog = BackupCatalog::new("net");
+        assert_eq!(catalog.delta_base_for(&[0], "qc02", 2_000, &policy), None);
+        let base = line_entry(1, 1_000, None);
+        catalog.record(base.clone());
+        let planned = catalog
+            .delta_base_for(&[0], "qc02", 2_000, &policy)
+            .expect("a base");
+        assert_eq!(
+            (planned.base_seq, planned.base_file.as_str()),
+            (1, base.file.as_str())
+        );
+        assert_eq!(planned.base_sha256, base.sha256);
+        // Another layer group or node is another line.
+        assert_eq!(
+            catalog.delta_base_for(&[0, 1], "qc02", 2_000, &policy),
+            None
+        );
+        assert_eq!(catalog.delta_base_for(&[0], "qc03", 2_000, &policy), None);
+        // Too old.
+        let late = 1_000 + policy.rebase_after.as_millis() as u64;
+        assert_eq!(catalog.delta_base_for(&[0], "qc02", late, &policy), None);
+        // The latest delta outgrew the ratio.
+        let mut grown = line_entry(2, 2_000, Some(&base));
+        grown.delta.as_mut().unwrap().file_bytes = 600;
+        let mut outgrown = catalog.clone();
+        outgrown.record(grown);
+        assert_eq!(outgrown.delta_base_for(&[0], "qc02", 3_000, &policy), None);
+        let mut small = catalog.clone();
+        small.record(line_entry(2, 2_000, Some(&base)));
+        assert_eq!(
+            small
+                .delta_base_for(&[0], "qc02", 3_000, &policy)
+                .map(|base| base.base_seq),
+            Some(1)
+        );
+        // An operator replacement since the base.
+        let mut replaced = catalog.clone();
+        replaced.replaced_at_ms = 1_500;
+        assert_eq!(replaced.delta_base_for(&[0], "qc02", 3_000, &policy), None);
+        // A Reset in force that the base predates.
+        let mut reset = catalog.clone();
+        reset.reset = issued_reset(1_500, 2);
+        assert_eq!(reset.delta_base_for(&[0], "qc02", 3_000, &policy), None);
+    }
+
+    /// Every reader of a backup file sees an incremental backup as the
+    /// snapshot it composes: its digest (verification), its leading `net`
+    /// object (depth), its metadata, a load streamed from it, and the file
+    /// a restarted orchestrator holds, which is written once beside it.
+    #[test]
+    fn readers_see_an_incremental_backup_as_its_composed_snapshot() {
+        let root = std::env::temp_dir().join(format!("nm-delta-readers-{}", fastrand::u64(..)));
+        let dir = network_dir(&root, "net");
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner = crate::runner::Runner::new(
+            crate::config::LIFParams::default(),
+            crate::config::STDPParams::default(),
+            crate::config::NetworkConfig::default(),
+            crate::sim::NeuronModel::Aarnn,
+            crate::sim::Learning::Aarnn,
+        );
+        let base_bytes = serde_json::to_vec(&runner.snapshot()).unwrap();
+        let mut later = runner.snapshot();
+        later.t += 25;
+        later.t_ms += 25.0;
+        let new_bytes = serde_json::to_vec(&later).unwrap();
+        let mut base = line_entry(1, 1_000, None);
+        std::fs::write(dir.join(&base.file), &base_bytes).unwrap();
+        let (bytes, sha256, load_seed) = digest_file(&dir.join(&base.file)).unwrap();
+        (base.bytes, base.sha256, base.load_seed) = (bytes, sha256, load_seed);
+        let mut delta = line_entry(2, 2_000, Some(&base));
+        let new_sha256 = crate::snapshot_transfer::hex_digest(&Sha256::digest(&new_bytes));
+        let stats = crate::backup_delta::encode_file(
+            &dir.join(&base.file),
+            base.bytes,
+            &base.sha256,
+            &new_bytes[..],
+            new_bytes.len() as u64,
+            &new_sha256,
+            std::fs::File::create_new(dir.join(&delta.file)).unwrap(),
+        )
+        .unwrap();
+        // Only the step and time changed: all but their digits is copied.
+        assert!(stats.literal <= 64, "{stats:?}");
+        delta.bytes = new_bytes.len() as u64;
+        delta.sha256 = new_sha256.clone();
+        delta.delta.as_mut().unwrap().file_bytes = stats.file_bytes;
+        let path = entry_path(&root, "net", &delta);
+
+        verify_entry(&root, "net", &delta).expect("the composed snapshot verifies");
+        let (_, _, seed) = digest_file(&path).unwrap();
+        let mut expected_seed = LoadSeed::new(new_bytes.len() as u64);
+        expected_seed.update(&new_bytes);
+        assert_eq!(seed, expected_seed.finish());
+        assert_eq!(
+            snapshot_aarnn_depth(&path),
+            snapshot_aarnn_depth(&dir.join(&base.file))
+        );
+        let metadata = crate::runner::decode_snapshot_metadata_from_path(&path).unwrap();
+        assert_eq!(metadata.t, later.t);
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1024);
+        crate::load_payload::stream_file_chunks(&path, delta.bytes, &sender).unwrap();
+        drop(sender);
+        let mut streamed = Vec::new();
+        while let Some(chunk) = receiver.blocking_recv() {
+            streamed.extend_from_slice(&chunk.unwrap().payload);
+        }
+        assert_eq!(streamed, new_bytes, "a load streams the composed bytes");
+
+        let held = held_snapshot_path(&root, "net", &delta).unwrap();
+        assert_ne!(held, path);
+        assert_eq!(std::fs::read(&held).unwrap(), new_bytes);
+        // Held again: reused; held for a full entry: the copy is removed.
+        assert_eq!(held_snapshot_path(&root, "net", &delta).unwrap(), held);
+        assert_eq!(
+            held_snapshot_path(&root, "net", &base).unwrap(),
+            dir.join(&base.file)
+        );
+        assert!(!held.exists());
+
+        // A changed base is caught: the delta no longer verifies.
+        std::fs::write(dir.join(&base.file), b"{}").unwrap();
+        assert!(verify_entry(&root, "net", &delta).is_err());
+        assert!(held_snapshot_path(&root, "net", &delta).is_err());
+        // An operator never imports a delta file.
+        assert!(refuse_delta_import(&path).is_err());
+        assert!(refuse_delta_import(&dir.join(&base.file)).is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -254,7 +254,10 @@ Time:
    - The block service on qc01, the cluster manifest and its publication;
      the phase 1 catalog becomes the cluster manifest.
 3. **Incremental checkpoints**: dirty tracking, `HasBlocks` and
-   reference-counted retention.
+   reference-counted retention. Phase 1's files gained incremental backups
+   first (29 Dec 2026, section 8.12): a delta of the serialised snapshot
+   against the line's full backup, so the store writes under a quarter of
+   what it did, with no change on the owners.
 4. **Copy-on-write cut** (3.2 steps 2-4), so the pause is bounded by the
    window.
 5. **Placement-aware restore**: re-plan onto the available nodes and
@@ -304,6 +307,8 @@ replaces the file format and the capture, not the rules below.
 - Per network `<dir>/<network>/`:
   - `b<seq>-l<layers>.snapshot.json`: one owner's runner, compact JSON,
     written by temp file plus rename, with its size and SHA-256 recorded.
+  - `b<seq>-l<layers>.snapshot.delta`: an incremental backup, the same
+    snapshot as a delta of a full file of its line (8.12).
   - `catalog.json`: one entry per file with the execution layers it is
     **authoritative** for (the layers its owner actively ran), step,
     simulated time, write and confirm times, bytes, SHA-256, the load
@@ -346,7 +351,7 @@ therefore never reloads a healthy worker. Per node and network:
 | The same load is queued | none (wait) |
 | Healthy owner whose placement changed | the same bytes again (placement-only change on the worker); gained layers keep the node's replica state (logged) |
 | Anything else (restart, new node, lost state) | each active layer's restore point; warm-only nodes, their hosted layers' |
-| Layers with different restore points | the restore point of most of them (logged; per-layer assembly into one runner is M4) |
+| Layers with different restore points | the restore point of most of them (logged with each layer's restore point and backup round, as information for a warm copy; per-layer assembly into one runner is M4) |
 | No valid backup | the held payload, logged loudly |
 
 A backup file that cannot be served is marked invalid, loads still queued
@@ -444,7 +449,9 @@ the orchestrator first saw the network.
   the held payload, as before D7.
 - A node whose layers have different restore points loads the restore point
   of most of them; the rest come from that file's replicas (logged).
-  Assembling one runner from several owners' layers is M4 (phase 5).
+  Assembling one runner from several owners' layers is M4 (phase 5). Backup
+  rounds (8.12) bring a network's owners' restore points to within one
+  export of each other; they are no consistent cut.
 - File-backed loads need workers that fetch payloads by reference (the
   release that added `FetchLoadPayload`).
 - Requirement 2 (no node holds the whole network) is not met: each file is
@@ -850,3 +857,40 @@ makes a cluster network local.
 - Only `NM_RUNTIME_LOCAL_NETWORKS` (per id) or
   `NM_RUNTIME_STEP_CLUSTER_NETWORKS=1` (every copy) makes a cluster network
   local again.
+
+### 8.12 Incremental backups and backup rounds (29 Dec 2026)
+
+The plan and its measurements are in
+[incremental-owner-backups.md](../execplans/incremental-owner-backups.md).
+
+- A line is the backups of one sorted layer group from one source node.
+  Its first backup is full: the base. Later backups of the line are deltas
+  of that base (`src/backup_delta.rs`): copy and skip runs of the base and
+  zstd-compressed literals, computed while the owner's stream arrives and
+  checked against the streamed length and SHA-256 before the file is
+  placed. A delta is never of a delta.
+- A new base is written when the base is older than
+  `NM_OWNER_BACKUP_DELTA_REBASE_SECS` (default 21600, never under the
+  interval), when the newest delta exceeds
+  `NM_OWNER_BACKUP_DELTA_MAX_RATIO` (default 0.5) of the snapshot, or when
+  the base is missing, invalid or replaced. `NM_OWNER_BACKUP_DELTA=0` writes
+  every backup full.
+- `catalog.json` lists deltas in `delta_entries`, each naming its base by
+  sequence, file, size and SHA-256. A release that predates deltas keeps
+  that list as it is and sees only the full entries. A delta is a restore
+  point only while its base is listed and valid; retention keeps the base
+  of every delta it keeps.
+- Every reader composes a delta on the fly from one front-to-back read of
+  its base: restore loads stream the composed bytes to the worker, so
+  workers never see a delta. A restarted orchestrator keeps one composed
+  copy (`.restore-<file>.snapshot.json`) of a delta primary for its
+  startup restore.
+- The owners of a network with several are backed up in rounds: when one is
+  due, the others follow at once, and their entries record the round's id
+  (`round`). Before, each owner had its own cadence, so the restore points
+  of a network's layers were up to an interval apart.
+- A node that refused a warm copy of a network for memory is not sent a
+  newer backup of it while it still lacks the room for it. Each new backup
+  had given the warm load a new fingerprint, so warm nodes of the shared
+  network were sent, and refused, every new backup (each one logged as a
+  load from different restore points).
