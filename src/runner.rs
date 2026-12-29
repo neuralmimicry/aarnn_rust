@@ -6265,7 +6265,20 @@ impl Runner {
         plateau: &mut f64,
         channels: Option<&mut crate::aarnn::dynamics::SynapticChannels>,
     ) {
-        let spec = ActiveDendriteSpec::from_bio(self.hidden_bio_params(layer, j));
+        let bio = self.hidden_bio_params(layer, j);
+        if let (true, Some(pic)) = (bio.dendritic_active_enabled, bio.dendritic_pic) {
+            // A voltage-gated dendritic PIC in place of the plateau: its
+            // activation lives in the plateau state; the calcium state is unused.
+            *calcium = 0.0;
+            let b = crate::config::IzhikevichParams::from_preset(&bio.izh_preset, dt)
+                .recovery_sensitivity_b;
+            if let Some(g) = crate::aarnn::dynamics::izh_rest_input_conductance(b) {
+                let v = self.v_h[layer].get(j).copied().unwrap_or(0.0);
+                *curr += crate::aarnn::dynamics::dendritic_pic_step(v, plateau, dt, &pic, g);
+            }
+            return;
+        }
+        let spec = ActiveDendriteSpec::from_bio(bio);
         let (dend_stim, branch_factor) = self.hidden_dendritic_structure_signal(layer, j);
         let structure = DendriteStructureSignal {
             local_stimulus: dend_stim,
@@ -41774,6 +41787,42 @@ mod tests {
         let mut curr = Array1::from_vec(vec![1.0]);
         r.apply_active_dendritic_compartments_layer(0, &mut curr, &mut []);
         assert!(curr[0] > 1.0);
+    }
+
+    #[test]
+    fn test_dendritic_pic_replaces_the_plateau() {
+        // The voltage-gated PIC (config::DendriticPicParams) adds an inward
+        // current that grows with depolarisation, and the calcium-integrator
+        // plateau does not run.
+        let run = |v: f64| {
+            let mut net = NetworkConfig::default();
+            net.growth_enabled = true;
+            net.brain_regions.clear();
+            net.neuron_types.clear();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.aarnn_bio.dendritic_active_enabled = true;
+            net.aarnn_bio.dendritic_pic =
+                Some(crate::config::DendriticPicParams::SPINAL_MOTONEURON);
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            r.v_h[0][0] = v;
+            let mut curr = Array1::from_vec(vec![1.0]);
+            for _ in 0..2_000 {
+                curr[0] = 1.0;
+                r.apply_active_dendritic_compartments_layer(0, &mut curr, &mut []);
+            }
+            assert_eq!(r.dend_ca_h[0][0], 0.0);
+            (curr[0] - 1.0, r.dend_plateau_h[0][0])
+        };
+        let (i_rest, m_rest) = run(-70.0);
+        let (i_dep, m_dep) = run(-30.0);
+        assert!(i_rest > 0.0 && i_dep > 5.0 * i_rest, "{i_rest} {i_dep}");
+        assert!(m_rest < 0.02 && m_dep > 5.0 * m_rest, "{m_rest} {m_dep}");
     }
 
     #[cfg(feature = "morpho")]

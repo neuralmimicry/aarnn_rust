@@ -21,7 +21,8 @@ use ndarray::Array1;
 use std::collections::HashMap;
 
 use crate::config::{
-    AarnnBioParams, InhibitoryWeightReference, IzhikevichParams, NetworkConfig, NmdaGateModel,
+    AarnnBioParams, DendriticPicParams, InhibitoryWeightReference, IzhikevichParams, NetworkConfig,
+    NmdaGateModel,
 };
 use crate::neuron_kernels::izh_resting_state;
 
@@ -1169,10 +1170,95 @@ pub fn update_active_dendritic_compartment(
     Some((1.0 + plateau_gain * plateau * branch_factor).clamp(1.0, 3.0))
 }
 
+/// Input conductance (per ms) of a canonical Izhikevich cell
+/// (`v' = 0.04 v^2 + 5 v + 140 - u + I`, `u' = a (b v - u)`) at its intrinsic
+/// rest: with `u = b v` the rest is the lower root of
+/// `0.04 v^2 + (5 - b) v + 140`, where the slope of the steady-state current
+/// is `-sqrt((5 - b)^2 - 4 * 0.04 * 140)`. `None` when the cell has no rest.
+pub fn izh_rest_input_conductance(recovery_sensitivity_b: f64) -> Option<f64> {
+    let k = 5.0 - recovery_sensitivity_b;
+    let disc = k * k - 4.0 * 0.04 * 140.0;
+    (disc > 0.0).then(|| disc.sqrt())
+}
+
+/// One step of a dendritic persistent inward current ([`DendriticPicParams`]):
+/// advances the activation `m` toward `m_inf(V)` (rising with `tau_on_ms`,
+/// falling with `tau_off_ms`) and returns the current it adds to the cell,
+/// `r g_input m (E - V)`, in the cell's current units (`g_input` from
+/// [`izh_rest_input_conductance`]).
+pub fn dendritic_pic_step(
+    v_mv: f64,
+    activation: &mut f64,
+    dt_ms: f64,
+    pic: &DendriticPicParams,
+    g_input: f64,
+) -> f64 {
+    let slope = pic.slope_mv.max(1e-6);
+    let m_inf = 1.0 / (1.0 + libm::exp((pic.v_half_mv - v_mv) / slope));
+    let tau = if m_inf > *activation {
+        pic.tau_on_ms
+    } else {
+        pic.tau_off_ms
+    }
+    .max(1e-6);
+    let a = 1.0 - libm::exp(-dt_ms.max(0.0) / tau);
+    *activation = (*activation + (m_inf - *activation) * a).clamp(0.0, 1.0);
+    pic.somatic_ratio() * g_input.max(0.0) * *activation * (pic.reversal_mv - v_mv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::arr1;
+
+    #[test]
+    fn izh_rest_input_conductance_matches_the_rs_cell() {
+        // RS (b 0.2): (5 - 0.2)^2 - 22.4 = 0.64.
+        let g = izh_rest_input_conductance(0.2).unwrap();
+        assert!((g - 0.8).abs() < 1e-12, "{g}");
+        // b past the saddle-node point: no rest.
+        assert!(izh_rest_input_conductance(0.3).is_none());
+    }
+
+    #[test]
+    fn dendritic_pic_somatic_ratio_is_the_published_table() {
+        // Kurian et al. 2011 Table 1: g_CaP 0.25, g_L 0.51, g_c 0.1, p 0.1.
+        let r = DendriticPicParams::SPINAL_MOTONEURON.somatic_ratio();
+        let want = (0.25 * 0.9 / 0.51) * (0.1 / (0.1 + 0.51 * 0.9));
+        assert!((r - want).abs() < 1e-12 && (r - 0.0789).abs() < 1e-3, "{r}");
+    }
+
+    #[test]
+    fn dendritic_pic_is_voltage_gated_with_measured_kinetics() {
+        let pic = DendriticPicParams::SPINAL_MOTONEURON;
+        let g = izh_rest_input_conductance(0.2).unwrap();
+        let full = |v: f64| pic.somatic_ratio() * g * (pic.reversal_mv - v);
+        // At rest (-70 mV) the activation settles at m_inf(-70) = 1 / (1 + e^(30/7)).
+        let mut m = 0.0;
+        let mut i = 0.0;
+        for _ in 0..20_000 {
+            i = dendritic_pic_step(-70.0, &mut m, 0.1, &pic, g);
+        }
+        let m_rest = 1.0 / (1.0 + (30.0f64 / 7.0).exp());
+        assert!(
+            (m - m_rest).abs() < 1e-6 && i / full(-70.0) < 0.02,
+            "{m} {i}"
+        );
+        // A step to -20 mV opens it with tau_on (250 ms): 1 - 1/e of the way at 250 ms.
+        let m_inf = 1.0 / (1.0 + (-20.0f64 / 7.0).exp());
+        let mut m = 0.0;
+        for _ in 0..2_500 {
+            dendritic_pic_step(-20.0, &mut m, 0.1, &pic, g);
+        }
+        assert!((m / m_inf - (1.0 - (-1.0f64).exp())).abs() < 1e-3, "{m}");
+        // Back at rest it closes with tau_off (300 ms), slower than it opened.
+        let m0 = m;
+        for _ in 0..3_000 {
+            dendritic_pic_step(-70.0, &mut m, 0.1, &pic, g);
+        }
+        let want = m_rest + (m0 - m_rest) * (-1.0f64).exp();
+        assert!((m - want).abs() < 1e-3, "{m} {want}");
+    }
 
     fn nmda_only(d_nmda: f64) -> SynapticDriveParams {
         SynapticDriveParams {
