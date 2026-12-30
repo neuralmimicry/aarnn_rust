@@ -179,7 +179,7 @@ fn main() -> Result<(), String> {
     net.num_hidden_layers = 1;
     net.max_layers = 1;
     net.num_hidden_per_layer_initial = cells.len();
-    net.max_total_neurons = cells.len() + 2;
+    net.max_total_neurons = (cells.len() + 2) as u64;
     net.num_output_neurons = 1;
     net.aarnn_sensory_modalities = Vec::new();
     net.growth_enabled = false;
