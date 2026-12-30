@@ -382,6 +382,21 @@ message NetworkResources {
   // worker, or state an older release wrote). The orchestrator resolves a
   // Reset it recorded but did not confirm issuing by it.
   optional uint64 reset_lineage_ms = 15;
+  // What the brain did in the worker's last step-watch window. Absent: no
+  // step in any window yet, or an older worker.
+  optional BrainActivity activity = 16;
+}
+// The state a monitoring system needs to see a brain go quiet or its
+// modulators drift. Numbers only: no channel, stimulus or content.
+message BrainActivity {
+  // Spikes of the hidden layers this worker owns, and active input channels
+  // of the external frames it consumed, per second of wall time.
+  double spikes_per_second = 1;
+  double input_events_per_second = 2;
+  // Global modulator levels after the last step (1.0 at the default baseline).
+  double dopamine = 3;
+  double serotonin = 4;
+  double noradrenaline = 5;
 }
 message JoinRequest {
   string node_id = 1;

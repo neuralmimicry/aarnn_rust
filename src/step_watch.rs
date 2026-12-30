@@ -65,6 +65,18 @@ struct WatchWindow {
     desired_depth: u32,
     min_depth: Option<u32>,
     depth_freezes: u64,
+    spikes: u64,
+    input_events: u64,
+    /// After the last step; carried over a quiet window.
+    modulators: Option<ModulatorSample>,
+}
+
+/// Global modulator levels after a step (1.0 at the default baseline).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModulatorSample {
+    pub dopamine: f64,
+    pub serotonin: f64,
+    pub noradrenaline: f64,
 }
 
 /// One window of a network's steps.
@@ -88,6 +100,13 @@ pub struct StepWatchSummary {
     /// was held by the resource pacer.
     pub paused_secs: f32,
     pub held_secs: f32,
+    /// Spikes and external input events per second of the whole window,
+    /// including time spent paused, held or stalled: a brain that stops or
+    /// loses its input reads near zero.
+    pub spikes_per_sec: f64,
+    pub input_events_per_sec: f64,
+    /// Modulator levels after the last step. `None`: no step yet.
+    pub modulators: Option<ModulatorSample>,
 }
 
 impl WatchWindow {
@@ -131,6 +150,15 @@ impl NetworkStepWatch {
         window.min_depth = Some(window.min_depth.map_or(depth, |low| low.min(depth)));
     }
 
+    /// What the step just recorded did: spikes of the layers this worker
+    /// owns, active channels of its external input and the modulator levels.
+    pub fn note_activity(&self, spikes: u64, input_events: u64, modulators: ModulatorSample) {
+        let mut window = lock(&self.window);
+        window.spikes += spikes;
+        window.input_events += input_events;
+        window.modulators = Some(modulators);
+    }
+
     /// The network does not step now (`why`): the next step starts a new
     /// run instead of a long gap, and the time until then is counted as
     /// paused or held.
@@ -171,10 +199,18 @@ impl NetworkStepWatch {
                 gap_max_ms = gap_max_ms.max(open);
                 gaps.push(open);
             }
+            let window_secs = window.started.map_or(0.0, |started| {
+                now.saturating_duration_since(started).as_secs_f32()
+            });
+            let per_sec = |count: u64| {
+                if window_secs > 0.0 {
+                    count as f64 / f64::from(window_secs)
+                } else {
+                    0.0
+                }
+            };
             let summary = StepWatchSummary {
-                window_secs: window.started.map_or(0.0, |started| {
-                    now.saturating_duration_since(started).as_secs_f32()
-                }),
+                window_secs,
                 steps: window.steps,
                 gap_p50_ms: percentile(&mut gaps, 0.50),
                 gap_p99_ms: percentile(&mut gaps, 0.99),
@@ -190,8 +226,12 @@ impl NetworkStepWatch {
                 depth_freezes: window.depth_freezes,
                 paused_secs: window.paused.as_secs_f32(),
                 held_secs: window.held.as_secs_f32(),
+                spikes_per_sec: per_sec(window.spikes),
+                input_events_per_sec: per_sec(window.input_events),
+                modulators: window.modulators,
             };
             let last_step = window.last_step;
+            let modulators = window.modulators;
             let (depth, desired_depth) = (window.depth, window.desired_depth);
             *window = WatchWindow {
                 started: Some(now),
@@ -200,6 +240,7 @@ impl NetworkStepWatch {
                 gaps_ms: Vec::with_capacity(gaps.capacity().min(4096)),
                 depth,
                 desired_depth,
+                modulators,
                 ..WatchWindow::default()
             };
             summary
@@ -383,6 +424,33 @@ mod tests {
         assert_eq!(summary.desired_depth, 3);
         assert_eq!(summary.depth_freezes, 1);
         assert_eq!(watch.last(), summary);
+    }
+
+    #[test]
+    fn a_quiet_brain_shows_in_the_next_window() {
+        let watch = NetworkStepWatch::new();
+        let t0 = Instant::now();
+        let levels = ModulatorSample {
+            dopamine: 1.0,
+            serotonin: 1.15,
+            noradrenaline: 1.02,
+        };
+        assert_eq!(watch.roll(t0).modulators, None);
+        for step in 1..=10 {
+            watch.record_step(t0 + Duration::from_millis(100 * step), 1.0, 1, 1);
+            watch.note_activity(30, 4, levels);
+        }
+        let active = watch.roll(t0 + Duration::from_secs(2));
+        assert!((active.spikes_per_sec - 150.0).abs() < 1e-3);
+        assert!((active.input_events_per_sec - 20.0).abs() < 1e-3);
+        assert_eq!(active.modulators, Some(levels));
+        // No step in the next window: no activity, the levels stay known.
+        let quiet = watch.roll(t0 + Duration::from_secs(4));
+        assert_eq!(
+            (quiet.spikes_per_sec, quiet.input_events_per_sec),
+            (0.0, 0.0)
+        );
+        assert_eq!(quiet.modulators, Some(levels));
     }
 
     #[test]

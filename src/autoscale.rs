@@ -49,7 +49,11 @@
 //!   provider (see [`HttpProvider`]; NMC serves it in production).
 //! - `NM_AUTOSCALE_FPAA_UNITS` (0): free FPAA offload units the pool offers
 //!   when no live pool query is configured (a modelled capacity source).
-//! - `NM_AUTOSCALE_METRICS_ADDR`: serve Prometheus text at `/metrics`.
+//! - `NM_AUTOSCALE_METRICS_ADDR`: serve Prometheus text at `/metrics`, on an
+//!   orchestrator, whether or not the policy is on.
+//! - `NM_AUTOSCALE_METRICS_TOKEN_FILE`: file with the bearer token a scraper
+//!   must send. Required unless the address is loopback: without it the
+//!   endpoint does not start (see [`crate::metrics_access`]).
 //! - `NM_AUTOSCALE_DRY_RUN` (`0`): decide and log `proposed_<action>` events,
 //!   but move nothing, request nothing and hold no depth (for a first look
 //!   at a production cluster).
@@ -105,6 +109,7 @@ pub struct AutoscaleConfig {
     pub pinned_networks: BTreeSet<String>,
     pub fpaa_units: u32,
     pub metrics_addr: Option<String>,
+    pub metrics_token_file: Option<std::path::PathBuf>,
     /// Memory a node must keep free beyond the moved network's share.
     pub min_free_memory_bytes: u64,
     /// Decide and log, but act on nothing and hold no depth.
@@ -128,6 +133,7 @@ impl Default for AutoscaleConfig {
             pinned_networks: BTreeSet::new(),
             fpaa_units: 0,
             metrics_addr: None,
+            metrics_token_file: None,
             min_free_memory_bytes: 1 << 30,
             dry_run: false,
         }
@@ -175,6 +181,9 @@ impl AutoscaleConfig {
                 .ok()
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
+            metrics_token_file: std::env::var_os(crate::metrics_access::TOKEN_FILE_ENV)
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from),
             min_free_memory_bytes: env_u64("NM_AUTOSCALE_MIN_FREE_MEMORY_MB")
                 .map(|mb| mb << 20)
                 .unwrap_or(defaults.min_free_memory_bytes),

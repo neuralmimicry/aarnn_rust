@@ -318,7 +318,7 @@ impl ControlAuth {
     }
 }
 
-fn normalized(token: &str) -> Option<&str> {
+pub(crate) fn normalized(token: &str) -> Option<&str> {
     let token = token.trim();
     let token = token
         .strip_prefix("Bearer ")
@@ -328,12 +328,12 @@ fn normalized(token: &str) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
 /// Constant-time equality of two digests.
-fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 

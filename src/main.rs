@@ -76,6 +76,7 @@ mod managed_shard_runtime;
 #[cfg(feature = "stable_executor_live")]
 mod managed_stable_executor;
 mod management;
+mod metrics_access;
 mod migration;
 mod migration_coordinator;
 mod migration_executor;

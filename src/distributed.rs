@@ -16774,6 +16774,7 @@ fn managed_network_resource_snapshot(
 
 /// A Prometheus gauge read from a worker's heartbeat: name, help, value.
 type NetworkResourceGauge = (&'static str, &'static str, fn(&NetworkResources) -> f64);
+type BrainActivityGauge = (&'static str, &'static str, fn(&proto::BrainActivity) -> f64);
 
 /// Prometheus families for the orchestrator's startup networks that are
 /// not registered yet: a missing shared brain is visible, with what it
@@ -16899,10 +16900,97 @@ fn network_step_watch_prometheus(
     out
 }
 
+/// Modulator levels and activity of each network as its workers report them:
+/// a brain going quiet, or a level leaving its usual range, shows here.
+/// Labels are the network's label and the node id only. A worker that has not reported
+/// any activity (no step yet, or an older release) has no row, not a zero.
+fn brain_activity_prometheus(
+    metrics: &HashMap<String, HashMap<String, NetworkResources>>,
+) -> String {
+    use std::fmt::Write;
+    let esc = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut rows = metrics
+        .iter()
+        .flat_map(|(network, nodes)| {
+            nodes.iter().filter_map(move |(node, resources)| {
+                Some((
+                    network.as_str(),
+                    node.as_str(),
+                    resources.activity.as_ref()?,
+                ))
+            })
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    let mut out = String::new();
+    let series: [BrainActivityGauge; 5] = [
+        (
+            "aarnn_network_dopamine_level",
+            "Global dopamine level after the worker's last step (1 at the default baseline).",
+            |a| a.dopamine,
+        ),
+        (
+            "aarnn_network_serotonin_level",
+            "Global serotonin level after the worker's last step (1 at the default baseline).",
+            |a| a.serotonin,
+        ),
+        (
+            "aarnn_network_noradrenaline_level",
+            "Global noradrenaline level after the worker's last step (1 at the default baseline).",
+            |a| a.noradrenaline,
+        ),
+        (
+            "aarnn_network_spikes_per_second",
+            "Hidden-layer spikes per second of wall time over the worker's last step-watch window, on the layers it owns. Sum over nodes for the network.",
+            |a| a.spikes_per_second,
+        ),
+        (
+            "aarnn_network_input_events_per_second",
+            "Active channels of external input the worker consumed per second of wall time over its last step-watch window.",
+            |a| a.input_events_per_second,
+        ),
+    ];
+    for (name, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        for (network, node, activity) in &rows {
+            let _ = writeln!(
+                out,
+                "{name}{{network=\"{}\",node=\"{}\"}} {}",
+                esc(network),
+                esc(node),
+                value(activity)
+            );
+        }
+    }
+    out
+}
+
+/// Spikes in this step on the hidden layers a worker owns. The other layers
+/// of a sharded network hold copies of other workers' spikes, and a redundant
+/// layer is counted by its first owner.
+fn owned_hidden_spikes(counts: &[u32], assigned: &[u32], redundant: &[u32]) -> u64 {
+    counts
+        .iter()
+        .zip(0u32..)
+        .filter(|(_, layer)| {
+            (assigned.is_empty() || assigned.contains(layer)) && !redundant.contains(layer)
+        })
+        .map(|(count, _)| u64::from(*count))
+        .sum()
+}
+
 /// The step watchdog's last window of a network, as heartbeat fields.
 fn step_watch_resources(network_id: &str) -> NetworkResources {
     let summary = crate::step_watch::last_summary(network_id).unwrap_or_default();
     NetworkResources {
+        activity: summary.modulators.map(|levels| proto::BrainActivity {
+            spikes_per_second: summary.spikes_per_sec,
+            input_events_per_second: summary.input_events_per_sec,
+            dopamine: levels.dopamine,
+            serotonin: levels.serotonin,
+            noradrenaline: levels.noradrenaline,
+        }),
         step_gap_p99_ms: summary.gap_p99_ms,
         step_gap_max_ms: summary.gap_max_ms,
         ..NetworkResources::default()
@@ -23561,7 +23649,25 @@ impl DistributedNode {
 
     pub async fn run_capacity_policy(&self, mut shutdown: watch::Receiver<bool>) {
         let config = crate::autoscale::AutoscaleConfig::from_env();
-        if !config.enabled || !self.state.read().await.is_orchestrator {
+        if !self.state.read().await.is_orchestrator {
+            return;
+        }
+        if !config.enabled {
+            // The metrics do not need the policy: a site can watch its
+            // brains without letting anything move them.
+            if let Some(addr) = config.metrics_addr.clone() {
+                let stopped = async {
+                    while !*shutdown.borrow() {
+                        if shutdown.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = self.serve_capacity_metrics(addr, config, "off".to_owned()) => {}
+                    _ = stopped => {}
+                }
+            }
             return;
         }
         let provider: Option<Arc<dyn crate::autoscale::CapacityProvider>> =
@@ -24256,8 +24362,9 @@ impl DistributedNode {
         self.rebalance_networks().await;
     }
 
-    /// Prometheus text endpoint for the capacity policy
-    /// (`NM_AUTOSCALE_METRICS_ADDR`).
+    /// Prometheus text endpoint (`NM_AUTOSCALE_METRICS_ADDR`), under the
+    /// access rule of [`crate::metrics_access`]. An endpoint that cannot
+    /// start, or must not, is logged; the orchestrator runs on without it.
     async fn serve_capacity_metrics(
         &self,
         addr: String,
@@ -24275,46 +24382,65 @@ impl DistributedNode {
                 return;
             }
         };
+        let access = listener
+            .local_addr()
+            .map_err(|error| error.to_string())
+            .and_then(|bound| {
+                crate::metrics_access::MetricsAccess::new(bound, config.metrics_token_file.clone())
+            });
+        let access = match access {
+            Ok(access) => access,
+            Err(why) => {
+                nm_err!(
+                    "[autoscale] metrics endpoint {} not started: {}. The orchestrator runs on without it.",
+                    addr,
+                    why
+                );
+                return;
+            }
+        };
         nm_log!("[autoscale] Prometheus metrics on http://{}/metrics", addr);
         let config = Arc::new(config);
         let provider = Arc::new(provider);
         let node = self.clone();
-        let app = axum::Router::new().route(
-            "/metrics",
-            axum::routing::get(move || {
-                let node = node.clone();
-                let config = Arc::clone(&config);
-                let provider = Arc::clone(&provider);
-                async move {
-                    let (mut body, runtime_metrics, startup_pending) = {
-                        let state = node.state.read().await;
-                        let (nodes, networks) = Self::capacity_views(&state);
-                        (
-                            state
-                                .capacity
-                                .policy
-                                .prometheus(&config, &provider, &nodes, &networks),
-                            state.network_runtime_metrics.clone(),
-                            state.startup_pending_status(),
-                        )
+        let app = crate::metrics_access::router(access, move || {
+            let node = node.clone();
+            let config = Arc::clone(&config);
+            let provider = Arc::clone(&provider);
+            async move {
+                let (mut body, runtime_metrics, startup_pending) = {
+                    let state = node.state.read().await;
+                    let (nodes, mut networks) = Self::capacity_views(&state);
+                    let label = |network_id: &str| {
+                        crate::metrics_access::network_label(&state.startup_networks, network_id)
                     };
-                    // The step-watch rows and the lock-site table are walked
-                    // and sorted after the cluster guard is released.
-                    body.push_str(&network_step_watch_prometheus(&runtime_metrics));
-                    body.push_str(&startup_pending_prometheus(&startup_pending));
-                    body.push_str(&node.control_auth.prometheus_text());
-                    body.push_str(&crate::cluster_lock::prometheus_text());
-                    body.push_str(&crate::tokio_watch::prometheus_text());
+                    for network in &mut networks {
+                        network.id = label(&network.id);
+                    }
                     (
-                        [(
-                            axum::http::header::CONTENT_TYPE,
-                            "text/plain; version=0.0.4",
-                        )],
-                        body,
+                        state
+                            .capacity
+                            .policy
+                            .prometheus(&config, &provider, &nodes, &networks),
+                        state
+                            .network_runtime_metrics
+                            .iter()
+                            .map(|(network_id, nodes)| (label(network_id), nodes.clone()))
+                            .collect::<HashMap<_, _>>(),
+                        state.startup_pending_status(),
                     )
-                }
-            }),
-        );
+                };
+                // The step-watch rows and the lock-site table are walked
+                // and sorted after the cluster guard is released.
+                body.push_str(&network_step_watch_prometheus(&runtime_metrics));
+                body.push_str(&brain_activity_prometheus(&runtime_metrics));
+                body.push_str(&startup_pending_prometheus(&startup_pending));
+                body.push_str(&node.control_auth.prometheus_text());
+                body.push_str(&crate::cluster_lock::prometheus_text());
+                body.push_str(&crate::tokio_watch::prometheus_text());
+                body
+            }
+        });
         if let Err(error) = axum::serve(listener, app).await {
             nm_err!("[autoscale] metrics endpoint stopped: {}", error);
         }
@@ -30581,6 +30707,11 @@ impl DistributedNode {
             net.display_activity.record(sensory_frame, output_frame);
             let mut digest = runner_step_digest(&net.runner);
             digest.input_digest = input_digest;
+            let spikes = owned_hidden_spikes(
+                &digest.hidden_spike_counts,
+                &net.assigned_layers,
+                &net.redundant_layers,
+            );
             {
                 let stats = &mut net.capacity;
                 if stats
@@ -30605,6 +30736,19 @@ impl DistributedNode {
                 compute_ms,
                 net.runner.net.aarnn_layer_depth as u32,
                 net.desired_aarnn_depth,
+            );
+            let input_events = external_sensory.as_deref().map_or(0, |frame| {
+                frame.iter().filter(|&&spike| spike != 0).count() as u64
+            });
+            let levels = net.runner.neuromod_levels();
+            step_watch.note_activity(
+                spikes,
+                input_events,
+                crate::step_watch::ModulatorSample {
+                    dopamine: levels.dopamine,
+                    serotonin: levels.serotonin,
+                    noradrenaline: levels.noradrenaline,
+                },
             );
 
             if let (Some(identity), Some(sensory)) = (
@@ -46710,6 +46854,46 @@ mod tests {
                 "{family} duplicated"
             );
         }
+    }
+
+    #[test]
+    fn brain_activity_metrics_leave_out_workers_that_reported_none() {
+        let reported = NetworkResources {
+            activity: Some(proto::BrainActivity {
+                spikes_per_second: 120.5,
+                input_events_per_second: 0.0,
+                dopamine: 1.0,
+                serotonin: 1.15,
+                noradrenaline: 1.02,
+            }),
+            ..NetworkResources::default()
+        };
+        let metrics = HashMap::from([(
+            "worm".to_owned(),
+            HashMap::from([
+                ("node-a".to_owned(), reported),
+                ("node-b".to_owned(), NetworkResources::default()),
+            ]),
+        )]);
+        let text = brain_activity_prometheus(&metrics);
+        for line in [
+            "aarnn_network_dopamine_level{network=\"worm\",node=\"node-a\"} 1\n",
+            "aarnn_network_serotonin_level{network=\"worm\",node=\"node-a\"} 1.15\n",
+            "aarnn_network_noradrenaline_level{network=\"worm\",node=\"node-a\"} 1.02\n",
+            "aarnn_network_spikes_per_second{network=\"worm\",node=\"node-a\"} 120.5\n",
+            "aarnn_network_input_events_per_second{network=\"worm\",node=\"node-a\"} 0\n",
+        ] {
+            assert!(text.contains(line), "{line} missing in\n{text}");
+        }
+        assert!(!text.contains("node-b"), "{text}");
+    }
+
+    #[test]
+    fn a_worker_counts_the_spikes_of_its_own_layers() {
+        let counts = [5, 7, 11];
+        assert_eq!(owned_hidden_spikes(&counts, &[], &[]), 23);
+        assert_eq!(owned_hidden_spikes(&counts, &[1, 2], &[]), 18);
+        assert_eq!(owned_hidden_spikes(&counts, &[1, 2], &[2]), 7);
     }
 
     /// The simulation worker's handling of the load hold, step by step:
