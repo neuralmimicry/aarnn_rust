@@ -417,7 +417,7 @@ keep-alive put back in its place.
   sensors trace becomes `fly-pair-sensors-v2` (sparse spike indices and graded levels). A
   checkpoint written by the floor encoder is refused on resume. Warns when a per-afferent
   network runs without `--afferent-trains renewal`.
-- Tests (`tests/afferent_trains_tests.cpp`, 23 Dec on sm01: all passed): the train alone at 5,
+- Tests (`tests/afferent_trains_tests.cpp`, 23 Dec on the fly job host: all passed): the train alone at 5,
   50, 150, 300 and 420 Hz (rate within 3 %, no interval under the dead time, CV within 0.05 of
   1 - r tau, never two spikes in a frame); 200 per-afferent Or67d labels at rest (all resolve,
   199 follow the first, mean 8.02 Hz per afferent at the 8 Hz spontaneous rate, pair
@@ -602,7 +602,7 @@ speculative. The bounds span two orders of magnitude, so the central value is th
 mean (the middle on a log scale). Tests A and the closed loop are run at all three levels; an
 outcome that only the high level gives is flagged, not adopted.
 
-**Checks (sm01, `target/flyc/scripts/job_r15_build.sh`, 23 Dec).**
+**Checks (fly job host, `target/flyc/scripts/job_r15_build.sh`, 23 Dec).**
 - `gen_leg_muscle_tables.py` regenerates `fly_leg_muscle_tables.hpp` byte for byte.
 - `foot_tests fti_cal` (now also `cap_cal`, `target/flyc/feet/cap_cal_r15/<level>/cap_cal.csv`):
   0 failed checks at model, low, central and high. Every ThC group gives its fore-aft target
@@ -671,7 +671,7 @@ the wings). Labels: [M] measured, [E] estimated, [D] derived or a design choice.
 | Sine song power gate | full at A = power_on | [E] the former law's form (full at the beat threshold) |
 | Wingbeat senses (haltere, wing/tegula CS, notum) | follow an engaged wing (`flying()`) | [D] a thorax beat with both wings disengaged is not sensed; no source measures it. The halteres are mechanically coupled to the thorax (Deora et al. 2015), so haltere input during a folded-wing thorax beat is an open question |
 
-Unit tests (`tests/wing_song_tests.cpp` test_gate, both sexes; sm01 23 Dec, all checks pass):
+Unit tests (`tests/wing_song_tests.cpp` test_gate, both sexes; fly job host 23 Dec, all checks pass):
 1. Folded wings with flight-level A (power MNs 5 Hz brain, A 0.25): the thorax beat runs, no
    stroke, no lift on either wing, E stays 0.
 2. A right b2 burst with that A: the right wing alone strokes and makes lift; it engages
@@ -784,7 +784,7 @@ Time-base audit (coordinator: every `*_hz` or tau constant in `fly_mn_rate_drive
 
 | Constant | Clock | Intended basis | Finding |
 |---|---|---|---|
-| Leg, proboscis and other MN full rate, 100 Hz (`fly_mn_rate_drive.hpp`) | model (brain) | the comment called it a fused tetanus, an estimate | NOT A SLIP. With the muscle's activation kinetics, the 10 ms model trace reproduces Azevedo et al. 2020's measured tibia-flexor twitches (eLife 9:e56754, PMID 32490810, doi:10.7554/eLife.56754): fti_cal gives 12.2 / 1.07 / 0.009 uN for one spike of a fast / intermediate / slow MN against about 10 / 1 / <0.1 uN, and two spikes give 1.65x one against about 1.6x. A 100 Hz REAL scale (35.4 Hz model) gave 23.1 / 2.02 / 0.023 uN and 1.48x, and was not adopted (`target/flyc/feet/fti_cal_r18` on sm01). Only the comment changes: twitches fuse at about 130-200 Hz real |
+| Leg, proboscis and other MN full rate, 100 Hz (`fly_mn_rate_drive.hpp`) | model (brain) | the comment called it a fused tetanus, an estimate | NOT A SLIP. With the muscle's activation kinetics, the 10 ms model trace reproduces Azevedo et al. 2020's measured tibia-flexor twitches (eLife 9:e56754, PMID 32490810, doi:10.7554/eLife.56754): fti_cal gives 12.2 / 1.07 / 0.009 uN for one spike of a fast / intermediate / slow MN against about 10 / 1 / <0.1 uN, and two spikes give 1.65x one against about 1.6x. A 100 Hz REAL scale (35.4 Hz model) gave 23.1 / 2.02 / 0.023 uN and 1.48x, and was not adopted (`target/flyc/feet/fti_cal_r18` on the fly job host). Only the comment changes: twitches fuse at about 130-200 Hz real |
 | Wing steering and tension full rate, 2 x the hover beat | model | one spike per wingbeat (real Hz) gives hover activation 0.5 | FOUND, NOT APPLIED. By its label it is in the wrong clock: one spike per model wingbeat gives 0.18. Changing it would also change `kLatchMargin` (0.1, [D]: one isolated twitch, about 0.08, must never switch the latch). With the label's scale, one b2 spike peaks at about 0.15 and two spikes in successive frames at about 0.25-0.28. Before r19 it is tested against measured steering-muscle twitch and summation data, fti_cal-style. It counts as a slip only if the current value misses the measurement. If it changes, the margin is re-derived by its own rule in the same change |
 | Power MN full rate 20 Hz, on/off 2.2 / 1.2 Hz, hover 5 Hz, rate window 200 ms (`fly_wings.hpp`) | model scale, thresholds and hover converted from real (r17) | real (G&D 2006, Iyengar & Wu 2014) | no slip (r17) |
 | Wing open/fold tau 4.8 / 50 ms, twitch rise/decay 1 / 4 ms, song and pulse resonances, thorax phase (`fly_wings.hpp`) | real, converted with `time_stretch()` | real | no slip |
