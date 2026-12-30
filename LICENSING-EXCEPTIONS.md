@@ -31,6 +31,14 @@ notices are MIT, not an additional licence for Unreal Engine.
   the NeuroMechFly rigging and are `MIT AND Apache-2.0`. The procedural textures
   and the bristle, hair, claw, pulvillus, ocellus and arista-branch meshes are
   original MIT work of `tools/drosophila-body`.
+- `data/chem/door/` holds fruit-fly odour-response tables derived from DoOR.data
+  2.0 (Daniel Münch, C. Giovanni Galizia, Shouwen Ma, Martin Strauch and Anja
+  Nissler; doi:10.1038/srep21841) and is licensed under CC BY-SA 4.0
+  (`LICENSES/CC-BY-SA-4.0.txt`; the changes made are listed in
+  `data/chem/door/SOURCE.md`). ShareAlike covers those data files and works
+  derived from them. It does not cover the code that reads them, which is MIT,
+  nor the other files in `data/chem/`, which are MIT. DoOR.functions (GPL-3) is
+  neither included nor used.
 - Images, media, data, SDKs and installed runtime engines are not relicensed by
   this source-code rollout. Existing asset and dependency notices apply.
 - Tracked compiler/build output, lockfiles and caches are not edited. Original

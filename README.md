@@ -466,4 +466,13 @@ Copyright notices identify the actual rights holders. Third-party components
 retain their required notices and licence terms. Separately licensed
 non-code assets are identified in their locations.
 
+### Third-party data
+
+- `data/chem/door/`: fruit-fly odour responses derived from DoOR.data 2.0 by
+  Münch, Galizia, Ma, Strauch and Nissler (Münch & Galizia 2016,
+  [doi:10.1038/srep21841](https://doi.org/10.1038/srep21841)), licensed under
+  [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt). The tables were changed;
+  [SOURCE.md](data/chem/door/SOURCE.md) says how. If you share an adapted
+  version of these tables, share it under the same licence.
+
 See LICENSING-EXCEPTIONS.md for the vendor, assessment, asset and generated-source boundaries.
