@@ -3817,7 +3817,7 @@ pub struct NetworkConfig {
     pub aarnn_neuromod_env_enabled: bool,
     /// External reward -> dopamine.
     pub aarnn_neuromod_reward_dopamine_gain: f32,
-    /// Food sensing (taste, attractant odour) -> dopamine.
+    /// Food sensing (the taste or odour of food) -> dopamine.
     pub aarnn_neuromod_food_dopamine_gain: f32,
     /// Food sensing -> serotonin (feeding state; C. elegans NSM).
     pub aarnn_neuromod_food_serotonin_gain: f32,

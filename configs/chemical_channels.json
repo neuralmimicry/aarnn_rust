@@ -1,0 +1,84 @@
+{
+ "schema": "aarnn/chemical-channels/1",
+ "comment": "What each chemical sensory channel of the IO contracts reports, for the neuromodulator drives (src/aarnn/neuromodulation.rs and scripts/aarnn_circuit.py read this file). food raises dopamine and serotonin, noxious raises noradrenaline (octopamine/tyramine), other drives nothing. A chemical channel without an entry and without a tag is other: the word taste or odour does not say whether the animal likes it.",
+ "channels": [
+  {
+   "name": "celegans_s_12_taste_front_center",
+   "modality": "food",
+   "reports": "water-soluble attractants (ASE, ASG, ASI, ADF)",
+   "basis": "doi:10.1895/wormbook.1.123.1"
+  },
+  {
+   "name": "celegans_s_13_taste_front_left",
+   "modality": "noxious",
+   "reports": "water-soluble repellents (ASHL, ADLL)",
+   "basis": "doi:10.1895/wormbook.1.123.1"
+  },
+  {
+   "name": "celegans_s_14_taste_front_right",
+   "modality": "noxious",
+   "reports": "water-soluble repellents (ASHR, ADLR)",
+   "basis": "doi:10.1895/wormbook.1.123.1"
+  },
+  {
+   "name": "celegans_s_15_chem_left",
+   "modality": "food",
+   "reports": "volatile attractants (AWAL, AWCL)",
+   "basis": "doi:10.1895/wormbook.1.123.1"
+  },
+  {
+   "name": "celegans_s_16_chem_right",
+   "modality": "food",
+   "reports": "volatile attractants (AWAR, AWCR)",
+   "basis": "doi:10.1895/wormbook.1.123.1"
+  },
+  {
+   "name": "celegans_s_17_chem_rear_left",
+   "modality": "noxious",
+   "reports": "repellents at the tail (PHAL, PHBL)",
+   "basis": "doi:10.1016/S0960-9822(02)00813-8"
+  },
+  {
+   "name": "celegans_s_18_chem_rear_right",
+   "modality": "noxious",
+   "reports": "repellents at the tail (PHAR, PHBR)",
+   "basis": "doi:10.1016/S0960-9822(02)00813-8"
+  },
+  {
+   "name": "zebrafish_s_20_olfactory_l",
+   "modality": "other",
+   "reports": "a range ray, not a chemical (IO contract kind legacy-range)",
+   "basis": "IO contract"
+  },
+  {
+   "name": "zebrafish_s_21_olfactory_r",
+   "modality": "other",
+   "reports": "a range ray, not a chemical (IO contract kind legacy-range)",
+   "basis": "IO contract"
+  },
+  {
+   "name": "zebrafish_s_22_olfactory_front",
+   "modality": "other",
+   "reports": "a range ray, not a chemical (IO contract kind legacy-range)",
+   "basis": "IO contract"
+  },
+  {
+   "name": "zebrafish_s_23_olfactory_rear",
+   "modality": "other",
+   "reports": "a range ray, not a chemical (IO contract kind legacy-range)",
+   "basis": "IO contract"
+  },
+  {
+   "name": "beak_taste_food",
+   "modality": "food",
+   "reports": "food in the beak",
+   "basis": "IO contract"
+  },
+  {
+   "name": "beak_taste_water",
+   "modality": "other",
+   "reports": "water in the beak: neither food nor a repellent",
+   "basis": "IO contract"
+  }
+ ]
+}
