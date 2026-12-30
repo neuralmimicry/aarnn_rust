@@ -7173,6 +7173,13 @@ impl Runner {
                     SensoryModality::Other
                 })
                 .collect();
+            // Counts only, no channel names: enough to see whether a brain
+            // counts channels as food or noxious, without opening its snapshot.
+            let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+            for modality in &self.neuromod_sensory_modalities {
+                *counts.entry(modality.tag()).or_default() += 1;
+            }
+            nm_log!("[neuromod] sensory channels by modality: {counts:?}");
         }
         let stale = self.neuromod_cell_pools.len() != self.last_spk_h.len()
             || self
