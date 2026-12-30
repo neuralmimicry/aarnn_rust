@@ -16,7 +16,7 @@ When this plan is complete:
 - **Any node, any board.** An AARNN node on any host uses FPAA oscillators on its own host or on any other host, through an `fpaa-gateway` on each FPAA host. Locality is preferred (same host, then the lowest measured round trip).
 - **The board stays safe.** `pika serve` stays loopback-only and keeps the hardware, its safety rules and its local auto-heal. The gateway forwards only `status`, `band` (when allowed), `rhythm` and `measure`, and only under a lease.
 - **Failures are ordinary.** A remote board, a lease or the network failing moves the affected layers to software through the orchestrator's existing fallback path; the run continues and stays replayable.
-- **The estate is told what to add and where.** Gateways heartbeat to the AMES hub; nodes report their FPAA demand there (served, unserved, wanted kernels including unbuildable ones, round trips). The hub turns these into recommendations with host labels ("add a Pi.Ka-class board at qc03", "decode kernel K"), which the estate recommender, Gail's critique and Conductor procurement consume.
+- **The estate is told what to add and where.** Gateways heartbeat to the AMES hub; nodes report their FPAA demand there (served, unserved, wanted kernels including unbuildable ones, round trips). The hub turns these into recommendations with host labels ("add a Pi.Ka-class board at cpu-d", "decode kernel K"), which the estate recommender, Gail's critique and Conductor procurement consume.
 - **Every FPAA is used fully before another is bought.** Capacity is counted in resources (CABs, and later op-amps, capacitor banks, comparators and IO cells); several circuits, different or identical, run on one chip for several nodes; one running circuit serves several compatible consumers (shared leases); time division is an explicit, overhead-accounted mode. Packing efficiency and consumers per circuit are reported per board, and the hub recommends another unit only when packing and sharing are exhausted and demand is still unmet.
 - **Stacks of boards.** A host's gateway serves up to `FPAA_GATEWAY_STACK_MAX` (8) Pi.Ka boards, each with its own `pika serve`, worker and health; board ids are `host:index`.
 - **The route to hardware is explicit.** Every kernel function has a stage on the ladder Software → FpaaVerified → DedicatedPcb → Asic, gated by a functional verdict **and** a separate biological-fidelity verdict, with its hardware share reported per node.
@@ -160,7 +160,7 @@ Software -> FpaaVerified -> DedicatedPcb -> Asic
    - `decode_or_build_kernel` K when demand for K exists and no board offers it;
    - `dedicated_pcb` for circuit Y near nodes Z when a hardware circuit has a stable improvement;
    - `alternative_circuit` when a better circuit is logged for a context.
-4. The estate recommender (swarmhpc, another agent) uses the `where`/`host` labels ("add a Pi.Ka-class FPAA board at host qc03"); Gail critiques the recommendation; Conductor turns accepted ones into procurement work items. No purchase is automatic.
+4. The estate recommender (swarmhpc, another agent) uses the `where`/`host` labels ("add a Pi.Ka-class FPAA board at host cpu-d"); Gail critiques the recommendation; Conductor turns accepted ones into procurement work items. No purchase is automatic.
 
 ## Milestones
 
@@ -169,7 +169,7 @@ Software -> FpaaVerified -> DedicatedPcb -> Asic
 3. **Node side.** `RemoteFpaaBoard`, `FpaaPool`, discovery, locality ranking, failure fallback. Proof: pool and fallback integration tests.
 4. **Demand reporting and runner wiring.** `DemandReporter`, `fpaa_link` `pool` mode. Proof: demand integration test, `fpaa_link` tests.
 5. **End to end.** Two orchestrator runtimes sharing one gateway, deterministic per node. Proof: `two_nodes_share_one_gateway_with_deterministic_decisions`.
-6. **Real hardware** (deferred, needs the crowpi2 window): `fpaa-gateway` on crowpi2 in front of `pika serve`; a node on qc01 in pool mode; leases, rhythms, measurements, a hardware circuit record with `board_id`/`host`; heartbeat and demand visible in the hub.
+6. **Real hardware** (deferred, needs the crowpi2 window): `fpaa-gateway` on crowpi2 in front of `pika serve`; a node on cpu-b in pool mode; leases, rhythms, measurements, a hardware circuit record with `board_id`/`host`; heartbeat and demand visible in the hub.
 7. **mTLS** between nodes and gateways (deferred).
 8. **Resources, packing, sharing, TDM and stacks** (directives of 11:00 and 11:05). Proof: `lease::tests` (packing by CAB, sharing with agreement, explicit TDM, unusable boards), `two_boards_on_one_host_are_one_gateway`, `shared_leases_multiplex_one_circuit_across_nodes`, `packing_fills_free_cabs_and_time_division_is_explicit`.
 9. **Intra-node sharing** (deferred): layers of one node sharing a circuit inside the orchestrator (one layer per slot today; sharing is across nodes, at the gateway).

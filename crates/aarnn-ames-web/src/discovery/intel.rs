@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn asks_for_a_role_gail_providers_declare() {
-        // swarmhpc host_vars/spirit.yml: every Gail provider declares these
+        // swarmhpc host_vars/deploy-host.yml: every Gail provider declares these
         // roles, and Gail drops the providers that lack the requested one.
         let declared = ["general", "planner", "reviewer", "researcher", "assistant"];
         assert!(declared.contains(&GAIL_ROLE), "{GAIL_ROLE}");
@@ -524,11 +524,11 @@ mod tests {
             &json!({"id": "chatcmpl_x", "gail": {"resolved_model": "qwen"}})
         ));
         let p = json!({"status": "success", "data": {"result": [
-            {"metric": {"alertname": "HostMemoryLow", "host": "qc04"}},
-            {"metric": {"alertname": "HostOomKills", "instance": "192.168.1.66:9100"}}]}});
+            {"metric": {"alertname": "HostMemoryLow", "host": "cpu-e"}},
+            {"metric": {"alertname": "HostOomKills", "instance": "192.0.2.66:9100"}}]}});
         assert_eq!(
             alert_hosts(&p),
-            BTreeSet::from(["qc04".to_string(), "192.168.1.66".to_string()])
+            BTreeSet::from(["cpu-e".to_string(), "192.0.2.66".to_string()])
         );
         let item = work_item("t", "s", &["ames", "human-only"], json!({}), "ames-hil:1");
         assert_eq!(item["execution_approved"], false);

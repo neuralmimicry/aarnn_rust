@@ -24,7 +24,7 @@ No live hardware/building/payment operation, vendor contact, proprietary firmwar
 
 ## Repository orientation
 
-Read `research/repository-map.md`; starting snapshot `a02c9c43089b5cb488094b50124d034ae51b4ca3`. The user checkout is `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust` and was not mounted during preparation. Record actual HEAD/dirty state, verified files, ownership and command set before implementation. Candidate new adapter locations are `sim/mujoco/` and `sim/isaacsim/`; the existing Cargo workspace remains canonical.
+Read `research/repository-map.md`; starting snapshot `a02c9c43089b5cb488094b50124d034ae51b4ca3`. The user checkout is `~/Developer/neuralmimicry/aarnn_rust` and was not mounted during preparation. Record actual HEAD/dirty state, verified files, ownership and command set before implementation. Candidate new adapter locations are `sim/mujoco/` and `sim/isaacsim/`; the existing Cargo workspace remains canonical.
 
 ## Architecture and safety constraints
 

@@ -90,7 +90,7 @@ async fn node_records_reach_the_hub_once_with_global_ids() {
     write_raw(&node_dir, &format!("{}-2", a.id), &b);
     let mut c = a.clone();
     c.logged_unix_s += 1200.0;
-    assign_global_id(&mut c, Some("qc01_mpi0"), Some("qc01"));
+    assign_global_id(&mut c, Some("cpu_b_mpi0"), Some("cpu-b"));
     CircuitLog::new(&node_dir).unwrap().write(&c).unwrap();
     std::fs::write(node_dir.join("not-a-record.json"), b"{\"schema\": 1}").unwrap();
 
@@ -124,7 +124,7 @@ async fn node_records_reach_the_hub_once_with_global_ids() {
 
     let push_cfg = |url: String| {
         let mut c = CircuitPushConfig::new(url);
-        c.host = Some("qc01".into());
+        c.host = Some("cpu-b".into());
         c.retry_initial_s = 0.1;
         c
     };

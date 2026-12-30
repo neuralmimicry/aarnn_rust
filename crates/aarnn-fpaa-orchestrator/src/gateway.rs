@@ -2749,7 +2749,7 @@ mod tests {
         let c = GatewayConfig::from_lookup(env(&[
             ("FPAA_GATEWAY_LISTEN", "0.0.0.0:7980"),
             ("FPAA_GATEWAY_CUSTOMERS_API_BASE", "http://customers:5010/"),
-            ("FPAA_GATEWAY_HOST", "crowpi2.lan"),
+            ("FPAA_GATEWAY_HOST", "pika-host.lan"),
             ("FPAA_GATEWAY_PIKA_ADDRS", "127.0.0.1:7979,127.0.0.1:7989"),
             (
                 "FPAA_GATEWAY_CABS",
@@ -2760,9 +2760,9 @@ mod tests {
             ("AMES_HUB_URL", "http://ames-web:8096/"),
         ]))
         .unwrap();
-        assert_eq!(c.host, "crowpi2");
+        assert_eq!(c.host, "pika-host");
         assert_eq!(c.board_count(), 2);
-        assert_eq!(c.board_id(1), "crowpi2:1");
+        assert_eq!(c.board_id(1), "pika-host:1");
         assert_eq!(c.cabs.len(), 4);
         assert!(c.cabs[0].measurable && !c.cabs[1].measurable);
         assert_eq!(c.cabs[2].circuit, "biquad_filter");
@@ -2773,7 +2773,7 @@ mod tests {
         assert_eq!(c.auth_mode().unwrap().name(), "service_access");
         assert_eq!(
             c.endpoint("0.0.0.0:7980".parse().unwrap()),
-            "http://crowpi2:7980"
+            "http://pika-host:7980"
         );
         let with = |extra: &[(&'static str, &'static str)]| {
             let mut all = vec![("FPAA_GATEWAY_CUSTOMERS_API_BASE", "http://c")];
@@ -2881,11 +2881,11 @@ mod tests {
         assert!(valid_lease_id(&a), "{a}");
         assert!(!valid_lease_id("L123"));
         assert!(!valid_lease_id(&a.to_uppercase()));
-        assert!(valid_name("qc01_mpi3", 128));
-        assert!(valid_name("crowpi2:1", 128));
+        assert!(valid_name("cpu_b_mpi3", 128));
+        assert!(valid_name("pika-host:1", 128));
         assert!(!valid_name("a b", 128));
         assert!(!valid_name("", 128));
-        assert_eq!(short_host("QC01.neuralmimicry.lan"), "qc01");
+        assert_eq!(short_host("cpu-b.neuralmimicry.lan"), "cpu-b");
         assert_eq!(short_host("10.0.0.5"), "10.0.0.5");
         assert!(parse_cabs("0:5").is_err());
         assert!(parse_cabs("0:1=x:loud").is_err());

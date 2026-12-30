@@ -83,7 +83,7 @@ smoke test proves packaging, native loading and safe UI status only; it is not
 standalone-brain, USB, media, discovery, enrolment or federation acceptance.
 
 On `2026-08-23`, the installed debug APK reached the live ingress from
-`emulator-5554` using `http://192.168.1.2` and the configured
+`emulator-5554` using `http://192.0.2.2` and the configured
 `aarnn.neuralmimicry.ai` host header. A deliberately invalid login returned
 `HTTP 401 invalid_credentials`, proving emulator-to-gateway routing and
 authentication error handling. Live workspace/neural display was not claimed:

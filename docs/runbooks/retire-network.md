@@ -57,8 +57,8 @@ the tombstone was written:
 
 ```text
 Sent retire to network 'drosophila_banc_0' via http://...:50051
-network drosophila_banc_0 retired: final owner backup 412 (SHA-256 ...) confirmed; UnloadNetwork sent to qc02, sm01; tombstone /.../owner-backups/drosophila_banc_0/retired.json
-backup_used=final last_backup_seq=412 last_backup_sha256=... unloaded_nodes=qc02,sm01 tombstone=/.../owner-backups/drosophila_banc_0/retired.json already_retired=false
+network drosophila_banc_0 retired: final owner backup 412 (SHA-256 ...) confirmed; UnloadNetwork sent to cpu-c, gpu-b; tombstone /.../owner-backups/drosophila_banc_0/retired.json
+backup_used=final last_backup_seq=412 last_backup_sha256=... unloaded_nodes=cpu-c,gpu-b tombstone=/.../owner-backups/drosophila_banc_0/retired.json already_retired=false
 ```
 
 If you run the command again, the reply comes from the tombstone with
@@ -270,7 +270,7 @@ A malformed digest in a spec stops the orchestrator at start.
      --orchestrator-addr http://<orchestrator>:50051 \
      --cluster-control-network drosophila_banc_0 \
      --cluster-control-action retire \
-     --cluster-control-reason "placeholder, not the BANC connectome (18,189 neurons, zero recurrent weights); backups archived on qc01"
+     --cluster-control-reason "placeholder, not the BANC connectome (18,189 neurons, zero recurrent weights); backups archived on cpu-b"
    ```
 
 3. **Check the result.** The reply names the backup used and the
@@ -330,7 +330,7 @@ without a valid bearer is counted by action and verdict:
 The orchestrator logs one line per peer and action every 10 minutes:
 
 ```text
-[security] UpdateNetwork stop of network "net" from 192.168.1.30:40000 (node id header "qc02") without a valid control bearer (missing): accepted (audit only, not enforced yet); ...
+[security] UpdateNetwork stop of network "net" from 192.0.2.30:40000 (node id header "cpu-c") without a valid control bearer (missing): accepted (audit only, not enforced yet); ...
 ```
 
 The counts appear in two places:

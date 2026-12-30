@@ -71,20 +71,20 @@ fn unload_type() -> i32 {
     proto::network_command::CommandType::UnloadNetwork as i32
 }
 
-/// Network `net` placed on its owner qc02 (which runs the load issued to
-/// it), with one owner backup in the store, a warm copy on qc03 and a stray
-/// copy qc04 reports. Returns the orchestrator, the owner and the backup.
+/// Network `net` placed on its owner cpu-c (which runs the load issued to
+/// it), with one owner backup in the store, a warm copy on cpu-d and a stray
+/// copy cpu-e reports. Returns the orchestrator, the owner and the backup.
 async fn running_network(root: &Path) -> (DistributedNode, DistributedNode, BackupEntry) {
     let orchestrator = orchestrator_with_backups(root).await;
     with_bearer(&orchestrator);
     let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
         .expect("fresh snapshot");
-    register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+    register_network(&orchestrator, "net", &payload, 1, &["cpu-c"], &[]).await;
     orchestrator.rebalance_networks().await;
-    let owner = DistributedNode::new("qc02".to_owned(), false);
-    deliver_load(&orchestrator, &owner, "qc02", "net").await;
-    let layers = owned_layers(&orchestrator, "qc02").await;
-    let entry = backup_owner(&orchestrator, &owner, "net", "qc02", &layers).await;
+    let owner = DistributedNode::new("cpu-c".to_owned(), false);
+    deliver_load(&orchestrator, &owner, "cpu-c", "net").await;
+    let layers = owned_layers(&orchestrator, "cpu-c").await;
+    let entry = backup_owner(&orchestrator, &owner, "net", "cpu-c", &layers).await;
     {
         let mut state = orchestrator.state.write().await;
         state
@@ -93,7 +93,7 @@ async fn running_network(root: &Path) -> (DistributedNode, DistributedNode, Back
             .expect("registered")
             .distribution
             .insert(
-                "qc03".to_owned(),
+                "cpu-d".to_owned(),
                 LayerRange {
                     layers: Vec::new(),
                     layer_neuron_counts: HashMap::new(),
@@ -104,7 +104,7 @@ async fn running_network(root: &Path) -> (DistributedNode, DistributedNode, Back
             .network_runtime_metrics
             .entry("net".to_owned())
             .or_default()
-            .insert("qc04".to_owned(), NetworkResources::default());
+            .insert("cpu-e".to_owned(), NetworkResources::default());
     }
     (orchestrator, owner, entry)
 }
@@ -195,7 +195,7 @@ async fn retire_takes_a_final_backup_unloads_every_holder_and_writes_its_tombsto
     let root = temp_root("retire-final");
     let (orchestrator, owner, entry) = running_network(&root).await;
     let layers = entry.layers.clone();
-    let shutdown = serve(&orchestrator, &owner, "qc02").await;
+    let shutdown = serve(&orchestrator, &owner, "cpu-c").await;
     let files_before = file_names(&crate::central_backup::network_dir(&root, "net"));
 
     let response = orchestrator
@@ -216,13 +216,13 @@ async fn retire_takes_a_final_backup_unloads_every_holder_and_writes_its_tombsto
     assert!(!retirement.already_retired);
     assert_eq!(
         retirement.unloaded_nodes,
-        vec!["qc02".to_owned(), "qc03".to_owned(), "qc04".to_owned()],
+        vec!["cpu-c".to_owned(), "cpu-d".to_owned(), "cpu-e".to_owned()],
         "the owner, the warm copy and the node reporting a copy"
     );
 
     {
         let state = orchestrator.state.read().await;
-        for node_id in ["qc02", "qc03", "qc04"] {
+        for node_id in ["cpu-c", "cpu-d", "cpu-e"] {
             assert_eq!(
                 queued_for(&state, node_id, "net"),
                 vec![unload_type()],
@@ -289,7 +289,7 @@ async fn retire_takes_a_final_backup_unloads_every_holder_and_writes_its_tombsto
     assert!(files_after.contains(&RETIRED_FILE.to_owned()));
 
     // The owner applies its unload as any release does.
-    let unload = orchestrator.state.write().await.pending_commands["qc02"][0]
+    let unload = orchestrator.state.write().await.pending_commands["cpu-c"][0]
         .command()
         .clone();
     owner.handle_command(unload).await;
@@ -315,7 +315,7 @@ async fn retire_takes_a_final_backup_unloads_every_holder_and_writes_its_tombsto
 async fn a_retired_network_stays_retired_across_a_restart_and_worker_reports() {
     let root = temp_root("retire-restart");
     let (orchestrator, owner, entry) = running_network(&root).await;
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     let retirement = orchestrator
         .update_network(retire_request("net", ""))
         .await
@@ -350,7 +350,7 @@ async fn a_retired_network_stays_retired_across_a_restart_and_worker_reports() {
     // Its owner, which still runs it, rejoins reporting it beside another
     // network: the other registers, the retired one does not, and the
     // owner is told to unload it.
-    let mut join = worker_join("qc02", "net");
+    let mut join = worker_join("cpu-c", "net");
     join.network_resources
         .insert("other".to_owned(), NetworkResources::default());
     restarted.join(Request::new(join)).await.expect("joined");
@@ -359,12 +359,12 @@ async fn a_retired_network_stays_retired_across_a_restart_and_worker_reports() {
         assert!(state.network_registry.contains_key("other"));
         assert!(!state.network_registry.contains_key("net"));
         assert!(!state.network_runtime_metrics.contains_key("net"));
-        assert_eq!(queued_for(&state, "qc02", "net"), vec![unload_type()]);
+        assert_eq!(queued_for(&state, "cpu-c", "net"), vec![unload_type()]);
     }
     // Every heartbeat that still reports it is refused again; the unload is
     // delivered and applied.
     let heartbeat = || HeartbeatRequest {
-        node_id: "qc02".to_owned(),
+        node_id: "cpu-c".to_owned(),
         resources: Some(Resources::default()),
         network_resources: HashMap::from([("net".to_owned(), NetworkResources::default())]),
         ..Default::default()
@@ -397,7 +397,7 @@ async fn a_retired_network_stays_retired_across_a_restart_and_worker_reports() {
     assert!(!state.network_registry.contains_key("net"));
     assert!(!state.network_runtime_metrics.contains_key("net"));
     assert!(
-        queued_for(&state, "qc02", "net").len() <= 1,
+        queued_for(&state, "cpu-c", "net").len() <= 1,
         "at most one unload is queued at a time"
     );
     drop(state);
@@ -411,7 +411,7 @@ async fn a_retired_network_stays_retired_across_a_restart_and_worker_reports() {
 async fn a_restarted_orchestrator_knows_its_retired_networks_before_its_store_opens() {
     let root = temp_root("retire-early");
     let (orchestrator, _owner, _) = running_network(&root).await;
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     orchestrator
         .retire_network("net", "early")
         .await
@@ -435,14 +435,14 @@ async fn a_restarted_orchestrator_knows_its_retired_networks_before_its_store_op
         assert!(state.network_retired("net"));
         assert!(!state.auto_registers("net"));
     }
-    let mut join = worker_join("qc02", "net");
+    let mut join = worker_join("cpu-c", "net");
     join.network_resources
         .insert("other".to_owned(), NetworkResources::default());
     restarted.join(Request::new(join)).await.expect("joined");
     {
         let state = restarted.state.read().await;
         assert!(!state.network_registry.contains_key("net"));
-        assert_eq!(queued_for(&state, "qc02", "net"), vec![unload_type()]);
+        assert_eq!(queued_for(&state, "cpu-c", "net"), vec![unload_type()]);
     }
 
     restarted
@@ -469,16 +469,16 @@ async fn a_retire_without_a_confirmed_backup_is_refused_and_changes_nothing() {
     with_bearer(&orchestrator);
     let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
         .expect("fresh snapshot");
-    register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+    register_network(&orchestrator, "net", &payload, 1, &["cpu-c"], &[]).await;
     orchestrator.rebalance_networks().await;
-    let owner = DistributedNode::new("qc02".to_owned(), false);
-    deliver_load(&orchestrator, &owner, "qc02", "net").await;
-    unreachable(&orchestrator, "qc02").await;
+    let owner = DistributedNode::new("cpu-c".to_owned(), false);
+    deliver_load(&orchestrator, &owner, "cpu-c", "net").await;
+    unreachable(&orchestrator, "cpu-c").await;
     let unchanged = |state: &NodeState| {
         assert!(state.network_registry.contains_key("net"));
         assert!(!state.network_retired("net"));
         assert!(
-            !queued_for(state, "qc02", "net").contains(&unload_type()),
+            !queued_for(state, "cpu-c", "net").contains(&unload_type()),
             "no node is sent an unload"
         );
         assert!(!crate::central_backup::tombstone_path(&root, "net").exists());
@@ -499,8 +499,8 @@ async fn a_retire_without_a_confirmed_backup_is_refused_and_changes_nothing() {
 
     // A backup whose file no longer matches its catalog entry confirms
     // nothing either.
-    let layers = owned_layers(&orchestrator, "qc02").await;
-    let entry = backup_owner(&orchestrator, &owner, "net", "qc02", &layers).await;
+    let layers = owned_layers(&orchestrator, "cpu-c").await;
+    let entry = backup_owner(&orchestrator, &owner, "net", "cpu-c", &layers).await;
     let path = crate::central_backup::entry_path(&root, "net", &entry);
     let mut damaged = std::fs::read(&path).expect("backup file");
     damaged.extend_from_slice(b"  ");
@@ -556,7 +556,7 @@ async fn a_new_release_moves_the_retired_generation_aside_and_starts_fresh() {
             prepared_sha256: None,
         },
     );
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     orchestrator
         .update_network(retire_request("net", "placeholder"))
         .await
@@ -607,7 +607,7 @@ async fn a_new_release_moves_the_retired_generation_aside_and_starts_fresh() {
         assert_eq!(state.release_identities.get("net"), Some(&declared));
     }
     restarted
-        .join(Request::new(worker_join("qc05", "net")))
+        .join(Request::new(worker_join("cpu-f", "net")))
         .await
         .expect("joined");
     assert!(
@@ -636,7 +636,7 @@ async fn a_spec_for_the_retired_generation_stays_retired() {
             prepared_sha256: None,
         },
     );
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     orchestrator
         .update_network(retire_request("net", "placeholder"))
         .await
@@ -758,7 +758,7 @@ async fn nodes_get_only_unload_and_an_unknown_action_is_refused() {
     );
 
     // A worker applies the unload it is sent, as before RETIRE existed.
-    let worker = DistributedNode::new("qc02".to_owned(), false);
+    let worker = DistributedNode::new("cpu-c".to_owned(), false);
     worker
         .handle_command(NetworkCommand {
             r#type: CommandType::LoadNetwork as i32,
@@ -810,7 +810,7 @@ async fn a_hung_owner_holds_only_its_networks_gate_for_the_retire_bound() {
     let root = temp_root("retire-lock");
     let (mut orchestrator, _owner, entry) = running_network(&root).await;
     orchestrator.retire_backup_timeout = Duration::from_millis(1500);
-    let _silent = silent(&orchestrator, "qc02").await;
+    let _silent = silent(&orchestrator, "cpu-c").await;
     let retiring = orchestrator.clone();
     let started = std::time::Instant::now();
     let task = tokio::spawn(async move { retiring.retire_network("net", "lock test").await });
@@ -907,8 +907,8 @@ async fn exports_are_serialised_per_owner_node_and_parallel_across_nodes() {
             );
         }
     }
-    let qc02 = counting_owner(&orchestrator, "qc02").await;
-    let qc05 = counting_owner(&orchestrator, "qc05").await;
+    let cpu_c = counting_owner(&orchestrator, "cpu-c").await;
+    let cpu_f = counting_owner(&orchestrator, "cpu-f").await;
     let job = |network_id: &str, owner: &str| OwnerBackupJob {
         network_id: network_id.to_owned(),
         owner: owner.to_owned(),
@@ -925,10 +925,10 @@ async fn exports_are_serialised_per_owner_node_and_parallel_across_nodes() {
         tokio::spawn(async move { node.run_owner_backup_with(&job, timeout).await })
     };
 
-    // One owner: b's export waits while a's streams from qc02.
-    let a = export(job("a", "qc02"), Duration::from_secs(3));
-    eventually("a's export to start", async || qc02.load(SeqCst) == 1).await;
-    let gave_up = export(job("b", "qc02"), Duration::from_millis(300))
+    // One owner: b's export waits while a's streams from cpu-c.
+    let a = export(job("a", "cpu-c"), Duration::from_secs(3));
+    eventually("a's export to start", async || cpu_c.load(SeqCst) == 1).await;
+    let gave_up = export(job("b", "cpu-c"), Duration::from_millis(300))
         .await
         .expect("task");
     assert_eq!(
@@ -936,22 +936,22 @@ async fn exports_are_serialised_per_owner_node_and_parallel_across_nodes() {
         OwnerBackupOutcome::default(),
         "past its bound b gave up without exporting"
     );
-    assert_eq!(qc02.load(SeqCst), 1, "b never streamed beside a");
-    let b = export(job("b", "qc02"), Duration::from_secs(6));
+    assert_eq!(cpu_c.load(SeqCst), 1, "b never streamed beside a");
+    let b = export(job("b", "cpu-c"), Duration::from_secs(6));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(qc02.load(SeqCst), 1, "b waits for qc02's export slot");
-    assert!(!a.await.expect("task").current, "qc02 never answered a");
+    assert_eq!(cpu_c.load(SeqCst), 1, "b waits for cpu-c's export slot");
+    assert!(!a.await.expect("task").current, "cpu-c never answered a");
     eventually("b's export to start once a's ended", async || {
-        qc02.load(SeqCst) == 2
+        cpu_c.load(SeqCst) == 2
     })
     .await;
     assert!(!b.await.expect("task").current);
 
-    // Two owners: a (qc02) and c (qc05) stream side by side.
-    let a = export(job("a", "qc02"), Duration::from_secs(3));
-    let c = export(job("c", "qc05"), Duration::from_secs(3));
+    // Two owners: a (cpu-c) and c (cpu-f) stream side by side.
+    let a = export(job("a", "cpu-c"), Duration::from_secs(3));
+    let c = export(job("c", "cpu-f"), Duration::from_secs(3));
     eventually("both exports to start", async || {
-        qc02.load(SeqCst) == 3 && qc05.load(SeqCst) == 1
+        cpu_c.load(SeqCst) == 3 && cpu_f.load(SeqCst) == 1
     })
     .await;
     assert!(
@@ -970,7 +970,7 @@ async fn a_cancelled_retire_still_runs_to_completion() {
     let root = temp_root("retire-cancel");
     let (mut orchestrator, _owner, _) = running_network(&root).await;
     orchestrator.retire_backup_timeout = Duration::from_millis(800);
-    let _silent = silent(&orchestrator, "qc02").await;
+    let _silent = silent(&orchestrator, "cpu-c").await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(200),
         orchestrator.update_network(retire_request("net", "cancelled")),
@@ -990,7 +990,7 @@ async fn a_cancelled_retire_still_runs_to_completion() {
         let state = orchestrator.state.read().await;
         !state.network_registry.contains_key("net")
             && state.network_retired("net")
-            && queued_for(&state, "qc02", "net") == vec![unload_type()]
+            && queued_for(&state, "cpu-c", "net") == vec![unload_type()]
             && directory.join(RETIRED_CATALOG_FILE).exists()
     })
     .await;
@@ -1004,12 +1004,12 @@ async fn a_cancelled_retire_still_runs_to_completion() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// The scheduled job of `net` on qc02, as `next_owner_backup` makes it.
+/// The scheduled job of `net` on cpu-c, as `next_owner_backup` makes it.
 async fn scheduled_job(orchestrator: &DistributedNode) -> OwnerBackupJob {
     OwnerBackupJob {
         network_id: "net".to_owned(),
-        owner: "qc02".to_owned(),
-        layers: owned_layers(orchestrator, "qc02").await,
+        owner: "cpu-c".to_owned(),
+        layers: owned_layers(orchestrator, "cpu-c").await,
         playing: true,
         neuron_model: String::new(),
         prune: true,
@@ -1039,7 +1039,7 @@ async fn a_scheduled_backup_during_or_after_a_retire_touches_nothing() {
     let (mut orchestrator, _owner, _) = running_network(&root).await;
     orchestrator.retire_backup_timeout = Duration::from_millis(800);
     let job = scheduled_job(&orchestrator).await;
-    let _silent = silent(&orchestrator, "qc02").await;
+    let _silent = silent(&orchestrator, "cpu-c").await;
     let retiring = orchestrator.clone();
     let retire = tokio::spawn(async move { retiring.retire_network("net", "queued").await });
     eventually("the retire to hold the gate", async || {
@@ -1112,10 +1112,10 @@ async fn the_scheduler_passes_a_network_being_retired_by() {
     let (mut orchestrator, owner, _) = running_network(&root).await;
     let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
         .expect("fresh snapshot");
-    register_network(&orchestrator, "other", &payload, 1, &["qc05"], &[]).await;
+    register_network(&orchestrator, "other", &payload, 1, &["cpu-f"], &[]).await;
     orchestrator.rebalance_networks().await;
-    let other_owner = DistributedNode::new("qc05".to_owned(), false);
-    for (node_id, worker) in [("qc02", &owner), ("qc05", &other_owner)] {
+    let other_owner = DistributedNode::new("cpu-f".to_owned(), false);
+    for (node_id, worker) in [("cpu-c", &owner), ("cpu-f", &other_owner)] {
         for network_id in ["net", "other"] {
             let queued = queued_load(&*orchestrator.state.read().await, node_id, network_id);
             if queued.is_some() {
@@ -1132,8 +1132,8 @@ async fn the_scheduler_passes_a_network_being_retired_by() {
         .expect("net is due");
     assert_eq!(job.network_id, "net");
     let _silent = (
-        silent(&orchestrator, "qc02").await,
-        silent(&orchestrator, "qc05").await,
+        silent(&orchestrator, "cpu-c").await,
+        silent(&orchestrator, "cpu-f").await,
     );
 
     // A scheduled backup of net is running (its gate held) and the retire
@@ -1213,7 +1213,7 @@ async fn the_status_names_backed_up_networks_but_not_retired_ones() {
     let before = status().await;
     assert_eq!(before.backed_up_networks, vec!["net".to_owned()]);
     assert_eq!(before.startup_networks_known, Some(true));
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     orchestrator
         .retire_network("net", "status")
         .await
@@ -1224,7 +1224,7 @@ async fn the_status_names_backed_up_networks_but_not_retired_ones() {
     // While it starts, it says its startup networks are not known yet.
     orchestrator.hold_placement_for_startup().await;
     assert_eq!(status().await.startup_networks_known, Some(false));
-    let worker = DistributedNode::new("qc02".to_owned(), false);
+    let worker = DistributedNode::new("cpu-c".to_owned(), false);
     assert_eq!(
         worker
             .get_system_status(Request::new(StatusRequest {}))
@@ -1261,7 +1261,7 @@ pub(super) fn panic_after_tombstone_if_asked(root: &Path) {
 async fn a_retire_that_panics_after_its_tombstone_keeps_its_backups() {
     let root = temp_root("retire-panic-tombstone");
     let (orchestrator, owner, entry) = running_network(&root).await;
-    let _serving = serve(&orchestrator, &owner, "qc02").await;
+    let _serving = serve(&orchestrator, &owner, "cpu-c").await;
     let job = scheduled_job(&orchestrator).await;
     PANIC_AFTER_TOMBSTONE
         .lock()
@@ -1356,7 +1356,7 @@ async fn a_retire_that_panics_leaves_its_network_unmarked() {
 async fn a_backup_name_taken_on_disk_is_kept_and_the_next_one_used() {
     let root = temp_root("retire-name-taken");
     let (orchestrator, owner, entry) = running_network(&root).await;
-    let _serving = serve(&orchestrator, &owner, "qc02").await;
+    let _serving = serve(&orchestrator, &owner, "cpu-c").await;
     {
         let state = owner.state.read().await;
         let _ = state.networks["net"].write().await.runner.step(None);
@@ -1409,7 +1409,7 @@ async fn an_export_finishing_after_a_retire_is_kept_and_not_recorded() {
         .into_inner();
     let transfer = write_owner_backup(&reservation, stream).await;
     assert!(matches!(transfer, Ok(Some(_))), "{transfer:?}");
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     orchestrator
         .retire_network("net", "late export")
         .await
@@ -1448,7 +1448,7 @@ async fn a_retired_network_registered_again_retires_again_from_its_tombstone() {
     let (orchestrator, _owner, _) = running_network(&root).await;
     let job = scheduled_job(&orchestrator).await;
     let status = orchestrator.state.read().await.network_registry["net"].clone();
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     orchestrator
         .retire_network("net", "first")
         .await
@@ -1470,7 +1470,7 @@ async fn a_retired_network_registered_again_retires_again_from_its_tombstone() {
         .retirement
         .expect("a retirement");
     assert!(again.already_retired);
-    assert!(again.unloaded_nodes.contains(&"qc02".to_owned()));
+    assert!(again.unloaded_nodes.contains(&"cpu-c".to_owned()));
     assert_eq!(
         tombstone(&root, "net").reason,
         "first",
@@ -1478,7 +1478,7 @@ async fn a_retired_network_registered_again_retires_again_from_its_tombstone() {
     );
     let state = orchestrator.state.read().await;
     assert!(!state.network_registry.contains_key("net"));
-    assert_eq!(queued_for(&state, "qc02", "net"), vec![unload_type()]);
+    assert_eq!(queued_for(&state, "cpu-c", "net"), vec![unload_type()]);
     drop(state);
     assert_eq!(contents(&directory), retired, "the tombstone is unchanged");
     let _ = std::fs::remove_dir_all(root);
@@ -1502,13 +1502,13 @@ async fn a_paused_network_at_its_last_backup_is_confirmed_not_exported() {
         let reported = state
             .network_runtime_metrics
             .get_mut("net")
-            .and_then(|metrics| metrics.get_mut("qc02"))
+            .and_then(|metrics| metrics.get_mut("cpu-c"))
             .expect("the owner reports net");
         reported.playing = false;
         reported.steps = entry.step;
     }
     // An export would fail at once: the owner is not reachable.
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     let directory = crate::central_backup::network_dir(&root, "net");
     let mut before = file_names(&directory);
     let retirement = orchestrator
@@ -1545,12 +1545,12 @@ async fn a_paused_network_at_its_last_backup_is_confirmed_not_exported() {
         let reported = state
             .network_runtime_metrics
             .get_mut("net")
-            .and_then(|metrics| metrics.get_mut("qc02"))
+            .and_then(|metrics| metrics.get_mut("cpu-c"))
             .expect("the owner reports net");
         reported.playing = false;
         reported.steps = entry.step + 10;
     }
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     let retirement = orchestrator
         .retire_network("net", "paused, moved on")
         .await
@@ -1624,7 +1624,7 @@ async fn a_scheduled_backup_never_starts_a_fresh_catalog_over_one_on_disk() {
 async fn the_management_api_retires_through_the_same_path() {
     let root = temp_root("retire-management");
     let (orchestrator, _owner, entry) = running_network(&root).await;
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     orchestrator
         .execute_management_operation("net", crate::management::OperationKind::Retire)
         .await
@@ -1635,7 +1635,7 @@ async fn the_management_api_retires_through_the_same_path() {
     let state = orchestrator.state.read().await;
     assert!(!state.network_registry.contains_key("net"));
     assert!(state.network_retired("net"));
-    assert_eq!(queued_for(&state, "qc02", "net"), vec![unload_type()]);
+    assert_eq!(queued_for(&state, "cpu-c", "net"), vec![unload_type()]);
     drop(state);
     let status = orchestrator
         .get_system_status(Request::new(StatusRequest {}))
@@ -1670,11 +1670,11 @@ async fn a_retire_needs_a_valid_control_bearer() {
     use proto::control_update::Action;
     let root = temp_root("retire-bearer");
     let (orchestrator, _owner, _) = running_network(&root).await;
-    unreachable(&orchestrator, "qc02").await;
+    unreachable(&orchestrator, "cpu-c").await;
     let unchanged = |state: &NodeState| {
         assert!(state.network_registry.contains_key("net"));
         assert!(!state.network_retired("net"));
-        assert!(!queued_for(state, "qc02", "net").contains(&unload_type()));
+        assert!(!queued_for(state, "cpu-c", "net").contains(&unload_type()));
         assert!(!crate::central_backup::tombstone_path(&root, "net").exists());
     };
     for authorization in [

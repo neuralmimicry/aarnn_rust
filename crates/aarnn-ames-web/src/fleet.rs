@@ -675,7 +675,7 @@ mod tests {
         // The shape fpaa-gateway 0.1.0 sends (crates/aarnn-fpaa-orchestrator
         // gateway.rs): undecoded resources are null.
         let hb: Heartbeat = serde_json::from_value(serde_json::json!({
-            "board_id": "crowpi2:0", "host": "crowpi2", "endpoint": "http://192.168.1.81:7980",
+            "board_id": "pika-host:0", "host": "pika-host", "endpoint": "http://192.0.2.81:7980",
             "chips": 4, "slots_total": 4, "slots_in_use": 0, "leases": [],
             "kernels_available": ["fpaa_rhythm"], "healthy": true, "needs_heal": false,
             "interval_s": 10.0, "version": "0.1.0",
@@ -683,7 +683,7 @@ mod tests {
             "resources_in_use": {"cabs": 0, "opamps": null, "cap_banks": null, "comparators": null, "io": null},
             "circuits": [], "consumers": 0, "packing_efficiency": 0.0, "shared_leases": 0,
             "stack_index": 0, "stack_positions_used": 1, "stack_positions_max": 8,
-            "gateway_id": "crowpi2", "cabs_physical": 16, "physical_utilisation": 0.0,
+            "gateway_id": "pika-host", "cabs_physical": 16, "physical_utilisation": 0.0,
             "waiting_nodes": 0, "gateway_refused_capacity_total": 0, "hardware": true,
             "reach_hz": [1.0, 100.0], "auth_mode": "service_access", "stopped": false,
             "tdm_enabled": false
@@ -706,7 +706,7 @@ mod tests {
             (serde_json::json!(-1), false),
             (serde_json::json!(1.5), false),
         ] {
-            let mut b = hb("crowpi2:0");
+            let mut b = hb("pika-host:0");
             b.consumers = Some(count.clone());
             assert_eq!(b.normalise().is_ok(), ok, "consumers = {count}");
         }
@@ -721,7 +721,7 @@ mod tests {
         let mut cfg = GatewayConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             backend: Backend::Simulated { seed: 7, boards: 2 },
-            host: "crowpi2".into(),
+            host: "pika-host".into(),
             hub: Some(HubConfig {
                 url: "http://127.0.0.1:9".into(),
                 token_file: None,
@@ -747,8 +747,8 @@ mod tests {
     fn hb(id: &str) -> Heartbeat {
         Heartbeat {
             board_id: id.into(),
-            host: "crowpi2".into(),
-            endpoint: "http://192.168.1.81:7980".into(),
+            host: "pika-host".into(),
+            endpoint: "http://192.0.2.81:7980".into(),
             chips: 4,
             slots_total: 4,
             slots_in_use: 1,
@@ -843,7 +843,7 @@ mod tests {
     #[test]
     fn demand_accepts_brain_id_alias() {
         let mut r: DemandReport = serde_json::from_str(
-            r#"{"node_id":"n1","host":"qc03","brain_id":"b7","layers_total":4,"layers_fpaa_served":1,
+            r#"{"node_id":"n1","host":"cpu-d","brain_id":"b7","layers_total":4,"layers_fpaa_served":1,
                 "layers_wanting_fpaa_unserved":2,"kernels_wanted":{"fpaa_rhythm":3,"active_dendrite":2},
                 "rtt_ms_to_boards":{"pika-1":4.5},"interval_s":15}"#,
         )
@@ -853,7 +853,7 @@ mod tests {
         r.validate().unwrap();
         // Both names at once (what aarnn nodes send) parse; network_id wins.
         let mut both: DemandReport = serde_json::from_str(
-            r#"{"node_id":"n1","host":"qc03","brain_id":"b7","network_id":"n9","interval_s":15}"#,
+            r#"{"node_id":"n1","host":"cpu-d","brain_id":"b7","network_id":"n9","interval_s":15}"#,
         )
         .unwrap();
         both.normalise();
@@ -872,8 +872,8 @@ mod tests {
         let cfg = DemandReportConfig {
             hub_url: "http://127.0.0.1:9".into(),
             token_file: None,
-            node_id: "lease-verify-qc04".into(),
-            host: "qc04".into(),
+            node_id: "lease-verify-cpu-e".into(),
+            host: "cpu-e".into(),
             brain_id: "default".into(),
             interval_s: 30.0,
             software_kernel_instances: [("short_term_plasticity".to_string(), 3)].into(),
@@ -890,9 +890,9 @@ mod tests {
         snap.hardware_share
             .insert("fpaa_rhythm".into(), HardwareShare::new(2, 3));
         snap.links.push(BoardLink {
-            board_id: "crowpi2:0".into(),
-            host: "crowpi2".into(),
-            endpoint: Some("http://192.168.1.81:7980".into()),
+            board_id: "pika-host:0".into(),
+            host: "pika-host".into(),
+            endpoint: Some("http://192.0.2.81:7980".into()),
             same_host: false,
             rtt_ms: Some(5.4),
             usable: true,

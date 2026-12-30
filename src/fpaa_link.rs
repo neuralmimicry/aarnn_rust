@@ -941,27 +941,27 @@ mod tests {
     #[test]
     fn a_container_names_itself_by_its_own_hostname_not_pid_1() {
         use super::imp::fallback_node_id;
-        // Two pods on qc05 both run as pid 1: their hostnames keep them apart.
+        // Two pods on cpu-f both run as pid 1: their hostnames keep them apart.
         assert_eq!(
-            fallback_node_id("qc05", "aarnn-web-ui-76d4bfdd98-bscdq", 1),
-            "qc05-aarnn-web-ui-76d4bfdd98-bscdq"
+            fallback_node_id("cpu-f", "aarnn-web-ui-76d4bfdd98-bscdq", 1),
+            "cpu-f-aarnn-web-ui-76d4bfdd98-bscdq"
         );
-        assert_eq!(fallback_node_id("qc05", "qc05", 4242), "qc05-4242");
-        assert_eq!(fallback_node_id("qc05", "localhost", 7), "qc05-7");
+        assert_eq!(fallback_node_id("cpu-f", "cpu-f", 4242), "cpu-f-4242");
+        assert_eq!(fallback_node_id("cpu-f", "localhost", 7), "cpu-f-7");
         let long = "p".repeat(200);
-        assert_eq!(fallback_node_id("qc05", &long, 9), "qc05-9");
+        assert_eq!(fallback_node_id("cpu-f", &long, 9), "cpu-f-9");
     }
 
     #[test]
     fn each_network_reports_demand_under_its_own_id() {
         let node = NodeIdentity {
-            node_id: "native-qc03".into(),
-            host: "qc03".into(),
+            node_id: "native-cpu-d".into(),
+            host: "cpu-d".into(),
             brain_id: "tenant-aarnn".into(),
         };
         let shared = node.clone().for_network(Some("neuralmimicry-shared-snn"));
-        assert_eq!(shared.node_id, "native-qc03", "same node");
-        assert_eq!(shared.host, "qc03");
+        assert_eq!(shared.node_id, "native-cpu-d", "same node");
+        assert_eq!(shared.host, "cpu-d");
         assert_eq!(shared.brain_id, "neuralmimicry-shared-snn");
         assert_eq!(node.clone().for_network(None), node);
         assert_eq!(node.clone().for_network(Some("not/valid")), node);

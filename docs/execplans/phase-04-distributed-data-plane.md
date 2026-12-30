@@ -101,11 +101,11 @@ Route only events implied by the ownership/route plan. Run local vs seven-proces
   pass locally; the new worker/orchestrator artifact and live AER/motor check
   are still pending.
 - [x] `2026-10-02 00:45Z` Rechecked the live report: `/api/status` still shows
-  `native-sm00` as the sole layer-0 owner, while orchestrator diagnostics reject
+  `native-gpu-a` as the sole layer-0 owner, while orchestrator diagnostics reject
   sensory admission because the expected worker load fingerprint is nonzero
   and the reported fingerprint remains `0`. The serial rollout-order preflight
-  passed in check mode and ordered workers `qc03`, `qc04`, `sm01`, `qc02`, then
-  the ingress owner `sm00`; no worker was changed. `cargo test --locked --lib
+  passed in check mode and ordered workers `cpu-d`, `cpu-e`, `gpu-b`, `cpu-c`, then
+  the ingress owner `gpu-a`; no worker was changed. `cargo test --locked --lib
   distributed::tests::heartbeat_resource_snapshots_use_cached_values_while_network_is_busy`
   passed (1 test). The display-projection snapshot request returned no bytes
   within its 40-second client timeout, so it is not accepted as snapshot
@@ -124,21 +124,21 @@ Route only events implied by the ownership/route plan. Run local vs seven-proces
   update reported fingerprint `12572908152654746700`, 2,053 managed neurons,
   and layer counts `{0: 137, 1: 1916, 2: 16}`. Peak RSS was 2.32 GiB. This
   supports the import-path diagnosis but does not prove it is the only live
-  cause; sm00 has not yet acknowledged a post-deploy load.
+  cause; gpu-a has not yet acknowledged a post-deploy load.
 - [x] `2026-10-02 01:37Z` Built the production x86_64 `node_workload` binary
   at `target/release/aarnn_rust` (SHA-256
   `caf2ea5140e903f3dae7ed650859ae1758b4af209879bcf1b2d872e967af05ec`). The
-  serial rollout-order preflight passed in check mode with order `qc02`,
-  `qc03`, `qc04`, `sm01`, `sm00`; all five hosts were reachable and no files or
+  serial rollout-order preflight passed in check mode with order `cpu-c`,
+  `cpu-d`, `cpu-e`, `gpu-b`, `gpu-a`; all five hosts were reachable and no files or
   services changed.
 - [~] `2026-10-02 01:37Z` Preparing the authorized worker rollout. Afterward,
   require the exact live load acknowledgement and the separate shared-world
   sensory, neural response, motor and advancing-clock checks before calling the
   maintenance window ready.
 - [~] `2026-10-02 02:51Z` The active Webots controller still admits 12-spike
-  frames, but output-owner activity on `native-sm00` remains empty. A near-
-  simultaneous activity sample measured the sensory owner `native-qc04` at
-  2,849,682 ms and output owner `native-sm00` at 2,866,937 ms of local Runner
+  frames, but output-owner activity on `native-gpu-a` remains empty. A near-
+  simultaneous activity sample measured the sensory owner `native-cpu-e` at
+  2,849,682 ms and output owner `native-gpu-a` at 2,866,937 ms of local Runner
   time. The Webots client sends common-world `time_ms`/`dt_ms`, while the sparse
   simulation ingress frame carries only sequence and step index; shard Runner
   clocks therefore remain local. The diagnostic worker build is awaiting
@@ -189,13 +189,13 @@ admission or treat neuron counts as load acknowledgement.
 
 The local `handle_command` reproduction from the prior session was interrupted
 after it remained CPU-bound at roughly 2.2 GiB RSS; it did not produce an
-application result. On sm00, `aarnn-node.service` remained active at 01:24Z at
+application result. On gpu-a, `aarnn-node.service` remained active at 01:24Z at
 about 2.1 GiB RSS and 105% CPU, with no recent load-completion log. The worker
 checkpoint does contain morphology, so redundant morphology construction is a
 concrete avoidable cost. The bounded release reproduction completed the exact
 existing-network update path and returned a nonzero fingerprint in 11.2s; this
 narrows the diagnosis to the old live artifact/state but does not isolate the
-sole cause. `/api/status` confirms the shared SNN is playing on `native-sm00`
+sole cause. `/api/status` confirms the shared SNN is playing on `native-gpu-a`
 but does not publish worker fingerprints. Keep the sensory gate strict until
 deployment yields an exact live acknowledgement and the end-to-end I/O checks
 pass.

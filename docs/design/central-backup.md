@@ -9,7 +9,7 @@ how it does so at any network size, and in which order it is built.
 
 ## 1. Why: what production does today (11 Dec 2026)
 
-- The shared brain's canonical `latest.snapshot.json` on the qc01 PVC is
+- The shared brain's canonical `latest.snapshot.json` on the cpu-b PVC is
   written by the web UI's **local** `RunnerEngine`. That engine steps its own
   copy of the network and receives none of the cluster's NAO or Gail input.
 - The orchestrator restores from that file when it starts (9 Dec 07:22) and
@@ -18,7 +18,7 @@ how it does so at any network size, and in which order it is built.
   at startup, on `New`, and by the config merge derived from it).
 - Workers keep no state of their own: no `--network`, no
   `NM_RUNTIME_WORKSPACE_BINDINGS`, no `NM_DURABLE_SHARD_ROOT`. A restarted
-  owner (sm00 10 Dec 23:31, qc02 23:43, qc00 11 Dec 08:42) fetched the same
+  owner (gpu-a 10 Dec 23:31, cpu-c 23:43, cpu-a 11 Dec 08:42) fetched the same
   647,352,581-byte held payload, so it lost everything its layers learned
   since 9 Dec 07:22. An orchestrator restart does the same for every layer.
 - `drosophila_banc_0` and `tenant-aarnn` have no central backup at all.
@@ -39,7 +39,7 @@ how it does so at any network size, and in which order it is built.
    acceptable only as an interim tool at today's sizes (phases 0 and 1).
 4. **Logically central, physically sharded.** One catalog (cluster manifest)
    per network and cut; the blocks go to one or more store nodes chosen by
-   capacity. Today that is qc01 alone, and the interfaces allow many.
+   capacity. Today that is cpu-b alone, and the interfaces allow many.
 5. **Incremental.** Only blocks whose content changed since the last published
    cut are written; backup cost scales with change, not size.
 6. **Node-independent.** Backups are addressed by network, cut, row group and
@@ -127,7 +127,7 @@ runner's storage in place (no `Snapshot` struct). Until those exist, phase 2
 - **Placement of a block** is rendezvous hashing over the live store nodes,
   weighted by free capacity: the top `r` nodes for `block_id` hold it
   (`r = NM_BLOCK_REPLICAS`, default 2 once there are two store nodes, 1 with
-  qc01 alone). Joining or draining a store node moves only about `1/n` of the
+  cpu-b alone). Joining or draining a store node moves only about `1/n` of the
   blocks. A repair task re-replicates blocks whose holders fell below `r`.
   Erasure coding (for example 10+4) replaces replication when the store grows.
 - **Retention**: blocks are reference-counted by the manifests that name them.
@@ -251,7 +251,7 @@ Time:
 2. **Block format and store (single store node).**
    - The container and block codecs of load design §3, with an encoder over a
      paused runner. This phase pauses for the whole encode: no copy, no JSON.
-   - The block service on qc01, the cluster manifest and its publication;
+   - The block service on cpu-b, the cluster manifest and its publication;
      the phase 1 catalog becomes the cluster manifest.
 3. **Incremental checkpoints**: dirty tracking, `HasBlocks` and
    reference-counted retention. Phase 1's files gained incremental backups
@@ -303,7 +303,7 @@ replaces the file format and the capture, not the rules below.
 ### 8.1 Store and catalog
 
 - One switch: `NM_OWNER_BACKUP_DIR` on the orchestrator (today a directory on
-  the qc01 PVC). Unset, nothing changes.
+  the cpu-b PVC). Unset, nothing changes.
 - Per network `<dir>/<network>/`:
   - `b<seq>-l<layers>.snapshot.json`: one owner's runner, compact JSON,
     written by temp file plus rename, with its size and SHA-256 recorded.
@@ -386,12 +386,12 @@ while any other load of it is queued.
 
 Load for the shared brain (two owners, five copies). Backups are compact
 JSON. The held payload, 647 MB, is compact; the 2.7 GB export streamed from
-qc02 on 11 Dec (about 10 min) was pretty JSON. A backup is therefore
+cpu-c on 11 Dec (about 10 min) was pretty JSON. A backup is therefore
 estimated at about 0.65-0.7 GB and a few minutes per export, to be measured
 on the first one.
 
-- Owners: one compact export per owner per 15 min (qc02 for layers 0-1,
-  qc00 for layer 2). If an export takes about a quarter of the 10 min, each
+- Owners: one compact export per owner per 15 min (cpu-c for layers 0-1,
+  cpu-a for layer 2). If an export takes about a quarter of the 10 min, each
   owner spends about 2-3 min of every 15 on it, on one thread beside the
   stepping. Stepping waits only for the in-memory copy.
 - Copies: no owner load. The orchestrator streams one backup file from the
@@ -545,10 +545,10 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   `NM_PRIMARY_LOAD_GRACE_SECS` (default 60 s) or the optional floor
   `NM_PRIMARY_RESTORE_GRACE_SECS` (unset in production). The rate and the
   allowance come from the 12 Dec 2026 measurements: owner backups of
-  1.4-2.93 GB (shared L1 from qc00 2.93 GB, L0+L2 from qc02 1.85 GB, banc
-  and tenant from sm01 about 1.4 GB each) take 72-113 s to write, about
+  1.4-2.93 GB (shared L1 from cpu-a 2.93 GB, L0+L2 from cpu-c 1.85 GB, banc
+  and tenant from gpu-b about 1.4 GB each) take 72-113 s to write, about
   26 MB/s, relayed through the orchestrator over one 1 GbE link from NFS on
-  qc01. A restore takes that relay the other way and the worker then parses
+  cpu-b. A restore takes that relay the other way and the worker then parses
   the JSON, so the window assumes a third of that rate, and the 120 s cover
   the worker's start and rejoin, the command's delivery, a serving slot and
   building the runner. The shared brain's L1 gets 487 s (about 8 min), L0+L2
@@ -591,13 +591,13 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
     orchestrator restart opens a new window for a primary still restoring.
 - **Networks known only from their backups.** A network with an owner backup
   catalog that is not in the startup spec (for example `drosophila_banc_0`,
-  auto-registered when sm00's worker joins) counts as known: its pins and
+  auto-registered when gpu-a's worker joins) counts as known: its pins and
   forced restores are accepted at startup, it is registered with at least
   the layers its catalog holds, it resumes its recorded placement (or its
   restore points' sources), and it is placed from its backups.
 - **Operator layer pins.** `NM_ORCHESTRATOR_LAYER_PINS` is JSON
   `{"<network>": {"<layer>": "<node>"}}`, for example
-  `{"neuralmimicry-shared-snn":{"0":"native-qc02","1":"native-qc00","2":"native-qc00"}}`.
+  `{"neuralmimicry-shared-snn":{"0":"native-cpu-c","1":"native-cpu-a","2":"native-cpu-a"}}`.
   A pinned layer is actively owned by its node whenever that node is
   connected, overriding the records, the catalog seeding and the planner; the
   previous owner keeps it as a warm copy and every other node hosting the
@@ -612,7 +612,7 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   registers). Give each orchestrator only the pins of its own networks.
 - **One-shot forced restore.** `NM_OWNER_BACKUP_FORCE_RESTORE` is JSON
   `{"<network>": {"<node>": <catalog seq or import>}}`, for example
-  `{"neuralmimicry-shared-snn":{"native-qc02":5}}`. The node loads exactly
+  `{"neuralmimicry-shared-snn":{"native-cpu-c":5}}`. The node loads exactly
   that backup with its planned layers, replacing its live state (it wins
   over keeping or adopting live state). The entry must hold every planned
   active layer of the node; otherwise the node is handled normally, with one
@@ -646,7 +646,7 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   ignored.
 
   An import registers a preserved snapshot first:
-  `{"import":"<path relative to NM_OWNER_BACKUP_DIR>","layers":[0],"source_node":"native-qc02","sha256":"<hex, optional but checked>"}`.
+  `{"import":"<path relative to NM_OWNER_BACKUP_DIR>","layers":[0],"source_node":"native-cpu-c","sha256":"<hex, optional but checked>"}`.
   At startup, after the store opens and before any placement pass, the
   imports are resolved without the cluster lock, in a blocking task: a file
   on the store's filesystem (`imports/` inside the store is) is digested

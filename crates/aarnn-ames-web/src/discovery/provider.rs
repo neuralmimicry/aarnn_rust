@@ -550,7 +550,7 @@ mod tests {
         script(
             &bin,
             "sinfo",
-            "echo 'qc02|idle|62000'; echo 'qc04|mixed|32000'; echo 'sm01|idle|74000'; echo 'qc03|idle|62000'",
+            "echo 'cpu-c|idle|62000'; echo 'cpu-e|mixed|32000'; echo 'gpu-b|idle|74000'; echo 'cpu-d|idle|62000'",
         );
         script(
             &bin,
@@ -576,11 +576,11 @@ mod tests {
         let p = SlurmProvider { cfg: cfg.clone() };
         let r = p.room(4096, &BTreeSet::new());
         assert!(!r.ok && r.reason.contains("no Slurm nodes"), "{r:?}");
-        cfg.nodes = vec!["qc02".into(), "qc04".into(), "sm01".into()];
+        cfg.nodes = vec!["cpu-c".into(), "cpu-e".into(), "gpu-b".into()];
         let p = SlurmProvider { cfg };
-        let r = p.room(4096, &BTreeSet::from(["sm01".to_string()]));
+        let r = p.room(4096, &BTreeSet::from(["gpu-b".to_string()]));
         assert!(r.ok, "{r:?}");
-        assert_eq!(r.nodes, vec!["qc02"], "idle, allowed, not under pressure");
+        assert_eq!(r.nodes, vec!["cpu-c"], "idle, allowed, not under pressure");
         let id = p.submit(&spec(&bin), &r.nodes).unwrap();
         assert_eq!(id, "4242");
         let args = std::fs::read_to_string(bin.join("sbatch.args")).unwrap();
@@ -590,7 +590,7 @@ mod tests {
             "--mem=4096M",
             "--cpus-per-task=4",
             "--time=0:30:00",
-            "--nodelist=qc02",
+            "--nodelist=cpu-c",
             "--job-name=ames-disc-t-1",
             "--export=NONE",
         ] {

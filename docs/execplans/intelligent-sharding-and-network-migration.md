@@ -150,7 +150,7 @@ may make a compatibility projection authoritative by itself.
 
 ## Repository orientation
 
-Verified on 2026-09-05 from `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`:
+Verified on 2026-09-05 from `~/Developer/neuralmimicry/aarnn_rust`:
 
 - `cargo metadata --no-deps --format-version 1` reports the root
   `aarnn_rust`, the path package `aarnn-biox6-exporter`, and `tools/xtask`; the
@@ -487,10 +487,10 @@ records and an exact reproduction command.
   hardware QA.
 - [x] `2026-09-05` Validated the adapter against the current laptop and the
   reachable QC/SM estate: eight shards were distributed across six explicitly
-  granted nodes with warm replicas and no durability degradation. `qc05` was
+  granted nodes with warm replicas and no durability degradation. `cpu-f` was
   excluded because SSH reported no route; an enrolled grant was not inferred
   for any merely reachable node. The existing `sm_native_nodes_test.yml` also
-  passed on `sm00` and `sm01` with GPU, CUDA, AARNN worker, Slurm and service
+  passed on `gpu-a` and `gpu-b` with GPU, CUDA, AARNN worker, Slurm and service
   checks all successful.
 - [x] `2026-09-05` Closed the checkpoint-capacity gap in the proposal model.
   `ResourceObservation` now carries usable and reserved storage, each
@@ -635,9 +635,9 @@ Current reference-contract evidence (2026-09-05):
   fenced owner publication;
 - `python3 -m py_compile scripts/qa/ansible_placement_smoke.py`;
 - `scripts/qa/run-ansible-placement.sh --shards 8`: passed; active nodes were
-  `qc00`, `qc02`, `qc03`, `qc04`, `sm00` and `sm01`, with `applied: false`;
+  `cpu-a`, `cpu-c`, `cpu-d`, `cpu-e`, `gpu-a` and `gpu-b`, with `applied: false`;
 - `scripts/qa/run-ansible-placement.sh --hosts localhost --grant-compute localhost --shards 1 --maximum-thermal-pressure 1000 --minimum-warm-replicas 1 --allow-single-host-degraded-durability --consolidate-to localhost`: passed with `degraded_durability: true` and `applied: false`;
-- `ansible-playbook -i /home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini sm_native_nodes_test.yml --limit sm_amd64`: passed with zero changes;
+- `ansible-playbook -i ~/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini sm_native_nodes_test.yml --limit sm_amd64`: passed with zero changes;
 - `rustfmt --edition 2024 --check src/placement.rs tests/placement_migration.rs`;
 - `git diff --check -- src/placement.rs tests/placement_migration.rs`.
 
@@ -674,10 +674,10 @@ Registry evidence added during the current implementation slice:
   browser migration gateway changes. The current evidence still does not close
   quorum-backed promotion, brain-wide multi-process cutover, route/peripheral
   cursor handoff, or automatic executor adoption.
-- `ansible-playbook -i /home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini /home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/sm_native_nodes_test.yml --limit sm_amd64`: passed on `sm00` and `sm01`, `changed=0`;
+- `ansible-playbook -i ~/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini ~/Developer/swarmhpc/swarmhpc/ansible/sm_native_nodes_test.yml --limit sm_amd64`: passed on `gpu-a` and `gpu-b`, `changed=0`;
 - `scripts/qa/run-ansible-placement.sh --shards 8`: passed on the final run;
-  `localhost`, `qc00`, `qc01`, `qc02`, `qc03`, `qc04`, `sm00` and `sm01` were
-  reachable, `qc05` was excluded as unreachable, and only the six explicitly
+  `localhost`, `cpu-a`, `cpu-b`, `cpu-c`, `cpu-d`, `cpu-e`, `gpu-a` and `gpu-b` were
+  reachable, `cpu-f` was excluded as unreachable, and only the six explicitly
   granted compute nodes were admitted.
 
 ## Progress update — 2026-09-05
@@ -717,9 +717,9 @@ Registry evidence added during the current implementation slice:
 - `cargo fmt --all -- --check`, `git diff --check` and `cargo xtask bindings
   check`: passed.
 - The Ansible placement smoke, using the existing SwarmHPC inventory, passed
-  on the laptop plus reachable `qc00`–`qc04`, `sm00` and `sm01`; only
-  explicitly granted compute nodes were admitted, unreachable `qc05` was
-  excluded, and eight-shard consolidation to `qc00` passed in proposal-only
+  on the laptop plus reachable `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`; only
+  explicitly granted compute nodes were admitted, unreachable `cpu-f` was
+  excluded, and eight-shard consolidation to `cpu-a` passed in proposal-only
   mode. The existing `sm_native_nodes_test.yml` completed with `changed=0`.
 - Focused runtime and coordinator tests passed: two stable-shard admission
   tests and three brain-wide parallel transfer/failure/term-consistency tests.
@@ -877,9 +877,9 @@ could be mistaken for proof that state had already arrived at its destination.
   `cargo test --locked --lib brain_tests` pass.
 - [x] Host and physical resource validation passed using the pre-existing
   SwarmHPC Ansible inventory. The proposal-only placement smoke admitted only
-  explicit grants on `qc00`, `qc02`, `qc03`, `qc04`, `sm00` and `sm01`, excluded
-  unreachable `qc05`, and separately consolidated all eight shards to `qc00`.
-  The existing `sm_native_nodes_test.yml` passed on `sm00` and `sm01` with
+  explicit grants on `cpu-a`, `cpu-c`, `cpu-d`, `cpu-e`, `gpu-a` and `gpu-b`, excluded
+  unreachable `cpu-f`, and separately consolidated all eight shards to `cpu-a`.
+  The existing `sm_native_nodes_test.yml` passed on `gpu-a` and `gpu-b` with
   `changed=0`.
 - [!] The full stable-ID biological executor is not yet the authoritative
   implementation for arbitrary multi-shard `Runner` models; the live network
@@ -1093,7 +1093,7 @@ executor-selection path.
 - [x] `cargo xtask bindings check`, `cargo fmt --all -- --check` and
   `git diff --check` passed.
 - [x] `scripts/qa/run-ansible-placement.sh` passed against the current laptop,
-  `qc00`–`qc04`, `sm00` and `sm01`; `qc05` remained unreachable and was
+  `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`; `cpu-f` remained unreachable and was
   excluded, while only the six explicitly granted compute nodes were admitted.
 - [!] This validates the bounded reference implementation and deployment
   inventory adapter. It does not convert the local quorum files into network
@@ -1185,7 +1185,7 @@ executor-selection path.
   --quiet`, `cargo check --locked --features ui --all-targets --quiet`,
   `cargo check --locked --all-features --all-targets --quiet`, and
   `cargo xtask bindings check` pass. `scripts/qa/run-ansible-placement.sh`
-  passes against localhost, `qc00`–`qc04`, `sm00` and `sm01`; `qc05` remains
+  passes against localhost, `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`; `cpu-f` remains
   unreachable and is excluded by the existing validation policy.
 - [!] Movement telemetry still describes queued placement intent in the legacy
   layer assignment path. It must not be promoted to authoritative transfer
@@ -1211,7 +1211,7 @@ executor-selection path.
   --all-targets --quiet` (265 tests), `cargo check --locked --all-features
   --all-targets --quiet`, `cargo xtask bindings check`, and
   `scripts/qa/run-ansible-placement.sh`. The placement smoke run reached
-  localhost, `qc00`–`qc04`, `sm00` and `sm01`; `qc05` was excluded because it
+  localhost, `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`; `cpu-f` was excluded because it
   remains unreachable under the script's existing policy. The planner reported
   six active enrolled compute nodes, a non-degraded placement, and
   `applied: false`.
@@ -1243,8 +1243,8 @@ executor-selection path.
   bindings check`, `node --check web_ui/app.js`, `cargo fmt --all --
   --check`, and `git diff --check`.
 - [x] `scripts/qa/run-ansible-placement.sh` passed using the existing Ansible
-  inventory and SSH access. `localhost`, `qc00`–`qc04`, `sm00`, and `sm01`
-  were reachable and enrolled; `qc05` remained excluded as unreachable. The
+  inventory and SSH access. `localhost`, `cpu-a`–`cpu-e`, `gpu-a`, and `gpu-b`
+  were reachable and enrolled; `cpu-f` remained excluded as unreachable. The
   run was a dry placement validation (`applied: false`) with degraded
   durability disabled.
 - [!] Stable runtime construction from deployed topology/placement state,
@@ -1281,7 +1281,7 @@ executor-selection path.
   browser compatibility tests, `node --check web_ui/app.js`,
   `cargo xtask bindings check`, `cargo fmt --all -- --check`, `git diff
   --check`, and shell syntax checks. The Ansible placement QA also passed on
-  localhost, `qc00`–`qc04`, `sm00`, and `sm01`; `qc05` remained excluded as
+  localhost, `cpu-a`–`cpu-e`, `gpu-a`, and `gpu-b`; `cpu-f` remained excluded as
   unreachable, with six active enrolled compute nodes and `applied: false`.
 - [x] The earlier bounded desktop-UI build window was superseded by a fresh
   release build of the explicit local profile. The release launcher smoke test
@@ -1387,8 +1387,8 @@ executor-selection path.
 ## Verification update — 2026-09-05: cluster QA after management integration
 
 - [x] `scripts/qa/run-ansible-placement.sh` passed using the existing
-  `/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/` deployment inventory.
-  Reachable hosts were `localhost`, `qc00`–`qc04`, `sm00` and `sm01`; `qc05`
+  `~/Developer/swarmhpc/swarmhpc/ansible/` deployment inventory.
+  Reachable hosts were `localhost`, `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`; `cpu-f`
   was excluded as unreachable. Six explicitly granted compute nodes were
   enrolled, placement was non-degraded, and the QA run remained proposal-only
   (`applied: false`).
@@ -1630,9 +1630,9 @@ executor-selection path.
   --quiet` (270 library and 258 integration/target tests), formatting, diff
   checks and launcher syntax checks. Existing repository warnings remain
   non-fatal and unrelated to this seam.
-- [x] Reused `/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/` and its
-  inventory for a read-only placement probe. `localhost`, `qc00`–`qc04`,
-  `sm00` and `sm01` were reachable; `qc05` was excluded as unreachable. The
+- [x] Reused `~/Developer/swarmhpc/swarmhpc/ansible/` and its
+  inventory for a read-only placement probe. `localhost`, `cpu-a`–`cpu-e`,
+  `gpu-a` and `gpu-b` were reachable; `cpu-f` was excluded as unreachable. The
   Rust placement smoke selected six enrolled active nodes, produced a stable
   digest and kept `applied: false`, so no live placement was changed.
 
@@ -1940,17 +1940,17 @@ executor-selection path.
 ## Verification update — 2026-09-05: read-only physical inventory QA
 
 - [x] Ran the repository Ansible adapter against the existing inventory at
-  `/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/` using the laptop,
-  `qc00`–`qc05` and `sm00`/`sm01`. The read-only probe reached `localhost`,
-  `qc00`–`qc04`, `sm00` and `sm01`; `qc05` was excluded as unreachable.
-- [x] With explicit compute grants for `qc00`, `qc02`, `qc03`, `qc04`, `sm00`
-  and `sm01`, the Rust planner admitted six shards across `qc02`, `qc03`,
-  `qc04`, `sm00` and `sm01`, with `degraded_durability: false` and
+  `~/Developer/swarmhpc/swarmhpc/ansible/` using the laptop,
+  `cpu-a`–`cpu-f` and `gpu-a`/`gpu-b`. The read-only probe reached `localhost`,
+  `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`; `cpu-f` was excluded as unreachable.
+- [x] With explicit compute grants for `cpu-a`, `cpu-c`, `cpu-d`, `cpu-e`, `gpu-a`
+  and `gpu-b`, the Rust planner admitted six shards across `cpu-c`, `cpu-d`,
+  `cpu-e`, `gpu-a` and `gpu-b`, with `degraded_durability: false` and
   `applied: false`. Evidence is retained in
   `qa/artifacts/ansible-placement-current.json`.
 - [x] The same inventory probe with an explicit single-host consolidation to
-  `qc02`, zero warm replicas and an explicit degraded-durability policy
-  admitted all six shards only on `qc02`, still without mutating the cluster.
+  `cpu-c`, zero warm replicas and an explicit degraded-durability policy
+  admitted all six shards only on `cpu-c`, still without mutating the cluster.
   Evidence is retained in
   `qa/artifacts/ansible-placement-consolidate-current.json`.
 - [!] This is hardware/resource and planner evidence only. It does not prove
@@ -2221,14 +2221,14 @@ executor-selection path.
 
 ## Verification update — 2026-09-05: Ansible estate reachability
 
-- [x] Reused `/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini`
-  and ran `ansible-inventory --graph`; the inventory contains qc00–qc05 and
-  sm00/sm01 in the existing Slurm/native-node groups.
+- [x] Reused `~/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini`
+  and ran `ansible-inventory --graph`; the inventory contains cpu-a to cpu-f and
+  gpu-a/gpu-b in the existing Slurm/native-node groups.
 - [x] `ansible-playbook -i inventory/hosts.ini --syntax-check
   continuum_tenant_aarnn_site.yml` completed without a syntax error.
-- [x] The existing Ansible SSH credentials reached qc00, qc01, qc02, qc03,
-  qc04, sm00 and sm01 successfully with the `ping` module. qc05 was
-  unreachable (`192.168.1.65`, no route to host), so no deployment or
+- [x] The existing Ansible SSH credentials reached cpu-a, cpu-b, cpu-c, cpu-d,
+  cpu-e, gpu-a and gpu-b successfully with the `ping` module. cpu-f was
+  unreachable (`192.0.2.65`, no route to host), so no deployment or
   destructive action was attempted there.
 
 ## Verification update — 2026-09-05 21:40Z: activation persistence and final launcher validation
@@ -2259,15 +2259,15 @@ executor-selection path.
   `NM_MANAGEMENT_BEARER_TOKEN` startup failure, and the intentional timeout
   cleanup left no launcher-owned release process.
 - [!] The Ansible placement checks remain proposal/admission evidence. The
-  target estate currently includes the laptop, qc01–qc04, sm00 and sm01;
-  qc00 and qc05 were unavailable in the latest bounded probe. Physical
+  target estate currently includes the laptop, cpu-b to cpu-e, gpu-a and gpu-b;
+  cpu-a and cpu-f were unavailable in the latest bounded probe. Physical
   multi-process activation, source drain/WAL catch-up, replicated quorum
   fencing, automatic deployed executor registration and chaos/RPO/RTO remain
   required before production placement publication.
 - [x] The final Ansible smoke returned `passed` for an eight-shard proposal
-  across qc02, qc03, qc04, sm00 and sm01, and for consolidation of all eight
-  shards onto sm00 with the expected `degraded_durability: true` admission
-  signal. `sm_native_nodes_test.yml` also passed on sm00 and sm01 with
+  across cpu-c, cpu-d, cpu-e, gpu-a and gpu-b, and for consolidation of all eight
+  shards onto gpu-a with the expected `degraded_durability: true` admission
+  signal. `sm_native_nodes_test.yml` also passed on gpu-a and gpu-b with
   `changed=0`, confirming the existing GPU/native service lane without
   changing deployment state.
 
@@ -2404,7 +2404,7 @@ executor-selection path.
   and left no launcher-owned process. `bash -n`, `git diff --check` and all
   three `run_examples_launcher` tests passed.
 - [!] The exact old banner in the reported log belongs to the separate
-  sibling checkout `/home/pbisaacs/Developer/neuralmimicry/neuromorphic_demo`,
+  sibling checkout `~/Developer/neuralmimicry/neuromorphic_demo`,
   whose legacy launcher still builds `--all-features`; that checkout was not
   modified because this ExecPlan governs `aarnn_rust`. Invoke the launcher
   from this checkout to use the validated profile.
@@ -2432,16 +2432,16 @@ executor-selection path.
   remained after cleanup. Non-fatal snapshot transport warnings can appear
   during the intentional shutdown race.
 - [x] Used the existing Ansible inventory at
-  `/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini`
-  for a read-only SSH capability probe. `qc00`–`qc04`, `sm00` and `sm01`
-  accepted `pbisaacs` access; `qc05` was unreachable (`No route to host`).
+  `~/Developer/swarmhpc/swarmhpc/ansible/inventory/hosts.ini`
+  for a read-only SSH capability probe. `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`
+  accepted `<user>` access; `cpu-f` was unreachable (`No route to host`).
   This establishes reachable validation targets but does not claim the
   remaining production migration gates.
 - [x] Read-only service verification found `aarnn-node` active and enabled,
-  listening on `0.0.0.0:50051`, on every reachable native host. `qc00`–`qc04`
-  reported version `0.1.27`; `sm00` and `sm01` reported `0.1.25`. This
+  listening on `0.0.0.0:50051`, on every reachable native host. `cpu-a`–`cpu-e`
+  reported version `0.1.27`; `gpu-a` and `gpu-b` reported `0.1.25`. This
   confirms the existing Ansible worker estate is live, while the version
-  skew and unavailable `qc05` remain deployment concerns for a later
+  skew and unavailable `cpu-f` remain deployment concerns for a later
   production cutover.
 - [!] The production gate remains: deployment-controlled executor/manifest
   registration, authenticated physical mTLS session identity, cross-host
@@ -2565,9 +2565,9 @@ executor-selection path.
   enrolled hosts. It excluded unreachable inventory entries and did not grant
   compute authority from reachability alone.
 - [x] The same live inventory rejected a request to co-locate all shards on
-  `sm00` while requiring a distinct warm replica. With the explicit
+  `gpu-a` while requiring a distinct warm replica. With the explicit
   single-host degraded-durability allowance, the proposal co-located every
-  shard on `sm00` and remained unapplied. This verifies the requested
+  shard on `gpu-a` and remained unapplied. This verifies the requested
   laptop-style consolidation tradeoff is explicit and auditable.
 - [x] The existing Ansible AARNN site passed syntax validation. These are
   proposal and read-only host observations; they do not constitute physical
@@ -2614,7 +2614,7 @@ executor-selection path.
   authenticated `management_v1` profile, so it does not require
   `NM_MANAGEMENT_BEARER_TOKEN`.
 - [x] Re-ran the read-only Ansible placement probe. Reachable hosts were
-  `localhost`, `qc01`–`qc04`, `sm00` and `sm01`; `qc00` and `qc05` were
+  `localhost`, `cpu-b`–`cpu-e`, `gpu-a` and `gpu-b`; `cpu-a` and `cpu-f` were
   excluded. The proposal used only explicitly granted enrolled compute hosts,
   returned `degraded_durability: false`, and remained unapplied.
 - [!] Production migration remains gated. The provider files and unique
@@ -2674,10 +2674,10 @@ executor-selection path.
   showed the distributed example networks at 211 neurons with stable per-layer
   counts; the independently auto-registered orchestrator network had no first
   heartbeat yet and was rendered as unreported in the placement surface.
-- [x] Read-only SSH probes using `pbisaacs@192.168.1.60`–`.66` and `.68`, plus
-  the existing Ansible inventory, found `qc00`–`qc04`, `sm00` and `sm01` online
-  with `aarnn-node` active and listening on TCP 50051. `qc05` (`.65`) was
-  unreachable. Ansible `ping` exposed an unrelated host condition: `qc00` is
+- [x] Read-only SSH probes using `<user>@192.0.2.60`–`.66` and `.68`, plus
+  the existing Ansible inventory, found `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b` online
+  with `aarnn-node` active and listening on TCP 50051. `cpu-f` (`.65`) was
+  unreachable. Ansible `ping` exposed an unrelated host condition: `cpu-a` is
   at 100% root filesystem usage, which prevents temporary module execution;
   an Ansible `raw` read-only probe still confirmed its AARNN service is active.
 - [!] A startup metadata gap remains for networks auto-registered solely from
@@ -2704,10 +2704,10 @@ executor-selection path.
   memory reservation to physical capacity and excludes hosts reporting zero
   root storage from the planner input rather than fabricating usable capacity.
 - [x] The Ansible placement probe passed with reachable hosts `localhost`,
-  `qc00`–`qc04`, `sm00` and `sm01`. `qc05` remained unreachable (`No route to
-  host`); `qc00` was reachable but excluded from active placement because its
+  `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`. `cpu-f` remained unreachable (`No route to
+  host`); `cpu-a` was reachable but excluded from active placement because its
   root filesystem has no free bytes. Active enrolled placements were
-  `qc02`, `qc03`, `qc04`, `sm00` and `sm01`; durability was not degraded and
+  `cpu-c`, `cpu-d`, `cpu-e`, `gpu-a` and `gpu-b`; durability was not degraded and
   the request was not applied.
 - [x] Refreshed the three generated management-client source digest markers to
   the current `proto/management.proto` fingerprint. `cargo xtask bindings
@@ -2854,10 +2854,10 @@ executor-selection path.
   localized launcher reached orchestrator, both workers and dashboard
   readiness, and repeated `/api/status` samples retained the corrected
   300/96 layer map.
-- [x] Read-only SSH validation of `pbisaacs@192.168.1.6{0-6,8}` found
-  `qc00`, `qc01`, `qc02`, `qc03`, `qc04`, `sm00` and `sm01` reachable;
-  `qc05` (`192.168.1.65`) timed out. The remote checkout probe found
-  neuralmimicry source on `qc01`; no remote files were changed. Host resource
+- [x] Read-only SSH validation of `<user>@192.0.2.6{0-6,8}` found
+  `cpu-a`, `cpu-b`, `cpu-c`, `cpu-d`, `cpu-e`, `gpu-a` and `gpu-b` reachable;
+  `cpu-f` (`192.0.2.65`) timed out. The remote checkout probe found
+  neuralmimicry source on `cpu-b`; no remote files were changed. Host resource
   neuron counters remain aggregate across each host's separate example
   networks, so they are not a valid direct comparison to the single
   `cluster_master` total; the network-scoped distribution is the authoritative
@@ -2896,9 +2896,9 @@ executor-selection path.
   `Host stored neurons (all networks)` labels. `node --check web_ui/app.js`,
   the six-test `web_ui_browser_compat` suite, formatting and `git diff --check`
   passed.
-- [x] Read-only SSH checks against `pbisaacs@192.168.1.6{0-6,8}` found
-  `qc00`–`qc04`, `sm00` and `sm01` online with `aarnn-node` active and a
-  listening AARNN service. `qc05` (`192.168.1.65`) remained unreachable with
+- [x] Read-only SSH checks against `<user>@192.0.2.6{0-6,8}` found
+  `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b` online with `aarnn-node` active and a
+  listening AARNN service. `cpu-f` (`192.0.2.65`) remained unreachable with
   `No route to host`; no remote files were changed.
 - [!] The host `Resources` counters are intentionally not a network-placement
   invariant: `get_resources` sums each process's locally hosted layer copies
@@ -3235,7 +3235,7 @@ biological input.
 
 ## Verification update — 2026-12-02: populous region forced the placement fallback
 
-Production evidence: the orchestrator on qc05 logged `hierarchical placement
+Production evidence: the orchestrator on cpu-f logged `hierarchical placement
 planner fell back for neuralmimicry-shared-snn: sub-shard … cannot fit on any
 latency-reachable host` on every placement pass (total_work 5,028, target 359,
 seven workers with budgets of 1,063-1,120 units). The 18:00 UTC snapshot shows
@@ -3267,20 +3267,20 @@ in layer 1) is a separate biological-layout question.
 ## Verification update — 2026-12-02: primary load grace stops a placement oscillation
 
 Production evidence: after the AARNN #63 rollout restarted the orchestrator and
-the qc01 engine (20:04 UTC), the shared brain oscillated for over 40 minutes.
-qc01 loaded and unloaded it 55 times, the planner fallback fired every ~8 s
+the cpu-b engine (20:04 UTC), the shared brain oscillated for over 40 minutes.
+cpu-b loaded and unloaded it 55 times, the planner fallback fired every ~8 s
 (77 times in 10 minutes), and two in three Gail mirror stimulations timed out
 (`stream_spikes via http://aarnn-orchestrator:50051 timed out after 10000 ms`).
 
 The loop:
-1. A pass over all seven workers gave qc01 both layers, which made it the
+1. A pass over all seven workers gave cpu-b both layers, which made it the
    primary.
-2. qc01 needs about 7 s to load the 557 MB checkpoint. Inside that window,
+2. cpu-b needs about 7 s to load the 557 MB checkpoint. Inside that window,
    other workers' topology-change heartbeats started the next pass.
 3. That pass found the primary missing from the reported network affinity,
    called it stale, and restricted the targets to the six workers that already
    held the network.
-4. qc01 was unloaded, the eligible set changed back to seven, and the cycle
+4. cpu-b was unloaded, the eligible set changed back to seven, and the cycle
    repeated.
 
 The stale-primary rule (1bb5c36) is correct for a primary that lost the
@@ -3299,8 +3299,8 @@ network, but it could not tell one apart from a primary that was still loading.
 
 Production evidence (release 388aa55, shared brain of about 10.1k neurons):
 every worker grew its own copy by 400-600 neurons an hour, including workers
-that owned no layer, and median `Runner::step` rose from 5.6 to 30.5 ms on qc03
-and from 8.3 to 84 ms on sm01 in six hours. A restart reset it. The cause: a
+that owned no layer, and median `Runner::step` rose from 5.6 to 30.5 ms on cpu-d
+and from 8.3 to 84 ms on gpu-b in six hours. A restart reset it. The cause: a
 warm-only copy (backup layers, no active layer) got a runner range covering
 its backup layers. The worker loop stepped it like an owner, so it grew,
 pruned and learned those layers on its own and drifted away from the owner.

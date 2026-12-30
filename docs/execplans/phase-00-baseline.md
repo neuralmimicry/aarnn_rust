@@ -75,8 +75,8 @@ Repeat the supported scenarios from a clean environment, compare artefacts, insp
   run `36579172049`: both Verify jobs, Release Metadata, Wiki sync and all four
   Linux package jobs succeeded, including the X64 integration tests and Phase 0
   fixture. The separate `Publish Release` job failed at
-  `Create or update GitHub release` because `gh` was not installed on sm00
-  (`gh: command not found`, exit 127). `ssh pbisaacs@192.168.1.66` confirmed
+  `Create or update GitHub release` because `gh` was not installed on gpu-a
+  (`gh: command not found`, exit 127). `ssh <user>@192.0.2.66` confirmed
   Ubuntu 26.04 and `apt-cache policy gh` reported an Ubuntu Universe candidate
   (`2.46.0-4`); the runner currently has no `gh` executable. The workflow
   already supplies `GH_TOKEN` to its `gh release` calls, so this failure is a
@@ -94,7 +94,7 @@ Repeat the supported scenarios from a clean environment, compare artefacts, insp
   fresh Actions run passes `Publish Release` using the preflight-installed CLI.
 
 - [x] `2026-09-29 13:56Z` Diagnosed the X64 gate in Actions run
-  `36569004274` (job `109407994726`): sm00 now acquires and completes the job;
+  `36569004274` (job `109407994726`): gpu-a now acquires and completes the job;
   formatting, lint, build and library/browser tests pass, but the all-features
   integration step fails only
   `connectome_display_contract_is_exposed_across_supported_ui_sources` at
@@ -156,9 +156,9 @@ Repeat the supported scenarios from a clean environment, compare artefacts, insp
   all-features profile. Ruby YAML parsing and `git diff --check` passed; the
   changed workflow command is `.github/workflows/build-and-release.yml:303`.
 - [x] `2026-09-28 05:53Z` Inspected Webots container run `36332404746`:
-  `docker/setup-qemu-action@v3` fails on runner `sm00` because no `docker`
+  `docker/setup-qemu-action@v3` fails on runner `gpu-a` because no `docker`
   executable exists. GitHub runner inventory confirms an online Linux ARM64
-  runner (`qc01-aarnn-rust`); the failed run confirms the Linux X64 lane. The
+  runner (`cpu-b-aarnn-rust`); the failed run confirms the Linux X64 lane. The
   workflow currently publishes amd64+arm64 under immutable `sha-*` and
   `latest` tags using Docker Buildx. Replace that path with native Podman builds
   for both architectures, followed by a Podman manifest publish and Skopeo
@@ -251,7 +251,7 @@ Webots Containerfile. Its equivalent bytecode-compilation/removal operation is
 now expressed as a Python `-c` command; both native architectures must pass
 before publication.
 
-The 2026-09-29 Unified CI X64 job reached integration tests after the sm00
+The 2026-09-29 Unified CI X64 job reached integration tests after the gpu-a
 runner recovered. Its only failure was a source-contract assertion that omitted
 Swift's lower-camel `syntheticColumns` spelling. The iOS view already selected
 the shared synthetic and anatomical snapshots; the test now checks those

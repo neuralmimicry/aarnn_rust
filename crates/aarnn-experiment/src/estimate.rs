@@ -535,7 +535,7 @@ mod tests {
             gpu: false,
             parallel_runs: 4,
             cores_per_run: 4,
-            node_class: "qc".into(),
+            node_class: "cpu".into(),
         }
     }
 
@@ -616,10 +616,10 @@ mod tests {
         assert_ne!(a.digest, b.digest);
         assert!((c.cpu_seconds / a.cpu_seconds - 2.0).abs() < 1e-9);
         let calibration = Calibration::default();
-        calibration.record("alice", "qc", 10.0, 20.0);
+        calibration.record("alice", "cpu", 10.0, 20.0);
         // One run moves the factor by at most the step bound.
-        assert!((calibration.factor("alice", "qc") - 1.2).abs() < 1e-9);
-        assert_eq!(calibration.factor("alice", "sm"), 1.0);
+        assert!((calibration.factor("alice", "cpu") - 1.2).abs() < 1e-9);
+        assert_eq!(calibration.factor("alice", "gpu"), 1.0);
     }
 
     /// Re-review N1: one tenant's runs cannot move another tenant's
@@ -629,20 +629,20 @@ mod tests {
     fn calibration_is_per_tenant_and_robust_to_one_tenant() {
         let calibration = Calibration::default();
         // One run moves a factor by at most the step bound, however wild.
-        calibration.record("pricey", "qc", 1.0, 1000.0);
-        assert!((calibration.factor("pricey", "qc") - CALIBRATION_MAX_STEP).abs() < 1e-9);
+        calibration.record("pricey", "cpu", 1.0, 1000.0);
+        assert!((calibration.factor("pricey", "cpu") - CALIBRATION_MAX_STEP).abs() < 1e-9);
         // A tenant with absurdly cheap runs only moves its own factor.
-        calibration.record("cheap", "qc", 100.0, 0.0);
-        let after_one = calibration.factor("cheap", "qc");
+        calibration.record("cheap", "cpu", 100.0, 0.0);
+        let after_one = calibration.factor("cheap", "cpu");
         assert!(
             (1.0 / CALIBRATION_MAX_STEP..1.0).contains(&after_one),
             "{after_one}"
         );
         for _ in 0..50 {
-            calibration.record("cheap", "qc", 100.0, 0.0);
+            calibration.record("cheap", "cpu", 100.0, 0.0);
         }
-        assert!(calibration.factor("cheap", "qc") < 0.05);
-        assert_eq!(calibration.factor("bob", "qc"), 1.0, "bob is untouched");
+        assert!(calibration.factor("cheap", "cpu") < 0.05);
+        assert_eq!(calibration.factor("bob", "cpu"), 1.0, "bob is untouched");
         assert!(
             calibration.snapshot().is_empty(),
             "two tenants move nothing shared"
@@ -651,14 +651,14 @@ mod tests {
         // factor; the cheap outlier does not drag the median down.
         for _ in 0..20 {
             for tenant in ["a", "b", "c"] {
-                calibration.record(tenant, "qc", 10.0, 20.0);
+                calibration.record(tenant, "cpu", 10.0, 20.0);
             }
         }
-        let shared = calibration.snapshot()["qc"].0;
+        let shared = calibration.snapshot()["cpu"].0;
         assert!(shared > 1.5, "{shared}");
         // Tenants without runs of their own start from the shared factor.
-        assert!((calibration.factor("new", "qc") - shared).abs() < 1e-9);
-        assert!((calibration.factor("bob", "qc") - shared).abs() < 1e-9);
-        assert!(calibration.factor("cheap", "qc") < 0.05);
+        assert!((calibration.factor("new", "cpu") - shared).abs() < 1e-9);
+        assert!((calibration.factor("bob", "cpu") - shared).abs() < 1e-9);
+        assert!(calibration.factor("cheap", "cpu") < 0.05);
     }
 }

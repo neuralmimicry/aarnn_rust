@@ -728,7 +728,7 @@ mod tests {
             root.join("continuum_tenant_aarnn_site.yml"),
             r#"---
 - name: Deploy AARNN
-  hosts: rk1
+  hosts: ctl_host
 "#,
         )
         .unwrap();
@@ -744,7 +744,7 @@ continuum_tenant_aarnn_continuum_url: "https://continuum.example"
         .unwrap();
         std::fs::write(
             root.join("inventory.ini"),
-            "qc01 ansible_host=192.168.1.60\nrk1 ansible_host=192.168.1.2\n",
+            "cpu-b ansible_host=192.0.2.60\nctl-host ansible_host=192.0.2.2\n",
         )
         .unwrap();
 
@@ -765,8 +765,8 @@ continuum_tenant_aarnn_continuum_url: "https://continuum.example"
                 .startup_network_ids
                 .contains(&"tenant-aarnn".to_string())
         );
-        assert!(fingerprint.host_names.contains(&"qc01".to_string()));
-        assert!(fingerprint.host_names.contains(&"rk1".to_string()));
+        assert!(fingerprint.host_names.contains(&"cpu-b".to_string()));
+        assert!(fingerprint.host_names.contains(&"ctl-host".to_string()));
     }
 
     #[test]
@@ -793,7 +793,7 @@ continuum_tenant_aarnn_continuum_url: "https://continuum.example"
             kubernetes: true,
             daemonset_workers: true,
             continuum: true,
-            host_names: vec!["qc01".to_string(), "rk1".to_string()],
+            host_names: vec!["cpu-b".to_string(), "ctl-host".to_string()],
             ..InfrastructureFingerprint::default()
         };
         cfg.apply_infrastructure_hint(&fingerprint);

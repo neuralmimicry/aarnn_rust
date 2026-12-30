@@ -53,7 +53,7 @@ class Bindings(unittest.TestCase):
             self.assertFalse((root/'bad').exists())
             _,_,banc=self.fixture('drosophila_banc',root)
             with self.assertRaisesRegex(ValueError,'named sensory/output'):prepare('drosophila_fafb','bad',banc,'127.0.0.1',40000,root/'bad')
-            with self.assertRaisesRegex(ValueError,'loopback'):prepare('hexapod','bad',path,'192.168.1.66',40000,root/'bad')
+            with self.assertRaisesRegex(ValueError,'loopback'):prepare('hexapod','bad',path,'192.0.2.66',40000,root/'bad')
             _,_,valid=self.fixture('hexapod',root);cfg=root/'wrong-config.json';cfg.write_text(json.dumps(dict(num_sensory_neurons=1,num_output_neurons=18)))
             with self.assertRaisesRegex(ValueError,'no runtime resize'):prepare('hexapod','bad',valid,'127.0.0.1',40000,root/'bad',cfg)
 

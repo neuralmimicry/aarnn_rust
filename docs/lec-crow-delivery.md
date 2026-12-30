@@ -163,7 +163,7 @@ service is connected.
 From the repository root, with the installed SDK:
 
 ```bash
-export AARNN_MUJOCO_DIR=/home/pbisaacs/Developer/mujoco-3.17.0
+export AARNN_MUJOCO_DIR=$HOME/Developer/mujoco-3.17.0
 export LD_LIBRARY_PATH="$AARNN_MUJOCO_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ./run_sim.sh --sim mujoco --robots galbot_g1_golf=1,ugot_mecanum=1,crow_corvus_corone=1 \
@@ -312,7 +312,7 @@ waits for the reply to each capture before the next 2 ms physics step. This
 replaces wall-clock pacing, and the 5 s data fault and 100 ms expiry still apply.
 
 ```bash
-export AARNN_MUJOCO_DIR=/home/pbisaacs/Developer/mujoco-3.17.0
+export AARNN_MUJOCO_DIR=$HOME/Developer/mujoco-3.17.0
 cargo xtask qa run --suite lec-crow-mujoco-behaviour   # 30 s lock-step + passive control
 # Direct probe; --pacing realtime reproduces the default launcher clock.
 python3 scripts/qa/probe_celegans_mujoco_behaviour.py --output target/qa/new-dir \
@@ -2199,7 +2199,7 @@ The legacy-controller Webots `HexapodRobot.proto` is now generated on the Freeno
   - critical for 30 s (`NM_PRESSURE_CRITICAL_GRACE_S`): the network pauses with its state kept;
   - below critical again for 30 s (`NM_PRESSURE_RESUME_AFTER_S`): the pacer resumes a network it paused. A Start, Stop or other control command in the meantime takes precedence;
   - a pause within 10 minutes of a resume doubles that wait, up to 30 minutes (`NM_PRESSURE_RESUME_MAX_S`), so a node too small for its networks does not flap.
-  - Until 10 Dec nothing resumed a paused network: its own retained state kept headroom in the warning band. The shared brain on sm01 stayed paused from 12:06 to 18:56. A manual Start then held for six minutes before stepping took sm01 back under its 12 GB cap's 1 GB reserve. Resuming cannot replace capacity.
+  - Until 10 Dec nothing resumed a paused network: its own retained state kept headroom in the warning band. The shared brain on gpu-b stayed paused from 12:06 to 18:56. A manual Start then held for six minutes before stepping took gpu-b back under its 12 GB cap's 1 GB reserve. Resuming cannot replace capacity.
 - Heartbeats report RSS, limit, headroom, level, PSI, load, threads and free disk (proto fields 48-56). Capacity is scaled by the level (critical: 0), and placement uses the reported headroom.
 - Disk:
   - snapshot autosaves and `runtime snapshot` writes check free disk (`NM_DISK_RESERVE_MB`, default 2 GB);
@@ -3387,7 +3387,7 @@ cargo xtask qa run --suite lec-crow-unreal-render
 cargo xtask qa run --suite lec-crow-minecraft-service
 cargo xtask qa run --suite lec-crow-launchers
 cargo xtask qa run --suite lec-crow-usd
-NM_EMBODIMENT_QA_SSH=pbisaacs@192.168.1.66,pbisaacs@192.168.1.68,pbisaacs@192.168.1.70,pbisaacs@192.168.1.72 \
+NM_EMBODIMENT_QA_SSH=<user>@192.0.2.66,<user>@192.0.2.68,<user>@192.0.2.70,<user>@192.0.2.72 \
   cargo xtask qa run --suite lec-crow-capabilities
 cargo xtask qa run --suite simulator-minecraft-bedrock-native
 python3 scripts/qa/consolidate_embodiments.py

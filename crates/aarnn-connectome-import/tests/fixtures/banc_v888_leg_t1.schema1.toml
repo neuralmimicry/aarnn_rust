@@ -17,7 +17,7 @@ version = "v888 (CAVE materialisation 888; Harvard Dataverse publication version
 specimen = "adult female Drosophila melanogaster, brain and ventral nerve cord (one specimen)"
 coverage = "set by the converter"
 licence = "CC BY 4.0 (http://creativecommons.org/licenses/by/4.0), research use. Cite: Bates AS, Phelps JS, Kim M, Yang HH, ... Wilson RI, Lee W-CA (2026) Distributed control circuits across a brain-and-cord connectome. Nature 656:957-970, doi:10.1038/s41586-026-10735-w; and the dataset: Bates, Alexander S.; Phelps, Jasper S.; ...; Lee, Wei-Chung Allen, 2026, Publication version: Distributed control circuits across a brain-and-cord connectome, doi:10.7910/DVN/7WTH1N, Harvard Dataverse, V3"
-source_prefix = "qc01:/home/srv-archive/connectomes/banc_v888/"
+source_prefix = "banc_v888/"
 
 [selection]
 proofread_only = true

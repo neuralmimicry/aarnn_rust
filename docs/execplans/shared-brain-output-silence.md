@@ -69,10 +69,10 @@ is not required for the offline reproduction.
   (`parallel,sysinfo,opencl,obs,shmem,growth3d,morpho`); the probe omits
   the device, observability and shared-memory features, which do not change
   the CPU reference semantics.
-- Production snapshot: PVC `aarnn-web-ui-data` (NFS from qc01,
-  `/home/continuum-shared-storage/aarnn-aarnn-web-ui-data-pvc-8ce8b2f4-…/runtime/users/system/workspaces/neuralmimicry-shared-snn/latest.snapshot.json`).
-  Read-only copy: qc01 `/home/srv-archive/aarnn-analysis/output-silence-20261128/`.
-  Six-hourly history: qc01 `/srv/aarnn-offline-backups` (29 Oct onwards) and
+- Production snapshot: PVC `aarnn-web-ui-data` (NFS from cpu-b,
+  `<shared-storage>/aarnn-aarnn-web-ui-data-pvc-8ce8b2f4-…/runtime/users/system/workspaces/neuralmimicry-shared-snn/latest.snapshot.json`).
+  Read-only copy: cpu-b `<archive>/aarnn-analysis/output-silence-20261128/`.
+  Six-hourly history: cpu-b `/srv/aarnn-offline-backups` (29 Oct onwards) and
   `baseline.snapshot.json` (22 Sep).
 
 ## Architecture and safety constraints
@@ -94,8 +94,8 @@ is not required for the offline reproduction.
 
 ## Progress
 
-- [x] `2026-11-28 23:32Z` Snapshot and manifest copied read-only to qc01
-  `/home/srv-archive/aarnn-analysis/output-silence-20261128/`.
+- [x] `2026-11-28 23:32Z` Snapshot and manifest copied read-only to cpu-b
+  `<archive>/aarnn-analysis/output-silence-20261128/`.
 - [x] `2026-11-28 23:45Z` Snapshot history summarised for 31 snapshots
   (`history.jsonl` in the same directory).
 - [x] `2026-11-29 00:20Z` Milestone 1: silence reproduced offline with
@@ -109,19 +109,19 @@ is not required for the offline reproduction.
 - [x] `2026-11-29 07:20Z` Milestone 3: homeostatic synaptic budget and
   output set-point floor implemented; 16 plasticity tests pass (standalone
   harness compiling `src/aarnn/plasticity.rs` with ndarray and serde).
-- [x] `2026-11-29 08:20Z` Crate lib tests on qc04 (aarch64, debug,
+- [x] `2026-11-29 08:20Z` Crate lib tests on cpu-e (aarch64, debug,
   `--no-default-features --features parallel,growth3d,morpho`): 563 passed,
   1 ignored, 0 failed (budget commit); `--features parallel` only: 443
-  passed. The default feature set needs fontconfig, which the qc nodes
+  passed. The default feature set needs fontconfig, which the cpu-x nodes
   lack, so it was not run there.
 - [x] `2026-11-29 12:30Z` Milestone 4 complete; results in the
   Validation section. Growth-preserving set points added after `d1_after`
   and `d1_after_long` showed growth suspending the homeostat (D4).
-- [x] `2026-11-29 08:50Z` Lib tests on the final code (qc04, run `t8`):
+- [x] `2026-11-29 08:50Z` Lib tests on the final code (cpu-e, run `t8`):
   563 passed, 1 ignored, 0 failed.
-- [x] `2026-11-29 07:30Z` Milestone 4 runs started: before/after probe runs on qc02
+- [x] `2026-11-29 07:30Z` Milestone 4 runs started: before/after probe runs on cpu-c
   (Slurm jobs 4688-4691, 10 000 adaptation steps then 5 x 1000 probe steps,
-  depth 6 and depth 1, `MemoryMax=2G` scopes); crate tests on qc04 (job
+  depth 6 and depth 1, `MemoryMax=2G` scopes); crate tests on cpu-e (job
   4693, `MemoryMax=8G`).
 
 ## Validation and acceptance
@@ -131,8 +131,8 @@ is not required for the offline reproduction.
 Protocol: `output_silence_probe --adapt-steps N` runs N steps of mixed
 input (uniform, low half, silence, high half, two sparse quarters; 250 ms
 each; 20-80 Hz per driven channel), then runs each probe pattern for 1000
-steps from the adapted state. Runs on qc02/qc04 (aarch64) under Slurm with
-`MemoryMax=2G`; results in qc02/qc04 `~/osil-run/runs/` and copied to the
+steps from the adapted state. Runs on cpu-c/cpu-e (aarch64) under Slurm with
+`MemoryMax=2G`; results in cpu-c/cpu-e `~/osil-run/runs/` and copied to the
 scratchpad `osil/res/`.
 
 | Run | Code | Depth | Adapt | Output Hz (silence / uniform / low / high / sparse) | Layer-1 Hz | `w_out` row sum |
@@ -348,11 +348,11 @@ shared brain at all.
 
 ### Evidence (1 Dec, read-only)
 
-- `/api/activity` answered from `http://192.168.1.63:50051` (native-qc03)
+- `/api/activity` answered from `http://192.0.2.63:50051` (native-cpu-d)
   with three hidden layers and `output_source_layer=3`; the restored brain
   has two hidden layers (256 and 2745 cells) and its output stage at
   index 2. `sim_step` was 590 533 at 20:3x and 626 698 at 21:12, that is,
-  counted from qc03's process start at 15:59:28 at about 33 steps/s; the
+  counted from cpu-d's process start at 15:59:28 at about 33 steps/s; the
   snapshot is at `t_ms` 8 140 800.
 - Each native worker runs `aarnn_rust --node --brain-id
   neuralmimicry-shared-snn --config /usr/share/aarnn-rust/config.json`. That
@@ -360,16 +360,16 @@ shared brain at all.
   start the worker preloads it under the shared brain's id, gives it every
   layer (`assigned_layers = 0..=num_hidden_layers`, `src/main.rs` node
   preload) and starts stepping it ("Started independent simulation worker
-  for network neuralmimicry-shared-snn"). On qc03 it then grew from 215
+  for network neuralmimicry-shared-snn"). On cpu-d it then grew from 215
   interneurons, 5 sensory and 5 motor at 15:59:51 to 1594/46/133 at
   20:14, adding output neurons by the I/O-ratio policy ("AARNN output node
   formed: 138/138" at 20:34).
 - The deb upgrade restarted the workers between 15:57:41 and 16:02:16.
-  After that, qc00, qc03, qc04, sm00 and sm01 never completed a Join:
+  After that, cpu-a, cpu-d, cpu-e, gpu-a and gpu-b never completed a Join:
   1667-1689 attempts each, every ~10 s, all "join: ... Timeout expired",
   continuing past 20:40. They never heartbeated, so they never received the
   LoadNetwork that carries the snapshot ("Updating network ... [config
-  changed]" appears only in their pre-restart logs). Only qc02 joined
+  changed]" appears only in their pre-restart logs). Only cpu-c joined
   (15:58:45) and got a warm copy of layer 1.
 - `Join` awaited a full placement pass (`self.rebalance_networks().await`)
   before replying. The orchestrator holds the 404 MB snapshot
@@ -382,7 +382,7 @@ shared brain at all.
 - `/api/activity` (and the Gail mirror's `output_owner_activity`) takes
   the first worker reporting `output_stage_assigned`. Every unplaced
   worker reported true for its own startup network, so the API served
-  qc03's 5-hour-old startup network, whose readout layer is silent.
+  cpu-d's 5-hour-old startup network, whose readout layer is silent.
 - The canonical `latest.snapshot.json` is written by the web UI's local
   workspace runtime (`--runtime-root`, `NM_RUNTIME_RESUME_EXISTING_WORKSPACES=1`;
   its log grows `total_neurons` 2955 to 3053, matching the snapshot's
@@ -448,7 +448,7 @@ Decoding the held snapshot's metadata alone took 4.6 s and one periodic
 pass 7.7 s; every pass holds the orchestrator's state write lock while it
 decodes, hashes and copies the 404 MB payload. A Join (or heartbeat) that
 arrives during a pass still waits for that pass's lock; production
-heartbeats every 5 s from qc02 have not timed out since 15:58, so passes
+heartbeats every 5 s from cpu-c have not timed out since 15:58, so passes
 there stay under 8 s, but the margin is small (see Remaining risks).
 
 Restored shared brain under the production split
@@ -457,7 +457,7 @@ Restored shared brain under the production split
 exchange as in `distributed.rs`, depth 1 as the workers auto-tune;
 20 Hz Bernoulli input on all 32 sensory channels unless stated; each
 segment continues from the previous one). One step costs 0.3-0.5 s per
-shard here and on qc03 before the restart, so these runs cover seconds of
+shard here and on cpu-d before the restart, so these runs cover seconds of
 biological time.
 
 With all three fixes (`split_prefix` run, 0.5 s segments; layer-0 size on
@@ -513,11 +513,11 @@ Nothing to migrate and no configuration to change. Leave
 `aarnn_output_min_rate_hz` (default `0`) as they are; set no new
 environment variable.
 
-1. Before any restart, on qc01, copy the canonical snapshot aside (it is
+1. Before any restart, on cpu-b, copy the canonical snapshot aside (it is
    written by the web UI's runtime, which keeps autosaving during the
    rollout):
-   `D=/home/continuum-shared-storage/aarnn-aarnn-web-ui-data-pvc-8ce8b2f4-*/runtime/users/system/workspaces/neuralmimicry-shared-snn;
-   O=/home/srv-archive/aarnn-analysis/pre-<release>; sudo mkdir -p $O;
+   `D=<shared-storage>/aarnn-aarnn-web-ui-data-pvc-8ce8b2f4-*/runtime/users/system/workspaces/neuralmimicry-shared-snn;
+   O=<archive>/aarnn-analysis/pre-<release>; sudo mkdir -p $O;
    sudo cp --preserve=timestamps $D/latest.snapshot.json $D/manifest.json $O/`.
 2. Roll the orchestrator first (it carries the Join fix). The five workers
    stuck in their Join loop retry every ~10 s and need no restart: they
@@ -529,7 +529,7 @@ environment variable.
 4. Within 1-3 minutes, on each worker (`journalctl -u aarnn-node`):
    "Successfully joined orchestrator", then "Updating network
    neuralmimicry-shared-snn layers to [...] [config changed]" (the
-   404 MB snapshot import took 14 s on qc02); no further "Waiting for
+   404 MB snapshot import took 14 s on cpu-c); no further "Waiting for
    orchestrator ... join: ... Timeout expired". The orchestrator dashboard
    lists `drosophila_banc_0` and `tenant-aarnn` on the workers again.
 5. `/api/activity`: `hidden` has 2 entries (not 3), `output_source_layer`
@@ -539,7 +539,7 @@ environment variable.
    output-source layer ..." instead of a startup network; that is expected
    and transient.
 6. Biological time is slow for this brain: the pre-restart shard owning
-   the readout and output stepped at 0.3-0.7 s per step (qc03,
+   the readout and output stepped at 0.3-0.7 s per step (cpu-d,
    `distributed/node_step`), the web UI's copy at about 1.7 steps/s.
    One second of biological time is 5-10 wall minutes, so 10-30 minutes
    of biological time is days. Watch the first 1-2 wall hours (10-20 s of

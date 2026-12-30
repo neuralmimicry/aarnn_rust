@@ -42,7 +42,7 @@ Editor validation need their respective clients/toolchains.
 
 ## Repository orientation
 
-Root `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`, branch
+Root `~/Developer/neuralmimicry/aarnn_rust`, branch
 `codex/simulator-content-parity`. Discovery read root instructions, Phase 8,
 referenced specification, Cargo workspace, CI/deploy/mobile/signing definitions
 and ADRs. `cargo metadata --no-deps --format-version 1` is retained in
@@ -78,7 +78,7 @@ Canonical sources:
 - `scripts/package_minecraft.py`: isolated Bedrock regeneration comparison,
   Java acceptance/source hashes, pinned official prerequisites and SHA256SUMS.
 
-Inspiration `/home/pbisaacs/Developer/fly-brain-minecraft` is MIT-licensed Fabric
+Inspiration `~/Developer/fly-brain-minecraft` is MIT-licensed Fabric
 1.21.1. Its README, licence, Gradle configuration, entity, sensing and rendering
 were inspected. Its Java LIF/connectome integrator was not imported.
 
@@ -88,7 +88,7 @@ Java 21 is installed at `/usr/lib/jvm/java-21-openjdk-amd64`, while shell Java i
 game directory. No user launcher/accounts/mods/saves were changed.
 
 The user later supplied native BDS at
-`/home/pbisaacs/Developer/bedrock-server-1.26.45.1`. It is already running; its
+`~/Developer/bedrock-server-1.26.45.1`. It is already running; its
 process, settings and world are preserved. Native QA copies stock runtime assets
 into a fresh evidence directory and authors a new flat, Beta-API-enabled lab.
 

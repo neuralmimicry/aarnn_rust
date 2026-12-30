@@ -731,7 +731,7 @@ The node load path, on the complete connectomes:
   - The feedback map and the growth I/O targets are compared separately: they are the
     configuration's own.
   - The parity pair was deleted afterwards, in a cleanup of the complete-import agent's
-    `target`. Making it again needs its source on qc01 and the lost subset configuration, so
+    `target`. Making it again needs its source on cpu-b and the lost subset configuration, so
     it was not remade. On the merged tree the test runs its synthetic CSR snapshot (growth
     and plasticity on) only.
 

@@ -117,7 +117,7 @@ fn compiler_calibration_and_hil_contracts() {
     let tr = hil.run(&r.spec, &suite.stimuli[0]).unwrap();
     assert!(!tr.soma_v.is_empty());
     let mut pika = PikaHil {
-        host: "crowpi2".into(),
+        host: "pika-host".into(),
     };
     assert!(pika.program(&art, &c).is_err());
     assert!(matches!(

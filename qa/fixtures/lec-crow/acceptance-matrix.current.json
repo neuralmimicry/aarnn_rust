@@ -8643,7 +8643,7 @@
       ],
       "evidence": [
         "target/qa/lec-crow/habitats-bszteajo/habitat-audit.json",
-        "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/celegans/managed.json",
+        "target/qa/lec-crow/legacy-neural-n7zg3gcc/celegans/managed.json",
         "target/qa/lec-crow/mujoco-managed-6ref4cqa/managed.json",
         "target/qa/lec-crow/mujoco-population-kma0wd1c/population/population.json",
         "target/qa/lec-crow/mujoco-viewer-u0xgv_wt/managed.json",
@@ -8670,7 +8670,7 @@
         },
         "legacy-neural:preserved_named_neural_adapter": {
           "status": "pass",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/celegans/managed.json",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/celegans/managed.json",
           "scope": "real preserved network AER1, measured effort, zero NPC; no learned task claim",
           "model_digest": "7687426ce736983704a1d9b1ae1d36dc57431ffebe9cab075a5ff319444632a6",
           "io_digest": "07baf3479ae1d5d5cce4bbecde7b970f29ac6cfe96a0177748def6f310784c0c",
@@ -8702,7 +8702,7 @@
         },
         "preserved_named_neural_adapter": {
           "status": "pass",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/celegans/managed.json",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/celegans/managed.json",
           "scope": "real preserved network AER1, measured effort, zero NPC; no learned task claim",
           "model_digest": "7687426ce736983704a1d9b1ae1d36dc57431ffebe9cab075a5ff319444632a6",
           "io_digest": "07baf3479ae1d5d5cce4bbecde7b970f29ac6cfe96a0177748def6f310784c0c",
@@ -9049,7 +9049,7 @@
       "robot_id": "drosophila_banc",
       "target": "mujoco",
       "status": "fail",
-      "reason": "AssertionError: workers-1: exit 1; see /home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc/workers-1.log",
+      "reason": "AssertionError: workers-1: exit 1; see target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc/workers-1.log",
       "required_fidelity": "native_articulated_physics",
       "gates": [
         "asset_provenance",
@@ -9062,7 +9062,7 @@
       ],
       "evidence": [
         "target/qa/lec-crow/habitats-bszteajo/habitat-audit.json",
-        "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc",
+        "target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc",
         "target/qa/lec-crow/arm64-current/result.json"
       ],
       "gate_results": {
@@ -9086,8 +9086,8 @@
         },
         "preserved_named_neural_adapter": {
           "status": "fail",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc",
-          "reason": "AssertionError: workers-1: exit 1; see /home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc/workers-1.log",
+          "evidence": "target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc",
+          "reason": "AssertionError: workers-1: exit 1; see target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_banc/workers-1.log",
           "scope": "actual native managed startup/exchange; failure retained",
           "model_digest": "d0ef1676345636fb0a8d67e05c2bd135d40d20d04191c916e7fc7dce8a8b8b40",
           "io_digest": "873f9123c39ee3a94b2e75ab1a982d134df9e73971d9423d79276dbdfc53a8df",
@@ -9428,7 +9428,7 @@
       "robot_id": "drosophila_fafb",
       "target": "mujoco",
       "status": "fail",
-      "reason": "AssertionError: workers-1: exit 1; see /home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb/workers-1.log",
+      "reason": "AssertionError: workers-1: exit 1; see target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb/workers-1.log",
       "required_fidelity": "native_articulated_physics",
       "gates": [
         "asset_provenance",
@@ -9441,7 +9441,7 @@
       ],
       "evidence": [
         "target/qa/lec-crow/habitats-bszteajo/habitat-audit.json",
-        "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb",
+        "target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb",
         "target/qa/lec-crow/arm64-current/result.json"
       ],
       "gate_results": {
@@ -9465,8 +9465,8 @@
         },
         "preserved_named_neural_adapter": {
           "status": "fail",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb",
-          "reason": "AssertionError: workers-1: exit 1; see /home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb/workers-1.log",
+          "evidence": "target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb",
+          "reason": "AssertionError: workers-1: exit 1; see target/qa/lec-crow/legacy-neural-dipz4mka/drosophila_fafb/workers-1.log",
           "scope": "actual native managed startup/exchange; failure retained",
           "model_digest": "6c99248005066cb771945ad92f1fea8799f18aaf3543a84a679adf0c28114ed7",
           "io_digest": "d61c6d74db2cabb8d82cf1043539f9e4084a0cb0016f4e5b782c7ce1c34ac7ee",
@@ -9834,7 +9834,7 @@
       ],
       "evidence": [
         "target/qa/lec-crow/habitats-bszteajo/habitat-audit.json",
-        "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/hexapod/managed.json",
+        "target/qa/lec-crow/legacy-neural-n7zg3gcc/hexapod/managed.json",
         "target/qa/lec-crow/mujoco-population-kma0wd1c/population/population.json",
         "target/qa/lec-crow/arm64-current/result.json"
       ],
@@ -9859,7 +9859,7 @@
         },
         "legacy-neural:preserved_named_neural_adapter": {
           "status": "pass",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/hexapod/managed.json",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/hexapod/managed.json",
           "scope": "real preserved network AER1, measured effort, zero NPC; no learned task claim",
           "model_digest": "085a25b77e34811c405b96c93f58db14b79572701428a4c906d9c732b3642d4d",
           "io_digest": "4a55402b54b401bedebbdd3975d892657e59f3f9cc265ccaabac957464914983",
@@ -9873,7 +9873,7 @@
         },
         "preserved_named_neural_adapter": {
           "status": "pass",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/hexapod/managed.json",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/hexapod/managed.json",
           "scope": "real preserved network AER1, measured effort, zero NPC; no learned task claim",
           "model_digest": "085a25b77e34811c405b96c93f58db14b79572701428a4c906d9c732b3642d4d",
           "io_digest": "4a55402b54b401bedebbdd3975d892657e59f3f9cc265ccaabac957464914983",
@@ -10241,7 +10241,7 @@
       ],
       "evidence": [
         "target/qa/lec-crow/habitats-bszteajo/habitat-audit.json",
-        "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/nao/managed.json",
+        "target/qa/lec-crow/legacy-neural-n7zg3gcc/nao/managed.json",
         "target/qa/lec-crow/arm64-current/result.json"
       ],
       "gate_results": {
@@ -10265,7 +10265,7 @@
         },
         "legacy-neural:preserved_named_neural_adapter": {
           "status": "pass",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/nao/managed.json",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/nao/managed.json",
           "scope": "real preserved network AER1, measured effort, zero NPC; no learned task claim",
           "model_digest": "7866788b1a77fe3d7148c9be25a0babb1b5793cbc602153ccec05aa6cec102d5",
           "io_digest": "08fcb08c55ae94fad081ac79ad8f57f50b5bac6a9909c8121ed3bcacc91b6f52",
@@ -10273,7 +10273,7 @@
         },
         "preserved_named_neural_adapter": {
           "status": "pass",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/nao/managed.json",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/nao/managed.json",
           "scope": "real preserved network AER1, measured effort, zero NPC; no learned task claim",
           "model_digest": "7866788b1a77fe3d7148c9be25a0babb1b5793cbc602153ccec05aa6cec102d5",
           "io_digest": "08fcb08c55ae94fad081ac79ad8f57f50b5bac6a9909c8121ed3bcacc91b6f52",
@@ -10614,7 +10614,7 @@
       "robot_id": "zebrafish",
       "target": "mujoco",
       "status": "fail",
-      "reason": "AssertionError: workers-1: exit 1; see /home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish/workers-1.log",
+      "reason": "AssertionError: workers-1: exit 1; see target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish/workers-1.log",
       "required_fidelity": "native_articulated_physics",
       "gates": [
         "asset_provenance",
@@ -10627,7 +10627,7 @@
       ],
       "evidence": [
         "target/qa/lec-crow/habitats-bszteajo/habitat-audit.json",
-        "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish",
+        "target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish",
         "target/qa/lec-crow/arm64-current/result.json"
       ],
       "gate_results": {
@@ -10651,8 +10651,8 @@
         },
         "legacy-neural:preserved_named_neural_adapter": {
           "status": "fail",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish",
-          "reason": "AssertionError: workers-1: exit 1; see /home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish/workers-1.log",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish",
+          "reason": "AssertionError: workers-1: exit 1; see target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish/workers-1.log",
           "scope": "actual native managed startup/exchange; failure retained",
           "model_digest": "fc28553be4639c7912f2b258a4e45d222972a4205cdf240068165046eb0ee469",
           "io_digest": "e5127570f8af5951858ae0569e8b2ac9403b447c79a21d9d419321b0b1f7e596",
@@ -10660,8 +10660,8 @@
         },
         "preserved_named_neural_adapter": {
           "status": "fail",
-          "evidence": "/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish",
-          "reason": "AssertionError: workers-1: exit 1; see /home/pbisaacs/Developer/neuralmimicry/aarnn_rust/target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish/workers-1.log",
+          "evidence": "target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish",
+          "reason": "AssertionError: workers-1: exit 1; see target/qa/lec-crow/legacy-neural-n7zg3gcc/zebrafish/workers-1.log",
           "scope": "actual native managed startup/exchange; failure retained",
           "model_digest": "fc28553be4639c7912f2b258a4e45d222972a4205cdf240068165046eb0ee469",
           "io_digest": "e5127570f8af5951858ae0569e8b2ac9403b447c79a21d9d419321b0b1f7e596",

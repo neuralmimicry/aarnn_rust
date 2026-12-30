@@ -2183,11 +2183,11 @@ async fn a_worker_holding_the_view_is_told_it_is_unchanged() {
         .write()
         .await
         .peers
-        .insert(nodes[3].clone(), "10.9.9.9:50051".to_owned());
+        .insert(nodes[3].clone(), "10.0.0.99:50051".to_owned());
     tokio::time::sleep(heartbeat_view_refresh() + Duration::from_millis(50)).await;
     let refreshed = heartbeat_with_view(&orchestrator, &nodes[1], moved.view_generation).await;
     assert!(!refreshed.view_unchanged);
-    assert_eq!(refreshed.peers[&nodes[3]], "10.9.9.9:50051");
+    assert_eq!(refreshed.peers[&nodes[3]], "10.0.0.99:50051");
 
     // A response naming a view the copy does not hold is not applied, and
     // the next heartbeat asks for the whole view.

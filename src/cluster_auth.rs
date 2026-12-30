@@ -736,7 +736,7 @@ mod tests {
         ] {
             assert!(policy.authorize(None, peer.parse().ok()).is_ok(), "{peer}");
         }
-        for peer in ["10.0.0.7:1", "192.168.1.65:1", "[fe80::1]:1", "0.0.0.0:1"] {
+        for peer in ["10.0.0.7:1", "192.0.2.65:1", "[fe80::1]:1", "0.0.0.0:1"] {
             let status = policy.authorize(None, peer.parse().ok()).unwrap_err();
             assert_eq!(status.code(), tonic::Code::Unauthenticated, "{peer}");
         }
@@ -750,8 +750,8 @@ mod tests {
     #[test]
     fn signed_beacons_verify_and_unsigned_ones_stay_unauthenticated() {
         let now = 1_800_000_000;
-        let source: IpAddr = "192.168.1.65".parse().unwrap();
-        let beacon = signed_beacon("192.168.1.65:50051", "cluster-token", now).unwrap();
+        let source: IpAddr = "192.0.2.65".parse().unwrap();
+        let beacon = signed_beacon("192.0.2.65:50051", "cluster-token", now).unwrap();
         assert!(
             !beacon.starts_with(BEACON_PREFIX),
             "older workers must ignore it"
@@ -759,7 +759,7 @@ mod tests {
         assert_eq!(
             parse_discovery_beacon(&beacon, source, Some("cluster-token"), now + 10),
             Some(DiscoveredOrchestrator {
-                endpoint: "http://192.168.1.65:50051".to_owned(),
+                endpoint: "http://192.0.2.65:50051".to_owned(),
                 authenticated: true,
             })
         );
@@ -778,7 +778,7 @@ mod tests {
             parse_discovery_beacon(&beacon, source, Some("cluster-token"), now - 301),
             None
         );
-        let tampered = beacon.replace("192.168.1.65:50051", "203.0.113.9:50051");
+        let tampered = beacon.replace("192.0.2.65:50051", "203.0.113.9:50051");
         assert_eq!(
             parse_discovery_beacon(&tampered, source, Some("cluster-token"), now),
             None
@@ -795,7 +795,7 @@ mod tests {
         assert_eq!(
             parse_discovery_beacon(&legacy, source, Some("cluster-token"), now),
             Some(DiscoveredOrchestrator {
-                endpoint: "http://192.168.1.65:50051".to_owned(),
+                endpoint: "http://192.0.2.65:50051".to_owned(),
                 authenticated: false,
             })
         );

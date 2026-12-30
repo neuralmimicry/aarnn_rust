@@ -225,8 +225,8 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
 
 - [~] `2026-10-01 17:02Z` A fresh authenticated `/api/status` read shows
   `neuralmimicry-shared-snn` distributed across five workers with layer 0
-  assigned to `native-qc04`, layer 1 to `native-qc02`, and layer 2 to
-  `native-sm01`. `qc04` still reports changing layer assignments, and the
+  assigned to `native-cpu-e`, layer 1 to `native-cpu-c`, and layer 2 to
+  `native-gpu-b`. `cpu-e` still reports changing layer assignments, and the
   persistent Webots controller has a frame retrying after the owner rejects it
   for not owning layer 0. Added a scheduler-authored expected-load fingerprint
   per worker and require the worker heartbeat fingerprint to match before the
@@ -252,10 +252,10 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
 
 - [~] `2026-10-01 16:22Z` Read-only live diagnostics confirmed that
   `GetNetworkActivity` is failing on the same lock path identified by the
-  worker logs. From `sm00`, authenticated GETs to `/api/activity` addressed
-  directly to `native-qc04` (`192.168.1.64:50051`), `native-qc03`
-  (`192.168.1.63:50051`), `native-qc02` (`192.168.1.62:50051`), `native-sm00`
-  (`192.168.1.66:50051`) and `native-sm01` (`192.168.1.68:50051`) all returned
+  worker logs. From `gpu-a`, authenticated GETs to `/api/activity` addressed
+  directly to `native-cpu-e` (`192.0.2.64:50051`), `native-cpu-d`
+  (`192.0.2.63:50051`), `native-cpu-c` (`192.0.2.62:50051`), `native-gpu-a`
+  (`192.0.2.66:50051`) and `native-gpu-b` (`192.0.2.68:50051`) all returned
   retryable `network is busy; retry activity later`. This matches the prior
   `try_read` observer path; `src/distributed.rs` now waits at most 250 ms for
   the network read lock, copies the bounded activity snapshot, then releases
@@ -263,21 +263,21 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   `cargo test --locked --lib activity -- --nocapture` pass (3 tests, 0 failed),
   including the held-writer/read-release regression. The activity change is
   local and not deployed. The sensory path still times out during prepare on
-  `native-qc04`; no sensory admission or motor application is verified.
-  Meanwhile `sm00` keeps the persistent world clock advancing at about 0.98x
-  wall time and records coalesced source frames. On `qc01`, the AARNN engine pod
+  `native-cpu-e`; no sensory admission or motor application is verified.
+  Meanwhile `gpu-a` keeps the persistent world clock advancing at about 0.98x
+  wall time and records coalesced source frames. On `cpu-b`, the AARNN engine pod
   has restarted four times (latest exit 137), and the orchestrator pod's last
   termination was `OOMKilled`; native worker configs still use
-  `192.168.1.61:50051`, served by the `tenant-aarnn` orchestrator process.
+  `192.0.2.61:50051`, served by the `tenant-aarnn` orchestrator process.
   Removing that tenant/service now cannot satisfy the user's zero-impact
   condition, so it remains in place until a replacement coordinator is
   independently deployed and every dependent product is verified.
 
 - [~] `2026-10-01 06:40Z` The ARM64 `Verify` leg of workflow run
   `36818861504` compiled on the only self-hosted ARM runner, which is live
-  cluster node `qc01`. During that run the AARNN engine and orchestrator were
+  cluster node `cpu-b`. During that run the AARNN engine and orchestrator were
   OOM-killed; the run was cancelled before release or image publication. The
-  subsequent read through the Ansible control host `spirit` found both pods
+  subsequent read through the Ansible control host `deploy-host` found both pods
   Ready, with restart counts of 2 and 5 and `OOMKilled` as their last
   termination reason; current use was about 1.8 GiB for the engine and 1.9 GiB
   for the orchestrator. This confirms process readiness only, not recovery of
@@ -297,9 +297,9 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
 - [x] `2026-10-01 06:47Z` Re-converged the persistent Webots world from the
   `codex/webots-shared-world-20260929` checkout with
   `ansible-playbook -i inventory/hosts.ini playbooks/shared_world.yml`, with
-  the role search path set to this checkout's `ansible/roles`; both `sm00` and
-  `sm01` completed with zero changes. The service remains active only on primary
-  `sm00`, both GPU checks
+  the role search path set to this checkout's `ansible/roles`; both `gpu-a` and
+  `gpu-b` completed with zero changes. The service remains active only on primary
+  `gpu-a`, both GPU checks
   pass, and both hosts expose `libgpgme.so.11` plus OpenCV 4.6 video-I/O. The
   live broker health endpoint reports one healthy `shared-fleet` world. The
   AARNN ingress image rollout still awaits verified images from run
@@ -383,7 +383,7 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   consent remains unchanged. Phase 7 replicated session authority is still an
   unmet prerequisite for production enablement. Evidence: source blame assigns
   the check to `95006716`; production OpenAPI and
-  `/api/peripheral/input-grants` were read on 2026-09-30, alongside `sm00`
+  `/api/peripheral/input-grants` were read on 2026-09-30, alongside `gpu-a`
   controller logs from 09:37–09:39Z.
 
 - [~] `2026-09-30 09:53Z` Accepted ADR-0007 and amended the v1.1 specification
@@ -410,8 +410,8 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   mapped actuators; some activity projections returned busy. `tenant-aarnn`
   frames are rejected because the actual network sensory width is zero. The
   authenticated cluster status reports exactly these two networks active on
-  `native-qc02`, `native-qc03`, `native-qc04`, `native-sm00` and
-  `native-sm01`; it does not list `qc00`, `qc01` or `qc05` as active native
+  `native-cpu-c`, `native-cpu-d`, `native-cpu-e`, `native-gpu-a` and
+  `native-gpu-b`; it does not list `cpu-a`, `cpu-b` or `cpu-f` as active native
   AARNN workers. No brain snapshot, weight or topology was read or changed.
   The `tenant-aarnn` mismatch needs an authorised topology/I/O decision; a
   profile declaration of 32 inputs does not resize the network.
@@ -421,10 +421,10 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   `https://webots.neuralmimicry.ai/` return HTTP 200, while an unauthenticated
   `/stream` request returns 401. An authenticated browser handoff was not
   exercised, so the site route alone is not browser acceptance evidence.
-  Recovered the same existing 49-byte `sm00`/`sm01` Webots service credential
+  Recovered the same existing 49-byte `gpu-a`/`gpu-b` Webots service credential
   into the profile's intended controller-side source in the sibling
   `simulation_environment` repository,
-  `ansible/playbooks/.secrets/customers/spirit/webots_access_token`, after
+  `ansible/playbooks/.secrets/customers/deploy-host/webots_access_token`, after
   adding that directory to `.gitignore`; the directory/file are mode 0700/0600
   and Ansible resolves a value of at least 32 characters. No credential value
   was printed or committed.
@@ -454,7 +454,7 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   `git diff --check` passed. The session registry is still process-local
   reference authority; production profiles remain disabled pending Phase 7.
 
-- [x] `2026-09-30 07:21Z` Fixed container promotion disk exhaustion on `sm00`:
+- [x] `2026-09-30 07:21Z` Fixed container promotion disk exhaustion on `gpu-a`:
   isolated Podman runroot, graphroot and temp storage now use disk-backed
   `/var/tmp`; manifest and latest-alias jobs prepare and clean their isolated
   storage even on failure. The failing run's ARM64/X64 builds and three
@@ -672,7 +672,7 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   retry-policy test passed, all 18 `run_examples_launcher` tests passed, four
   audio-I/O contract tests and six local cluster/credential tests passed, and
   `rustfmt --check`, `bash -n` and `git diff --check` passed. The required
-  `./run_examples.sh` run decoded `/home/pbisaacs/Downloads/message.wav` at
+  `./run_examples.sh` run decoded `~/Downloads/message.wav` at
   8 kHz/192,160 samples with S=64, verified both workers in `cluster_master`,
   activated the direct sensory route to `node_2`, and returned non-zero
   sensory indices from `/api/activity` at step 621. Transient gRPC cancellation
@@ -751,7 +751,7 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   listeners. The overall Phase 8 workstation-I/O gate remains open.
 
 - [x] `2026-09-28 15:45Z` Re-ran the live cluster test through
-  `AARNN_AUDIO_FILE=/home/pbisaacs/Downloads/message.wav
+  `AARNN_AUDIO_FILE=$HOME/Downloads/message.wav
   AARNN_AUDIO_SENSORY_NEURONS=64
   EXAMPLE_RUNTIME_ROOT=/tmp/aarnn-run-examples-audio-managed-wait
   ./run_examples.sh`. The screenshot's `cluster_master` had zero connected
@@ -898,7 +898,7 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   bound `IpcUdsServer` into `App`. `cargo fmt --all --check`,
   `cargo check --locked --all-features --all-targets` and
   `cargo build --release --bin aarnn_rust --all-features` passed. The real
-  Webots launch showed `/home/pbisaacs/aarnn_rust.celegans_01.nn` immediately
+  Webots launch showed `~/aarnn_rust.celegans_01.nn` immediately
   and reported the brain ready inside the 60-second socket deadline. The
   earlier timeout wording below is superseded by the later round-trip evidence.
 - [x] `2026-08-23 13:41Z` Added a separate read-only Graph Explorer surface:
@@ -936,9 +936,9 @@ Provide persisted-state/config/deployment migrations, rolling-upgrade and rollba
   blockers. `workstation_io` and effectful/global-HID paths remain disabled.
 - [x] `2026-08-23 17:39Z` Final Rust verification passed sequentially, and
   `JAVA_HOME=/snap/android-studio/current/jbr
-  ANDROID_HOME=/home/pbisaacs/Android/Sdk
-  ANDROID_SDK_ROOT=/home/pbisaacs/Android/Sdk
-  PATH=/snap/android-studio/current/jbr/bin:/home/pbisaacs/Android/Sdk/platform-tools:$PATH
+  ANDROID_HOME=$HOME/Android/Sdk
+  ANDROID_SDK_ROOT=$HOME/Android/Sdk
+  PATH=/snap/android-studio/current/jbr/bin:$HOME/Android/Sdk/platform-tools:$PATH
   ./gradlew testDebugUnitTest assembleDebug --no-daemon` passed for the Android
   Graph Explorer package. The connected-session fallback audit confirms that
   only returned authoritative edges are drawn; synthetic edges are confined

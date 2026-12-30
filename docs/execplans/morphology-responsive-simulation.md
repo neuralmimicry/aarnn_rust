@@ -72,7 +72,7 @@ The existing phase 2–8 safety gate must remain green.
 
 ## Repository orientation
 
-The Git/workspace root is `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`.
+The Git/workspace root is `~/Developer/neuralmimicry/aarnn_rust`.
 `cargo metadata --format-version 1 --no-deps` reports one primary package
 (`aarnn_rust`), the `aarnn-biox6-exporter` path package and `tools/xtask`.
 The canonical execution paths are `src/runner.rs`, `src/engine.rs`,

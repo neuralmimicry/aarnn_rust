@@ -12302,13 +12302,13 @@ mod tests {
             ..NetworkActivityResponse::default()
         };
         let candidates = vec![
-            ("http://qc00".to_owned(), response(2)),
-            ("http://sm01".to_owned(), response(3)),
+            ("http://cpu-a".to_owned(), response(2)),
+            ("http://gpu-b".to_owned(), response(3)),
         ];
 
         let error = no_output_owner_error(&candidates);
         assert!(error.contains("disagree"), "{error}");
-        assert!(error.contains("http://qc00=2, http://sm01=3"), "{error}");
+        assert!(error.contains("http://cpu-a=2, http://gpu-b=3"), "{error}");
     }
 
     #[test]
@@ -12799,20 +12799,20 @@ mod tests {
     #[test]
     fn runtime_workspace_scope_includes_system_for_admins() {
         let user = AuthUser {
-            username: "pbisaacs".to_string(),
+            username: "alice".to_string(),
             is_admin: true,
             ..AuthUser::default()
         };
         assert_eq!(
             runtime_workspace_scope_owners(&user),
-            vec!["pbisaacs".to_string(), "system".to_string()]
+            vec!["alice".to_string(), "system".to_string()]
         );
     }
 
     #[test]
     fn runtime_workspace_owner_resolution_allows_admin_system_access() {
         let user = AuthUser {
-            username: "pbisaacs".to_string(),
+            username: "alice".to_string(),
             is_admin: true,
             ..AuthUser::default()
         };
@@ -12821,8 +12821,8 @@ mod tests {
             "system"
         );
         assert_eq!(
-            resolve_runtime_workspace_owner(&user, Some("pbisaacs")).unwrap(),
-            "pbisaacs"
+            resolve_runtime_workspace_owner(&user, Some("alice")).unwrap(),
+            "alice"
         );
     }
 
@@ -12908,7 +12908,7 @@ mod tests {
             enabled: true,
             cluster_nodes: Some(3),
             active_remote_nodes: 2,
-            active_remote_host_ids: vec!["192.168.1.61".to_string(), "192.168.1.60".to_string()],
+            active_remote_host_ids: vec!["192.0.2.61".to_string(), "192.0.2.60".to_string()],
             ..AutoscalerReport::default()
         };
 
@@ -12919,8 +12919,8 @@ mod tests {
             workspaces[0].distributed_node_ids,
             vec![
                 "local".to_string(),
-                "192.168.1.60".to_string(),
-                "192.168.1.61".to_string()
+                "192.0.2.60".to_string(),
+                "192.0.2.61".to_string()
             ]
         );
         assert_eq!(workspaces[1].distributed_node_count, 0);
@@ -12944,7 +12944,7 @@ mod tests {
             enabled: true,
             cluster_nodes: Some(3),
             active_remote_nodes: 2,
-            active_remote_host_ids: vec!["192.168.1.60".to_string(), "192.168.1.61".to_string()],
+            active_remote_host_ids: vec!["192.0.2.60".to_string(), "192.0.2.61".to_string()],
             ..AutoscalerReport::default()
         };
 
@@ -13207,7 +13207,12 @@ mod tests {
         ] {
             assert!(listen_binds_loopback_only(listen), "{listen}");
         }
-        for listen in ["0.0.0.0:8080", "[::]:8080", "10.0.0.5:8080", "spirit:8080"] {
+        for listen in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "10.0.0.5:8080",
+            "deploy-host:8080",
+        ] {
             assert!(!listen_binds_loopback_only(listen), "{listen}");
         }
     }

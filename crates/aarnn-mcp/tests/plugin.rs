@@ -220,10 +220,8 @@ fn no_secrets_internal_hosts_or_addresses() {
     files(&plugin(), &mut all);
     files(&repo().join(".claude-plugin"), &mut all);
     files(&repo().join(".claude/skills"), &mut all);
-    const INTERNAL: [&str; 12] = [
-        "qc0", "sm0", "n1sdp", "dpslot", "crowpi", "rk1", ".svc", ".local", ".lan", "spirit.",
-        "vega.", "10.0.",
-    ];
+    // Host names are checked by scripts/qa/check_internal_hosts.py in CI.
+    const INTERNAL: [&str; 5] = [".svc", ".local", ".lan", "10.0.", "192.168."];
     const SECRETS: [&str; 5] = ["ghp_", "github_pat_", "sk-", "xoxb-", "Bearer ey"];
     for file in all {
         let Ok(text) = std::fs::read_to_string(&file) else {

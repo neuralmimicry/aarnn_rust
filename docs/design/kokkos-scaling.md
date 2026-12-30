@@ -71,8 +71,8 @@ Owner request:
 - **P0: move `izh_transition` into the Rust kernel core.**
   - Flatten the per-neuron parameters into an SoA cache. That also removes a
     `String` allocation per neuron per step.
-  - Benchmark serial, Rayon and stable-SIMD arms on the laptop, a qc host and
-    an sm host.
+  - Benchmark serial, Rayon and stable-SIMD arms on the laptop, a cpu-x host and
+    a gpu-x host.
   - Prove bit-exactness across x86_64, aarch64 and `thumbv7em` (under QEMU).
   - No hardware access is needed for any phase except an optional P2c.
 - **Elsewhere in the estate,** Kokkos is not appropriate: Gail, nmstt, Tracey,
@@ -107,8 +107,8 @@ Owner request:
   beside Rayon and tokio.
 - **Self-hosted CI only.** The X64 Verify job (about 85 minutes) must not
   grow.
-- **Heavy builds.** At most two heavy builds at once. No builds on qc hosts.
-- **GPUs belong to Gail.** sm00/sm01 (RTX 3060) and n1sdp serve Gail's LLM
+- **Heavy builds.** At most two heavy builds at once. No builds on cpu-x hosts.
+- **GPUs belong to Gail.** gpu-a/gpu-b (RTX 3060) and llm-host serve Gail's LLM
   pool. The owner's rules "Gail priority" and "maximise model size" apply.
 - **SpiNNaker2 access is optional and low priority** (owner, 15 December).
   No phase may block on hardware access.
@@ -251,7 +251,7 @@ Mostly columnar per layer, with three exceptions.
   - About 1.3–1.6 ns per hidden² entry per step: 135–148 ms for the 12 k fly
     networks on the laptop.
   - Strided gathers in `Runner::step/i_h0/accum`.
-  - `connection_presence_rows` scans, about 1 ms on qc02.
+  - `connection_presence_rows` scans, about 1 ms on cpu-c.
   - The host is memory-bandwidth bound with idle cores.
 - Per-neuron transitions are O(H) and a small share of the step.
 - The largest levers are algorithmic and already planned:
@@ -688,9 +688,9 @@ hardware access.
     overhead.
   - Hosts:
     - the laptop (i9-9880H);
-    - one qc host (Falkor, 46 cores; binaries copied in, short capped runs
+    - one cpu-x host (Falkor, 46 cores; binaries copied in, short capped runs
       within the host budget and Gail priority);
-    - one sm host (Xeon, CPU only).
+    - one gpu-x host (Xeon, CPU only).
 - **Acceptance:**
   - 0 bit mismatches on all three targets;
   - equal digests;
@@ -753,7 +753,7 @@ kernel core only if one of the NVIDIA Rust tracks has matured by then.
 
 | Phase | Cost (ESTIMATE) | Benefit | Gate |
 |---|---|---|---|
-| P0 | About 1 engineer-week. A label-triggered cross-target CI job. Short capped benchmark runs on one qc and one sm host | Kernel core in place. The per-neuron allocation is removed. Rayon tuned from data. Cross-target bit-exactness proven. No C++, no new pools | Acceptance above |
+| P0 | About 1 engineer-week. A label-triggered cross-target CI job. Short capped benchmark runs on one cpu-x and one gpu-x host | Kernel core in place. The per-neuron allocation is removed. Rayon tuned from data. Cross-target bit-exactness proven. No C++, no new pools | Acceptance above |
 | P1 | About 4–6 weeks after M2 | The kernel core covers the step's per-element biology. CPU gains measured, not promised. Exact digests extended to transcendental kernels (Q2 = a) | Measured gain; digests equal |
 | P2a | About 1 week (+ optional board, Q8) | Measured M4F fit and code size; first evidence for or against the SpiNNaker2 track | None; low priority |
 | P2b | About 2–3 weeks | A linked PE image and a concrete adapter design, all without hardware | P2a passes |
@@ -790,15 +790,15 @@ Still open:
 1. **Q1. Source of the SpiNNaker2 claim.** What was the source for
    "SpiNNaker2 is now supported by Kokkos"? Only Sandia's in-progress backend
    was found (section 3.1).
-2. **Q3. GPU time for AARNN.** Can sm00/sm01 (RTX 3060) or n1sdp give AARNN
+2. **Q3. GPU time for AARNN.** Can gpu-a/gpu-b (RTX 3060) or llm-host give AARNN
    any GPU time without displacing Gail's model layers? If not, GPU work stays
-   parked. What is n1sdp's GPU model?
+   parked. What is llm-host's GPU model?
 3. **Q4. f64 on SpiNNaker2.** Keep software f64 on the M4F (exact, about
    10–30 neurons per PE)? Or allow hardware f32 and the exp accelerator
    (about 5–10× denser, a precision change)? The default is f64.
 4. **Q5. Real time on SpiNNaker2.** Is slower-than-real-time operation
    acceptable there? It trades speed for neurons per PE until DTCM binds.
-5. **Q6. P0 benchmark hosts.** Which qc host and which sm host may run the
+5. **Q6. P0 benchmark hosts.** Which cpu-x host and which gpu-x host may run the
    short P0 benchmarks, and when?
 6. **Q7. Ordering.** Should P1 wait for M2 compact state, as recommended?
 7. **Q8. Optional board purchase.** Is a small Cortex-M4F development board

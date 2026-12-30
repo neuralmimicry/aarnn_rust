@@ -77,7 +77,7 @@ release credentials.
   enrolment, federation, signing and store evidence remain blocked.
 - [x] `2026-08-23 13:35Z` Reinstalled the rebuilt debug APK on `emulator-5554`
   and confirmed the Compose remote screen, Rust ABI availability and gateway
-  form. A live invalid-credential probe reached `192.168.1.2` with ingress host
+  form. A live invalid-credential probe reached `192.0.2.2` with ingress host
   `aarnn.neuralmimicry.ai` and returned `HTTP 401 invalid_credentials`; this
   validates routing and fail-closed authentication handling. The authorised
   credential required to display the live `neuralmimicry-shared-snn` workspace
@@ -113,9 +113,9 @@ release credentials.
   fail closed. Connected sessions therefore never receive fabricated edges.
 - [x] `2026-08-23 17:39Z` Revalidated Android with the installed Android Studio
   JBR and SDK using the exact scoped command
-  `JAVA_HOME=/snap/android-studio/current/jbr ANDROID_HOME=/home/pbisaacs/Android/Sdk
-  ANDROID_SDK_ROOT=/home/pbisaacs/Android/Sdk
-  PATH=/snap/android-studio/current/jbr/bin:/home/pbisaacs/Android/Sdk/platform-tools:$PATH
+  `JAVA_HOME=/snap/android-studio/current/jbr ANDROID_HOME=$HOME/Android/Sdk
+  ANDROID_SDK_ROOT=$HOME/Android/Sdk
+  PATH=/snap/android-studio/current/jbr/bin:$HOME/Android/Sdk/platform-tools:$PATH
   ./gradlew testDebugUnitTest assembleDebug --no-daemon`; the build passed.
   The default shell remains Java 8 without SDK variables, so this is explicit
   workstation reference evidence rather than a global environment assumption.

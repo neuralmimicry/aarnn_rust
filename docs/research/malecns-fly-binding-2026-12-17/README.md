@@ -1,7 +1,7 @@
 # Male CNS v1.0 (SONATA) bound to the MuJoCo fly body (17 December 2026)
 
-The OBI SONATA build of the male CNS v1.0 (qc01:
-`/home/srv-archive/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1`)
+The OBI SONATA build of the male CNS v1.0 (cpu-b:
+`<archive>/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1`)
 bound to the existing MuJoCo fly body `drosophila_banc` (`sim/content/embodiments/graphs/drosophila_banc.json`,
 `sim/mujoco`, `adapters/mujoco`). Generator: `aarnn-connectome-import sonata-fly-binding`
 (`crates/aarnn-connectome-import/src/sonata_fly.rs`); import: `aarnn-connectome-import sonata extract --body`.
@@ -107,10 +107,10 @@ weights); 7,408,825 synapses onto the subset from cells outside it are left out 
 
 ## Commands
 
-On qc01 (the crates alone; the aarnn_rust root crate is never built there):
+On cpu-b (the crates alone; the aarnn_rust root crate is never built there):
 
 ```bash
-C=/home/srv-archive/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1/circuit_config.json
+C=<archive>/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1/circuit_config.json
 I=target/release/aarnn-connectome-import       # cargo build --release -p aarnn-connectome-import
 OUT=~/sonata-runs/fly/joint
 nice -n 10 ionice -c3 systemd-run --user --scope -q -p MemoryMax=16G \
@@ -148,10 +148,10 @@ snapshot over it. That construction alone did not finish in 15 min in a bench. T
 - the same 1,864 bound cells (302 leg MNs, 1,562 afferents), plus 757 premotor and 379 sensory-target cells;
 - 1,698,107 synapses (137,147 hidden→hidden weights); 4,138,722 synapses from cells outside the subset are left out;
 - fidelity depth 1 with point cells (9.85 ms/step estimated);
-- generator 83 s and extraction 4 min 58 s on qc01, giving a 24 MB network.
+- generator 83 s and extraction 4 min 58 s on cpu-b, giving a 24 MB network.
 
 ```bash
-# qc01: the same two commands as above with --max-hidden 3000 and --out ~/sonata-runs/fly/joint3k
+# cpu-b: the same two commands as above with --max-hidden 3000 and --out ~/sonata-runs/fly/joint3k
 # Config (body I/O contract): {"net": {"num_sensory_neurons": 424, "num_output_neurons": 48,
 #   "num_hidden_layers": 1, "num_hidden_per_layer_initial": 3000, "max_total_neurons": 3646,
 #   "p_in": 0.0, "p_hidden": 0.0, "p_out": 0.0}}

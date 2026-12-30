@@ -257,7 +257,7 @@ enum SlurmCmd {
         /// Worker binary on the compute nodes (default: this binary).
         #[arg(long)]
         worker_exe: Option<PathBuf>,
-        /// Extra sbatch option, e.g. --sbatch-arg=--nodelist=qc02 (repeatable).
+        /// Extra sbatch option, e.g. --sbatch-arg=--nodelist=cpu-c (repeatable).
         #[arg(long = "sbatch-arg", allow_hyphen_values = true)]
         sbatch_args: Vec<String>,
     },

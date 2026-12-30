@@ -1,7 +1,7 @@
 # Remote observation of the headless simulation stack
 
 The SwarmHPC Ansible role runs the six AARNN robot networks on one Intel
-Ubuntu host, normally sm00 (192.168.1.66) or sm01 (192.168.1.68).
+Ubuntu host, normally gpu-a (192.0.2.66) or gpu-b (192.0.2.68).
 The Bedrock world and Rust companion are long-running services. The neural
 brain endpoints remain loopback-only on ports 7890 through 7895; remote
 clients should use the observation API or an SSH tunnel rather than exposing
@@ -11,11 +11,11 @@ Set the active host in Ansible and retain the same host address in the commands
 below:
 
 ~~~bash
-SIM_HOST=192.168.1.66
-ssh pbisaacs@$SIM_HOST 'sudo systemctl status aarnn-simulation-stack aarnn-sim-router'
+SIM_HOST=192.0.2.66
+ssh <user>@$SIM_HOST 'sudo systemctl status aarnn-simulation-stack aarnn-sim-router'
 curl http://$SIM_HOST:8790/healthz
 curl -H "Authorization: Bearer $AARNN_SIM_ROUTER_TOKEN" http://$SIM_HOST:8790/api/status
-ssh pbisaacs@$SIM_HOST 'sudo journalctl -u aarnn-simulation-stack -f'
+ssh <user>@$SIM_HOST 'sudo journalctl -u aarnn-simulation-stack -f'
 ~~~
 
 The router state identifies each robot, its current environment, last reported
@@ -45,12 +45,12 @@ must preserve the brain ID and profile mapping during the handoff.
 Connect a compatible Bedrock client to:
 
 ~~~text
-Address: 192.168.1.66
+Address: 192.0.2.66
 Port:    19132/UDP
 World:   AARNN-Sensory-Lab
 ~~~
 
-Use 192.168.1.68 after selecting sm01 as the active host. The service
+Use 192.0.2.68 after selecting gpu-b as the active host. The service
 constructs the six-profile lab, creates the visible gateway ring at
 (0,128,-8), arms all six profiles, and keeps the world running after SSH
 disconnects. Use the router status endpoint and BDS journal for machine
@@ -63,7 +63,7 @@ configuration. Its default launch is batch/fast and therefore emits logs and
 telemetry without a desktop window. Observe it remotely with:
 
 ~~~bash
-ssh pbisaacs@$SIM_HOST 'sudo systemctl status aarnn-sim-engine-webots && sudo journalctl -u aarnn-sim-engine-webots -f'
+ssh <user>@$SIM_HOST 'sudo systemctl status aarnn-sim-engine-webots && sudo journalctl -u aarnn-sim-engine-webots -f'
 curl -H "Authorization: Bearer $AARNN_SIM_ROUTER_TOKEN" http://$SIM_HOST:8790/api/status
 ~~~
 
@@ -81,7 +81,7 @@ teleport handoff, logs, and router state, but it intentionally produces no
 remote framebuffer. Observe the running process with:
 
 ~~~bash
-ssh pbisaacs@$SIM_HOST 'sudo systemctl status aarnn-sim-engine-unreal && sudo journalctl -u aarnn-sim-engine-unreal -f'
+ssh <user>@$SIM_HOST 'sudo systemctl status aarnn-sim-engine-unreal && sudo journalctl -u aarnn-sim-engine-unreal -f'
 curl -H "Authorization: Bearer $AARNN_SIM_ROUTER_TOKEN" http://$SIM_HOST:8790/api/status
 ~~~
 
@@ -98,7 +98,7 @@ headless autonomous and handoff behavior as Unreal and is observed through
 systemd logs and the router:
 
 ~~~bash
-ssh pbisaacs@$SIM_HOST 'sudo systemctl status aarnn-sim-engine-unity && sudo journalctl -u aarnn-sim-engine-unity -f'
+ssh <user>@$SIM_HOST 'sudo systemctl status aarnn-sim-engine-unity && sudo journalctl -u aarnn-sim-engine-unity -f'
 curl -H "Authorization: Bearer $AARNN_SIM_ROUTER_TOKEN" http://$SIM_HOST:8790/api/status
 ~~~
 

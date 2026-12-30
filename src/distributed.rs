@@ -3137,7 +3137,7 @@ pub fn discovered_orchestrator_admissible(
 /// - A worker with configured endpoints accepts only a beacon naming one of
 ///   them. Otherwise a host that also runs private test clusters captures
 ///   its production worker whenever a configured join times out: on
-///   28 Nov 2026 the sm01 shared-brain worker joined a replicate run's
+///   28 Nov 2026 the gpu-b shared-brain worker joined a replicate run's
 ///   loopback orchestrator and left the production brain.
 /// - A worker with no configured endpoint accepts only a signed beacon that
 ///   verified against its own cluster bearer (AARNN_RUST-G03; see
@@ -9796,7 +9796,7 @@ fn preserve_sharded_node_assignments_with(
 
 /// How long a newly assigned primary may take to load a network and report
 /// it before placement treats it as stale. Loading the 557 MB shared-brain
-/// checkpoint takes about 7 s on qc01; topology-change heartbeats from the
+/// checkpoint takes about 7 s on cpu-b; topology-change heartbeats from the
 /// other workers re-ran placement inside that window, declared the loading
 /// primary stale, unloaded it and reassigned it on the next pass (2 Dec 2026:
 /// 55 load/unload cycles in 40 minutes after an orchestrator restart, with
@@ -9852,9 +9852,9 @@ fn single_target_loading_node(
 
 /// D7: the effective rate a restarted primary's restore is assumed to reach,
 /// fetch and import together. Measured 12 Dec 2026: the owner backups (shared
-/// brain L1 from qc00, 2.93 GB; L0+L2 from qc02, 1.85 GB; banc and tenant
-/// from sm01, about 1.4 GB each) take 72-113 s to write, about 26 MB/s, each
-/// relayed through the orchestrator over one 1 GbE link from NFS on qc01. A
+/// brain L1 from cpu-a, 2.93 GB; L0+L2 from cpu-c, 1.85 GB; banc and tenant
+/// from gpu-b, about 1.4 GB each) take 72-113 s to write, about 26 MB/s, each
+/// relayed through the orchestrator over one 1 GbE link from NFS on cpu-b. A
 /// restore takes the same relay the other way and the worker then parses the
 /// JSON; a third of the measured rate leaves room for that parse and for the
 /// other streams sharing the link and the serving slots.
@@ -12253,7 +12253,7 @@ struct FpaaLinkState {
 /// grew, pruned and learned those layers on its own and diverged from the
 /// owner while its step time climbed with its private growth (11 Dec 2026:
 /// workers that owned no shared-brain neuron grew 400-600 neurons an hour,
-/// median `Runner::step` 5.6 -> 30.5 ms on qc03 and 8.3 -> 84 ms on sm01 in
+/// median `Runner::step` 5.6 -> 30.5 ms on cpu-d and 8.3 -> 84 ms on gpu-b in
 /// six hours). A warm-only copy is now held: it is never stepped, so it never
 /// develops, and it is refreshed from its active owner's live state (the
 /// owner's growth, pruning, morphology and learning included) every
@@ -16503,7 +16503,7 @@ pub const EXIT_WORKER_PANICKED: i32 = 70;
 /// A panicked worker cannot be resumed: the panic left its network
 /// half-stepped. If the node kept heartbeating it, the orchestrator would
 /// never move the network's layers and the network would stall (7 Dec 2026:
-/// the shared brain on qc02 and qc03, until the nodes were restarted by
+/// the shared brain on cpu-c and cpu-d, until the nodes were restarted by
 /// hand). The supervisor therefore unloads that network alone, so the
 /// orchestrator sees it vanish and places it again, while co-resident
 /// networks keep running. `NM_EXIT_ON_NETWORK_PANIC=1` restores the former
@@ -33671,7 +33671,7 @@ mod tests {
     /// New single-target placements are spread: each network already
     /// projected onto a node divides that node's score, so equal nodes take
     /// turns instead of one node taking every network (the old harness put
-    /// all three networks on sm01).
+    /// all three networks on gpu-b).
     #[test]
     fn new_single_target_networks_are_spread_over_equal_nodes() {
         let candidates = vec![("a".to_string(), 10.0f32), ("b".to_string(), 10.0f32)];
@@ -38500,16 +38500,16 @@ mod tests {
         state
             .layer_pins
             .networks
-            .insert("fly".to_owned(), BTreeMap::from([(1, "qc04".to_owned())]));
+            .insert("fly".to_owned(), BTreeMap::from([(1, "cpu-e".to_owned())]));
         state.refresh_placement_settle();
         assert!(
             state.placement_held(std::time::Instant::now()),
             "the pinned node is waited for"
         );
         state.nodes.insert(
-            "qc04".to_owned(),
+            "cpu-e".to_owned(),
             NodeStatus {
-                node_id: "qc04".to_owned(),
+                node_id: "cpu-e".to_owned(),
                 ..Default::default()
             },
         );
@@ -38531,12 +38531,12 @@ mod tests {
         state
             .layer_pins
             .networks
-            .insert("late".to_owned(), BTreeMap::from([(0, "qc05".to_owned())]));
+            .insert("late".to_owned(), BTreeMap::from([(0, "cpu-f".to_owned())]));
         state.refresh_placement_settle();
         assert!(state.placement_hold.settle.is_none());
         assert!(
             !state.placement_held(std::time::Instant::now()),
-            "placement goes on without qc05"
+            "placement goes on without cpu-f"
         );
         state.layer_pins.networks.remove("late");
         state.network_registry.remove("late");
@@ -39293,10 +39293,10 @@ mod tests {
             .write()
             .await
             .last_heartbeat
-            .insert("native-qc04".to_string(), stale);
+            .insert("native-cpu-e".to_string(), stale);
 
         node.join(Request::new(JoinRequest {
-            node_id: "native-qc04".to_string(),
+            node_id: "native-cpu-e".to_string(),
             address: "127.0.0.1:65534".to_string(),
             resources: None,
             network_resources: HashMap::new(),
@@ -39307,11 +39307,11 @@ mod tests {
         .expect("rejoin succeeds");
 
         let state = node.state.read().await;
-        assert!(state.nodes.contains_key("native-qc04"));
+        assert!(state.nodes.contains_key("native-cpu-e"));
         assert!(
             state
                 .last_heartbeat
-                .get("native-qc04")
+                .get("native-cpu-e")
                 .is_some_and(|seen| seen.elapsed() < PEER_STALE_AFTER)
         );
     }
@@ -39436,7 +39436,10 @@ mod tests {
         let rebalance_guard = node.rebalance_gate.clone().lock_owned().await;
         let response = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            node.join(Request::new(restarted_worker_join("native-qc03", "shared"))),
+            node.join(Request::new(restarted_worker_join(
+                "native-cpu-d",
+                "shared",
+            ))),
         )
         .await
         .expect("join must not wait for placement work")
@@ -39446,9 +39449,9 @@ mod tests {
         drop(rebalance_guard);
 
         let state = node.state.read().await;
-        assert!(state.nodes.contains_key("native-qc03"));
-        assert!(state.peers.contains_key("native-qc03"));
-        assert!(state.last_heartbeat.contains_key("native-qc03"));
+        assert!(state.nodes.contains_key("native-cpu-d"));
+        assert!(state.peers.contains_key("native-cpu-d"));
+        assert!(state.last_heartbeat.contains_key("native-cpu-d"));
     }
 
     // The join no longer places the worker inline, so the placement it
@@ -39478,7 +39481,7 @@ mod tests {
                     playing: true,
                     // Placement made before the worker restarted.
                     distribution: HashMap::from([(
-                        "native-qc03".to_owned(),
+                        "native-cpu-d".to_owned(),
                         LayerRange {
                             layers: vec![0, 1, 2],
                             ..Default::default()
@@ -39489,9 +39492,12 @@ mod tests {
             );
         }
 
-        node.join(Request::new(restarted_worker_join("native-qc03", "shared")))
-            .await
-            .expect("join succeeds");
+        node.join(Request::new(restarted_worker_join(
+            "native-cpu-d",
+            "shared",
+        )))
+        .await
+        .expect("join succeeds");
 
         let queued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -39500,7 +39506,7 @@ mod tests {
                     .read()
                     .await
                     .pending_commands
-                    .get("native-qc03")
+                    .get("native-cpu-d")
                     .into_iter()
                     .flatten()
                     .any(|command| {
@@ -39530,7 +39536,7 @@ mod tests {
     async fn preloaded_network_owns_no_stage_until_the_orchestrator_places_it() {
         use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
 
-        let node = DistributedNode::new("native-qc03".to_string(), false);
+        let node = DistributedNode::new("native-cpu-d".to_string(), false);
         let mut config = NetworkConfig::default();
         config.num_sensory_neurons = 2;
         config.num_hidden_layers = 2;
@@ -39895,10 +39901,10 @@ mod tests {
         {
             let mut state = node.state.write().await;
             for (worker, seen) in [
-                ("qc00", now),
-                ("qc01", ago(30)),
-                ("qc02", ago(window + 1)),
-                ("qc03", ago(window + 1)),
+                ("cpu-a", now),
+                ("cpu-b", ago(30)),
+                ("cpu-c", ago(window + 1)),
+                ("cpu-d", ago(window + 1)),
             ] {
                 state.nodes.insert(
                     worker.to_owned(),
@@ -39911,9 +39917,9 @@ mod tests {
                 state.last_heartbeat.insert(worker.to_owned(), seen);
             }
         }
-        // qc03 is taking a payload: alive though its heartbeats lag. An
+        // cpu-d is taking a payload: alive though its heartbeats lag. An
         // open stream is not progress until a data frame is taken.
-        let fetch = node.load_payload_gate.track("qc03", "net", 1);
+        let fetch = node.load_payload_gate.track("cpu-d", "net", 1);
         assert!(
             node.load_payload_gate
                 .progressing_nodes(Duration::MAX)
@@ -39926,10 +39932,10 @@ mod tests {
                 .fetch_progress()
                 .into_keys()
                 .collect::<Vec<_>>(),
-            [("qc03".to_owned(), "net".to_owned())]
+            [("cpu-d".to_owned(), "net".to_owned())]
         );
         node.heartbeat(Request::new(HeartbeatRequest {
-            node_id: "qc00".to_owned(),
+            node_id: "cpu-a".to_owned(),
             resources: Some(Resources::default()),
             ..Default::default()
         }))
@@ -39938,8 +39944,8 @@ mod tests {
         let state = node.state.read().await;
         let mut kept = state.nodes.keys().cloned().collect::<Vec<_>>();
         kept.sort();
-        assert_eq!(kept, ["qc00", "qc01", "qc03"]);
-        assert!(state.recently_evicted.contains_key("qc02"));
+        assert_eq!(kept, ["cpu-a", "cpu-b", "cpu-d"]);
+        assert!(state.recently_evicted.contains_key("cpu-c"));
         drop(state);
         drop(fetch);
         assert!(
@@ -40017,12 +40023,12 @@ mod tests {
         // the defaults; the arithmetic below keeps within it).
         let hold = 60.min(max);
         let node = orchestrator_with_silent_workers(&[
-            ("qc00", now, 0),
+            ("cpu-a", now, 0),
             // Silent since within the hold: the hold covers all of the
             // silence past the window.
-            ("qc01", ago(window + hold - 20), 0),
+            ("cpu-b", ago(window + hold - 20), 0),
             // Silent since before the hold, for longer than it covers.
-            ("qc02", ago(window + hold + 30), 0),
+            ("cpu-c", ago(window + hold + 30), 0),
         ])
         .await;
         node.state.stalls().record(
@@ -40030,18 +40036,18 @@ mod tests {
             ago(window - 10),
             StallCause::LockHold,
         );
-        heartbeat_from(&node, "qc00").await;
+        heartbeat_from(&node, "cpu-a").await;
         assert_eq!(
             connected_workers(&node).await,
-            ["qc00", "qc01"],
-            "the hold excuses qc01's silence, not qc02's"
+            ["cpu-a", "cpu-b"],
+            "the hold excuses cpu-b's silence, not cpu-c's"
         );
         let state = node.state.read().await;
-        assert!(state.recently_evicted.contains_key("qc02"));
+        assert!(state.recently_evicted.contains_key("cpu-c"));
         let episode = state
             .eviction_discounts
-            .get("qc01")
-            .expect("qc01 is kept by the discount");
+            .get("cpu-b")
+            .expect("cpu-b is kept by the discount");
         assert!(
             episode.discount >= Duration::from_secs(hold - 20),
             "{episode:?}"
@@ -40049,40 +40055,40 @@ mod tests {
         assert!(episode.reason.contains("cluster-lock hold"), "{episode:?}");
         drop(state);
         // Heard again: the episode ends.
-        heartbeat_from(&node, "qc01").await;
+        heartbeat_from(&node, "cpu-b").await;
         assert!(
             !node
                 .state
                 .read()
                 .await
                 .eviction_discounts
-                .contains_key("qc01")
+                .contains_key("cpu-b")
         );
 
         // The hard bound: a stall covering all of the silence, and loads
         // running, keep no worker silent past the window plus the cap.
         let bound = discount.hard_bound(peer_evict_after()).as_secs();
         let node = orchestrator_with_silent_workers(&[
-            ("qc00", now, 0),
-            ("qc01", ago(bound - 5), 1),
-            ("qc03", ago(bound + 5), 1),
+            ("cpu-a", now, 0),
+            ("cpu-b", ago(bound - 5), 1),
+            ("cpu-d", ago(bound + 5), 1),
         ])
         .await;
         node.state
             .stalls()
             .record(ago(bound + 600), now, StallCause::Scheduler);
-        heartbeat_from(&node, "qc00").await;
+        heartbeat_from(&node, "cpu-a").await;
         assert_eq!(
             connected_workers(&node).await,
-            ["qc00", "qc01"],
-            "qc03 is past the bound whatever the stalls"
+            ["cpu-a", "cpu-b"],
+            "cpu-d is past the bound whatever the stalls"
         );
         assert!(
             node.state
                 .read()
                 .await
                 .recently_evicted
-                .contains_key("qc03")
+                .contains_key("cpu-d")
         );
     }
 
@@ -40098,16 +40104,16 @@ mod tests {
         let discount = EvictionDiscount::from_env();
         let grace = discount.load_grace.min(discount.max).as_secs();
         let node = orchestrator_with_silent_workers(&[
-            ("qc00", now, 0),
+            ("cpu-a", now, 0),
             // Loading, silent within the grace.
-            ("qc01", ago(window + grace / 2), 2),
+            ("cpu-b", ago(window + grace / 2), 2),
             // Not loading, as silent: evicted.
-            ("qc02", ago(window + grace / 2), 0),
+            ("cpu-c", ago(window + grace / 2), 0),
             // Loading, silent past the grace: evicted (a dead loader).
-            ("qc03", ago(window + grace + 1), 1),
+            ("cpu-d", ago(window + grace + 1), 1),
             // Loading, silent within the grace, but the shared brain's
             // primary is here: no load grace, its failover must not wait.
-            ("qc04", ago(window + grace / 2), 1),
+            ("cpu-e", ago(window + grace / 2), 1),
         ])
         .await;
         {
@@ -40117,7 +40123,7 @@ mod tests {
                 "neuralmimicry-shared-snn".to_owned(),
                 NetworkStatus {
                     distribution: HashMap::from([(
-                        "qc04".to_owned(),
+                        "cpu-e".to_owned(),
                         LayerRange {
                             layers: vec![0, 1],
                             ..Default::default()
@@ -40127,19 +40133,19 @@ mod tests {
                 },
             );
         }
-        heartbeat_from(&node, "qc00").await;
+        heartbeat_from(&node, "cpu-a").await;
         if grace == 0 {
-            assert_eq!(connected_workers(&node).await, ["qc00"]);
+            assert_eq!(connected_workers(&node).await, ["cpu-a"]);
             return;
         }
-        assert_eq!(connected_workers(&node).await, ["qc00", "qc01"]);
+        assert_eq!(connected_workers(&node).await, ["cpu-a", "cpu-b"]);
         let state = node.state.read().await;
-        let episode = state.eviction_discounts.get("qc01").expect("kept");
+        let episode = state.eviction_discounts.get("cpu-b").expect("kept");
         assert!(episode.reason.contains("2 load(s) running"), "{episode:?}");
-        assert!(state.recently_evicted.contains_key("qc02"));
-        assert!(state.recently_evicted.contains_key("qc03"));
+        assert!(state.recently_evicted.contains_key("cpu-c"));
+        assert!(state.recently_evicted.contains_key("cpu-d"));
         assert!(
-            state.recently_evicted.contains_key("qc04"),
+            state.recently_evicted.contains_key("cpu-e"),
             "the brain's node"
         );
     }
@@ -43409,17 +43415,16 @@ mod tests {
 
     #[test]
     fn discovery_only_admits_configured_orchestrators() {
-        let configured =
-            merge_orchestrator_endpoints(["192.168.1.61:50051,http://192.168.1.65:50051"]);
+        let configured = merge_orchestrator_endpoints(["192.0.2.61:50051,http://192.0.2.65:50051"]);
 
         assert!(discovered_orchestrator_admissible(
             &configured,
-            "http://192.168.1.65:50051/",
+            "http://192.0.2.65:50051/",
             false
         ));
         assert!(discovered_orchestrator_admissible(
             &configured,
-            "192.168.1.65:50051",
+            "192.0.2.65:50051",
             false
         ));
         // A replicate run's loopback orchestrator on the same host.
@@ -43447,7 +43452,7 @@ mod tests {
             true
         ));
         let signed = crate::cluster_auth::DiscoveredOrchestrator {
-            endpoint: "http://192.168.1.70:50051".to_owned(),
+            endpoint: "http://192.0.2.70:50051".to_owned(),
             authenticated: true,
         };
         assert!(discovery_admissible(&[], &signed, false, false));
@@ -43464,7 +43469,7 @@ mod tests {
         assert!(discovery_admissible(&[], &unsigned, false, true));
         assert!(!discovery_admissible(&configured, &unsigned, false, true));
         let listed = crate::cluster_auth::DiscoveredOrchestrator {
-            endpoint: "http://192.168.1.65:50051".to_owned(),
+            endpoint: "http://192.0.2.65:50051".to_owned(),
             authenticated: false,
         };
         assert!(discovery_admissible(&configured, &listed, false, true));
@@ -43473,15 +43478,15 @@ mod tests {
     #[test]
     fn orchestrator_endpoints_are_normalized_and_deduplicated_in_order() {
         let endpoints = merge_orchestrator_endpoints([
-            "qc01:50051, http://spirit:32051",
-            "http://qc01:50051;https://edge.example:443/",
+            "cpu-b:50051, http://deploy-host:32051",
+            "http://cpu-b:50051;https://edge.example:443/",
         ]);
 
         assert_eq!(
             endpoints,
             vec![
-                "http://qc01:50051",
-                "http://spirit:32051",
+                "http://cpu-b:50051",
+                "http://deploy-host:32051",
                 "https://edge.example:443",
             ]
         );
@@ -43489,16 +43494,15 @@ mod tests {
 
     #[test]
     fn discovery_targets_keep_broadcast_and_add_unicast_hosts() {
-        let targets =
-            discovery_target_tokens(Some("192.168.1.60,udp://192.168.1.62:51000 192.168.1.60"));
+        let targets = discovery_target_tokens(Some("192.0.2.60,udp://192.0.2.62:51000 192.0.2.60"));
 
         assert_eq!(
             targets,
             vec![
                 "255.255.255.255:50050",
                 "127.0.0.1:50050",
-                "192.168.1.60:50050",
-                "192.168.1.62:51000",
+                "192.0.2.60:50050",
+                "192.0.2.62:51000",
             ]
         );
     }
@@ -43696,9 +43700,9 @@ mod tests {
         {
             let mut state = node.state.write().await;
             for (node_id, active_networks) in [
-                ("sm00", Vec::new()),
-                ("qc02", vec!["celegans_01".to_string()]),
-                ("qc04", vec!["celegans_01".to_string()]),
+                ("gpu-a", Vec::new()),
+                ("cpu-c", vec!["celegans_01".to_string()]),
+                ("cpu-e", vec!["celegans_01".to_string()]),
             ] {
                 state.nodes.insert(
                     node_id.to_string(),
@@ -43719,7 +43723,7 @@ mod tests {
                     network_id: "celegans_01".to_string(),
                     num_layers: 3,
                     distribution: HashMap::from([(
-                        "sm00".to_string(),
+                        "gpu-a".to_string(),
                         LayerRange {
                             layers: vec![0, 1, 2],
                             layer_neuron_counts: HashMap::from([(0, 24), (1, 32), (2, 96)]),
@@ -43739,12 +43743,12 @@ mod tests {
             .get("celegans_01")
             .expect("network retained")
             .distribution;
-        assert!(!distribution.contains_key("sm00"));
+        assert!(!distribution.contains_key("gpu-a"));
         assert!(!distribution.is_empty());
         assert!(
             distribution
                 .keys()
-                .all(|node_id| node_id == "qc02" || node_id == "qc04")
+                .all(|node_id| node_id == "cpu-c" || node_id == "cpu-e")
         );
         assert!(
             distribution
@@ -43759,9 +43763,9 @@ mod tests {
         {
             let mut state = node.state.write().await;
             for (node_id, active_networks) in [
-                ("sm00", Vec::new()),
-                ("qc02", vec!["celegans_01".to_string()]),
-                ("qc04", vec!["celegans_01".to_string()]),
+                ("gpu-a", Vec::new()),
+                ("cpu-c", vec!["celegans_01".to_string()]),
+                ("cpu-e", vec!["celegans_01".to_string()]),
             ] {
                 state.nodes.insert(
                     node_id.to_string(),
@@ -43782,7 +43786,7 @@ mod tests {
                     network_id: "celegans_01".to_string(),
                     num_layers: 3,
                     distribution: HashMap::from([(
-                        "sm00".to_string(),
+                        "gpu-a".to_string(),
                         LayerRange {
                             layers: vec![0, 1, 2],
                             layer_neuron_counts: HashMap::from([(0, 24), (1, 32), (2, 96)]),
@@ -43792,11 +43796,11 @@ mod tests {
                     ..Default::default()
                 },
             );
-            // The previous pass made sm00 the primary a moment ago; its
+            // The previous pass made gpu-a the primary a moment ago; its
             // LoadNetwork is still being applied.
             state.primary_assigned_at.insert(
                 "celegans_01".to_string(),
-                ("sm00".to_string(), std::time::Instant::now()),
+                ("gpu-a".to_string(), std::time::Instant::now()),
             );
         }
 
@@ -43810,7 +43814,7 @@ mod tests {
             .distribution;
         assert!(
             distribution
-                .get("sm00")
+                .get("gpu-a")
                 .is_some_and(|assignment| assignment.layers.contains(&0)),
             "a primary still inside its load grace keeps its layers: {distribution:?}"
         );
@@ -45022,7 +45026,7 @@ mod tests {
     #[test]
     fn every_active_layer_gets_one_backup_with_two_eligible_targets() {
         let assignments = build_sharded_node_assignments(
-            &[("qc01".to_string(), 4.0), ("spirit".to_string(), 1.0)],
+            &[("cpu-b".to_string(), 4.0), ("deploy-host".to_string(), 1.0)],
             7,
         );
 
@@ -45217,26 +45221,26 @@ mod tests {
     #[test]
     fn a_pin_that_splits_a_range_is_regrouped_and_keeps_its_warm_copies() {
         let mut assignments = vec![
-            ("qc02".to_owned(), vec![0, 1, 2], vec![]),
-            ("qc03".to_owned(), vec![], vec![0, 1, 2]),
+            ("cpu-c".to_owned(), vec![0, 1, 2], vec![]),
+            ("cpu-d".to_owned(), vec![], vec![0, 1, 2]),
         ];
         apply_layer_pins(
             &mut assignments,
-            &BTreeMap::from([(1, "qc03".to_owned())]),
+            &BTreeMap::from([(1, "cpu-d".to_owned())]),
             |_| true,
             3,
         );
-        assert_eq!(assignments[0], ("qc02".to_owned(), vec![0, 2], vec![1]));
-        let not_off_the_pin = |layer: u32, node: &str| layer != 1 || node == "qc03";
+        assert_eq!(assignments[0], ("cpu-c".to_owned(), vec![0, 2], vec![1]));
+        let not_off_the_pin = |layer: u32, node: &str| layer != 1 || node == "cpu-d";
         assert_eq!(
             make_active_ranges_contiguous(&mut assignments, not_off_the_pin, |_, _| false),
-            Ok(vec![(2, "qc02".to_owned(), "qc03".to_owned())])
+            Ok(vec![(2, "cpu-c".to_owned(), "cpu-d".to_owned())])
         );
         assert_eq!(
             assignments,
             vec![
-                ("qc02".to_owned(), vec![0], vec![1, 2]),
-                ("qc03".to_owned(), vec![1, 2], vec![0]),
+                ("cpu-c".to_owned(), vec![0], vec![1, 2]),
+                ("cpu-d".to_owned(), vec![1, 2], vec![0]),
             ]
         );
         assert_eq!(
@@ -45246,13 +45250,13 @@ mod tests {
         // With no allowed move, nothing changes and the needed moves are
         // reported.
         let mut split = vec![
-            ("qc02".to_owned(), vec![0, 2], vec![]),
-            ("qc03".to_owned(), vec![1], vec![]),
+            ("cpu-c".to_owned(), vec![0, 2], vec![]),
+            ("cpu-d".to_owned(), vec![1], vec![]),
         ];
         let before = split.clone();
         assert_eq!(
             make_active_ranges_contiguous(&mut split, |_, _| false, |_, _| false),
-            Err(vec![(2, "qc02".to_owned(), "qc03".to_owned())])
+            Err(vec![(2, "cpu-c".to_owned(), "cpu-d".to_owned())])
         );
         assert_eq!(split, before);
         assert_eq!(layers_between_active_layers(&[0, 2]), vec![1]);
@@ -45410,39 +45414,39 @@ mod tests {
 
     #[test]
     fn a_newly_assigned_primary_is_loading_not_stale_until_the_grace_ends() {
-        // 2 Dec 2026: qc01 needs about 7 s to load the shared brain, while
+        // 2 Dec 2026: cpu-b needs about 7 s to load the shared brain, while
         // other workers' topology heartbeats re-ran placement within that
         // window. Treating the loading primary as stale unloaded it every pass.
         let assigned_at = std::time::Instant::now();
-        let assigned = ("tenant-aarnn-qc01".to_owned(), assigned_at);
+        let assigned = ("tenant-aarnn-cpu-b".to_owned(), assigned_at);
         let grace = Duration::from_secs(60);
-        let active = vec!["native-qc00".to_owned(), "native-sm01".to_owned()];
+        let active = vec!["native-cpu-a".to_owned(), "native-gpu-b".to_owned()];
 
         assert!(primary_owner_missing_from_network_affinity(
-            Some("tenant-aarnn-qc01"),
+            Some("tenant-aarnn-cpu-b"),
             &active
         ));
         assert!(primary_still_loading(
             Some(&assigned),
-            Some("tenant-aarnn-qc01"),
+            Some("tenant-aarnn-cpu-b"),
             assigned_at + Duration::from_secs(7),
             grace,
         ));
         assert!(!primary_still_loading(
             Some(&assigned),
-            Some("tenant-aarnn-qc01"),
+            Some("tenant-aarnn-cpu-b"),
             assigned_at + Duration::from_secs(61),
             grace,
         ));
         assert!(!primary_still_loading(
             Some(&assigned),
-            Some("native-qc00"),
+            Some("native-cpu-a"),
             assigned_at + Duration::from_secs(7),
             grace,
         ));
         assert!(!primary_still_loading(
             None,
-            Some("tenant-aarnn-qc01"),
+            Some("tenant-aarnn-cpu-b"),
             assigned_at,
             grace,
         ));
@@ -51799,18 +51803,18 @@ mod copy_discipline_tests {
     #[test]
     fn active_layer_owners_ignore_backups_and_unreachable_nodes() {
         let distribution = HashMap::from([
-            ("qc02".to_owned(), range(&[0, 1], &[], &[])),
-            ("qc00".to_owned(), range(&[2], &[0, 1], &[])),
-            ("qc03".to_owned(), range(&[], &[0, 1, 2], &[])),
+            ("cpu-c".to_owned(), range(&[0, 1], &[], &[])),
+            ("cpu-a".to_owned(), range(&[2], &[0, 1], &[])),
+            ("cpu-d".to_owned(), range(&[], &[0, 1, 2], &[])),
             ("gone".to_owned(), range(&[3], &[], &[])),
         ]);
         let owners = active_layer_owners(&distribution, |node| node != "gone");
         assert_eq!(
             owners,
             HashMap::from([
-                (0, "qc02".to_owned()),
-                (1, "qc02".to_owned()),
-                (2, "qc00".to_owned()),
+                (0, "cpu-c".to_owned()),
+                (1, "cpu-c".to_owned()),
+                (2, "cpu-a".to_owned()),
             ])
         );
         // Two transient active owners: every worker picks the same one.
@@ -51827,24 +51831,24 @@ mod copy_discipline_tests {
     #[test]
     fn warm_copies_refresh_from_the_owner_of_most_of_their_layers() {
         let owners = HashMap::from([
-            (0, "qc02".to_owned()),
-            (1, "qc02".to_owned()),
-            (2, "qc00".to_owned()),
+            (0, "cpu-c".to_owned()),
+            (1, "cpu-c".to_owned()),
+            (2, "cpu-a".to_owned()),
         ]);
         assert_eq!(
-            warm_refresh_source(&owners, &[0, 1, 2], "qc03").as_deref(),
-            Some("qc02")
+            warm_refresh_source(&owners, &[0, 1, 2], "cpu-d").as_deref(),
+            Some("cpu-c")
         );
         assert_eq!(
-            warm_refresh_source(&owners, &[2], "qc03").as_deref(),
-            Some("qc00")
+            warm_refresh_source(&owners, &[2], "cpu-d").as_deref(),
+            Some("cpu-a")
         );
         // Never from itself, and nothing without an owner.
         assert_eq!(
-            warm_refresh_source(&owners, &[0, 1, 2], "qc02").as_deref(),
-            Some("qc00")
+            warm_refresh_source(&owners, &[0, 1, 2], "cpu-c").as_deref(),
+            Some("cpu-a")
         );
-        assert_eq!(warm_refresh_source(&owners, &[7], "qc03"), None);
+        assert_eq!(warm_refresh_source(&owners, &[7], "cpu-d"), None);
         // Ties go to the smaller node id.
         let tied = HashMap::from([(0, "b".to_owned()), (1, "a".to_owned())]);
         assert_eq!(
@@ -51857,7 +51861,7 @@ mod copy_discipline_tests {
     fn first_warm_refresh_is_spread_inside_its_window() {
         let interval = Duration::from_secs(1800);
         let mut seen = HashSet::new();
-        for node in ["qc00", "qc02", "qc03", "qc04", "sm00", "sm01"] {
+        for node in ["cpu-a", "cpu-c", "cpu-d", "cpu-e", "gpu-a", "gpu-b"] {
             let delay = warm_refresh_first_delay(interval, node, "neuralmimicry-shared-snn");
             assert!(delay >= WARM_REFRESH_FIRST_MIN && delay <= WARM_REFRESH_FIRST_MAX);
             assert_eq!(
@@ -51993,7 +51997,7 @@ mod copy_discipline_tests {
     /// that is not waiting is not superseded.
     #[tokio::test]
     async fn an_owner_load_supersedes_a_waiting_warm_load_of_its_network() {
-        let node = DistributedNode::new("qc04".to_owned(), false);
+        let node = DistributedNode::new("cpu-e".to_owned(), false);
         let load = |layers: &[u32], backup: &[u32]| NetworkCommand {
             r#type: proto::network_command::CommandType::LoadNetwork as i32,
             network_id: "tenant".to_owned(),
@@ -52119,41 +52123,41 @@ mod copy_discipline_tests {
     #[test]
     fn warm_copies_are_kept_only_where_a_node_has_room() {
         let mut assignments = vec![
-            ("qc00".to_owned(), vec![1, 2], vec![0]),
-            ("qc02".to_owned(), vec![], vec![1, 2]),
-            ("qc03".to_owned(), vec![], vec![0]),
-            ("qc04".to_owned(), vec![0], vec![]),
+            ("cpu-a".to_owned(), vec![1, 2], vec![0]),
+            ("cpu-c".to_owned(), vec![], vec![1, 2]),
+            ("cpu-d".to_owned(), vec![], vec![0]),
+            ("cpu-e".to_owned(), vec![0], vec![]),
         ];
         let (dropped, unbacked) =
-            drop_warm_copies_without_room(&mut assignments, |node_id| node_id == "qc02");
-        assert_eq!(dropped, ["qc02"]);
+            drop_warm_copies_without_room(&mut assignments, |node_id| node_id == "cpu-c");
+        assert_eq!(dropped, ["cpu-c"]);
         assert!(unbacked.is_empty());
         assert_eq!(
             assignments,
             vec![
-                ("qc00".to_owned(), vec![1, 2], vec![0]),
-                ("qc03".to_owned(), vec![], vec![0, 1, 2]),
-                ("qc04".to_owned(), vec![0], vec![]),
+                ("cpu-a".to_owned(), vec![1, 2], vec![0]),
+                ("cpu-d".to_owned(), vec![], vec![0, 1, 2]),
+                ("cpu-e".to_owned(), vec![0], vec![]),
             ],
-            "layers 1 and 2 keep a warm copy on qc03, the warm-only node with room"
+            "layers 1 and 2 keep a warm copy on cpu-d, the warm-only node with room"
         );
         // No node but the owners has room: the owners back each other's
         // layers where they can, and a layer no other node can back is
         // reported.
         let mut assignments = vec![
-            ("qc04".to_owned(), vec![0, 1, 2], vec![]),
-            ("qc02".to_owned(), vec![], vec![0, 1, 2]),
+            ("cpu-e".to_owned(), vec![0, 1, 2], vec![]),
+            ("cpu-c".to_owned(), vec![], vec![0, 1, 2]),
         ];
         let (dropped, unbacked) =
-            drop_warm_copies_without_room(&mut assignments, |node_id| node_id == "qc02");
-        assert_eq!(dropped, ["qc02"]);
+            drop_warm_copies_without_room(&mut assignments, |node_id| node_id == "cpu-c");
+        assert_eq!(dropped, ["cpu-c"]);
         assert_eq!(unbacked, [0, 1, 2]);
         assert_eq!(
             assignments,
-            vec![("qc04".to_owned(), vec![0, 1, 2], vec![])]
+            vec![("cpu-e".to_owned(), vec![0, 1, 2], vec![])]
         );
         // An owner without room is never dropped.
-        let mut assignments = vec![("qc00".to_owned(), vec![0], vec![])];
+        let mut assignments = vec![("cpu-a".to_owned(), vec![0], vec![])];
         let (dropped, _) = drop_warm_copies_without_room(&mut assignments, |_| true);
         assert!(dropped.is_empty());
         assert_eq!(assignments.len(), 1);
@@ -52166,7 +52170,7 @@ mod copy_discipline_tests {
     /// (`LoadRefusal::evicted`), which places the copy again elsewhere.
     #[tokio::test]
     async fn an_owner_load_drops_warm_copies_of_other_networks_to_make_room() {
-        let node = DistributedNode::new("qc00".to_owned(), false);
+        let node = DistributedNode::new("cpu-a".to_owned(), false);
         let runner = || {
             Runner::new(
                 LIFParams::default(),
@@ -52216,7 +52220,7 @@ mod copy_discipline_tests {
 
     #[tokio::test]
     async fn a_held_warm_copy_is_not_stepped_and_schedules_one_refresh() {
-        let node = DistributedNode::new("qc03".to_owned(), false);
+        let node = DistributedNode::new("cpu-d".to_owned(), false);
         let runner = Runner::new(
             LIFParams::default(),
             STDPParams::default(),
@@ -52231,7 +52235,7 @@ mod copy_discipline_tests {
         let t = net.runner.t;
         let neurons = net.runner.total_neurons();
         assert!(!net.owns_active_layers());
-        assert!(node.hold_warm_copy(&mut net, &ingress, "qc03").is_none());
+        assert!(node.hold_warm_copy(&mut net, &ingress, "cpu-d").is_none());
         assert_eq!(net.runner.t, t, "a warm copy is never stepped");
         assert_eq!(net.runner.total_neurons(), neurons);
         assert_eq!(
@@ -52248,12 +52252,12 @@ mod copy_discipline_tests {
 
         net.warm_copy.next_refresh_at = Some(std::time::Instant::now());
         let refresh = node
-            .hold_warm_copy(&mut net, &ingress, "qc03")
+            .hold_warm_copy(&mut net, &ingress, "cpu-d")
             .expect("refresh due");
         assert_eq!(refresh.hosted, vec![0, 1]);
         assert!(net.warm_copy.refresh_in_flight);
         assert!(
-            node.hold_warm_copy(&mut net, &ingress, "qc03").is_none(),
+            node.hold_warm_copy(&mut net, &ingress, "cpu-d").is_none(),
             "one refresh at a time"
         );
         assert_eq!(net.runner.t, t);
@@ -52938,20 +52942,23 @@ mod central_backup_tests {
         const NET: &str = "net";
         let root = temp_root("reset-failover");
         let json = layered_snapshot(2);
-        let placement: [(&str, &[u32], &[u32]); 1] = [("qc02", &[0, 1], &[])];
+        let placement: [(&str, &[u32], &[u32]); 1] = [("cpu-c", &[0, 1], &[])];
         let orchestrator = orchestrator_with_backups(&root).await;
-        register_network(&orchestrator, NET, &json, 2, &["qc02"], &placement).await;
+        register_network(&orchestrator, NET, &json, 2, &["cpu-c"], &placement).await;
         orchestrator.rebalance_networks().await;
-        let owner = DistributedNode::new("qc02".to_owned(), false);
-        assert_eq!(deliver_load(&orchestrator, &owner, "qc02", NET).await, None);
+        let owner = DistributedNode::new("cpu-c".to_owned(), false);
+        assert_eq!(
+            deliver_load(&orchestrator, &owner, "cpu-c", NET).await,
+            None
+        );
         let owner_net = network(&owner, NET).await;
         owner_net.write().await.runner.t = 40;
-        let before = backup_owner(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
+        let before = backup_owner(&orchestrator, &owner, NET, "cpu-c", &[0, 1]).await;
         assert_eq!((before.step, before.reset_lineage_ms), (40, Some(0)));
 
         // Recorded, then queued with the stamp it was recorded with.
         reset_network(&orchestrator, NET).await;
-        let reset = queued_reset(&*orchestrator.state.read().await, "qc02", NET);
+        let reset = queued_reset(&*orchestrator.state.read().await, "cpu-c", NET);
         let stamp = reset.control_issued_at_ms;
         assert!(stamp > 0);
         assert_eq!(
@@ -52964,7 +52971,7 @@ mod central_backup_tests {
 
         // The owner's export from before it applied the Reset.
         owner_net.write().await.runner.t = 41;
-        let stale = take_owner_backup(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
+        let stale = take_owner_backup(&orchestrator, &owner, NET, "cpu-c", &[0, 1]).await;
         assert_eq!((stale.step, stale.reset_lineage_ms), (41, Some(0)));
         assert!(stale.written_at_ms >= stamp, "written after the Reset");
         assert_eq!(
@@ -52977,12 +52984,12 @@ mod central_backup_tests {
         owner.handle_command(reset).await;
         assert_eq!(step_and_lineage(&owner_net).await, (0, Some(stamp)));
         owner_net.write().await.runner.t = 7;
-        let after = backup_owner(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
+        let after = backup_owner(&orchestrator, &owner, NET, "cpu-c", &[0, 1]).await;
         assert_eq!((after.step, after.reset_lineage_ms), (7, Some(stamp)));
 
         // An orchestrator that takes over from the store knows the Reset.
         let standby = orchestrator_with_backups(&root).await;
-        register_network(&standby, NET, &json, 2, &["qc02"], &placement).await;
+        register_network(&standby, NET, &json, 2, &["cpu-c"], &placement).await;
         assert_eq!(
             standby
                 .state
@@ -53002,14 +53009,14 @@ mod central_backup_tests {
         // The owner restarts without the network: restored from that
         // backup, as it is.
         standby.rebalance_networks().await;
-        let load = queued_load(&*standby.state.read().await, "qc02", NET).expect("a load");
+        let load = queued_load(&*standby.state.read().await, "cpu-c", NET).expect("a load");
         assert_eq!(
             (load.command.reset_issued_at_ms, load.command.reset_hold),
             (stamp, proto::ResetHold::ByLineage as i32)
         );
-        let restarted = DistributedNode::new("qc02".to_owned(), false);
+        let restarted = DistributedNode::new("cpu-c".to_owned(), false);
         assert_eq!(
-            deliver_load(&standby, &restarted, "qc02", NET).await,
+            deliver_load(&standby, &restarted, "cpu-c", NET).await,
             Some(after.seq)
         );
         assert_eq!(
@@ -53028,18 +53035,21 @@ mod central_backup_tests {
         const NET: &str = "net";
         let root = temp_root("reset-held");
         let json = layered_snapshot_at(2, 40);
-        let placement: [(&str, &[u32], &[u32]); 1] = [("qc02", &[0, 1], &[])];
+        let placement: [(&str, &[u32], &[u32]); 1] = [("cpu-c", &[0, 1], &[])];
         let orchestrator = orchestrator_with_backups(&root).await;
-        register_network(&orchestrator, NET, &json, 2, &["qc02"], &placement).await;
+        register_network(&orchestrator, NET, &json, 2, &["cpu-c"], &placement).await;
         orchestrator.rebalance_networks().await;
-        let owner = DistributedNode::new("qc02".to_owned(), false);
-        assert_eq!(deliver_load(&orchestrator, &owner, "qc02", NET).await, None);
+        let owner = DistributedNode::new("cpu-c".to_owned(), false);
+        assert_eq!(
+            deliver_load(&orchestrator, &owner, "cpu-c", NET).await,
+            None
+        );
         let owner_net = network(&owner, NET).await;
         assert_eq!(step_and_lineage(&owner_net).await, (40, Some(0)));
-        backup_owner(&orchestrator, &owner, NET, "qc02", &[0, 1]).await;
+        backup_owner(&orchestrator, &owner, NET, "cpu-c", &[0, 1]).await;
 
         reset_network(&orchestrator, NET).await;
-        let reset = queued_reset(&*orchestrator.state.read().await, "qc02", NET);
+        let reset = queued_reset(&*orchestrator.state.read().await, "cpu-c", NET);
         let stamp = reset.control_issued_at_ms;
         owner.handle_command(reset).await;
         assert_eq!(step_and_lineage(&owner_net).await, (0, Some(stamp)));
@@ -53052,15 +53062,15 @@ mod central_backup_tests {
             .network_runtime_metrics
             .remove(NET);
         orchestrator.rebalance_networks().await;
-        let load = queued_load(&*orchestrator.state.read().await, "qc02", NET).expect("a load");
+        let load = queued_load(&*orchestrator.state.read().await, "cpu-c", NET).expect("a load");
         assert_eq!(load.payload_file(), None, "the held payload");
         assert_eq!(
             (load.command.reset_issued_at_ms, load.command.reset_hold),
             (stamp, proto::ResetHold::Predates as i32)
         );
-        let restarted = DistributedNode::new("qc02".to_owned(), false);
+        let restarted = DistributedNode::new("cpu-c".to_owned(), false);
         assert_eq!(
-            deliver_load(&orchestrator, &restarted, "qc02", NET).await,
+            deliver_load(&orchestrator, &restarted, "cpu-c", NET).await,
             None
         );
         assert_eq!(
@@ -53080,20 +53090,23 @@ mod central_backup_tests {
         const NET: &str = "net";
         let root = temp_root("reset-restore-off");
         let json = layered_snapshot_at(2, 40);
-        let placement: [(&str, &[u32], &[u32]); 1] = [("qc02", &[0, 1], &[])];
+        let placement: [(&str, &[u32], &[u32]); 1] = [("cpu-c", &[0, 1], &[])];
         let orchestrator = DistributedNode::new("orch".to_owned(), true);
         let mut config = OwnerBackupConfig::with_root(root.clone());
         config.restore = false;
         orchestrator.enable_owner_backups(config).await;
-        register_network(&orchestrator, NET, &json, 2, &["qc02"], &placement).await;
+        register_network(&orchestrator, NET, &json, 2, &["cpu-c"], &placement).await;
         orchestrator.rebalance_networks().await;
-        let owner = DistributedNode::new("qc02".to_owned(), false);
-        assert_eq!(deliver_load(&orchestrator, &owner, "qc02", NET).await, None);
+        let owner = DistributedNode::new("cpu-c".to_owned(), false);
+        assert_eq!(
+            deliver_load(&orchestrator, &owner, "cpu-c", NET).await,
+            None
+        );
         let owner_net = network(&owner, NET).await;
         assert_eq!(step_and_lineage(&owner_net).await, (40, Some(0)));
 
         reset_network(&orchestrator, NET).await;
-        let reset = queued_reset(&*orchestrator.state.read().await, "qc02", NET);
+        let reset = queued_reset(&*orchestrator.state.read().await, "cpu-c", NET);
         let stamp = reset.control_issued_at_ms;
         assert!(stamp > 0);
         owner.handle_command(reset).await;
@@ -53107,16 +53120,16 @@ mod central_backup_tests {
             .network_runtime_metrics
             .remove(NET);
         orchestrator.rebalance_networks().await;
-        let load = queued_load(&*orchestrator.state.read().await, "qc02", NET).expect("a load");
+        let load = queued_load(&*orchestrator.state.read().await, "cpu-c", NET).expect("a load");
         assert_eq!(load.payload_file(), None, "the held payload");
         assert_eq!(
             (load.command.reset_issued_at_ms, load.command.reset_hold),
             (stamp, proto::ResetHold::Predates as i32),
             "the Reset in force travels with the load"
         );
-        let restarted = DistributedNode::new("qc02".to_owned(), false);
+        let restarted = DistributedNode::new("cpu-c".to_owned(), false);
         assert_eq!(
-            deliver_load(&orchestrator, &restarted, "qc02", NET).await,
+            deliver_load(&orchestrator, &restarted, "cpu-c", NET).await,
             None
         );
         assert_eq!(
@@ -53151,41 +53164,44 @@ mod central_backup_tests {
         let root = temp_root("reset-placement");
         let json = layered_snapshot_at(2, 40);
         let orchestrator = orchestrator_with_backups(&root).await;
-        register_network(&orchestrator, NET, &json, 2, &["qc02", "qc03"], &[]).await;
+        register_network(&orchestrator, NET, &json, 2, &["cpu-c", "cpu-d"], &[]).await;
         orchestrator
             .state
             .write()
             .await
             .node_reset_lineage
-            .remove("qc03");
+            .remove("cpu-d");
         put_reset_in_force(&orchestrator, NET, 9_000).await;
         orchestrator.rebalance_networks().await;
         {
             let state = orchestrator.state.read().await;
-            let load = queued_load(&state, "qc02", NET).expect("placed on qc02");
+            let load = queued_load(&state, "cpu-c", NET).expect("placed on cpu-c");
             assert_eq!(load.command.reset_issued_at_ms, 9_000);
-            assert!(queued_load(&state, "qc03", NET).is_none(), "never on qc03");
+            assert!(
+                queued_load(&state, "cpu-d", NET).is_none(),
+                "never on cpu-d"
+            );
             assert!(
                 !state.network_registry[NET]
                     .distribution
-                    .contains_key("qc03")
+                    .contains_key("cpu-d")
             );
         }
 
         let other = temp_root("reset-placement-older");
         let orchestrator = orchestrator_with_backups(&other).await;
-        register_network(&orchestrator, NET, &json, 2, &["qc03"], &[]).await;
+        register_network(&orchestrator, NET, &json, 2, &["cpu-d"], &[]).await;
         orchestrator
             .state
             .write()
             .await
             .node_reset_lineage
-            .remove("qc03");
+            .remove("cpu-d");
         put_reset_in_force(&orchestrator, NET, 9_000).await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         assert!(
-            queued_load(&state, "qc03", NET).is_none(),
+            queued_load(&state, "cpu-d", NET).is_none(),
             "waits, unplaced"
         );
         assert!(
@@ -53214,9 +53230,9 @@ mod central_backup_tests {
         let marker = reset_marker_path(&root, NET);
         std::fs::write(&marker, "{ not json").unwrap();
         let json = layered_snapshot_at(2, 40);
-        let placement: [(&str, &[u32], &[u32]); 1] = [("qc02", &[0, 1], &[])];
+        let placement: [(&str, &[u32], &[u32]); 1] = [("cpu-c", &[0, 1], &[])];
         let orchestrator = orchestrator_with_backups(&root).await;
-        register_network(&orchestrator, NET, &json, 2, &["qc02"], &placement).await;
+        register_network(&orchestrator, NET, &json, 2, &["cpu-c"], &placement).await;
         // The marker is read again on each refresh; the next read hangs.
         read_faults::delay(&marker, Duration::from_secs(3));
         let mut refresh = None;
@@ -53262,12 +53278,12 @@ mod central_backup_tests {
         let marker = reset_marker_path(&root, HUNG);
         std::fs::write(&marker, "{ not json").unwrap();
         let json = layered_snapshot_at(2, 40);
-        let placement: [(&str, &[u32], &[u32]); 1] = [("qc02", &[0, 1], &[])];
+        let placement: [(&str, &[u32], &[u32]); 1] = [("cpu-c", &[0, 1], &[])];
         let orchestrator = orchestrator_with_backups(&root).await;
-        register_network(&orchestrator, HUNG, &json, 2, &["qc02"], &placement).await;
+        register_network(&orchestrator, HUNG, &json, 2, &["cpu-c"], &placement).await;
         {
             let mut state = orchestrator.state.write().await;
-            state.node_reset_lineage.insert("qc02".to_owned());
+            state.node_reset_lineage.insert("cpu-c".to_owned());
             let mut other = state.network_registry[HUNG].clone();
             other.network_id = OTHER.to_owned();
             state.network_registry.insert(OTHER.to_owned(), other);
@@ -53276,7 +53292,7 @@ mod central_backup_tests {
                 .entry(OTHER.to_owned())
                 .or_default()
                 .insert(
-                    "qc02".to_owned(),
+                    "cpu-c".to_owned(),
                     NetworkResources {
                         reset_lineage_ms: Some(1_000),
                         ..Default::default()
@@ -53301,7 +53317,7 @@ mod central_backup_tests {
                 !refresh.as_ref().unwrap().is_finished(),
                 "the refresh hangs"
             );
-            let redelivered = state.pending_commands.get("qc02").is_some_and(|queue| {
+            let redelivered = state.pending_commands.get("cpu-c").is_some_and(|queue| {
                 queue.iter().any(|pending| {
                     pending.command.network_id == OTHER
                         && pending.command.r#type
@@ -53389,8 +53405,8 @@ mod central_backup_tests {
             "net",
             &json,
             layers,
-            &["qc02", "qc03"],
-            &[("qc02", &all, &[])],
+            &["cpu-c", "cpu-d"],
+            &[("cpu-c", &all, &[])],
         )
         .await;
         orchestrator
@@ -53399,11 +53415,11 @@ mod central_backup_tests {
             .await
             .capacity
             .placement_override
-            .insert("net".to_owned(), "qc02".to_owned());
+            .insert("net".to_owned(), "cpu-c".to_owned());
         orchestrator.rebalance_networks().await;
-        let owner = DistributedNode::new("qc02".to_owned(), false);
+        let owner = DistributedNode::new("cpu-c".to_owned(), false);
         assert_eq!(
-            deliver_load(&orchestrator, &owner, "qc02", "net").await,
+            deliver_load(&orchestrator, &owner, "cpu-c", "net").await,
             None
         );
         let owner_net = network(&owner, "net").await;
@@ -53418,7 +53434,7 @@ mod central_backup_tests {
             }
         };
         let backed_up_at = step_owner(40).await;
-        let backup = backup_owner(&orchestrator, &owner, "net", "qc02", &all).await;
+        let backup = backup_owner(&orchestrator, &owner, "net", "cpu-c", &all).await;
         assert_eq!(backup.step, backed_up_at);
         let handed_off_at = step_owner(25).await;
         assert!(handed_off_at > backed_up_at);
@@ -53454,8 +53470,8 @@ mod central_backup_tests {
             orchestrator
                 .publish_handoff_state(
                     "net",
-                    "qc02",
-                    "qc03",
+                    "cpu-c",
+                    "cpu-d",
                     exported.snapshot_json,
                     held_at_start,
                     std::time::Instant::now(),
@@ -53463,8 +53479,8 @@ mod central_backup_tests {
                 .await
         );
         orchestrator.rebalance_networks().await;
-        let target = DistributedNode::new("qc03".to_owned(), false);
-        deliver_load(&orchestrator, &target, "qc03", "net").await;
+        let target = DistributedNode::new("cpu-d".to_owned(), false);
+        deliver_load(&orchestrator, &target, "cpu-d", "net").await;
         let landed = network(&target, "net").await.read().await.runner.t as u64;
         assert_eq!(
             landed, handed_off_at,
@@ -53473,10 +53489,10 @@ mod central_backup_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A single-node network owned by qc02 with an owner backup taken after
+    /// A single-node network owned by cpu-c with an owner backup taken after
     /// 30 steps, and 10 steps more run since: (store root, orchestrator,
     /// owner, all layers, the backup).
-    async fn handoff_from_qc02(
+    async fn handoff_from_cpu_c(
         tag: &str,
     ) -> (
         PathBuf,
@@ -53494,8 +53510,8 @@ mod central_backup_tests {
             "net",
             &json,
             layers,
-            &["qc02", "qc03"],
-            &[("qc02", &all, &[])],
+            &["cpu-c", "cpu-d"],
+            &[("cpu-c", &all, &[])],
         )
         .await;
         orchestrator
@@ -53504,10 +53520,10 @@ mod central_backup_tests {
             .await
             .capacity
             .placement_override
-            .insert("net".to_owned(), "qc02".to_owned());
+            .insert("net".to_owned(), "cpu-c".to_owned());
         orchestrator.rebalance_networks().await;
-        let owner = DistributedNode::new("qc02".to_owned(), false);
-        deliver_load(&orchestrator, &owner, "qc02", "net").await;
+        let owner = DistributedNode::new("cpu-c".to_owned(), false);
+        deliver_load(&orchestrator, &owner, "cpu-c", "net").await;
         let owner_net = network(&owner, "net").await;
         {
             let mut net = owner_net.write().await;
@@ -53515,7 +53531,7 @@ mod central_backup_tests {
                 net.runner.step(None);
             }
         }
-        let backup = backup_owner(&orchestrator, &owner, "net", "qc02", &all).await;
+        let backup = backup_owner(&orchestrator, &owner, "net", "cpu-c", &all).await;
         {
             let mut net = owner_net.write().await;
             for _ in 0..10 {
@@ -53588,7 +53604,8 @@ mod central_backup_tests {
     /// payload's state from it.
     #[tokio::test]
     async fn an_abandoned_handoff_leaves_no_restore_point_behind() {
-        let (root, orchestrator, owner, all, backup) = handoff_from_qc02("handoff-abandoned").await;
+        let (root, orchestrator, owner, all, backup) =
+            handoff_from_cpu_c("handoff-abandoned").await;
         let exported = export_for_handoff(&owner).await;
         let held_at_start = orchestrator
             .state
@@ -53603,8 +53620,8 @@ mod central_backup_tests {
             !orchestrator
                 .publish_handoff_state(
                     "net",
-                    "qc02",
-                    "qc03",
+                    "cpu-c",
+                    "cpu-d",
                     exported,
                     held_at_start,
                     std::time::Instant::now(),
@@ -53636,7 +53653,7 @@ mod central_backup_tests {
             );
         }
         assert!(
-            queued_start(&state, "qc02", "net"),
+            queued_start(&state, "cpu-c", "net"),
             "the old owner is told to resume"
         );
         drop(state);
@@ -53648,32 +53665,32 @@ mod central_backup_tests {
     /// drops the loads a placement pass already queued from it.
     #[tokio::test]
     async fn an_abandoned_handoff_drops_the_loads_queued_from_its_state() {
-        let (root, orchestrator, owner, all, backup) = handoff_from_qc02("handoff-queued").await;
+        let (root, orchestrator, owner, all, backup) = handoff_from_cpu_c("handoff-queued").await;
         let exported = export_for_handoff(&owner).await;
         let held = HeldNetworkPayload::validated_off_lock(exported, true)
             .await
             .expect("a complete checkpoint");
         let seq = orchestrator
-            .record_handoff_backup("net", "qc02", &held)
+            .record_handoff_backup("net", "cpu-c", &held)
             .await
             .expect("recorded")
             .expect("a new restore point");
         assert!(seq > backup.seq);
-        // A placement pass in the window queues qc03's load from it.
+        // A placement pass in the window queues cpu-d's load from it.
         orchestrator
             .state
             .write()
             .await
             .capacity
             .placement_override
-            .insert("net".to_owned(), "qc03".to_owned());
+            .insert("net".to_owned(), "cpu-d".to_owned());
         orchestrator.rebalance_networks().await;
         assert_eq!(
             loads_queued_from(&*orchestrator.state.read().await, seq),
-            vec!["qc03".to_owned()]
+            vec!["cpu-d".to_owned()]
         );
         orchestrator
-            .abandon_handoff("net", "qc02", "replaced", Some(seq))
+            .abandon_handoff("net", "cpu-c", "replaced", Some(seq))
             .await;
         let state = orchestrator.state.read().await;
         let store = state.owner_backups.as_ref().expect("store");
@@ -53690,10 +53707,10 @@ mod central_backup_tests {
         );
         assert!(loads_queued_from(&state, seq).is_empty());
         assert!(
-            store.record("net", "qc03").is_none(),
-            "qc03's record is forgotten"
+            store.record("net", "cpu-d").is_none(),
+            "cpu-d's record is forgotten"
         );
-        assert!(queued_start(&state, "qc02", "net"));
+        assert!(queued_start(&state, "cpu-c", "net"));
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -53705,10 +53722,10 @@ mod central_backup_tests {
     #[tokio::test]
     async fn an_owner_backup_overtaken_by_an_operator_replacement_is_not_recorded() {
         let (root, orchestrator, _owner, all, _backup) =
-            handoff_from_qc02("backup-overtaken").await;
+            handoff_from_cpu_c("backup-overtaken").await;
         let job = OwnerBackupJob {
             network_id: "net".to_owned(),
-            owner: "qc02".to_owned(),
+            owner: "cpu-c".to_owned(),
             layers: all.clone(),
             playing: true,
             neuron_model: String::new(),
@@ -53752,15 +53769,15 @@ mod central_backup_tests {
     #[tokio::test]
     async fn a_handoff_from_a_source_off_its_authoritative_line_is_refused() {
         let (root, orchestrator, owner, all, backup) =
-            handoff_from_qc02("handoff-not-authoritative").await;
+            handoff_from_cpu_c("handoff-not-authoritative").await;
         {
             let mut state = orchestrator.state.write().await;
             let store = state.owner_backups.as_mut().expect("store");
             let record = store
                 .load_sources
                 .get_mut("net")
-                .and_then(|records| records.get_mut("qc02"))
-                .expect("qc02's load-source record");
+                .and_then(|records| records.get_mut("cpu-c"))
+                .expect("cpu-c's load-source record");
             record.authoritative = Some(Vec::new());
         }
         let exported = export_for_handoff(&owner).await;
@@ -53775,8 +53792,8 @@ mod central_backup_tests {
             !orchestrator
                 .publish_handoff_state(
                     "net",
-                    "qc02",
-                    "qc03",
+                    "cpu-c",
+                    "cpu-d",
                     exported,
                     held_at_start,
                     std::time::Instant::now(),
@@ -53792,7 +53809,7 @@ mod central_backup_tests {
             "the restore point is unchanged"
         );
         assert!(
-            queued_start(&state, "qc02", "net"),
+            queued_start(&state, "cpu-c", "net"),
             "the old owner is told to resume"
         );
         assert_ne!(
@@ -53801,7 +53818,7 @@ mod central_backup_tests {
                 .placement_override
                 .get("net")
                 .map(String::as_str),
-            Some("qc03"),
+            Some("cpu-d"),
             "the placement is not moved"
         );
         drop(state);
@@ -53843,7 +53860,7 @@ mod central_backup_tests {
             plan_backed_node_load(
                 store,
                 "net",
-                "qc03",
+                "cpu-d",
                 &[0, 1],
                 &[],
                 &status,
@@ -53860,7 +53877,7 @@ mod central_backup_tests {
         assert_ne!(fingerprint, 0);
         assert!(planned.is_some(), "the held payload is to be loaded");
         drop(planned);
-        assert!(store.record("net", "qc03").is_none());
+        assert!(store.record("net", "cpu-d").is_none());
         assert!(store.take_dirty_load_sources().is_none());
 
         // The next pass plans the same load; sent, it is recorded.
@@ -53870,7 +53887,7 @@ mod central_backup_tests {
         let command = planned.expect("planned again").send(
             &mut store,
             "net",
-            "qc03",
+            "cpu-d",
             &mut copy_refresh_slot_free,
         );
         assert_eq!(command.load_fingerprint(), Some(fingerprint));
@@ -53879,7 +53896,9 @@ mod central_backup_tests {
             "a restore takes no copy-refresh slot"
         );
         assert_eq!(
-            store.record("net", "qc03").map(|record| record.fingerprint),
+            store
+                .record("net", "cpu-d")
+                .map(|record| record.fingerprint),
             Some(fingerprint)
         );
         assert!(store.take_dirty_load_sources().is_some());
@@ -53912,11 +53931,11 @@ mod central_backup_tests {
         let layers = configured_execution_layer_count(&runner_from_snapshot(&json, None).net);
         let all = (0..layers).collect::<Vec<_>>();
         let orchestrator = orchestrator_with_backups(&root).await;
-        register_network(&orchestrator, "net", &json, layers, &["qc02"], &[]).await;
+        register_network(&orchestrator, "net", &json, layers, &["cpu-c"], &[]).await;
         orchestrator.rebalance_networks().await;
-        let owner = DistributedNode::new("qc02".to_owned(), false);
+        let owner = DistributedNode::new("cpu-c".to_owned(), false);
         assert_eq!(
-            deliver_load(&orchestrator, &owner, "qc02", "net").await,
+            deliver_load(&orchestrator, &owner, "cpu-c", "net").await,
             None,
             "no backup yet: the held payload"
         );
@@ -53930,9 +53949,9 @@ mod central_backup_tests {
             initial
         };
 
-        let entry = backup_owner(&orchestrator, &owner, "net", "qc02", &all).await;
+        let entry = backup_owner(&orchestrator, &owner, "net", "cpu-c", &all).await;
         assert_eq!(entry.layers, all);
-        assert_eq!(entry.source_node, "qc02");
+        assert_eq!(entry.source_node, "cpu-c");
         let cut = std::fs::read_to_string(crate::central_backup::entry_path(&root, "net", &entry))
             .unwrap();
         assert!(!cut.contains("\n  "), "owner backups are compact JSON");
@@ -53940,7 +53959,7 @@ mod central_backup_tests {
 
         // The newer backup does not reload the healthy owner.
         orchestrator.rebalance_networks().await;
-        assert!(queued_load(&*orchestrator.state.read().await, "qc02", "net").is_none());
+        assert!(queued_load(&*orchestrator.state.read().await, "cpu-c", "net").is_none());
 
         // The owner restarts and reports without the network: it is loaded
         // from its backup, not from the held payload.
@@ -53951,9 +53970,9 @@ mod central_backup_tests {
             .network_runtime_metrics
             .remove("net");
         orchestrator.rebalance_networks().await;
-        let restarted = DistributedNode::new("qc02".to_owned(), false);
+        let restarted = DistributedNode::new("cpu-c".to_owned(), false);
         assert_eq!(
-            deliver_load(&orchestrator, &restarted, "qc02", "net").await,
+            deliver_load(&orchestrator, &restarted, "cpu-c", "net").await,
             Some(entry.seq)
         );
         let restored_net = network(&restarted, "net").await;
@@ -54003,32 +54022,40 @@ mod central_backup_tests {
         let a_layers = (0..layers - 1).collect::<Vec<_>>();
         let b_layers = vec![layers - 1];
         let placement: [(&str, &[u32], &[u32]); 2] =
-            [("qc02", &a_layers, &[]), ("qc00", &b_layers, &[])];
+            [("cpu-c", &a_layers, &[]), ("cpu-a", &b_layers, &[])];
 
         // Two owners learn independently and are backed up.
         let first = orchestrator_with_backups(&root).await;
-        register_network(&first, "net", &json, layers, &["qc02", "qc00"], &placement).await;
+        register_network(
+            &first,
+            "net",
+            &json,
+            layers,
+            &["cpu-c", "cpu-a"],
+            &placement,
+        )
+        .await;
         first.rebalance_networks().await;
-        let qc02 = DistributedNode::new("qc02".to_owned(), false);
-        let qc00 = DistributedNode::new("qc00".to_owned(), false);
-        deliver_load(&first, &qc02, "qc02", "net").await;
-        deliver_load(&first, &qc00, "qc00", "net").await;
-        for (worker, salt) in [(&qc02, 1), (&qc00, 2)] {
+        let cpu_c = DistributedNode::new("cpu-c".to_owned(), false);
+        let cpu_a = DistributedNode::new("cpu-a".to_owned(), false);
+        deliver_load(&first, &cpu_c, "cpu-c", "net").await;
+        deliver_load(&first, &cpu_a, "cpu-a", "net").await;
+        for (worker, salt) in [(&cpu_c, 1), (&cpu_a, 2)] {
             let net = network(worker, "net").await;
             let mut net = net.write().await;
             net.runner.set_morpho_async(false);
             step_runner(&mut net.runner, 0..60, salt);
         }
-        let a = backup_owner(&first, &qc02, "net", "qc02", &a_layers).await;
-        let b = backup_owner(&first, &qc00, "net", "qc00", &b_layers).await;
+        let a = backup_owner(&first, &cpu_c, "net", "cpu-c", &a_layers).await;
+        let b = backup_owner(&first, &cpu_a, "net", "cpu-a", &b_layers).await;
         assert_ne!(a.seq, b.seq);
         first.rebalance_networks().await;
-        assert!(queued_load(&*first.state.read().await, "qc02", "net").is_none());
-        assert!(queued_load(&*first.state.read().await, "qc00", "net").is_none());
-        wait_for_records(&root, "net", &["qc02", "qc00"]).await;
+        assert!(queued_load(&*first.state.read().await, "cpu-c", "net").is_none());
+        assert!(queued_load(&*first.state.read().await, "cpu-a", "net").is_none());
+        wait_for_records(&root, "net", &["cpu-c", "cpu-a"]).await;
         let reported = [
-            ("qc02", network(&qc02, "net").await),
-            ("qc00", network(&qc00, "net").await),
+            ("cpu-c", network(&cpu_c, "net").await),
+            ("cpu-a", network(&cpu_a, "net").await),
         ];
         let fingerprint = |worker: &DistributedNode| {
             let worker = worker.clone();
@@ -54043,7 +54070,7 @@ mod central_backup_tests {
                     .unwrap()
             }
         };
-        let (fp02, fp00) = (fingerprint(&qc02).await, fingerprint(&qc00).await);
+        let (fp02, fp00) = (fingerprint(&cpu_c).await, fingerprint(&cpu_a).await);
         drop(first);
 
         // The orchestrator restarts; the owners keep running. It holds the
@@ -54059,7 +54086,7 @@ mod central_backup_tests {
         );
         let held = std::fs::read_to_string(&held_path).unwrap();
         let second = orchestrator_with_backups(&root).await;
-        register_network(&second, "net", &held, layers, &["qc02", "qc00"], &[]).await;
+        register_network(&second, "net", &held, layers, &["cpu-c", "cpu-a"], &[]).await;
         {
             let mut state = second.state.write().await;
             state.resume_recorded_placement("net");
@@ -54067,7 +54094,7 @@ mod central_backup_tests {
                 .network_runtime_metrics
                 .entry("net".to_owned())
                 .or_default();
-            for (node_id, fingerprint) in [("qc02", fp02), ("qc00", fp00)] {
+            for (node_id, fingerprint) in [("cpu-c", fp02), ("cpu-a", fp00)] {
                 metrics.insert(
                     node_id.to_owned(),
                     NetworkResources {
@@ -54080,11 +54107,11 @@ mod central_backup_tests {
         second.rebalance_networks().await;
         {
             let state = second.state.read().await;
-            assert!(queued_load(&state, "qc02", "net").is_none(), "qc02 kept");
-            assert!(queued_load(&state, "qc00", "net").is_none(), "qc00 kept");
+            assert!(queued_load(&state, "cpu-c", "net").is_none(), "cpu-c kept");
+            assert!(queued_load(&state, "cpu-a", "net").is_none(), "cpu-a kept");
             let distribution = &state.network_registry["net"].distribution;
-            assert_eq!(distribution["qc02"].layers, a_layers);
-            assert_eq!(distribution["qc00"].layers, b_layers);
+            assert_eq!(distribution["cpu-c"].layers, a_layers);
+            assert_eq!(distribution["cpu-a"].layers, b_layers);
         }
         drop(second);
 
@@ -54092,21 +54119,21 @@ mod central_backup_tests {
         // owner's backup (not by merging runners), each bit-identical to
         // its owner at the cut.
         let third = orchestrator_with_backups(&root).await;
-        register_network(&third, "net", &held, layers, &["qc02", "qc00"], &[]).await;
+        register_network(&third, "net", &held, layers, &["cpu-c", "cpu-a"], &[]).await;
         third.state.write().await.resume_recorded_placement("net");
         third.rebalance_networks().await;
-        let qc02_restarted = DistributedNode::new("qc02".to_owned(), false);
-        let qc00_restarted = DistributedNode::new("qc00".to_owned(), false);
+        let cpu_c_restarted = DistributedNode::new("cpu-c".to_owned(), false);
+        let cpu_a_restarted = DistributedNode::new("cpu-a".to_owned(), false);
         assert_eq!(
-            deliver_load(&third, &qc02_restarted, "qc02", "net").await,
+            deliver_load(&third, &cpu_c_restarted, "cpu-c", "net").await,
             Some(a.seq)
         );
         assert_eq!(
-            deliver_load(&third, &qc00_restarted, "qc00", "net").await,
+            deliver_load(&third, &cpu_a_restarted, "cpu-a", "net").await,
             Some(b.seq)
         );
         for ((node_id, original), restarted) in
-            reported.iter().zip([&qc02_restarted, &qc00_restarted])
+            reported.iter().zip([&cpu_c_restarted, &cpu_a_restarted])
         {
             let restored = network(restarted, "net").await;
             assert_eq!(
@@ -54124,7 +54151,7 @@ mod central_backup_tests {
             "net",
             &held,
             layers,
-            &["sm00", "qc03", "qc04"],
+            &["gpu-a", "cpu-d", "cpu-e"],
             &[],
         )
         .await;
@@ -54140,7 +54167,7 @@ mod central_backup_tests {
         assert!(
             distribution
                 .keys()
-                .all(|node| ["sm00", "qc03", "qc04"].contains(&node.as_str())),
+                .all(|node| ["gpu-a", "cpu-d", "cpu-e"].contains(&node.as_str())),
             "placed on the nodes available now: {distribution:?}"
         );
         let mut covered = BTreeSet::new();
@@ -54202,8 +54229,8 @@ mod central_backup_tests {
             "net",
             &payload,
             2,
-            &["qc02"],
-            &[("qc02", &[0, 1], &[])],
+            &["cpu-c"],
+            &[("cpu-c", &[0, 1], &[])],
         )
         .await;
         let now = now_ms();
@@ -54219,7 +54246,7 @@ mod central_backup_tests {
             bytes: 1,
             sha256: String::new(),
             load_seed: seq,
-            source_node: "qc02".to_owned(),
+            source_node: "cpu-c".to_owned(),
             invalid: false,
             aarnn_depth: None,
             load_memory_bytes: None,
@@ -54324,19 +54351,19 @@ mod central_backup_tests {
         let file = root.join("owner.snapshot.json");
         std::fs::write(&file, &payload).unwrap();
         let entry =
-            crate::central_backup::register_file(&root, "net", &file, &[0], "qc02", now_ms())
+            crate::central_backup::register_file(&root, "net", &file, &[0], "cpu-c", now_ms())
                 .unwrap();
         orchestrator
             .enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
             .await;
-        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        register_network(&orchestrator, "net", &payload, 1, &["cpu-c"], &[]).await;
         orchestrator.rebalance_networks().await;
-        let pending = queued_load(&*orchestrator.state.read().await, "qc02", "net").unwrap();
+        let pending = queued_load(&*orchestrator.state.read().await, "cpu-c", "net").unwrap();
         assert_eq!(pending.payload_file().map(|file| file.seq), Some(entry.seq));
         std::fs::remove_file(crate::central_backup::entry_path(&root, "net", &entry)).unwrap();
         let mut stream = orchestrator
             .fetch_load_payload(Request::new(LoadPayloadRequest {
-                node_id: "qc02".to_owned(),
+                node_id: "cpu-c".to_owned(),
                 network_id: "net".to_owned(),
                 load_fingerprint: pending.load_fingerprint().unwrap(),
             }))
@@ -54365,7 +54392,7 @@ mod central_backup_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         orchestrator.rebalance_networks().await;
-        let pending = queued_load(&*orchestrator.state.read().await, "qc02", "net").unwrap();
+        let pending = queued_load(&*orchestrator.state.read().await, "cpu-c", "net").unwrap();
         assert!(pending.payload_file().is_none(), "the held payload instead");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -54378,9 +54405,9 @@ mod central_backup_tests {
         let orchestrator = orchestrator_with_backups(&root).await;
         let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
             .expect("fresh snapshot");
-        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        register_network(&orchestrator, "net", &payload, 1, &["cpu-c"], &[]).await;
         orchestrator.rebalance_networks().await;
-        assert!(queued_load(&*orchestrator.state.read().await, "qc02", "net").is_some());
+        assert!(queued_load(&*orchestrator.state.read().await, "cpu-c", "net").is_some());
         let mut schedule = OwnerBackupSchedule::default();
         assert!(
             orchestrator
@@ -54390,26 +54417,26 @@ mod central_backup_tests {
         );
         assert!(schedule.due.is_empty(), "a loading owner is not scheduled");
 
-        let worker = DistributedNode::new("qc02".to_owned(), false);
-        deliver_load(&orchestrator, &worker, "qc02", "net").await;
+        let worker = DistributedNode::new("cpu-c".to_owned(), false);
+        deliver_load(&orchestrator, &worker, "cpu-c", "net").await;
         assert!(
             orchestrator
                 .next_owner_backup(&mut schedule)
                 .await
                 .is_none()
         );
-        let key = ("net".to_owned(), "qc02".to_owned());
+        let key = ("net".to_owned(), "cpu-c".to_owned());
         assert!(schedule.due.contains_key(&key), "scheduled once it runs");
         schedule.due.insert(key, std::time::Instant::now());
         let job = orchestrator
             .next_owner_backup(&mut schedule)
             .await
             .expect("due");
-        let placed = orchestrator.state.read().await.network_registry["net"].distribution["qc02"]
+        let placed = orchestrator.state.read().await.network_registry["net"].distribution["cpu-c"]
             .layers
             .clone();
         assert!(!placed.is_empty());
-        assert_eq!((job.owner.as_str(), job.layers.clone()), ("qc02", placed));
+        assert_eq!((job.owner.as_str(), job.layers.clone()), ("cpu-c", placed));
 
         // It restarts and reports without the network: skipped again.
         orchestrator
@@ -54493,7 +54520,7 @@ mod central_backup_tests {
             .expect("fresh snapshot");
         // A worker joins while the startup networks are still being read.
         orchestrator
-            .join(Request::new(worker_join("qc02", "other")))
+            .join(Request::new(worker_join("cpu-c", "other")))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
@@ -54502,21 +54529,21 @@ mod central_backup_tests {
             assert!(!state.network_registry.contains_key("other"));
             assert!(state.pending_commands.values().all(Vec::is_empty));
         }
-        // Registered: qc02 and qc03 ran it before the restart.
-        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        // Registered: cpu-c and cpu-d ran it before the restart.
+        register_network(&orchestrator, "net", &payload, 1, &["cpu-c"], &[]).await;
         {
             let mut state = orchestrator.state.write().await;
             let store = state.owner_backups.as_mut().unwrap();
-            store.set_record("net", "qc02", test_record(&[0], &[], 11));
-            store.set_record("net", "qc03", test_record(&[0], &[0], 12));
+            store.set_record("net", "cpu-c", test_record(&[0], &[], 11));
+            store.set_record("net", "cpu-d", test_record(&[0], &[0], 12));
             state.release_startup_placement_hold(Duration::from_secs(60));
         }
         orchestrator.rebalance_networks().await;
         assert!(
             queued_nodes(&*orchestrator.state.read().await, "net").is_empty(),
-            "qc03 has not joined: placement waits"
+            "cpu-d has not joined: placement waits"
         );
-        register_network(&orchestrator, "net", &payload, 1, &["qc02", "qc03"], &[]).await;
+        register_network(&orchestrator, "net", &payload, 1, &["cpu-c", "cpu-d"], &[]).await;
         orchestrator.rebalance_networks().await;
         assert!(
             !queued_nodes(&*orchestrator.state.read().await, "net").is_empty(),
@@ -54531,7 +54558,7 @@ mod central_backup_tests {
         let orchestrator = orchestrator_with_backups(&root).await;
         let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
             .expect("fresh snapshot");
-        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        register_network(&orchestrator, "net", &payload, 1, &["cpu-c"], &[]).await;
         {
             let mut state = orchestrator.state.write().await;
             state.owner_backups.as_mut().unwrap().set_record(
@@ -54545,7 +54572,7 @@ mod central_backup_tests {
         orchestrator.rebalance_networks().await;
         assert_eq!(
             queued_nodes(&*orchestrator.state.read().await, "net"),
-            vec!["qc02".to_owned()]
+            vec!["cpu-c".to_owned()]
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -54555,7 +54582,7 @@ mod central_backup_tests {
         let root = temp_root("no-payload");
         let orchestrator = orchestrator_with_backups(&root).await;
         orchestrator
-            .join(Request::new(worker_join("qc02", "reported")))
+            .join(Request::new(worker_join("cpu-c", "reported")))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
@@ -54569,9 +54596,9 @@ mod central_backup_tests {
     #[test]
     fn layer_pins_ignore_bad_entries_and_never_fail() {
         let mut pins = LayerPins::parse(
-            r#"{"shared":{"0":"native-qc02","1":"native-qc00","2":"native-qc00","5":"native-qc09"},
-                "drosophila_banc_0":{"0":"native-sm00"},"gone":{"0":"qc02"},
-                "bad":{"zero":"qc02","1":" ","2":["qc02"]}}"#,
+            r#"{"shared":{"0":"native-cpu-c","1":"native-cpu-a","2":"native-cpu-a","5":"native-cpu-j"},
+                "drosophila_banc_0":{"0":"native-gpu-a"},"gone":{"0":"cpu-c"},
+                "bad":{"zero":"cpu-c","1":" ","2":["cpu-c"]}}"#,
         )
         .expect("valid JSON");
         assert_eq!(pins.rejected.len(), 3, "{:?}", pins.rejected);
@@ -54588,45 +54615,45 @@ mod central_backup_tests {
             vec![0, 1, 2],
             "layer 5 of a three-layer network is ignored"
         );
-        assert_eq!(pins.networks["drosophila_banc_0"][&0], "native-sm00");
+        assert_eq!(pins.networks["drosophila_banc_0"][&0], "native-gpu-a");
         assert!(!pins.networks.contains_key("gone"));
         // Malformed JSON still fails fast.
-        assert!(LayerPins::parse(r#"{"shared":["qc02"]}"#).is_err());
+        assert!(LayerPins::parse(r#"{"shared":["cpu-c"]}"#).is_err());
         assert!(LayerPins::parse(r#"{"shared":"#).is_err());
     }
 
     #[test]
     fn pinned_layers_move_to_their_node_and_the_old_owner_keeps_a_warm_copy() {
         let mut assignments = vec![
-            ("qc00".to_owned(), vec![1], vec![0, 2]),
-            ("qc02".to_owned(), vec![0, 2], vec![1]),
-            ("qc03".to_owned(), vec![], vec![0]),
+            ("cpu-a".to_owned(), vec![1], vec![0, 2]),
+            ("cpu-c".to_owned(), vec![0, 2], vec![1]),
+            ("cpu-d".to_owned(), vec![], vec![0]),
         ];
         let pins = BTreeMap::from([
-            (0, "qc02".to_owned()),
-            (1, "qc00".to_owned()),
-            (2, "qc00".to_owned()),
-            (5, "qc09".to_owned()),
+            (0, "cpu-c".to_owned()),
+            (1, "cpu-a".to_owned()),
+            (2, "cpu-a".to_owned()),
+            (5, "cpu-j".to_owned()),
         ]);
         let missing = apply_layer_pins(&mut assignments, &pins, |_| true, 3);
         assert!(missing.is_empty(), "layer 5 does not exist: ignored");
         assert_eq!(
             assignments,
             vec![
-                ("qc00".to_owned(), vec![1, 2], vec![0]),
-                ("qc02".to_owned(), vec![0], vec![1, 2]),
-                ("qc03".to_owned(), vec![], vec![0]),
+                ("cpu-a".to_owned(), vec![1, 2], vec![0]),
+                ("cpu-c".to_owned(), vec![0], vec![1, 2]),
+                ("cpu-d".to_owned(), vec![], vec![0]),
             ]
         );
         // A pinned node that is not connected is reported, nothing moves.
         let before = assignments.clone();
         let missing = apply_layer_pins(
             &mut assignments,
-            &BTreeMap::from([(1, "qc07".to_owned())]),
-            |node_id| node_id != "qc07",
+            &BTreeMap::from([(1, "cpu-h".to_owned())]),
+            |node_id| node_id != "cpu-h",
             3,
         );
-        assert_eq!(missing, vec![(1, "qc07".to_owned())]);
+        assert_eq!(missing, vec![(1, "cpu-h".to_owned())]);
         assert_eq!(assignments, before);
         assert_eq!(
             pinned_single_node(
@@ -54658,15 +54685,15 @@ mod central_backup_tests {
             "net",
             &payload,
             1,
-            &["qc02", "qc03"],
-            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+            &["cpu-c", "cpu-d"],
+            &[("cpu-c", &[0], &[]), ("cpu-d", &[], &[0])],
         )
         .await;
         {
             let mut state = orchestrator.state.write().await;
-            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"qc04"}}"#).expect("valid pins");
+            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"cpu-e"}}"#).expect("valid pins");
             state.release_startup_placement_hold(Duration::from_secs(60));
-            assert!(state.placement_settle_nodes().contains("qc04"));
+            assert!(state.placement_settle_nodes().contains("cpu-e"));
         }
         orchestrator.rebalance_networks().await;
         assert!(queued_nodes(&*orchestrator.state.read().await, "net").is_empty());
@@ -54675,16 +54702,16 @@ mod central_backup_tests {
             "net",
             &payload,
             1,
-            &["qc02", "qc03", "qc04"],
-            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+            &["cpu-c", "cpu-d", "cpu-e"],
+            &[("cpu-c", &[0], &[]), ("cpu-d", &[], &[0])],
         )
         .await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         let distribution = &state.network_registry["net"].distribution;
-        assert!(distribution["qc04"].layers.contains(&0));
-        assert!(!distribution["qc02"].layers.contains(&0));
-        assert!(distribution["qc02"].backup_layers.contains(&0));
+        assert!(distribution["cpu-e"].layers.contains(&0));
+        assert!(!distribution["cpu-c"].layers.contains(&0));
+        assert!(distribution["cpu-c"].backup_layers.contains(&0));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -54720,8 +54747,8 @@ mod central_backup_tests {
             "net",
             &payload,
             1,
-            &["qc02", "qc03", "qc04"],
-            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+            &["cpu-c", "cpu-d", "cpu-e"],
+            &[("cpu-c", &[0], &[]), ("cpu-d", &[], &[0])],
         )
         .await;
         let gib = 1u64 << 30;
@@ -54736,9 +54763,9 @@ mod central_backup_tests {
         };
         {
             let mut state = orchestrator.state.write().await;
-            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"qc04"}}"#).expect("valid pins");
+            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"cpu-e"}}"#).expect("valid pins");
             state.release_startup_placement_hold(Duration::from_secs(60));
-            set_memory(&mut state, "qc04", 16 * gib, gib, vec![refusal.clone()]);
+            set_memory(&mut state, "cpu-e", 16 * gib, gib, vec![refusal.clone()]);
         }
         orchestrator.rebalance_networks().await;
         {
@@ -54746,7 +54773,7 @@ mod central_backup_tests {
             let distribution = &state.network_registry["net"].distribution;
             assert!(
                 distribution
-                    .get("qc04")
+                    .get("cpu-e")
                     .is_none_or(|range| !range.layers.contains(&0)),
                 "{distribution:?}"
             );
@@ -54754,23 +54781,23 @@ mod central_backup_tests {
                 distribution.values().any(|range| range.layers.contains(&0)),
                 "layer 0 keeps an owner: {distribution:?}"
             );
-            assert!(!queued_nodes(&state, "net").contains(&"qc04".to_owned()));
+            assert!(!queued_nodes(&state, "net").contains(&"cpu-e".to_owned()));
             assert!(state.layer_pin_refusal_alerts.contains(&(
                 "net".to_owned(),
                 0,
-                "qc04".to_owned()
+                "cpu-e".to_owned()
             )));
-            assert!(state.layer_pin_alerts.is_empty(), "qc04 is connected");
+            assert!(state.layer_pin_alerts.is_empty(), "cpu-e is connected");
         }
-        // qc04 has room for the load now: the pin applies again.
+        // cpu-e has room for the load now: the pin applies again.
         {
             let mut state = orchestrator.state.write().await;
-            set_memory(&mut state, "qc04", 16 * gib, 15 * gib, vec![refusal]);
+            set_memory(&mut state, "cpu-e", 16 * gib, 15 * gib, vec![refusal]);
         }
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         assert!(
-            state.network_registry["net"].distribution["qc04"]
+            state.network_registry["net"].distribution["cpu-e"]
                 .layers
                 .contains(&0)
         );
@@ -54793,39 +54820,39 @@ mod central_backup_tests {
             "net",
             &payload,
             1,
-            &["qc00", "qc02", "qc04"],
-            &[("qc00", &[0], &[])],
+            &["cpu-a", "cpu-c", "cpu-e"],
+            &[("cpu-a", &[0], &[])],
         )
         .await;
         let gib = 1u64 << 30;
         {
             let mut state = orchestrator.state.write().await;
-            // Every layer is owned by qc00 (pins past the network's layers
+            // Every layer is owned by cpu-a (pins past the network's layers
             // are ignored): the other nodes can hold warm copies only.
             let pins = (0..16)
-                .map(|layer| format!("\"{layer}\":\"qc00\""))
+                .map(|layer| format!("\"{layer}\":\"cpu-a\""))
                 .collect::<Vec<_>>()
                 .join(",");
             state.layer_pins =
                 LayerPins::parse(&format!(r#"{{"net":{{{pins}}}}}"#)).expect("valid pins");
             state.release_startup_placement_hold(Duration::from_secs(60));
-            // qc02: 20 GB, nothing left for loads; qc04: 80 GB, plenty.
-            set_memory(&mut state, "qc02", 20 * gib, 0, Vec::new());
-            set_memory(&mut state, "qc04", 80 * gib, 70 * gib, Vec::new());
+            // cpu-c: 20 GB, nothing left for loads; cpu-e: 80 GB, plenty.
+            set_memory(&mut state, "cpu-c", 20 * gib, 0, Vec::new());
+            set_memory(&mut state, "cpu-e", 80 * gib, 70 * gib, Vec::new());
         }
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         let distribution = &state.network_registry["net"].distribution;
-        let layers = distribution["qc00"].layers.clone();
+        let layers = distribution["cpu-a"].layers.clone();
         assert!(layers.contains(&0), "{distribution:?}");
-        assert!(!distribution.contains_key("qc02"), "{distribution:?}");
-        assert!(distribution["qc04"].layers.is_empty(), "{distribution:?}");
+        assert!(!distribution.contains_key("cpu-c"), "{distribution:?}");
+        assert!(distribution["cpu-e"].layers.is_empty(), "{distribution:?}");
         assert_eq!(
-            distribution["qc04"].backup_layers, layers,
+            distribution["cpu-e"].backup_layers, layers,
             "every layer keeps its warm copy on the node with room: {distribution:?}"
         );
-        assert!(!queued_nodes(&state, "net").contains(&"qc02".to_owned()));
-        assert!(state.warm_copy_verdicts["net"].contains("qc02"));
+        assert!(!queued_nodes(&state, "net").contains(&"cpu-c".to_owned()));
+        assert!(state.warm_copy_verdicts["net"].contains("cpu-c"));
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -54839,12 +54866,12 @@ mod central_backup_tests {
         let orchestrator = orchestrator_with_backups(&root).await;
         let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
             .expect("fresh snapshot");
-        register_network(&orchestrator, "net", &payload, 1, &["qc02", "qc03"], &[]).await;
+        register_network(&orchestrator, "net", &payload, 1, &["cpu-c", "cpu-d"], &[]).await;
         orchestrator.rebalance_networks().await;
-        let qc02 = DistributedNode::new("qc02".to_owned(), false);
-        let qc03 = DistributedNode::new("qc03".to_owned(), false);
-        deliver_load(&orchestrator, &qc02, "qc02", "net").await;
-        deliver_load(&orchestrator, &qc03, "qc03", "net").await;
+        let cpu_c = DistributedNode::new("cpu-c".to_owned(), false);
+        let cpu_d = DistributedNode::new("cpu-d".to_owned(), false);
+        deliver_load(&orchestrator, &cpu_c, "cpu-c", "net").await;
+        deliver_load(&orchestrator, &cpu_d, "cpu-d", "net").await;
         let owner = {
             let state = orchestrator.state.read().await;
             let distribution = &state.network_registry["net"].distribution;
@@ -54852,16 +54879,16 @@ mod central_backup_tests {
                 queued_nodes(&state, "net").is_empty(),
                 "both run their loads"
             );
-            if distribution["qc02"].layers.contains(&0) {
-                "qc02"
+            if distribution["cpu-c"].layers.contains(&0) {
+                "cpu-c"
             } else {
-                "qc03"
+                "cpu-d"
             }
         };
-        let (owner_node, other) = if owner == "qc02" {
-            (&qc02, "qc03")
+        let (owner_node, other) = if owner == "cpu-c" {
+            (&cpu_c, "cpu-d")
         } else {
-            (&qc03, "qc02")
+            (&cpu_d, "cpu-c")
         };
         network(owner_node, "net").await.write().await.runner.t = 4242;
         // Layer 0 is pinned to the other node: the owner keeps it warm.
@@ -54951,24 +54978,24 @@ mod central_backup_tests {
             "placement-chain",
             NET,
             2,
-            &[("qc02", &[0, 1], &[]), ("qc03", &[], &[0, 1])],
-            &[(&[0, 1], "qc02")],
+            &[("cpu-c", &[0, 1], &[]), ("cpu-d", &[], &[0, 1])],
+            &[(&[0, 1], "cpu-c")],
             None,
-            r#"{"net":{"0":"qc02","1":"qc03"}}"#,
+            r#"{"net":{"0":"cpu-c","1":"cpu-d"}}"#,
             "{}",
         )
         .await;
-        // P1: qc02 keeps a warm copy of layer 1 (it reports 500, its load
+        // P1: cpu-c keeps a warm copy of layer 1 (it reports 500, its load
         // before).
-        let p1 = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        let p1 = load_of(&*orchestrator.state.read().await, "cpu-c", NET);
         assert_placement_only(&p1, &[0, 1], &[1]);
         assert_eq!(p1.placement_base(), Some(500));
         let f1 = p1.load_fingerprint().expect("fingerprint");
-        // P2 before P1 applied: layer 1 goes back to qc02.
+        // P2 before P1 applied: layer 1 goes back to cpu-c.
         orchestrator.state.write().await.layer_pins =
-            LayerPins::parse(r#"{"net":{"0":"qc02","1":"qc02"}}"#).unwrap();
+            LayerPins::parse(r#"{"net":{"0":"cpu-c","1":"cpu-c"}}"#).unwrap();
         orchestrator.rebalance_networks().await;
-        let p2 = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        let p2 = load_of(&*orchestrator.state.read().await, "cpu-c", NET);
         assert_placement_only(&p2, &[0, 1], &[]);
         assert_eq!(p2.placement_base(), Some(500));
         let f2 = p2.load_fingerprint().expect("fingerprint");
@@ -54976,7 +55003,7 @@ mod central_backup_tests {
         // The worker applies P1 and reports F1: P2 is delivered, not dropped.
         let response = orchestrator
             .heartbeat(Request::new(HeartbeatRequest {
-                node_id: "qc02".to_owned(),
+                node_id: "cpu-c".to_owned(),
                 resources: Some(Resources::default()),
                 load_payload_fetch: true,
                 network_resources: HashMap::from([(
@@ -55011,14 +55038,14 @@ mod central_backup_tests {
         {
             let state = orchestrator.state.read().await;
             assert_eq!(
-                queued_load(&state, "qc02", NET).and_then(|load| load.load_fingerprint()),
+                queued_load(&state, "cpu-c", NET).and_then(|load| load.load_fingerprint()),
                 Some(f2)
             );
             let record = state
                 .owner_backups
                 .as_ref()
                 .unwrap()
-                .record(NET, "qc02")
+                .record(NET, "cpu-c")
                 .cloned()
                 .expect("the record is kept");
             assert_eq!(record.fingerprint, f2);
@@ -55026,13 +55053,13 @@ mod central_backup_tests {
         }
         // The next pass waits for it: no reload.
         orchestrator.rebalance_networks().await;
-        let queued = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        let queued = load_of(&*orchestrator.state.read().await, "cpu-c", NET);
         assert_placement_only(&queued, &[0, 1], &[]);
         assert_eq!(queued.load_fingerprint(), Some(f2));
         // It applies P2: done.
-        report_load(&orchestrator, "qc02", NET, f2).await;
+        report_load(&orchestrator, "cpu-c", NET, f2).await;
         orchestrator.rebalance_networks().await;
-        assert!(queued_load(&*orchestrator.state.read().await, "qc02", NET).is_none());
+        assert!(queued_load(&*orchestrator.state.read().await, "cpu-c", NET).is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -55048,39 +55075,39 @@ mod central_backup_tests {
             "placement-forced-hold",
             NET,
             2,
-            &[("qc02", &[0, 1], &[]), ("qc03", &[], &[0, 1])],
-            &[(&[0, 1], "qc02")],
+            &[("cpu-c", &[0, 1], &[]), ("cpu-d", &[], &[0, 1])],
+            &[(&[0, 1], "cpu-c")],
             None,
-            r#"{"net":{"0":"qc02","1":"qc03"}}"#,
+            r#"{"net":{"0":"cpu-c","1":"cpu-d"}}"#,
             "{}",
         )
         .await;
-        let p1 = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        let p1 = load_of(&*orchestrator.state.read().await, "cpu-c", NET);
         assert_placement_only(&p1, &[0, 1], &[1]);
         assert_eq!(p1.command.reset_issued_at_ms, 0);
         {
             let mut state = orchestrator.state.write().await;
             state
                 .node_reset_lineage
-                .extend(["qc02".to_owned(), "qc03".to_owned()]);
+                .extend(["cpu-c".to_owned(), "cpu-d".to_owned()]);
             let store = state.owner_backups.as_mut().unwrap();
-            let mut record = store.record(NET, "qc02").cloned().expect("a record");
+            let mut record = store.record(NET, "cpu-c").cloned().expect("a record");
             // Sent with no Reset known in force, bound above the Reset the
             // hold resolves to.
             record.forced_reset_bound = Some(10_000);
-            store.set_record(NET, "qc02", record);
+            store.set_record(NET, "cpu-c", record);
             state
                 .network_runtime_metrics
                 .get_mut(NET)
-                .and_then(|reports| reports.get_mut("qc02"))
+                .and_then(|reports| reports.get_mut("cpu-c"))
                 .expect("a report")
                 .reset_lineage_ms = Some(0);
-            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"qc02","1":"qc02"}}"#).unwrap();
+            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"cpu-c","1":"cpu-c"}}"#).unwrap();
         }
         put_reset_in_force(&orchestrator, NET, 9_000).await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
-        let p2 = load_of(&state, "qc02", NET);
+        let p2 = load_of(&state, "cpu-c", NET);
         assert_placement_only(&p2, &[0, 1], &[]);
         assert_eq!(
             (p2.command.reset_issued_at_ms, p2.command.reset_hold),
@@ -55091,7 +55118,7 @@ mod central_backup_tests {
                 .owner_backups
                 .as_ref()
                 .unwrap()
-                .record(NET, "qc02")
+                .record(NET, "cpu-c")
                 .expect("a record")
                 .forced_reset_bound,
             Some(10_000),
@@ -55111,19 +55138,19 @@ mod central_backup_tests {
             "inline-worker",
             NET,
             1,
-            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
-            &[(&[0], "qc02")],
+            &[("cpu-c", &[0], &[]), ("cpu-d", &[], &[0])],
+            &[(&[0], "cpu-c")],
             None,
             "{}",
             "{}",
         )
         .await;
         // Planned before it was known: a placement-only depth change.
-        let queued = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        let queued = load_of(&*orchestrator.state.read().await, "cpu-c", NET);
         assert_placement_only(&queued, &[0], &[]);
         let response = orchestrator
             .heartbeat(Request::new(HeartbeatRequest {
-                node_id: "qc02".to_owned(),
+                node_id: "cpu-c".to_owned(),
                 resources: Some(Resources::default()),
                 load_payload_fetch: false,
                 network_resources: HashMap::from([(
@@ -55150,7 +55177,7 @@ mod central_backup_tests {
         );
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
-        let resent = load_of(&state, "qc02", NET);
+        let resent = load_of(&state, "cpu-c", NET);
         assert!(resent.placement_base().is_none());
         assert_eq!(
             resent.payload_file().map(|file| file.seq),
@@ -55159,7 +55186,7 @@ mod central_backup_tests {
         );
         assert_eq!(resent.desired_aarnn_depth, 6);
         // A worker that fetches is still sent placement-only loads.
-        assert_placement_only(&load_of(&state, "qc03", NET), &[0], &[0]);
+        assert_placement_only(&load_of(&state, "cpu-d", NET), &[0], &[0]);
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -55170,20 +55197,20 @@ mod central_backup_tests {
         let orchestrator = orchestrator_with_backups(&root).await;
         let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
             .expect("fresh snapshot");
-        register_network(&orchestrator, "net", &payload, 1, &["qc02", "qc03"], &[]).await;
+        register_network(&orchestrator, "net", &payload, 1, &["cpu-c", "cpu-d"], &[]).await;
         orchestrator.rebalance_networks().await;
-        let qc02 = DistributedNode::new("qc02".to_owned(), false);
-        let qc03 = DistributedNode::new("qc03".to_owned(), false);
-        deliver_load(&orchestrator, &qc02, "qc02", "net").await;
-        deliver_load(&orchestrator, &qc03, "qc03", "net").await;
-        let qc03_fingerprint = *qc03
+        let cpu_c = DistributedNode::new("cpu-c".to_owned(), false);
+        let cpu_d = DistributedNode::new("cpu-d".to_owned(), false);
+        deliver_load(&orchestrator, &cpu_c, "cpu-c", "net").await;
+        deliver_load(&orchestrator, &cpu_d, "cpu-d", "net").await;
+        let cpu_d_fingerprint = *cpu_d
             .state
             .read()
             .await
             .network_load_fingerprints
             .get("net")
             .unwrap();
-        network(&qc03, "net").await.write().await.runner.t = 777;
+        network(&cpu_d, "net").await.write().await.runner.t = 777;
         let heartbeat = |node_id: &str, load_fingerprint: u64| HeartbeatRequest {
             node_id: node_id.to_owned(),
             resources: Some(Resources::default()),
@@ -55197,7 +55224,7 @@ mod central_backup_tests {
             )]),
             ..Default::default()
         };
-        let qc02_fingerprint = *qc02
+        let cpu_c_fingerprint = *cpu_c
             .state
             .read()
             .await
@@ -55205,79 +55232,79 @@ mod central_backup_tests {
             .get("net")
             .unwrap();
 
-        // qc03 goes silent past the eviction window.
+        // cpu-d goes silent past the eviction window.
         orchestrator.state.write().await.last_heartbeat.insert(
-            "qc03".to_owned(),
+            "cpu-d".to_owned(),
             std::time::Instant::now()
                 .checked_sub(peer_evict_after() + Duration::from_secs(1))
                 .unwrap(),
         );
         orchestrator
-            .heartbeat(Request::new(heartbeat("qc02", qc02_fingerprint)))
+            .heartbeat(Request::new(heartbeat("cpu-c", cpu_c_fingerprint)))
             .await
             .expect("heartbeat");
         orchestrator.rebalance_networks().await;
         {
             let state = orchestrator.state.read().await;
-            assert!(!state.nodes.contains_key("qc03"), "qc03 was evicted");
+            assert!(!state.nodes.contains_key("cpu-d"), "cpu-d was evicted");
             assert!(
                 !state.network_registry["net"]
                     .distribution
-                    .contains_key("qc03")
+                    .contains_key("cpu-d")
             );
             assert!(
                 state
                     .owner_backups
                     .as_ref()
                     .unwrap()
-                    .record("net", "qc03")
+                    .record("net", "cpu-d")
                     .is_some(),
                 "its record is kept through the grace"
             );
         }
-        if queued_load(&*orchestrator.state.read().await, "qc02", "net").is_some() {
-            deliver_load(&orchestrator, &qc02, "qc02", "net").await;
+        if queued_load(&*orchestrator.state.read().await, "cpu-c", "net").is_some() {
+            deliver_load(&orchestrator, &cpu_c, "cpu-c", "net").await;
         }
 
         // Back within the grace, still running its load: it keeps it.
-        let mut join = worker_join("qc03", "net");
+        let mut join = worker_join("cpu-d", "net");
         join.network_resources
             .get_mut("net")
             .unwrap()
-            .load_fingerprint = qc03_fingerprint;
+            .load_fingerprint = cpu_d_fingerprint;
         orchestrator.join(Request::new(join)).await.expect("rejoin");
         orchestrator
-            .heartbeat(Request::new(heartbeat("qc03", qc03_fingerprint)))
+            .heartbeat(Request::new(heartbeat("cpu-d", cpu_d_fingerprint)))
             .await
             .expect("heartbeat");
         orchestrator.rebalance_networks().await;
-        let load = queued_load(&*orchestrator.state.read().await, "qc03", "net")
-            .expect("qc03 is placed again");
+        let load = queued_load(&*orchestrator.state.read().await, "cpu-d", "net")
+            .expect("cpu-d is placed again");
         assert!(
             load.config_json.is_empty() && load.payload_file().is_none(),
             "no payload: its live state is kept"
         );
-        assert_eq!(load.placement_base(), Some(qc03_fingerprint));
-        deliver_load(&orchestrator, &qc03, "qc03", "net").await;
-        assert_eq!(network(&qc03, "net").await.read().await.runner.t, 777);
+        assert_eq!(load.placement_base(), Some(cpu_d_fingerprint));
+        deliver_load(&orchestrator, &cpu_d, "cpu-d", "net").await;
+        assert_eq!(network(&cpu_d, "net").await.read().await.runner.t, 777);
 
         // After the grace, an evicted node's record is forgotten.
         {
             let mut state = orchestrator.state.write().await;
             state.recently_evicted.insert(
-                "qc03".to_owned(),
+                "cpu-d".to_owned(),
                 std::time::Instant::now()
                     .checked_sub(evicted_record_grace() + Duration::from_secs(1))
                     .unwrap(),
             );
-            state.nodes.remove("qc03");
-            state.last_heartbeat.remove("qc03");
+            state.nodes.remove("cpu-d");
+            state.last_heartbeat.remove("cpu-d");
             state
                 .network_registry
                 .get_mut("net")
                 .unwrap()
                 .distribution
-                .remove("qc03");
+                .remove("cpu-d");
         }
         orchestrator.rebalance_networks().await;
         {
@@ -55288,7 +55315,7 @@ mod central_backup_tests {
                     .owner_backups
                     .as_ref()
                     .unwrap()
-                    .record("net", "qc03")
+                    .record("net", "cpu-d")
                     .is_none()
             );
         }
@@ -55461,19 +55488,22 @@ mod central_backup_tests {
             "net",
             &layered_snapshot(3),
             3,
-            &["qc02", "qc03"],
-            &[("qc02", &[0, 1, 2][..], &[][..]), ("qc03", &[], &[0, 1, 2])],
+            &["cpu-c", "cpu-d"],
+            &[
+                ("cpu-c", &[0, 1, 2][..], &[][..]),
+                ("cpu-d", &[], &[0, 1, 2]),
+            ],
         )
         .await;
         {
             let mut state = orchestrator.state.write().await;
-            state.layer_pins = LayerPins::parse(r#"{"net":{"1":"qc03"}}"#).expect("valid pins");
+            state.layer_pins = LayerPins::parse(r#"{"net":{"1":"cpu-d"}}"#).expect("valid pins");
             state.release_startup_placement_hold(Duration::from_secs(60));
         }
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         let owned = active_layers(&state, "net");
-        assert!(owned["qc03"].contains(&1), "the pin holds: {owned:?}");
+        assert!(owned["cpu-d"].contains(&1), "the pin holds: {owned:?}");
         for (node, layers) in &owned {
             assert!(
                 layers.windows(2).all(|pair| pair[1] == pair[0] + 1),
@@ -55483,7 +55513,7 @@ mod central_backup_tests {
         assert_eq!(owned.values().map(Vec::len).sum::<usize>(), 3);
         assert_eq!(
             state.contiguity_verdicts.get("net").map(String::as_str),
-            Some(r#"[(2, "qc02", "qc03")]"#),
+            Some(r#"[(2, "cpu-c", "cpu-d")]"#),
             "the regroup is logged"
         );
         drop(state);
@@ -55510,20 +55540,20 @@ mod central_backup_tests {
             "net",
             &layered_snapshot(3),
             3,
-            &["qc02", "qc03"],
-            &[("qc02", &[0, 1, 2][..], &[][..]), ("qc03", &[], &[])],
+            &["cpu-c", "cpu-d"],
+            &[("cpu-c", &[0, 1, 2][..], &[][..]), ("cpu-d", &[], &[])],
         )
         .await;
         {
             let mut state = orchestrator.state.write().await;
-            state.layer_pins = LayerPins::parse(r#"{"net":{"1":"qc03"}}"#).expect("valid pins");
+            state.layer_pins = LayerPins::parse(r#"{"net":{"1":"cpu-d"}}"#).expect("valid pins");
             state.release_startup_placement_hold(Duration::from_secs(60));
         }
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         let owned = active_layers(&state, "net");
-        assert!(owned["qc03"].contains(&1), "the pin holds: {owned:?}");
-        assert_eq!(owned["qc02"], vec![0, 2], "the split is left: {owned:?}");
+        assert!(owned["cpu-d"].contains(&1), "the pin holds: {owned:?}");
+        assert_eq!(owned["cpu-c"], vec![0, 2], "the split is left: {owned:?}");
         assert!(
             state
                 .contiguity_verdicts
@@ -55556,7 +55586,7 @@ mod central_backup_tests {
         const NET: &str = "net";
         let root = temp_root("sticky");
         let mut catalog = BackupCatalog::new(NET);
-        for (seq, layers, source) in [(1, vec![0, 1], "qc02"), (2, vec![2], "qc00")] {
+        for (seq, layers, source) in [(1, vec![0, 1], "cpu-c"), (2, vec![2], "cpu-a")] {
             catalog.record(crate::central_backup::BackupEntry {
                 seq,
                 file: crate::central_backup::backup_file_name(seq, &layers),
@@ -55588,7 +55618,7 @@ mod central_backup_tests {
             NET,
             &layered_snapshot(3),
             3,
-            &["qc00", "qc01", "qc02"],
+            &["cpu-a", "cpu-b", "cpu-c"],
             &[],
         )
         .await;
@@ -55599,8 +55629,8 @@ mod central_backup_tests {
             .resume_recorded_placement(NET);
         orchestrator.rebalance_networks().await;
         let seeded = BTreeMap::from([
-            ("qc00".to_owned(), vec![2]),
-            ("qc02".to_owned(), vec![0, 1]),
+            ("cpu-a".to_owned(), vec![2]),
+            ("cpu-c".to_owned(), vec![0, 1]),
         ]);
         assert_eq!(
             active_layers(&*orchestrator.state.read().await, NET),
@@ -55609,22 +55639,22 @@ mod central_backup_tests {
         {
             let mut state = orchestrator.state.write().await;
             state.nodes.insert(
-                "qc09".to_owned(),
+                "cpu-j".to_owned(),
                 NodeStatus {
-                    node_id: "qc09".to_owned(),
-                    address: "qc09:50051".to_owned(),
+                    node_id: "cpu-j".to_owned(),
+                    address: "cpu-j:50051".to_owned(),
                     resources: Some(Resources::default()),
                     ..Default::default()
                 },
             );
             state
                 .last_heartbeat
-                .insert("qc09".to_owned(), std::time::Instant::now());
+                .insert("cpu-j".to_owned(), std::time::Instant::now());
         }
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         assert_eq!(active_layers(&state, NET), seeded, "owners are kept");
-        let newcomer = &state.network_registry[NET].distribution["qc09"];
+        let newcomer = &state.network_registry[NET].distribution["cpu-j"];
         assert!(newcomer.layers.is_empty() && !newcomer.backup_layers.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(root);
@@ -55643,8 +55673,8 @@ mod central_backup_tests {
             "net",
             &payload,
             1,
-            &["qc02"],
-            &[("qc02", &[0], &[])],
+            &["cpu-c"],
+            &[("cpu-c", &[0], &[])],
         )
         .await;
         let due = |schedule: &mut OwnerBackupSchedule| {
@@ -55664,13 +55694,13 @@ mod central_backup_tests {
                     .owner_backups
                     .as_mut()
                     .unwrap()
-                    .set_record("net", "qc02", record);
+                    .set_record("net", "cpu-c", record);
                 state
                     .network_runtime_metrics
                     .entry("net".to_owned())
                     .or_default()
                     .insert(
-                        "qc02".to_owned(),
+                        "cpu-c".to_owned(),
                         NetworkResources {
                             load_fingerprint: 77,
                             ..Default::default()
@@ -55690,98 +55720,98 @@ mod central_backup_tests {
     #[tokio::test]
     async fn the_shared_brain_recovery_reloads_only_the_forced_layer() {
         const NET: &str = "neuralmimicry-shared-snn";
-        // Today: qc02 owns [0, 2], qc00 owns [1]; qc03 holds a warm copy.
+        // Today: cpu-c owns [0, 2], cpu-a owns [1]; cpu-d holds a warm copy.
         let (orchestrator, root, seed_seq) = recovery_pass(
             "recover-shared",
             NET,
             3,
             &[
-                ("native-qc00", &[1], &[0, 2]),
-                ("native-qc02", &[0, 2], &[1]),
-                ("native-qc03", &[], &[0]),
+                ("native-cpu-a", &[1], &[0, 2]),
+                ("native-cpu-c", &[0, 2], &[1]),
+                ("native-cpu-d", &[], &[0]),
             ],
-            &[(&[0, 2], "native-qc02"), (&[1], "native-qc00")],
+            &[(&[0, 2], "native-cpu-c"), (&[1], "native-cpu-a")],
             // The preserved seed file runs layers [0, 1]; it is registered as
-            // the restore point of layer 0, from qc02.
-            Some((&[0], "native-qc02")),
-            r#"{"neuralmimicry-shared-snn":{"0":"native-qc02","1":"native-qc00","2":"native-qc00"}}"#,
-            r#"{"neuralmimicry-shared-snn":{"native-qc02":3}}"#,
+            // the restore point of layer 0, from cpu-c.
+            Some((&[0], "native-cpu-c")),
+            r#"{"neuralmimicry-shared-snn":{"0":"native-cpu-c","1":"native-cpu-a","2":"native-cpu-a"}}"#,
+            r#"{"neuralmimicry-shared-snn":{"native-cpu-c":3}}"#,
         )
         .await;
         assert_eq!(seed_seq, Some(3));
         let state = orchestrator.state.read().await;
         let distribution = &state.network_registry[NET].distribution;
-        assert_eq!(distribution["native-qc02"].layers, vec![0]);
-        assert_eq!(distribution["native-qc02"].backup_layers, vec![1, 2]);
-        assert_eq!(distribution["native-qc00"].layers, vec![1, 2]);
-        assert_eq!(distribution["native-qc00"].backup_layers, vec![0]);
-        assert_eq!(distribution["native-qc03"].backup_layers, vec![0]);
-        // qc02 reloads exactly the registered seed with active [0].
-        let qc02 = load_of(&state, "native-qc02", NET);
-        assert_eq!(qc02.payload_file().map(|file| file.seq), Some(3));
+        assert_eq!(distribution["native-cpu-c"].layers, vec![0]);
+        assert_eq!(distribution["native-cpu-c"].backup_layers, vec![1, 2]);
+        assert_eq!(distribution["native-cpu-a"].layers, vec![1, 2]);
+        assert_eq!(distribution["native-cpu-a"].backup_layers, vec![0]);
+        assert_eq!(distribution["native-cpu-d"].backup_layers, vec![0]);
+        // cpu-c reloads exactly the registered seed with active [0].
+        let cpu_c = load_of(&state, "native-cpu-c", NET);
+        assert_eq!(cpu_c.payload_file().map(|file| file.seq), Some(3));
         assert_eq!(
-            (qc02.layers.clone(), qc02.redundant_layers.clone()),
+            (cpu_c.layers.clone(), cpu_c.redundant_layers.clone()),
             (vec![0, 1, 2], vec![1, 2])
         );
-        assert_eq!(qc02.desired_aarnn_depth, 6);
-        // qc00 keeps its live layer 1 and promotes its warm layer 2, which
+        assert_eq!(cpu_c.desired_aarnn_depth, 6);
+        // cpu-a keeps its live layer 1 and promotes its warm layer 2, which
         // is authoritative there once the change applies (fix 1).
-        assert_placement_only(&load_of(&state, "native-qc00", NET), &[0, 1, 2], &[0]);
+        assert_placement_only(&load_of(&state, "native-cpu-a", NET), &[0, 1, 2], &[0]);
         let store = state.owner_backups.as_ref().unwrap();
         assert_eq!(
             store
-                .record(NET, "native-qc00")
+                .record(NET, "native-cpu-a")
                 .unwrap()
                 .authoritative_layers(),
             vec![1, 2]
         );
-        // qc03 stays warm (only its depth changes).
-        assert_placement_only(&load_of(&state, "native-qc03", NET), &[0], &[0]);
+        // cpu-d stays warm (only its depth changes).
+        assert_placement_only(&load_of(&state, "native-cpu-d", NET), &[0], &[0]);
         // Planned is not applied: the directive stays pending.
         assert!(
             store.catalogs[NET]
-                .forced_restore_applied("native-qc02", 3)
+                .forced_restore_applied("native-cpu-c", 3)
                 .is_none()
         );
-        assert!(store.force_restores[NET].contains_key("native-qc02"));
-        let forced = qc02.load_fingerprint().expect("fingerprint");
-        let promoted = load_of(&state, "native-qc00", NET)
+        assert!(store.force_restores[NET].contains_key("native-cpu-c"));
+        let forced = cpu_c.load_fingerprint().expect("fingerprint");
+        let promoted = load_of(&state, "native-cpu-a", NET)
             .load_fingerprint()
             .expect("fingerprint");
         drop(state);
-        // qc00 applies its change. The next pass issues nothing new and
-        // does not force again; qc02's backup 1 of layer 2, older than the
-        // promotion, does not overtake qc00's layer 2 (fix 1): no reload.
-        report_load(&orchestrator, "native-qc00", NET, promoted).await;
+        // cpu-a applies its change. The next pass issues nothing new and
+        // does not force again; cpu-c's backup 1 of layer 2, older than the
+        // promotion, does not overtake cpu-a's layer 2 (fix 1): no reload.
+        report_load(&orchestrator, "native-cpu-a", NET, promoted).await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
-        let queued = load_of(&state, "native-qc02", NET);
+        let queued = load_of(&state, "native-cpu-c", NET);
         assert_eq!(queued.payload_file().map(|file| file.seq), Some(3));
         assert_eq!(queued.load_fingerprint(), Some(forced));
         assert!(
-            queued_load(&state, "native-qc00", NET).is_none(),
+            queued_load(&state, "native-cpu-a", NET).is_none(),
             "no reload"
         );
-        let qc00 = state
+        let cpu_a = state
             .owner_backups
             .as_ref()
             .unwrap()
-            .record(NET, "native-qc00")
+            .record(NET, "native-cpu-a")
             .unwrap();
-        assert_eq!(qc00.fingerprint, promoted);
-        assert_eq!(qc00.backup_seq, Some(2));
-        assert_eq!(qc00.authoritative_layers(), vec![1, 2]);
+        assert_eq!(cpu_a.fingerprint, promoted);
+        assert_eq!(cpu_a.backup_seq, Some(2));
+        assert_eq!(cpu_a.authoritative_layers(), vec![1, 2]);
         drop(state);
-        // qc02 reports the forced load: applied, recorded and persisted.
-        report_load(&orchestrator, "native-qc02", NET, forced).await;
-        wait_for_catalog_forced(&root, NET, "native-qc02", 3).await;
+        // cpu-c reports the forced load: applied, recorded and persisted.
+        report_load(&orchestrator, "native-cpu-c", NET, forced).await;
+        wait_for_catalog_forced(&root, NET, "native-cpu-c", 3).await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
-        assert!(queued_load(&state, "native-qc02", NET).is_none());
+        assert!(queued_load(&state, "native-cpu-c", NET).is_none());
         let store = state.owner_backups.as_ref().unwrap();
         assert!(store.force_restores.get(NET).is_none_or(BTreeMap::is_empty));
         assert_eq!(
-            store.record(NET, "native-qc02").unwrap().backup_seq,
+            store.record(NET, "native-cpu-c").unwrap().backup_seq,
             Some(3)
         );
         drop(state);
@@ -55836,28 +55866,28 @@ mod central_backup_tests {
     }
 
     #[tokio::test]
-    async fn the_banc_recovery_restores_the_rescue_file_and_demotes_sm01() {
+    async fn the_banc_recovery_restores_the_rescue_file_and_demotes_gpu_b() {
         const NET: &str = "drosophila_banc_0";
         let (orchestrator, root, rescue_seq) = recovery_pass(
             "recover-banc",
             NET,
             1,
-            &[("native-sm00", &[], &[0]), ("native-sm01", &[0], &[])],
-            &[(&[0], "native-sm01")],
-            Some((&[0], "native-sm00")),
-            r#"{"drosophila_banc_0":{"0":"native-sm00"}}"#,
-            r#"{"drosophila_banc_0":{"native-sm00":2}}"#,
+            &[("native-gpu-a", &[], &[0]), ("native-gpu-b", &[0], &[])],
+            &[(&[0], "native-gpu-b")],
+            Some((&[0], "native-gpu-a")),
+            r#"{"drosophila_banc_0":{"0":"native-gpu-a"}}"#,
+            r#"{"drosophila_banc_0":{"native-gpu-a":2}}"#,
         )
         .await;
         assert_eq!(rescue_seq, Some(2));
         let state = orchestrator.state.read().await;
-        let sm00 = load_of(&state, "native-sm00", NET);
-        assert_eq!(sm00.payload_file().map(|file| file.seq), Some(2));
+        let gpu_a = load_of(&state, "native-gpu-a", NET);
+        assert_eq!(gpu_a.payload_file().map(|file| file.seq), Some(2));
         assert_eq!(
-            (sm00.layers.clone(), sm00.redundant_layers.clone()),
+            (gpu_a.layers.clone(), gpu_a.redundant_layers.clone()),
             (vec![0], Vec::new())
         );
-        assert_placement_only(&load_of(&state, "native-sm01", NET), &[0], &[0]);
+        assert_placement_only(&load_of(&state, "native-gpu-b", NET), &[0], &[0]);
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -55876,17 +55906,17 @@ mod central_backup_tests {
             "forced-unload",
             NET,
             1,
-            &[("native-sm00", &[0], &[]), ("native-sm01", &[], &[0])],
-            &[(&[0], "native-sm01"), (&[0], "native-sm00")],
+            &[("native-gpu-a", &[0], &[]), ("native-gpu-b", &[], &[0])],
+            &[(&[0], "native-gpu-b"), (&[0], "native-gpu-a")],
             None,
-            r#"{"drosophila_banc_0":{"0":"native-sm00"}}"#,
-            r#"{"drosophila_banc_0":{"native-sm00":2}}"#,
+            r#"{"drosophila_banc_0":{"0":"native-gpu-a"}}"#,
+            r#"{"drosophila_banc_0":{"native-gpu-a":2}}"#,
         )
         .await;
         let unloads = |state: &NodeState| {
             state
                 .pending_commands
-                .get("native-sm00")
+                .get("native-gpu-a")
                 .into_iter()
                 .flatten()
                 .filter(|command| {
@@ -55899,28 +55929,28 @@ mod central_backup_tests {
         {
             let state = orchestrator.state.read().await;
             assert_eq!(unloads(&state), 1, "it unloads first");
-            assert!(queued_load(&state, "native-sm00", NET).is_none());
+            assert!(queued_load(&state, "native-gpu-a", NET).is_none());
             let store = state.owner_backups.as_ref().unwrap();
             assert_eq!(
-                store.record(NET, "native-sm00").unwrap().backup_seq,
+                store.record(NET, "native-gpu-a").unwrap().backup_seq,
                 Some(2)
             );
         }
         // Still running it: the unload stays the only command.
-        report_load(&orchestrator, "native-sm00", NET, 500).await;
+        report_load(&orchestrator, "native-gpu-a", NET, 500).await;
         orchestrator.rebalance_networks().await;
         {
             let state = orchestrator.state.read().await;
-            assert!(queued_load(&state, "native-sm00", NET).is_none());
+            assert!(queued_load(&state, "native-gpu-a", NET).is_none());
             assert!(
                 state.owner_backups.as_ref().unwrap().force_restores[NET]
-                    .contains_key("native-sm00")
+                    .contains_key("native-gpu-a")
             );
         }
         // It unloaded: the forced load is sent.
         let response = orchestrator
             .heartbeat(Request::new(HeartbeatRequest {
-                node_id: "native-sm00".to_owned(),
+                node_id: "native-gpu-a".to_owned(),
                 resources: Some(Resources::default()),
                 load_payload_fetch: true,
                 ..Default::default()
@@ -55936,18 +55966,18 @@ mod central_backup_tests {
         let forced = {
             let state = orchestrator.state.read().await;
             assert_eq!(unloads(&state), 0);
-            let load = load_of(&state, "native-sm00", NET);
+            let load = load_of(&state, "native-gpu-a", NET);
             assert_eq!(load.payload_file().map(|file| file.seq), Some(2));
             assert!(
                 state.owner_backups.as_ref().unwrap().catalogs[NET]
-                    .forced_restore_applied("native-sm00", 2)
+                    .forced_restore_applied("native-gpu-a", 2)
                     .is_none()
             );
             load.load_fingerprint().expect("fingerprint")
         };
         // Its report of the forced load applies the directive.
-        report_load(&orchestrator, "native-sm00", NET, forced).await;
-        wait_for_catalog_forced(&root, NET, "native-sm00", 2).await;
+        report_load(&orchestrator, "native-gpu-a", NET, forced).await;
+        wait_for_catalog_forced(&root, NET, "native-gpu-a", 2).await;
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -55962,7 +55992,7 @@ mod central_backup_tests {
             "net",
             &layered_snapshot(1),
             1,
-            &["qc02", "qc03"],
+            &["cpu-c", "cpu-d"],
             &[],
         )
         .await;
@@ -55977,10 +56007,10 @@ mod central_backup_tests {
             }
             state.release_startup_placement_hold(Duration::ZERO);
         }
-        report_load(&orchestrator, "qc02", "net", 1).await;
+        report_load(&orchestrator, "cpu-c", "net", 1).await;
         let state = orchestrator.state.read().await;
-        assert!(state.nodes.contains_key("qc03"), "qc03 is not evicted");
-        assert!(state.last_heartbeat.contains_key("qc03"));
+        assert!(state.nodes.contains_key("cpu-d"), "cpu-d is not evicted");
+        assert!(state.last_heartbeat.contains_key("cpu-d"));
         assert!(state.recently_evicted.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(root);
@@ -55996,10 +56026,10 @@ mod central_backup_tests {
             .expect("fresh snapshot");
         let file = root.join("old.snapshot.json");
         std::fs::write(&file, &snapshot).unwrap();
-        crate::central_backup::register_file(&root, "backed", &file, &[0], "qc02", 1_000)
+        crate::central_backup::register_file(&root, "backed", &file, &[0], "cpu-c", 1_000)
             .expect("registered");
         let orchestrator = orchestrator_with_backups(&root).await;
-        let mut join = worker_join("qc02", "backed");
+        let mut join = worker_join("cpu-c", "backed");
         let reported = join.network_resources["backed"].clone();
         join.network_resources.insert("bare".to_owned(), reported);
         orchestrator.join(Request::new(join)).await.expect("joined");
@@ -56028,7 +56058,7 @@ mod central_backup_tests {
         let root = temp_root("worker-only");
         let orchestrator = orchestrator_with_backups(&root).await;
         orchestrator
-            .join(Request::new(join_running("qc02", "brain", 9)))
+            .join(Request::new(join_running("cpu-c", "brain", 9)))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
@@ -56036,33 +56066,33 @@ mod central_backup_tests {
             let state = orchestrator.state.read().await;
             assert!(state.unplaceable_alerts.is_empty());
             assert_eq!(
-                state.network_registry["brain"].distribution["qc02"].layers,
+                state.network_registry["brain"].distribution["cpu-c"].layers,
                 vec![0]
             );
-            let load = load_of(&state, "qc02", "brain");
+            let load = load_of(&state, "cpu-c", "brain");
             assert!(load.config_json.is_empty() && load.payload_file().is_none());
             assert_eq!(load.placement_base(), Some(9), "its live state is kept");
             let fingerprint = load.load_fingerprint().expect("fingerprint");
             assert_eq!(
-                state.network_expected_load_fingerprints["brain"].get("qc02"),
+                state.network_expected_load_fingerprints["brain"].get("cpu-c"),
                 Some(&fingerprint)
             );
             let record = state
                 .owner_backups
                 .as_ref()
                 .unwrap()
-                .record("brain", "qc02")
+                .record("brain", "cpu-c")
                 .cloned()
                 .expect("adopted");
             assert_eq!(record.authoritative_layers(), vec![0]);
             fingerprint
         };
-        report_load(&orchestrator, "qc02", "brain", fingerprint).await;
+        report_load(&orchestrator, "cpu-c", "brain", fingerprint).await;
         orchestrator.rebalance_networks().await;
-        assert!(queued_load(&*orchestrator.state.read().await, "qc02", "brain").is_none());
+        assert!(queued_load(&*orchestrator.state.read().await, "cpu-c", "brain").is_none());
         assert_eq!(
             backup_owners(&orchestrator).await,
-            vec![("qc02".to_owned(), vec![0])]
+            vec![("cpu-c".to_owned(), vec![0])]
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -56076,7 +56106,7 @@ mod central_backup_tests {
     async fn every_node_running_a_worker_only_network_is_adopted() {
         let root = temp_root("worker-only-copies");
         let orchestrator = orchestrator_with_backups(&root).await;
-        for (node, fingerprint) in [("qc02", 9), ("qc03", 11)] {
+        for (node, fingerprint) in [("cpu-c", 9), ("cpu-d", 11)] {
             orchestrator
                 .join(Request::new(join_running(node, "brain", fingerprint)))
                 .await
@@ -56090,7 +56120,7 @@ mod central_backup_tests {
             let store = state.owner_backups.as_ref().unwrap();
             let distribution = &state.network_registry["brain"].distribution;
             assert_eq!(distribution.len(), 2, "both running nodes are placed");
-            for (node, base) in [("qc02", 9), ("qc03", 11)] {
+            for (node, base) in [("cpu-c", 9), ("cpu-d", 11)] {
                 let load = load_of(&state, node, "brain");
                 assert!(
                     load.config_json.is_empty() && load.payload_file().is_none(),
@@ -56116,8 +56146,8 @@ mod central_backup_tests {
         orchestrator.rebalance_networks().await;
         {
             let state = orchestrator.state.read().await;
-            assert!(queued_load(&state, "qc02", "brain").is_none());
-            assert!(queued_load(&state, "qc03", "brain").is_none());
+            assert!(queued_load(&state, "cpu-c", "brain").is_none());
+            assert!(queued_load(&state, "cpu-d", "brain").is_none());
             assert!(state.unplaceable_alerts.is_empty());
         }
         assert_eq!(backup_owners(&orchestrator).await, owners);
@@ -56136,20 +56166,20 @@ mod central_backup_tests {
         const NET: &str = "net";
         let root = temp_root("primary-restart");
         let mut catalog = BackupCatalog::new(NET);
-        let mut entry = banc_entry(1, "qc09");
+        let mut entry = banc_entry(1, "cpu-j");
         entry.layers = vec![0, 1];
         entry.file = crate::central_backup::backup_file_name(1, &[0, 1]);
         catalog.record(entry);
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
         let orchestrator = orchestrator_with_backups(&root).await;
         let placement: &[(&str, &[u32], &[u32])] =
-            &[("qc09", &[0, 1], &[]), ("qc01", &[0, 1], &[0, 1])];
+            &[("cpu-j", &[0, 1], &[]), ("cpu-b", &[0, 1], &[0, 1])];
         register_network(
             &orchestrator,
             NET,
             &layered_snapshot(2),
             2,
-            &["qc09", "qc01"],
+            &["cpu-j", "cpu-b"],
             placement,
         )
         .await;
@@ -56193,7 +56223,7 @@ mod central_backup_tests {
         for _ in 0..3 {
             orchestrator.rebalance_networks().await;
             let mut state = orchestrator.state.write().await;
-            let issued = ["qc09", "qc01"]
+            let issued = ["cpu-j", "cpu-b"]
                 .into_iter()
                 .filter_map(|node| {
                     queued_load(&state, node, NET)
@@ -56215,33 +56245,41 @@ mod central_backup_tests {
         orchestrator.rebalance_networks().await;
         let before = {
             let state = orchestrator.state.read().await;
-            assert!(queued_load(&state, "qc09", NET).is_none(), "settled");
-            assert!(queued_load(&state, "qc01", NET).is_none(), "settled");
+            assert!(queued_load(&state, "cpu-j", NET).is_none(), "settled");
+            assert!(queued_load(&state, "cpu-b", NET).is_none(), "settled");
             (
                 active_layers(&state, NET),
-                state.network_registry[NET].distribution["qc09"].clone(),
+                state.network_registry[NET].distribution["cpu-j"].clone(),
             )
         };
-        // qc09 owns layer 0 live; qc01 still runs the network (it reports
+        // cpu-j owns layer 0 live; cpu-b still runs the network (it reports
         // it) but owns nothing.
         assert!(before.1.layers.contains(&0) && !before.1.backup_layers.contains(&0));
         let before = before.0;
-        assert!(!before.contains_key("qc01"));
-        // qc09's worker restarts and rejoins without the network.
+        assert!(!before.contains_key("cpu-b"));
+        // cpu-j's worker restarts and rejoins without the network.
         {
             let mut state = orchestrator.state.write().await;
             state
                 .network_runtime_metrics
                 .get_mut(NET)
                 .unwrap()
-                .remove("qc09");
-            state.nodes.get_mut("qc09").unwrap().active_networks.clear();
+                .remove("cpu-j");
+            state
+                .nodes
+                .get_mut("cpu-j")
+                .unwrap()
+                .active_networks
+                .clear();
         }
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         assert_eq!(active_layers(&state, NET), before, "placement unchanged");
-        assert!(queued_load(&state, "qc01", NET).is_none(), "qc01 untouched");
-        let load = load_of(&state, "qc09", NET);
+        assert!(
+            queued_load(&state, "cpu-b", NET).is_none(),
+            "cpu-b untouched"
+        );
+        let load = load_of(&state, "cpu-j", NET);
         assert_eq!(
             load.payload_file().map(|file| file.seq),
             Some(1),
@@ -56485,7 +56523,7 @@ mod central_backup_tests {
         )
     }
 
-    /// A settled network whose primary qc09 restarted and was issued its
+    /// A settled network whose primary cpu-j restarted and was issued its
     /// restore of `bytes`, then fetched it whole `fetched` into the window,
     /// heartbeating. Returns the placement before the restart.
     async fn restore_taken_whole(
@@ -56504,21 +56542,21 @@ mod central_backup_tests {
         )
         .await;
         let before = active_layers(&*orchestrator.state.read().await, network_id);
-        restart_without_network(&orchestrator, "qc09", network_id).await;
+        restart_without_network(&orchestrator, "cpu-j", network_id).await;
         orchestrator.rebalance_networks().await;
         assert_eq!(
             orchestrator.state.read().await.primary_restore_since[network_id].restore_bytes,
             bytes
         );
         set_restore_elapsed(&orchestrator, network_id, fetched).await;
-        heartbeat_without_network(&orchestrator, "qc09").await;
-        drop(fetch_restore(&orchestrator, "qc09", network_id, true).await);
+        heartbeat_without_network(&orchestrator, "cpu-j").await;
+        drop(fetch_restore(&orchestrator, "cpu-j", network_id, true).await);
         orchestrator.rebalance_networks().await;
         assert_restoring_in_place(&orchestrator, network_id, &before, "fetched").await;
         (orchestrator, root, before)
     }
 
-    /// qc09's layers stay where they were and nothing moves.
+    /// cpu-j's layers stay where they were and nothing moves.
     async fn assert_restoring_in_place(
         orchestrator: &DistributedNode,
         network_id: &str,
@@ -56527,18 +56565,18 @@ mod central_backup_tests {
     ) {
         let state = orchestrator.state.read().await;
         assert_eq!(&active_layers(&state, network_id), before, "{when}");
-        assert!(queued_load(&state, "qc05", network_id).is_none(), "{when}");
-        assert!(!unload_queued(&state, "qc09", network_id), "{when}");
+        assert!(queued_load(&state, "cpu-f", network_id).is_none(), "{when}");
+        assert!(!unload_queued(&state, "cpu-j", network_id), "{when}");
     }
 
-    /// qc09 is stale: qc05 owns every layer and qc09 is unloaded.
+    /// cpu-j is stale: cpu-f owns every layer and cpu-j is unloaded.
     async fn assert_primary_replaced(orchestrator: &DistributedNode, network_id: &str) {
         let state = orchestrator.state.read().await;
         let after = active_layers(&state, network_id);
-        assert!(!after.contains_key("qc09"), "qc09 is stale: {after:?}");
-        assert_eq!(after.get("qc05"), Some(&vec![0, 1, 2]));
-        assert!(queued_load(&state, "qc09", network_id).is_none());
-        assert!(unload_queued(&state, "qc09", network_id));
+        assert!(!after.contains_key("cpu-j"), "cpu-j is stale: {after:?}");
+        assert_eq!(after.get("cpu-f"), Some(&vec![0, 1, 2]));
+        assert!(queued_load(&state, "cpu-j", network_id).is_none());
+        assert!(unload_queued(&state, "cpu-j", network_id));
     }
 
     fn unload_queued(state: &NodeState, node_id: &str, network_id: &str) -> bool {
@@ -56553,16 +56591,16 @@ mod central_backup_tests {
             })
     }
 
-    // qc09 (primary) owns [0, 1]; qc05 owns [2] and holds [0, 1] warm.
+    // cpu-j (primary) owns [0, 1]; cpu-f owns [2] and holds [0, 1] warm.
     const RESTART_PLACEMENT: &[(&str, &[u32], &[u32])] =
-        &[("qc09", &[0, 1], &[2]), ("qc05", &[2], &[0, 1])];
-    const RESTART_BACKUPS: &[(&[u32], &str)] = &[(&[0, 1], "qc09"), (&[2], "qc05")];
+        &[("cpu-j", &[0, 1], &[2]), ("cpu-f", &[2], &[0, 1])];
+    const RESTART_BACKUPS: &[(&[u32], &str)] = &[(&[0, 1], "cpu-j"), (&[2], "cpu-f")];
 
     // A restarted primary that stays connected but never reports its
     // restored load (its restore failed: memory refusal, OOM, an unreadable
     // backup) keeps its layers only for its restore window from that restore.
     // Then the stale rule moves them to the nodes still running the network
-    // as before: qc05's warm copy is promoted in place, qc09 is unloaded.
+    // as before: cpu-f's warm copy is promoted in place, cpu-j is unloaded.
     #[tokio::test]
     async fn a_restarted_primary_that_never_reports_its_restore_is_replaced_after_the_grace() {
         const NET: &str = "net";
@@ -56577,18 +56615,18 @@ mod central_backup_tests {
         )
         .await;
         let before = active_layers(&*orchestrator.state.read().await, NET);
-        restart_without_network(&orchestrator, "qc09", NET).await;
+        restart_without_network(&orchestrator, "cpu-j", NET).await;
         orchestrator.rebalance_networks().await;
         {
             let state = orchestrator.state.read().await;
             assert_eq!(active_layers(&state, NET), before, "restored in place");
             assert_eq!(
-                load_of(&state, "qc09", NET)
+                load_of(&state, "cpu-j", NET)
                     .payload_file()
                     .map(|file| file.seq),
                 Some(1)
             );
-            assert!(queued_load(&state, "qc05", NET).is_none());
+            assert!(queued_load(&state, "cpu-f", NET).is_none());
         }
         // Within the window nothing changes.
         orchestrator.rebalance_networks().await;
@@ -56596,7 +56634,7 @@ mod central_backup_tests {
             active_layers(&*orchestrator.state.read().await, NET),
             before
         );
-        // The window passes without a report from qc09.
+        // The window passes without a report from cpu-j.
         let length = restore_window_length(&orchestrator, NET).await;
         set_restore_elapsed(&orchestrator, NET, length + Duration::from_secs(1)).await;
         orchestrator.rebalance_networks().await;
@@ -56607,21 +56645,21 @@ mod central_backup_tests {
                     owners.entry(layer).or_default().push(node.clone());
                 }
             }
-            let qc05 = vec!["qc05".to_owned()];
+            let cpu_f = vec!["cpu-f".to_owned()];
             assert_eq!(
                 owners,
-                BTreeMap::from([(0, qc05.clone()), (1, qc05.clone()), (2, qc05)])
+                BTreeMap::from([(0, cpu_f.clone()), (1, cpu_f.clone()), (2, cpu_f)])
             );
         };
         let promoted = {
             let state = orchestrator.state.read().await;
             one_owner_per_layer(&state);
             assert!(
-                queued_load(&state, "qc09", NET).is_none(),
+                queued_load(&state, "cpu-j", NET).is_none(),
                 "its restore is dropped"
             );
-            assert!(unload_queued(&state, "qc09", NET));
-            let promoted = load_of(&state, "qc05", NET);
+            assert!(unload_queued(&state, "cpu-j", NET));
+            let promoted = load_of(&state, "cpu-f", NET);
             assert_placement_only(&promoted, &[0, 1, 2], &[]);
             assert!(
                 state.primary_restore_since.get(NET).is_none(),
@@ -56629,12 +56667,12 @@ mod central_backup_tests {
             );
             promoted.load_fingerprint().expect("fingerprint")
         };
-        // qc05 applies its promotion and qc09 its unload. qc09, still
+        // cpu-f applies its promotion and cpu-j its unload. cpu-j, still
         // connected, may come back only as a warm copy.
         {
             let mut state = orchestrator.state.write().await;
             state.network_runtime_metrics.get_mut(NET).unwrap().insert(
-                "qc05".to_owned(),
+                "cpu-f".to_owned(),
                 NetworkResources {
                     load_fingerprint: promoted,
                     ..Default::default()
@@ -56645,8 +56683,8 @@ mod central_backup_tests {
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         one_owner_per_layer(&state);
-        assert!(queued_load(&state, "qc05", NET).is_none());
-        if let Some(load) = queued_load(&state, "qc09", NET) {
+        assert!(queued_load(&state, "cpu-f", NET).is_none());
+        if let Some(load) = queued_load(&state, "cpu-j", NET) {
             assert_eq!(load.layers, load.redundant_layers, "warm only");
         }
         drop(state);
@@ -56673,7 +56711,7 @@ mod central_backup_tests {
         )
         .await;
         let before = active_layers(&*orchestrator.state.read().await, NET);
-        rejoin_without_network(&orchestrator, "qc09").await;
+        rejoin_without_network(&orchestrator, "cpu-j").await;
         orchestrator.rebalance_networks().await;
         let opened = {
             let state = orchestrator.state.read().await;
@@ -56683,24 +56721,24 @@ mod central_backup_tests {
             window.since
         };
         for _ in 0..3 {
-            rejoin_without_network(&orchestrator, "qc09").await;
+            rejoin_without_network(&orchestrator, "cpu-j").await;
             orchestrator.rebalance_networks().await;
             let state = orchestrator.state.read().await;
             assert_eq!(active_layers(&state, NET), before, "still in its window");
             let window = &state.primary_restore_since[NET];
-            assert_eq!((window.node_id.as_str(), window.since), ("qc09", opened));
+            assert_eq!((window.node_id.as_str(), window.since), ("cpu-j", opened));
         }
-        // The window from the first restore passes; qc09 rejoins once more.
+        // The window from the first restore passes; cpu-j rejoins once more.
         let length = restore_window_length(&orchestrator, NET).await;
         set_restore_elapsed(&orchestrator, NET, length + Duration::from_secs(1)).await;
-        rejoin_without_network(&orchestrator, "qc09").await;
+        rejoin_without_network(&orchestrator, "cpu-j").await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         let after = active_layers(&state, NET);
-        assert!(!after.contains_key("qc09"), "qc09 is stale: {after:?}");
-        assert_eq!(after.get("qc05"), Some(&vec![0, 1, 2]));
-        // Still connected, qc09 may come back only as a warm copy.
-        if let Some(load) = queued_load(&state, "qc09", NET) {
+        assert!(!after.contains_key("cpu-j"), "cpu-j is stale: {after:?}");
+        assert_eq!(after.get("cpu-f"), Some(&vec![0, 1, 2]));
+        // Still connected, cpu-j may come back only as a warm copy.
+        if let Some(load) = queued_load(&state, "cpu-j", NET) {
             assert_eq!(load.layers, load.redundant_layers, "warm only");
         }
         drop(state);
@@ -56712,9 +56750,9 @@ mod central_backup_tests {
     fn a_restore_window_follows_the_measured_restore_rate() {
         let grace = Duration::from_secs(60);
         let window = |bytes| primary_restore_window(bytes, grace, Duration::ZERO).as_secs();
-        assert_eq!(window(2_930_000_000), 487, "shared L1 from qc00");
-        assert_eq!(window(1_850_000_000), 352, "shared L0+L2 from qc02");
-        assert_eq!(window(1_400_000_000), 295, "banc or tenant from sm01");
+        assert_eq!(window(2_930_000_000), 487, "shared L1 from cpu-a");
+        assert_eq!(window(1_850_000_000), 352, "shared L0+L2 from cpu-c");
+        assert_eq!(window(1_400_000_000), 295, "banc or tenant from gpu-b");
         assert_eq!(window(0), 120);
         // The load grace and the operator floor only lengthen it.
         let long_grace = Duration::from_secs(600);
@@ -56781,12 +56819,12 @@ mod central_backup_tests {
     #[test]
     fn payload_fetch_attempts_outlive_their_streams() {
         let gate = LoadPayloadGate::new(1);
-        let key = ("qc09".to_owned(), "net".to_owned());
-        let first = gate.track("qc09", "net", 7);
+        let key = ("cpu-j".to_owned(), "net".to_owned());
+        let first = gate.track("cpu-j", "net", 7);
         first.progressed();
         first.delivered();
         drop(first);
-        drop(gate.track("qc09", "net", 7));
+        drop(gate.track("cpu-j", "net", 7));
         let attempts = gate.fetch_attempts().remove(&key).expect("remembered");
         assert_eq!(
             attempts
@@ -56797,7 +56835,7 @@ mod central_backup_tests {
         );
         assert!(attempts[0].started <= attempts[1].started);
         for _ in 0..PAYLOAD_FETCH_ATTEMPTS_KEPT {
-            drop(gate.track("qc09", "net", 8));
+            drop(gate.track("cpu-j", "net", 8));
         }
         let attempts = gate.fetch_attempts().remove(&key).expect("remembered");
         assert_eq!(attempts.len(), PAYLOAD_FETCH_ATTEMPTS_KEPT);
@@ -56824,11 +56862,11 @@ mod central_backup_tests {
         )
         .await;
         let before = active_layers(&*orchestrator.state.read().await, NET);
-        restart_without_network(&orchestrator, "qc09", NET).await;
+        restart_without_network(&orchestrator, "cpu-j", NET).await;
         orchestrator.rebalance_networks().await;
         {
             let state = orchestrator.state.read().await;
-            let restore = load_of(&state, "qc09", NET);
+            let restore = load_of(&state, "cpu-j", NET);
             assert_eq!(restore.payload_file().map(|file| file.bytes), Some(BYTES));
             assert_eq!(state.primary_restore_since[NET].restore_bytes, BYTES);
         }
@@ -56868,12 +56906,12 @@ mod central_backup_tests {
             )
             .await;
             let before = active_layers(&*orchestrator.state.read().await, NET);
-            restart_without_network(&orchestrator, "qc09", NET).await;
+            restart_without_network(&orchestrator, "cpu-j", NET).await;
             orchestrator.rebalance_networks().await;
             let length = restore_window_length(&orchestrator, NET).await;
             let cap = length.saturating_mul(PRIMARY_RESTORE_FETCH_CAP);
             let gate = &orchestrator.load_payload_gate;
-            let fetch = gate.track("qc09", if restore_fetch { NET } else { "other" }, 1);
+            let fetch = gate.track("cpu-j", if restore_fetch { NET } else { "other" }, 1);
             let second = Duration::from_secs(1);
             // The other network's stream defers nothing past the window.
             let deferred = if restore_fetch {
@@ -56915,10 +56953,10 @@ mod central_backup_tests {
         )
         .await;
         let before = active_layers(&*orchestrator.state.read().await, NET);
-        restart_without_network(&orchestrator, "qc09", NET).await;
+        restart_without_network(&orchestrator, "cpu-j", NET).await;
         orchestrator.rebalance_networks().await;
         let length = restore_window_length(&orchestrator, NET).await;
-        let fetch = orchestrator.load_payload_gate.track("qc09", NET, 1);
+        let fetch = orchestrator.load_payload_gate.track("cpu-j", NET, 1);
         // Its last frame, 100 s before the window ends.
         let last_frame = length - Duration::from_secs(100);
         set_restore_elapsed(&orchestrator, NET, last_frame).await;
@@ -56961,7 +56999,7 @@ mod central_backup_tests {
             length + Duration::from_secs(1),
             cap + Duration::from_secs(1),
         ] {
-            heartbeat_pass_at(&orchestrator, NET, "qc09", elapsed).await;
+            heartbeat_pass_at(&orchestrator, NET, "cpu-j", elapsed).await;
             assert_restoring_in_place(&orchestrator, NET, &before, &format!("{elapsed:?}")).await;
         }
         {
@@ -56975,8 +57013,8 @@ mod central_backup_tests {
             .write()
             .await
             .pending_commands
-            .remove("qc09");
-        heartbeat_pass_at(&orchestrator, NET, "qc09", cap + Duration::from_secs(2)).await;
+            .remove("cpu-j");
+        heartbeat_pass_at(&orchestrator, NET, "cpu-j", cap + Duration::from_secs(2)).await;
         assert_primary_replaced(&orchestrator, NET).await;
         let _ = std::fs::remove_dir_all(root);
     }
@@ -57002,28 +57040,28 @@ mod central_backup_tests {
         }
         for secs in [269, 271, 400, 533] {
             let elapsed = Duration::from_secs(secs);
-            heartbeat_pass_at(&orchestrator, NET, "qc09", elapsed).await;
+            heartbeat_pass_at(&orchestrator, NET, "cpu-j", elapsed).await;
             assert_restoring_in_place(&orchestrator, NET, &before, &format!("{secs} s")).await;
         }
-        // qc09 reports the restored network.
+        // cpu-j reports the restored network.
         {
             let mut state = orchestrator.state.write().await;
-            let fingerprint = load_of(&state, "qc09", NET)
+            let fingerprint = load_of(&state, "cpu-j", NET)
                 .load_fingerprint()
                 .expect("fingerprint");
-            state.nodes.get_mut("qc09").unwrap().active_networks = vec![NET.to_owned()];
+            state.nodes.get_mut("cpu-j").unwrap().active_networks = vec![NET.to_owned()];
             state
                 .network_runtime_metrics
                 .entry(NET.to_owned())
                 .or_default()
                 .insert(
-                    "qc09".to_owned(),
+                    "cpu-j".to_owned(),
                     NetworkResources {
                         load_fingerprint: fingerprint,
                         ..Default::default()
                     },
                 );
-            state.pending_commands.remove("qc09");
+            state.pending_commands.remove("cpu-j");
         }
         orchestrator.rebalance_networks().await;
         assert_restoring_in_place(&orchestrator, NET, &before, "reported").await;
@@ -57050,15 +57088,15 @@ mod central_backup_tests {
         .await;
         let length = restore_window_length(&orchestrator, NET).await;
         set_restore_elapsed(&orchestrator, NET, Duration::from_secs(100)).await;
-        let retry = fetch_restore(&orchestrator, "qc09", NET, false).await;
-        heartbeat_pass_at(&orchestrator, NET, "qc09", Duration::from_secs(100)).await;
+        let retry = fetch_restore(&orchestrator, "cpu-j", NET, false).await;
+        heartbeat_pass_at(&orchestrator, NET, "cpu-j", Duration::from_secs(100)).await;
         assert_restoring_in_place(&orchestrator, NET, &before, "within the window").await;
         assert!(orchestrator.state.read().await.primary_restore_since[NET].restore_failed);
         // The retry is taken whole too: the failure is not forgotten.
         retry.progressed();
         retry.delivered();
         drop(retry);
-        heartbeat_pass_at(&orchestrator, NET, "qc09", length + Duration::from_secs(1)).await;
+        heartbeat_pass_at(&orchestrator, NET, "cpu-j", length + Duration::from_secs(1)).await;
         assert_primary_replaced(&orchestrator, NET).await;
         let _ = std::fs::remove_dir_all(root);
     }
@@ -57084,12 +57122,12 @@ mod central_backup_tests {
             let since = orchestrator.state.read().await.primary_restore_since[NET].since;
             let length = restore_window_length(&orchestrator, NET).await;
             set_restore_elapsed(&orchestrator, NET, Duration::from_secs(120)).await;
-            join_without_network(&orchestrator, "qc09").await;
+            join_without_network(&orchestrator, "cpu-j").await;
             if case != "crash loop" {
-                heartbeat_without_network(&orchestrator, "qc09").await;
+                heartbeat_without_network(&orchestrator, "cpu-j").await;
             }
             let refetch = if case == "restart" {
-                Some(fetch_restore(&orchestrator, "qc09", NET, false).await)
+                Some(fetch_restore(&orchestrator, "cpu-j", NET, false).await)
             } else {
                 None
             };
@@ -57102,9 +57140,9 @@ mod central_backup_tests {
             );
             set_restore_elapsed(&orchestrator, NET, length + Duration::from_secs(1)).await;
             if case == "crash loop" {
-                join_without_network(&orchestrator, "qc09").await;
+                join_without_network(&orchestrator, "cpu-j").await;
             } else {
-                heartbeat_without_network(&orchestrator, "qc09").await;
+                heartbeat_without_network(&orchestrator, "cpu-j").await;
             }
             orchestrator.rebalance_networks().await;
             if case == "reconnect" {
@@ -57113,12 +57151,12 @@ mod central_backup_tests {
                 let state = orchestrator.state.read().await;
                 let after = active_layers(&state, NET);
                 assert!(
-                    !after.contains_key("qc09"),
-                    "{case}: qc09 is stale: {after:?}"
+                    !after.contains_key("cpu-j"),
+                    "{case}: cpu-j is stale: {after:?}"
                 );
-                assert_eq!(after.get("qc05"), Some(&vec![0, 1, 2]), "{case}");
-                // Joined again, qc09 may come back only as a warm copy.
-                if let Some(load) = queued_load(&state, "qc09", NET) {
+                assert_eq!(after.get("cpu-f"), Some(&vec![0, 1, 2]), "{case}");
+                // Joined again, cpu-j may come back only as a warm copy.
+                if let Some(load) = queued_load(&state, "cpu-j", NET) {
                     assert_eq!(load.layers, load.redundant_layers, "{case}: warm only");
                 }
             }
@@ -57144,12 +57182,12 @@ mod central_backup_tests {
         let mut elapsed = Duration::from_secs(60);
         while elapsed + Duration::from_secs(100) < import_cap {
             elapsed += Duration::from_secs(100);
-            heartbeat_pass_at(&orchestrator, NET, "qc09", elapsed).await;
+            heartbeat_pass_at(&orchestrator, NET, "cpu-j", elapsed).await;
         }
         heartbeat_pass_at(
             &orchestrator,
             NET,
-            "qc09",
+            "cpu-j",
             import_cap - Duration::from_secs(1),
         )
         .await;
@@ -57157,7 +57195,7 @@ mod central_backup_tests {
         heartbeat_pass_at(
             &orchestrator,
             NET,
-            "qc09",
+            "cpu-j",
             import_cap + Duration::from_secs(1),
         )
         .await;
@@ -57185,8 +57223,8 @@ mod central_backup_tests {
             .write()
             .await
             .inline_only_nodes
-            .insert("qc09".to_owned());
-        restart_without_network(&orchestrator, "qc09", NET).await;
+            .insert("cpu-j".to_owned());
+        restart_without_network(&orchestrator, "cpu-j", NET).await;
         orchestrator.rebalance_networks().await;
         assert_primary_replaced(&orchestrator, NET).await;
         assert!(
@@ -57252,11 +57290,11 @@ mod central_backup_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // Review, item 3: qc09's live layers have different restore points
-    // (layer 1 was promoted on it after qc05's backup and before its own
+    // Review, item 3: cpu-j's live layers have different restore points
+    // (layer 1 was promoted on it after cpu-f's backup and before its own
     // next one). A restore would load one entry and run layer 1 from its
     // replica, which is then never backed up (only a restore point's layers
-    // are authoritative), so qc09 is not restored in place.
+    // are authoritative), so cpu-j is not restored in place.
     #[tokio::test]
     async fn a_primary_whose_live_layers_span_restore_points_is_not_restored_in_place() {
         const NET: &str = "net";
@@ -57265,11 +57303,11 @@ mod central_backup_tests {
             NET,
             3,
             RESTART_PLACEMENT,
-            &[(&[0], "qc09"), (&[1, 2], "qc05")],
+            &[(&[0], "cpu-j"), (&[1, 2], "cpu-f")],
             1,
         )
         .await;
-        restart_without_network(&orchestrator, "qc09", NET).await;
+        restart_without_network(&orchestrator, "cpu-j", NET).await;
         orchestrator.rebalance_networks().await;
         assert_primary_replaced(&orchestrator, NET).await;
         assert!(
@@ -57283,35 +57321,38 @@ mod central_backup_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // Review of 52150b38: qc07 runs layers [0, 1] of a network only workers
-    // run and is planned as a warm copy of [0]; qc06, planned owner of [1],
-    // runs only [0]. Adopting qc07 would stop the only live copy of layer 1,
-    // so it is left running as it is until qc06 runs layer 1.
+    // Review of 52150b38: cpu-h runs layers [0, 1] of a network only workers
+    // run and is planned as a warm copy of [0]; cpu-g, planned owner of [1],
+    // runs only [0]. Adopting cpu-h would stop the only live copy of layer 1,
+    // so it is left running as it is until cpu-g runs layer 1.
     #[tokio::test]
     async fn a_worker_only_node_with_the_only_live_copy_of_a_layer_is_not_adopted() {
         const NET: &str = "brain";
         let root = temp_root("worker-only-last-copy");
         let orchestrator = orchestrator_with_backups(&root).await;
         let placement: &[(&str, &[u32], &[u32])] = &[
-            ("qc05", &[0], &[]),
-            ("qc06", &[1], &[]),
-            ("qc07", &[], &[0]),
+            ("cpu-f", &[0], &[]),
+            ("cpu-g", &[1], &[]),
+            ("cpu-h", &[], &[0]),
         ];
         register_network(
             &orchestrator,
             NET,
             "",
             2,
-            &["qc05", "qc06", "qc07"],
+            &["cpu-f", "cpu-g", "cpu-h"],
             placement,
         )
         .await;
         {
             let mut state = orchestrator.state.write().await;
-            for (index, (node, layers)) in
-                [("qc05", vec![0]), ("qc06", vec![0]), ("qc07", vec![0, 1])]
-                    .into_iter()
-                    .enumerate()
+            for (index, (node, layers)) in [
+                ("cpu-f", vec![0]),
+                ("cpu-g", vec![0]),
+                ("cpu-h", vec![0, 1]),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let status = state.nodes.get_mut(node).unwrap();
                 status.active_networks = vec![NET.to_owned()];
@@ -57336,25 +57377,25 @@ mod central_backup_tests {
         {
             let state = orchestrator.state.read().await;
             let distribution = &state.network_registry[NET].distribution;
-            let qc07 = &distribution["qc07"];
+            let cpu_h = &distribution["cpu-h"];
             assert!(
-                !qc07.backup_layers.is_empty()
-                    && qc07
+                !cpu_h.backup_layers.is_empty()
+                    && cpu_h
                         .layers
                         .iter()
-                        .all(|layer| qc07.backup_layers.contains(layer)),
-                "qc07 is planned as a warm copy"
+                        .all(|layer| cpu_h.backup_layers.contains(layer)),
+                "cpu-h is planned as a warm copy"
             );
-            assert_eq!(distribution["qc06"].layers, vec![1]);
+            assert_eq!(distribution["cpu-g"].layers, vec![1]);
             assert!(
-                queued_load(&state, "qc07", NET).is_none(),
-                "qc07 keeps running layer 1"
+                queued_load(&state, "cpu-h", NET).is_none(),
+                "cpu-h keeps running layer 1"
             );
             let store = state.owner_backups.as_ref().unwrap();
-            assert!(store.record(NET, "qc07").is_none());
-            assert!(store.record(NET, "qc05").is_some(), "qc05 is adopted");
+            assert!(store.record(NET, "cpu-h").is_none());
+            assert!(store.record(NET, "cpu-f").is_some(), "cpu-f is adopted");
         }
-        // Once qc06 runs layer 1, qc07 is adopted (placement-only).
+        // Once cpu-g runs layer 1, cpu-h is adopted (placement-only).
         orchestrator
             .state
             .write()
@@ -57362,17 +57403,17 @@ mod central_backup_tests {
             .network_runtime_metrics
             .get_mut(NET)
             .unwrap()
-            .get_mut("qc06")
+            .get_mut("cpu-g")
             .unwrap()
             .layer_neuron_counts
             .insert(1, 3);
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
-        let load = load_of(&state, "qc07", NET);
+        let load = load_of(&state, "cpu-h", NET);
         assert!(load.config_json.is_empty() && load.payload_file().is_none());
         assert_eq!(load.placement_base(), Some(902), "it keeps its state");
         let store = state.owner_backups.as_ref().unwrap();
-        assert!(store.record(NET, "qc07").is_some());
+        assert!(store.record(NET, "cpu-h").is_some());
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -57380,40 +57421,40 @@ mod central_backup_tests {
     #[test]
     fn reported_layers_need_a_reporting_planned_owner() {
         let assignments = vec![
-            ("qc05".to_owned(), vec![0], vec![]),
-            ("qc06".to_owned(), vec![1], vec![]),
-            ("qc07".to_owned(), vec![], vec![0]),
+            ("cpu-f".to_owned(), vec![0], vec![]),
+            ("cpu-g".to_owned(), vec![1], vec![]),
+            ("cpu-h".to_owned(), vec![], vec![0]),
         ];
         let metrics = |layers: &[u32]| NetworkResources {
             layer_neuron_counts: layers.iter().map(|layer| (*layer, 3)).collect(),
             ..Default::default()
         };
         let mut reported = HashMap::from([
-            ("qc05".to_owned(), metrics(&[0])),
-            ("qc06".to_owned(), metrics(&[0])),
-            ("qc07".to_owned(), metrics(&[0, 1])),
+            ("cpu-f".to_owned(), metrics(&[0])),
+            ("cpu-g".to_owned(), metrics(&[0])),
+            ("cpu-h".to_owned(), metrics(&[0, 1])),
         ]);
         let owned = reported_layers_keep_an_owner(&assignments, Some(&reported));
         assert_eq!(
             owned,
             HashMap::from([
-                ("qc05".to_owned(), true),
-                ("qc06".to_owned(), true),
-                ("qc07".to_owned(), false),
+                ("cpu-f".to_owned(), true),
+                ("cpu-g".to_owned(), true),
+                ("cpu-h".to_owned(), false),
             ])
         );
-        // Once qc06 runs layer 1, qc07 may stop running it live.
-        reported.insert("qc06".to_owned(), metrics(&[0, 1]));
+        // Once cpu-g runs layer 1, cpu-h may stop running it live.
+        reported.insert("cpu-g".to_owned(), metrics(&[0, 1]));
         let owned = reported_layers_keep_an_owner(&assignments, Some(&reported));
         assert!(owned.values().all(|owned| *owned));
         // The e2e case: an owner and a warm copy that both run layer 0.
         let pair = vec![
-            ("qc02".to_owned(), vec![0], vec![]),
-            ("qc03".to_owned(), vec![], vec![0]),
+            ("cpu-c".to_owned(), vec![0], vec![]),
+            ("cpu-d".to_owned(), vec![], vec![0]),
         ];
         let reported = HashMap::from([
-            ("qc02".to_owned(), metrics(&[0])),
-            ("qc03".to_owned(), metrics(&[0])),
+            ("cpu-c".to_owned(), metrics(&[0])),
+            ("cpu-d".to_owned(), metrics(&[0])),
         ]);
         let owned = reported_layers_keep_an_owner(&pair, Some(&reported));
         assert!(owned.values().all(|owned| *owned));
@@ -57423,12 +57464,12 @@ mod central_backup_tests {
     #[test]
     fn payload_fetch_progress_is_kept_per_network() {
         let gate = LoadPayloadGate::new(1);
-        let key = |network_id: &str| ("qc09".to_owned(), network_id.to_owned());
+        let key = |network_id: &str| ("cpu-j".to_owned(), network_id.to_owned());
         let keys =
             |gate: &LoadPayloadGate| gate.fetch_progress().into_keys().collect::<BTreeSet<_>>();
-        let first = gate.track("qc09", "net", 1);
-        let second = gate.track("qc09", "net", 1);
-        let other = gate.track("qc09", "other", 2);
+        let first = gate.track("cpu-j", "net", 1);
+        let second = gate.track("cpu-j", "net", 1);
+        let other = gate.track("cpu-j", "other", 2);
         assert!(gate.fetch_progress().is_empty(), "no frame yet");
         first.progressed();
         assert_eq!(keys(&gate), BTreeSet::from([key("net")]));
@@ -57439,7 +57480,7 @@ mod central_backup_tests {
         // Another network's stream ends; this one's entry stays.
         drop(other);
         assert_eq!(keys(&gate), BTreeSet::from([key("net")]));
-        assert!(gate.progressing_nodes(Duration::MAX).contains("qc09"));
+        assert!(gate.progressing_nodes(Duration::MAX).contains("cpu-j"));
         drop(second);
         assert!(gate.fetch_progress().is_empty());
         assert!(gate.progressing_nodes(Duration::MAX).is_empty());
@@ -57453,24 +57494,24 @@ mod central_backup_tests {
             NET,
             1,
             &[
-                ("tenant-aarnn-qc01", &[], &[0]),
-                ("tenant-aarnn-qc02", &[0], &[]),
+                ("tenant-aarnn-cpu-b", &[], &[0]),
+                ("tenant-aarnn-cpu-c", &[0], &[]),
             ],
-            &[(&[0], "tenant-aarnn-qc02"), (&[0], "tenant-aarnn-qc02")],
+            &[(&[0], "tenant-aarnn-cpu-c"), (&[0], "tenant-aarnn-cpu-c")],
             None,
-            r#"{"tenant-aarnn":{"0":"tenant-aarnn-qc01"}}"#,
+            r#"{"tenant-aarnn":{"0":"tenant-aarnn-cpu-b"}}"#,
             "{}",
         )
         .await;
         let state = orchestrator.state.read().await;
-        let qc01 = load_of(&state, "tenant-aarnn-qc01", NET);
+        let cpu_b = load_of(&state, "tenant-aarnn-cpu-b", NET);
         assert_eq!(
-            qc01.payload_file().map(|file| file.seq),
+            cpu_b.payload_file().map(|file| file.seq),
             Some(2),
             "a warm copy promoted to owner restores from the newest backup"
         );
-        assert_eq!(qc01.redundant_layers, Vec::<u32>::new());
-        assert_placement_only(&load_of(&state, "tenant-aarnn-qc02", NET), &[0], &[0]);
+        assert_eq!(cpu_b.redundant_layers, Vec::<u32>::new());
+        assert_placement_only(&load_of(&state, "tenant-aarnn-cpu-c", NET), &[0], &[0]);
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -57537,9 +57578,9 @@ mod central_backup_tests {
         owners
     }
 
-    // Fix 1, the banc incident of 12 Dec 2026: sm01's warm copy became the
+    // Fix 1, the banc incident of 12 Dec 2026: gpu-b's warm copy became the
     // owner while the cluster was still joining, and its state was backed up
-    // over sm00's learning. A warm copy promoted placement-only is now
+    // over gpu-a's learning. A warm copy promoted placement-only is now
     // authoritative, so the promotion itself must not happen: placement
     // waits for the recorded nodes (B), resumes the recorded placement even
     // for a network known only from its backups (C), and a pure warm copy
@@ -57550,7 +57591,7 @@ mod central_backup_tests {
         const NET: &str = "drosophila_banc_0";
         let root = temp_root("banc-churn");
         let mut catalog = BackupCatalog::new(NET);
-        catalog.record(banc_entry(1, "native-sm00"));
+        catalog.record(banc_entry(1, "native-gpu-a"));
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
         let start = |settle: Duration| {
             let root = root.clone();
@@ -57562,11 +57603,11 @@ mod central_backup_tests {
                 let mut owner = test_record(&[0], &[], 500);
                 owner.backup_seq = Some(1);
                 owner.authoritative = Some(vec![0]);
-                store.set_record(NET, "native-sm00", owner);
+                store.set_record(NET, "native-gpu-a", owner);
                 let mut warm = test_record(&[0], &[0], 501);
                 warm.backup_seq = Some(1);
                 warm.authoritative = Some(Vec::new());
-                store.set_record(NET, "native-sm01", warm);
+                store.set_record(NET, "native-gpu-b", warm);
                 store.desired.insert(NET.to_owned(), banc_desired(1));
                 // No configured network: banc is known from its backups.
                 state.release_startup_placement_hold(settle);
@@ -57575,8 +57616,8 @@ mod central_backup_tests {
             }
         };
 
-        // sm01 joins first: banc is auto-registered with its recorded
-        // placement, and placement waits for sm00.
+        // gpu-b joins first: banc is auto-registered with its recorded
+        // placement, and placement waits for gpu-a.
         let orchestrator = start(Duration::from_secs(60)).await;
         assert!(
             orchestrator
@@ -57584,10 +57625,10 @@ mod central_backup_tests {
                 .read()
                 .await
                 .placement_settle_nodes()
-                .contains("native-sm00")
+                .contains("native-gpu-a")
         );
         orchestrator
-            .join(Request::new(join_running("native-sm01", NET, 501)))
+            .join(Request::new(join_running("native-gpu-b", NET, 501)))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
@@ -57598,14 +57639,14 @@ mod central_backup_tests {
                 "no pass before settle"
             );
             let distribution = &state.network_registry[NET].distribution;
-            assert_eq!(distribution["native-sm00"].layers, vec![0]);
-            assert!(distribution["native-sm01"].layers.is_empty());
+            assert_eq!(distribution["native-gpu-a"].layers, vec![0]);
+            assert!(distribution["native-gpu-b"].layers.is_empty());
         }
         assert!(backup_owners(&orchestrator).await.is_empty());
-        // sm00 joins: the recorded placement is kept, nothing reloads, and
-        // only sm00 is ever backed up.
+        // gpu-a joins: the recorded placement is kept, nothing reloads, and
+        // only gpu-a is ever backed up.
         orchestrator
-            .join(Request::new(join_running("native-sm00", NET, 500)))
+            .join(Request::new(join_running("native-gpu-a", NET, 500)))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
@@ -57613,29 +57654,29 @@ mod central_backup_tests {
             let state = orchestrator.state.read().await;
             assert!(queued_nodes(&state, NET).is_empty(), "both run their loads");
             let distribution = &state.network_registry[NET].distribution;
-            assert_eq!(distribution["native-sm00"].layers, vec![0]);
-            assert!(distribution["native-sm01"].layers.is_empty());
-            assert_eq!(distribution["native-sm01"].backup_layers, vec![0]);
+            assert_eq!(distribution["native-gpu-a"].layers, vec![0]);
+            assert!(distribution["native-gpu-b"].layers.is_empty());
+            assert_eq!(distribution["native-gpu-b"].backup_layers, vec![0]);
         }
         assert_eq!(
             backup_owners(&orchestrator).await,
-            vec![("native-sm00".to_owned(), vec![0])]
+            vec![("native-gpu-a".to_owned(), vec![0])]
         );
 
-        // sm00 never comes back: after the window sm01 owns layer 0, but
-        // restored from sm00's restore point, not from its warm copy.
+        // gpu-a never comes back: after the window gpu-b owns layer 0, but
+        // restored from gpu-a's restore point, not from its warm copy.
         let orchestrator = start(Duration::from_millis(1)).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
         orchestrator
-            .join(Request::new(join_running("native-sm01", NET, 501)))
+            .join(Request::new(join_running("native-gpu-b", NET, 501)))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
-        let sm01 = load_of(&state, "native-sm01", NET);
-        assert_eq!(sm01.payload_file().map(|file| file.seq), Some(1));
+        let gpu_b = load_of(&state, "native-gpu-b", NET);
+        assert_eq!(gpu_b.payload_file().map(|file| file.seq), Some(1));
         assert_eq!(
-            (sm01.layers.clone(), sm01.redundant_layers.clone()),
+            (gpu_b.layers.clone(), gpu_b.redundant_layers.clone()),
             (vec![0], Vec::new())
         );
         drop(state);
@@ -57662,24 +57703,24 @@ mod central_backup_tests {
             let root = temp_root("preload-only");
             if backed_up {
                 let mut catalog = BackupCatalog::new(NET);
-                catalog.record(banc_entry(1, "qc00"));
+                catalog.record(banc_entry(1, "cpu-a"));
                 crate::central_backup::save_catalog(&root, &catalog).unwrap();
             }
             let orchestrator = orchestrator_with_backups(&root).await;
             {
                 let mut state = orchestrator.state.write().await;
                 state.nodes.insert(
-                    "qc01".to_owned(),
+                    "cpu-b".to_owned(),
                     NodeStatus {
-                        node_id: "qc01".to_owned(),
-                        address: "qc01:50051".to_owned(),
+                        node_id: "cpu-b".to_owned(),
+                        address: "cpu-b:50051".to_owned(),
                         resources: Some(Resources::default()),
                         ..Default::default()
                     },
                 );
                 state
                     .last_heartbeat
-                    .insert("qc01".to_owned(), std::time::Instant::now());
+                    .insert("cpu-b".to_owned(), std::time::Instant::now());
                 state.network_registry.insert(
                     NET.to_owned(),
                     NetworkStatus {
@@ -57698,14 +57739,14 @@ mod central_backup_tests {
             orchestrator.rebalance_networks().await;
             let state = orchestrator.state.read().await;
             if backed_up {
-                let load = load_of(&state, "qc01", NET);
+                let load = load_of(&state, "cpu-b", NET);
                 assert_eq!(
                     load.payload_file().map(|file| file.seq),
                     Some(1),
                     "restored from the owner backup"
                 );
                 assert_eq!(
-                    state.network_registry[NET].distribution["qc01"].layers,
+                    state.network_registry[NET].distribution["cpu-b"].layers,
                     vec![0]
                 );
             } else {
@@ -57721,7 +57762,7 @@ mod central_backup_tests {
     }
 
     // drosophila_banc_0 is not in the startup spec: it is registered when
-    // sm00's worker joins. Its pin and its forced restore (an import of the
+    // gpu-a's worker joins. Its pin and its forced restore (an import of the
     // rescue file) are accepted at startup from its owner backups, and
     // honoured once its nodes join.
     #[tokio::test]
@@ -57729,11 +57770,11 @@ mod central_backup_tests {
         const NET: &str = "drosophila_banc_0";
         let root = temp_root("catalog-only");
         let mut catalog = BackupCatalog::new(NET);
-        // The incident's backup: sm01's promoted warm copy.
-        catalog.record(banc_entry(1, "native-sm01"));
+        // The incident's backup: gpu-b's promoted warm copy.
+        catalog.record(banc_entry(1, "native-gpu-b"));
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
         std::fs::create_dir_all(root.join("imports")).unwrap();
-        let rescue = root.join("imports/rescue-banc-sm00.snapshot.json");
+        let rescue = root.join("imports/rescue-banc-gpu-a.snapshot.json");
         std::fs::write(&rescue, layered_snapshot(1)).unwrap();
         let sha256 = crate::central_backup::digest_file(&rescue).unwrap().1;
         let orchestrator = orchestrator_with_backups(&root).await;
@@ -57751,7 +57792,7 @@ mod central_backup_tests {
                 .keys()
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            let mut pins = LayerPins::parse(r#"{"drosophila_banc_0":{"0":"native-sm00"}}"#)
+            let mut pins = LayerPins::parse(r#"{"drosophila_banc_0":{"0":"native-gpu-a"}}"#)
                 .expect("valid pins");
             pins.validate(&configured, &backed_up);
             assert!(pins.for_network(NET).is_some(), "deferred, not dropped");
@@ -57759,58 +57800,58 @@ mod central_backup_tests {
             let store = state.owner_backups.as_mut().unwrap();
             store.set_force_restores(
                 crate::central_backup::ForceRestores::parse(&format!(
-                    r#"{{"drosophila_banc_0":{{"native-sm00":{{"import":"imports/rescue-banc-sm00.snapshot.json","layers":[0],"source_node":"native-sm00","sha256":"{sha256}"}}}}}}"#
+                    r#"{{"drosophila_banc_0":{{"native-gpu-a":{{"import":"imports/rescue-banc-gpu-a.snapshot.json","layers":[0],"source_node":"native-gpu-a","sha256":"{sha256}"}}}}}}"#
                 ))
                 .unwrap(),
                 &configured.keys().cloned().collect(),
                 2_000_000,
             );
-            assert_eq!(store.force_restores[NET]["native-sm00"].seq, 2);
+            assert_eq!(store.force_restores[NET]["native-gpu-a"].seq, 2);
             assert_eq!(store.catalogs[NET].layer_count(), 1);
             let mut owner = test_record(&[0], &[], 501);
             owner.backup_seq = Some(1);
-            store.set_record(NET, "native-sm01", owner);
+            store.set_record(NET, "native-gpu-b", owner);
             let mut warm = test_record(&[0], &[0], 500);
             warm.backup_seq = Some(1);
-            store.set_record(NET, "native-sm00", warm);
+            store.set_record(NET, "native-gpu-a", warm);
             store.desired.insert(NET.to_owned(), banc_desired(6));
             state.release_startup_placement_hold(Duration::from_secs(60));
-            assert!(state.placement_settle_nodes().contains("native-sm00"));
+            assert!(state.placement_settle_nodes().contains("native-gpu-a"));
         }
         orchestrator
-            .join(Request::new(join_running("native-sm01", NET, 501)))
+            .join(Request::new(join_running("native-gpu-b", NET, 501)))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
         assert!(queued_nodes(&*orchestrator.state.read().await, NET).is_empty());
         orchestrator
-            .join(Request::new(join_running("native-sm00", NET, 500)))
+            .join(Request::new(join_running("native-gpu-a", NET, 500)))
             .await
             .expect("joined");
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         assert_eq!(state.network_registry[NET].num_layers, 1);
         let distribution = &state.network_registry[NET].distribution;
-        assert_eq!(distribution["native-sm00"].layers, vec![0]);
-        assert_eq!(distribution["native-sm01"].backup_layers, vec![0]);
-        let sm00 = load_of(&state, "native-sm00", NET);
-        assert_eq!(sm00.payload_file().map(|file| file.seq), Some(2));
+        assert_eq!(distribution["native-gpu-a"].layers, vec![0]);
+        assert_eq!(distribution["native-gpu-b"].backup_layers, vec![0]);
+        let gpu_a = load_of(&state, "native-gpu-a", NET);
+        assert_eq!(gpu_a.payload_file().map(|file| file.seq), Some(2));
         assert_eq!(
-            (sm00.layers.clone(), sm00.redundant_layers.clone()),
+            (gpu_a.layers.clone(), gpu_a.redundant_layers.clone()),
             (vec![0], Vec::new())
         );
-        assert_eq!(sm00.desired_aarnn_depth, 6);
-        assert_placement_only(&load_of(&state, "native-sm01", NET), &[0], &[0]);
-        let forced = sm00.load_fingerprint().expect("fingerprint");
+        assert_eq!(gpu_a.desired_aarnn_depth, 6);
+        assert_placement_only(&load_of(&state, "native-gpu-b", NET), &[0], &[0]);
+        let forced = gpu_a.load_fingerprint().expect("fingerprint");
         drop(state);
-        report_load(&orchestrator, "native-sm00", NET, forced).await;
-        wait_for_catalog_forced(&root, NET, "native-sm00", 2).await;
+        report_load(&orchestrator, "native-gpu-a", NET, forced).await;
+        wait_for_catalog_forced(&root, NET, "native-gpu-a", 2).await;
         let written = crate::central_backup::load_catalog(&root, NET)
             .unwrap()
             .unwrap();
         assert_eq!(
             written
-                .forced_import_applied("native-sm00", &sha256)
+                .forced_import_applied("native-gpu-a", &sha256)
                 .map(|applied| applied.seq),
             Some(2)
         );
@@ -57829,8 +57870,8 @@ mod central_backup_tests {
             "net",
             &layered_snapshot(2),
             2,
-            &["qc02", "qc03"],
-            &[("qc02", &[0, 1], &[])],
+            &["cpu-c", "cpu-d"],
+            &[("cpu-c", &[0, 1], &[])],
         )
         .await;
         orchestrator.rebalance_networks().await;
@@ -57838,19 +57879,19 @@ mod central_backup_tests {
         let state = orchestrator.state.read().await;
         assert_eq!(
             active_layers(&state, "net"),
-            BTreeMap::from([("qc02".to_owned(), vec![0, 1])]),
+            BTreeMap::from([("cpu-c".to_owned(), vec![0, 1])]),
             "owners stay"
         );
         assert!(
-            !state.network_registry["net"].distribution["qc03"]
+            !state.network_registry["net"].distribution["cpu-d"]
                 .backup_layers
                 .is_empty()
         );
         assert_eq!(
             state.spread_alerts.get("net"),
             Some(&(
-                vec!["qc02".to_owned()],
-                vec!["qc02".to_owned(), "qc03".to_owned()]
+                vec!["cpu-c".to_owned()],
+                vec!["cpu-c".to_owned(), "cpu-d".to_owned()]
             ))
         );
         drop(state);
@@ -57865,7 +57906,7 @@ mod central_backup_tests {
         let orchestrator = orchestrator_with_backups(&root).await;
         // No payload; only layer 0 has a backup.
         let mut catalog = BackupCatalog::new("net");
-        catalog.record(banc_entry(1, "qc02"));
+        catalog.record(banc_entry(1, "cpu-c"));
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
         orchestrator
             .state
@@ -57881,8 +57922,8 @@ mod central_backup_tests {
             "net",
             "",
             2,
-            &["qc02", "qc03"],
-            &[("qc02", &[0], &[1]), ("qc03", &[1], &[0])],
+            &["cpu-c", "cpu-d"],
+            &[("cpu-c", &[0], &[1]), ("cpu-d", &[1], &[0])],
         )
         .await;
         register_network(
@@ -57890,8 +57931,8 @@ mod central_backup_tests {
             "bare",
             "",
             1,
-            &["qc02"],
-            &[("qc02", &[0], &[])],
+            &["cpu-c"],
+            &[("cpu-c", &[0], &[])],
         )
         .await;
         let alerts = |state: &NodeState| {
@@ -57906,18 +57947,18 @@ mod central_backup_tests {
             )
         };
         let expected = (
-            HashSet::from([("net".to_owned(), "qc03".to_owned())]),
+            HashSet::from([("net".to_owned(), "cpu-d".to_owned())]),
             BTreeSet::from(["bare".to_owned()]),
         );
         orchestrator.rebalance_networks().await;
         assert_eq!(alerts(&*orchestrator.state.read().await), expected);
-        assert!(queued_load(&*orchestrator.state.read().await, "qc03", "net").is_none());
+        assert!(queued_load(&*orchestrator.state.read().await, "cpu-d", "net").is_none());
         orchestrator.rebalance_networks().await;
         assert_eq!(alerts(&*orchestrator.state.read().await), expected);
-        // A backup of layer 1 appears: qc03 is restored, its alert ends.
+        // A backup of layer 1 appears: cpu-d is restored, its alert ends.
         {
             let mut state = orchestrator.state.write().await;
-            let mut entry = banc_entry(2, "qc03");
+            let mut entry = banc_entry(2, "cpu-d");
             entry.layers = vec![1];
             entry.file = crate::central_backup::backup_file_name(2, &[1]);
             state
@@ -57933,7 +57974,7 @@ mod central_backup_tests {
         let state = orchestrator.state.read().await;
         assert!(alerts(&state).0.is_empty());
         assert_eq!(
-            load_of(&state, "qc03", "net")
+            load_of(&state, "cpu-d", "net")
                 .payload_file()
                 .map(|file| file.seq),
             Some(2)
@@ -57959,30 +58000,30 @@ mod central_backup_tests {
         )
         .export_network_json()
         .expect("snapshot");
-        register_network(&orchestrator, "solo", &payload, 1, &["qc02"], &[]).await;
+        register_network(&orchestrator, "solo", &payload, 1, &["cpu-c"], &[]).await;
         orchestrator.state.write().await.layer_pins =
-            LayerPins::parse(r#"{"solo":{"0":"qc09"}}"#).expect("valid pins");
+            LayerPins::parse(r#"{"solo":{"0":"cpu-j"}}"#).expect("valid pins");
         orchestrator.rebalance_networks().await;
         {
             let state = orchestrator.state.read().await;
             assert_eq!(
                 state.layer_pin_alerts,
-                BTreeSet::from([("solo".to_owned(), 0, "qc09".to_owned())])
+                BTreeSet::from([("solo".to_owned(), 0, "cpu-j".to_owned())])
             );
             assert!(
                 state.network_registry["solo"]
                     .distribution
-                    .contains_key("qc02")
+                    .contains_key("cpu-c")
             );
         }
-        register_network(&orchestrator, "solo", &payload, 1, &["qc02", "qc09"], &[]).await;
+        register_network(&orchestrator, "solo", &payload, 1, &["cpu-c", "cpu-j"], &[]).await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         assert!(state.layer_pin_alerts.is_empty());
         assert!(
             state.network_registry["solo"]
                 .distribution
-                .contains_key("qc09")
+                .contains_key("cpu-j")
         );
         drop(state);
         let _ = std::fs::remove_dir_all(root);
@@ -58012,7 +58053,7 @@ mod central_backup_tests {
             );
         orchestrator
             .join(Request::new(JoinRequest {
-                node_id: "qc02".to_owned(),
+                node_id: "cpu-c".to_owned(),
                 address: "127.0.0.1:65534".to_owned(),
                 resources: Some(Resources::default()),
                 network_resources: HashMap::from([(
@@ -58047,8 +58088,8 @@ mod central_backup_tests {
             "net",
             &payload,
             1,
-            &["qc02", "qc03"],
-            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+            &["cpu-c", "cpu-d"],
+            &[("cpu-c", &[0], &[]), ("cpu-d", &[], &[0])],
         )
         .await;
         orchestrator
@@ -58061,7 +58102,7 @@ mod central_backup_tests {
             .backup_worst_age_ms = 1234;
         let response = orchestrator
             .heartbeat(Request::new(HeartbeatRequest {
-                node_id: "qc03".to_owned(),
+                node_id: "cpu-d".to_owned(),
                 load_payload_fetch: true,
                 ..Default::default()
             }))

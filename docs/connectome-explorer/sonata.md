@@ -402,7 +402,7 @@ The body is `{"error", "sonata": {...}}`, with the server path removed.
 
 ### Public examples (all round-trip identically: `snapshot_diff` and `export_diff` empty)
 
-Downloaded to an isolated directory outside the repository and never committed. Round trip at depth 3 / morph 1 on qc01.
+Downloaded to an isolated directory outside the repository and never committed. Round trip at depth 3 / morph 1 on cpu-b.
 
 | Dataset | Nodes | Edge rows | Sensory | Hidden | Synapses | Morphologies | Snapshot |
 |---|---|---|---|---|---|---|---|
@@ -429,7 +429,7 @@ Downloaded to an isolated directory outside the repository and never committed. 
   - the fixture network spikes in 400 driven steps, then survives export and re-import into a second runner field by field;
   - in the body-bound hexapod network, driving a single foot channel produces hidden spikes.
 
-### MaleCNS v1.0 (OBI NEURON circuit, CC BY 4.0, local copy on qc01)
+### MaleCNS v1.0 (OBI NEURON circuit, CC BY 4.0, local copy on cpu-b)
 
 **`inspect`** (0.35 s) matches OBI's `circuit-metrics_nrn.json` exactly:
 
@@ -500,7 +500,7 @@ With `--inputs MBON` each cell gets a stimulus channel (97 sensory).
 10. **Cost model calibration.**
     - `fidelity::estimate` is calibrated on two circuits on one loaded x86 laptop.
     - Morphology evolution cost is charged as an amortised average, but it really arrives in multi-second bursts. A real-time loop sees the bursts.
-    - Recalibrate on Pi 5 (dpslot) and Centriq workers.
+    - Recalibrate on Pi 5 (pi-x) and Centriq workers.
 11. **AIS variants in MaleCNS templates.**
     - The four templates `fly_ais_stub`, `_d2`, `_d4`, `_d8` differ only in the AIS diameter set inside `replace_axon` (`D1 = D2 = 1/2/4/8`).
     - That diameter is kept verbatim in the hoc source but not parsed into a parameter.

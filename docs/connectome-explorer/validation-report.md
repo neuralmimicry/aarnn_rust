@@ -47,14 +47,14 @@ Host: x86_64 Linux, 16 cores, Rust 1.92.0 (pinned). Branch `connectome-explorer`
 |---|---|---|
 | G2 salamander crawler | learned-state reduction 96 → 94 hidden (two redundant touch relays); 30 s walk unchanged (0.84 m against 0.85 m net) | g2-salamander.md |
 | VX-001 Drosophila, tier 1 | GNAT candidates 143 → 139 hidden; depth unchanged. Foraging over 4 runs each (48 releases): A 18, B 17, the neuromodulated original 17 (p ≥ 0.79). Function is preserved, not improved | drosophila.md, section 3 |
-| VX-001 neuromodulation, tier 1, 63 seeds | **Mean reach: no difference.** Seeds 0-26: 123/324 against 114/324, CMH p 0.51. **Reliability: confirmed in a pre-registered replicate.** Without neuromodulation a run collapses (at most 1 of 12 releases reached) far more often. Seeds 27-46: 6 discordant pairs against 0, one-sided exact McNemar p 0.016. Brown-Forsythe p 0.0007. Extensions on sm00, qc03 and sm01 (seeds 47-62): 9 against 0; pooled secondary, seeds 27-62: 15 against 0, p 0.00003. Over seeds 0-62: 25 of 63 runs collapsed without neuromodulation, 2 of 63 with it | drosophila.md, "Confirmatory replicate" |
+| VX-001 neuromodulation, tier 1, 63 seeds | **Mean reach: no difference.** Seeds 0-26: 123/324 against 114/324, CMH p 0.51. **Reliability: confirmed in a pre-registered replicate.** Without neuromodulation a run collapses (at most 1 of 12 releases reached) far more often. Seeds 27-46: 6 discordant pairs against 0, one-sided exact McNemar p 0.016. Brown-Forsythe p 0.0007. Extensions on gpu-a, cpu-d and gpu-b (seeds 47-62): 9 against 0; pooled secondary, seeds 27-62: 15 against 0, p 0.00003. Over seeds 0-62: 25 of 63 runs collapsed without neuromodulation, 2 of 63 with it | drosophila.md, "Confirmatory replicate" |
 | VX-001 GNAT candidate C, tier 1, 28 seeds | **Reliability kept, in a pre-registered test.** Candidate C (139 hidden cells, reduced from the true trained state) collapsed in 0 of 28 runs, against 12 of 28 for the same seeds without neuromodulation. Seeds 27-38: 5 discordant pairs against 0, one-sided exact McNemar p 0.031. Extension, 16 seeds: 7 against 0, p 0.0078. The neuromodulated original also collapsed in 0 of 28. Mean reach does not differ from the original (pooled 134/336 against 120/336, CMH p 0.30) | drosophila.md, "Candidate C keeps the protection against collapse" |
 
 ## Slurm and cross-architecture reproducibility (swarmhpc cluster, 27 Nov 2026)
 
-Commit `3fc8b1d`. `aarnn-explorer` was built as Slurm jobs on qc00 (aarch64, Ubuntu 24.04, 7 min) and sm00 (x86_64, Ubuntu 26.04, 5 min). Four stored VX-001 worker jobs were then submitted with the explorer's own `slurm submit`, each pinned with `--sbatch-arg=--nodelist=...` and given `--worker-exe`. Each job ran once on an aarch64 node (qc02, qc03) and once on an x86_64 node (sm00, sm01), as 8 Slurm jobs, 4 CPUs each.
+Commit `3fc8b1d`. `aarnn-explorer` was built as Slurm jobs on cpu-a (aarch64, Ubuntu 24.04, 7 min) and gpu-a (x86_64, Ubuntu 26.04, 5 min). Four stored VX-001 worker jobs were then submitted with the explorer's own `slurm submit`, each pinned with `--sbatch-arg=--nodelist=...` and given `--worker-exe`. Each job ran once on an aarch64 node (cpu-c, cpu-d) and once on an x86_64 node (gpu-a, gpu-b), as 8 Slurm jobs, 4 CPUs each.
 
-| Job | Leaves compared | qc (aarch64) | sm (x86_64) | Wall time on a node |
+| Job | Leaves compared | cpu-x (aarch64) | gpu-x (x86_64) | Wall time on a node |
 |---|---|---|---|---|
 | intact evaluation, 11-task learned contract | 2 723 | identical | identical | 88-102 s |
 | lowered candidate (2 cells removed) | 2 877 | identical | identical | 88-102 s |
@@ -70,30 +70,30 @@ Harness: `target/qa/cluster/cluster_test.py`; report: `target/qa/cluster/report.
 **Build.** Production release `0.1.43~dev.373.b9647b7`, as deployed to the native workers the same morning.
 
 **Isolation.** The test cluster shared the production hosts but nothing else:
-- its own orchestrator on sm00:51151 (brain `cluster-test`), with the discovery beacon disabled;
+- its own orchestrator on gpu-a:51151 (brain `cluster-test`), with the discovery beacon disabled;
 - workers on port 51152, each given the orchestrator explicitly;
 - a per-run management token, kept in 0600 files;
 - the management endpoint off (`NM_MANAGEMENT_ENABLED=0`), as in production templates without TLS;
 - workers placed only on nodes Gail training cannot use, so Gail job 4503 ran throughout.
 
 **Topology.**
-- Native workers: sm01 (x86_64) and qc02 (aarch64).
-- Slurm workers: qc00 and qc04 (aarch64, `sbatch` jobs).
+- Native workers: gpu-b (x86_64) and cpu-c (aarch64).
+- Slurm workers: cpu-a and cpu-e (aarch64, `sbatch` jobs).
 
 **Networks.** Four ran at once: the neuromodulated fly, candidate B, the reduced salamander, and a synthetic 5-layer network that asked for 4 shards.
 
 | Phase | Result |
 |---|---|
 | Membership | all four workers joined in 10 s |
-| Placement | every network placed at once. The synthetic network was sharded across a native and a Slurm worker (sm01: layers 0, 2, 3; qc00: layers 1, 4), with hot backups on qc04 and qc02. Each single-layer network ran on sm01 with a hot backup on qc02 |
-| Failover | cancelling qc00's Slurm job moved its layers within 20 s: qc02 was promoted from backup (layers 1, 2, 4) and sm01 kept 0 and 3 |
+| Placement | every network placed at once. The synthetic network was sharded across a native and a Slurm worker (gpu-b: layers 0, 2, 3; cpu-a: layers 1, 4), with hot backups on cpu-e and cpu-c. Each single-layer network ran on gpu-b with a hot backup on cpu-c |
+| Failover | cancelling cpu-a's Slurm job moved its layers within 20 s: cpu-c was promoted from backup (layers 1, 2, 4) and gpu-b kept 0 and 3 |
 | Rejoin | the resubmitted Slurm worker rejoined in 10 s |
 | Production unchanged | the production `aarnn-node` services on all four hosts had the same PIDs before and after; nothing was left behind |
 
 Defects found:
 
 1. **Single-layer networks have no sensory or output stage owner.**
-   - On both the active worker (sm01) and the backup (qc02), `GetNetworkActivity` for the flies and the salamander reports `output_stage_assigned: false` and no sensory target layer.
+   - On both the active worker (gpu-b) and the backup (cpu-c), `GetNetworkActivity` for the flies and the salamander reports `output_stage_assigned: false` and no sensory target layer.
    - The networks step, but they receive no input and emit no output. `/api/activity` answers 503 "no available active worker owns output-source layer 0".
    - The multi-layer synthetic network is unaffected.
    - Cause: the hierarchical planner made a lone eligible worker the backup of its own layers (layers [0], redundant [0]). Workers take `layers - redundant` as their active set, so the worker owned nothing. The assignment was then preserved after more workers joined.

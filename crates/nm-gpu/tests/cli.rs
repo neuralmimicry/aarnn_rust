@@ -3,7 +3,7 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 //! End-to-end tests of the `nm-gpu` CLI contract against a fake proc tree and
-//! a fake `nvidia-smi` that replays output captured on sm00.
+//! a fake `nvidia-smi` that replays output captured on gpu-a.
 
 #![cfg(unix)]
 
@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 const UUID: &str = "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e";
 const GPUS: &str = "0, GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 00000000:81:00.0, 12288, 9168, 2742, 10, 610.43.02, NVIDIA GeForce RTX 3060\n";
-const APPS: &str = "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3349448, 5452, /opt/llama.cpp/build-sm00/bin/llama-server\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 621043, 136, /usr/bin/aarnn_rust\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3155429, 3354, /opt/llama.cpp/build-sm00/bin/llama-server\n";
+const APPS: &str = "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3349448, 5452, /opt/llama.cpp/build-gpu-a/bin/llama-server\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 621043, 136, /usr/bin/aarnn_rust\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3155429, 3354, /opt/llama.cpp/build-gpu-a/bin/llama-server\n";
 const INFO: &str = "Model: \t\t NVIDIA GeForce RTX 3060\nIRQ:   \t\t 66\nGPU UUID: \t GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e\nBus Location: \t 0000:81:00.0\nDevice Minor: \t 0\n";
 const VERSION: &str = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  610.43.02  Release Build  (dvs-builder@U22)  Thu Nov 26 2026\n";
-const QWEN: &str = "/opt/llama.cpp/build-sm00/bin/llama-server\0--model\0/m\0--port\x0018080\0--ctx-size\x0016384\0--n-gpu-layers\0999\0--split-mode\0none\0";
+const QWEN: &str = "/opt/llama.cpp/build-gpu-a/bin/llama-server\0--model\0/m\0--port\x0018080\0--ctx-size\x0016384\0--n-gpu-layers\0999\0--split-mode\0none\0";
 
 /// The fake `nvidia-smi` (checked in, see its header): it replays the files
 /// in the fixture's `smi` directory (`FAKE_SMI_DIR`).
@@ -41,7 +41,7 @@ impl Fixture {
         f.write_smi("gpus", GPUS);
         f.write_smi("apps", APPS);
         f.write_smi("util", &format!("{UUID}, 10\n"));
-        // A configured host: the floor is required; sm00's is its Gail
+        // A configured host: the floor is required; gpu-a's is its Gail
         // servers' size (5452 + 3354 MiB).
         f.config("");
         if with_gpu {
@@ -68,7 +68,7 @@ impl Fixture {
         self.root.join("run")
     }
 
-    /// Write the policy file: sm00's `gail_floor_mib = 8806` plus `extra`.
+    /// Write the policy file: gpu-a's `gail_floor_mib = 8806` plus `extra`.
     fn config(&self, extra: &str) {
         std::fs::write(
             self.root.join("nm-gpu.toml"),

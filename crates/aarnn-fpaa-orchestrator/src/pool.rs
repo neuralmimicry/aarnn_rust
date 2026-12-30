@@ -43,7 +43,7 @@ use crate::lease::LeaseMode;
 use crate::remote::{ClientConfig, RemoteBoardConfig, RemoteFpaaBoard};
 
 /// One explicitly listed gateway, optionally limited to some of its chips
-/// (`http://crowpi2:7980#0+1`).
+/// (`http://pika-host:7980#0+1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayTarget {
     pub endpoint: String,
@@ -921,7 +921,7 @@ mod tests {
         let s = PoolSpec::parse("http://ames-web:8096/").unwrap();
         assert_eq!(s.hub.as_deref(), Some("http://ames-web:8096"));
         let s = PoolSpec::parse(
-            "hub=https://hub.example/ames;gateways=http://crowpi2:7980#0+1, http://qc03:7980;local=127.0.0.1:7979",
+            "hub=https://hub.example/ames;gateways=http://pika-host:7980#0+1, http://cpu-d:7980;local=127.0.0.1:7979",
         )
         .unwrap();
         assert_eq!(s.gateways.len(), 2);
@@ -938,15 +938,15 @@ mod tests {
     #[test]
     fn registry_parses_both_shapes_and_skips_bad_entries() {
         let v = json!({"boards": [
-            {"board_id": "crowpi2:0", "host": "crowpi2.lan", "endpoint": "http://crowpi2:7980/", "live": true},
-            {"board_id": "qc03:0", "host": "qc03", "endpoint": "http://qc03:7980", "status": "stale"},
+            {"board_id": "pika-host:0", "host": "pika-host.lan", "endpoint": "http://pika-host:7980/", "live": true},
+            {"board_id": "cpu-d:0", "host": "cpu-d", "endpoint": "http://cpu-d:7980", "status": "stale"},
             {"board_id": "bad id", "host": "x", "endpoint": "http://x:1"},
             {"board_id": "noendpoint", "host": "x"},
         ]});
         let r = parse_registry(&v);
         assert_eq!(r.len(), 2);
-        assert_eq!(r[0].host, "crowpi2");
-        assert_eq!(r[0].endpoint, "http://crowpi2:7980");
+        assert_eq!(r[0].host, "pika-host");
+        assert_eq!(r[0].endpoint, "http://pika-host:7980");
         assert!(r[0].live && !r[1].live);
         let r = parse_registry(
             &json!([{"board_id": "a", "host": "h", "endpoint": "http://h:1", "stale": true}]),
@@ -957,8 +957,8 @@ mod tests {
 
     #[test]
     fn ranks_prefer_this_host_then_the_lowest_round_trip() {
-        let mut pool = FpaaPool::new(PoolConfig::new("n1", "qc01"));
-        pool.add_remote("http://qc03:7980", None, None);
+        let mut pool = FpaaPool::new(PoolConfig::new("n1", "cpu-b"));
+        pool.add_remote("http://cpu-d:7980", None, None);
         pool.add_remote("http://127.0.0.1:7980", None, None);
         assert!(!pool.members[0].same_host);
         assert!(pool.members[1].same_host, "loopback endpoint is this host");
@@ -969,7 +969,7 @@ mod tests {
         assert_eq!(pool.members[0].rank(), 1_003);
         pool.members[0].usable = Err("down".into());
         assert_eq!(pool.members[0].rank(), 101_003);
-        assert!(pool.same_host("QC01.lan", None));
-        assert!(!pool.same_host("qc02", Some("http://qc02:7980")));
+        assert!(pool.same_host("cpu-b.lan", None));
+        assert!(!pool.same_host("cpu-c", Some("http://cpu-c:7980")));
     }
 }

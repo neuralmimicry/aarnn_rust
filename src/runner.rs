@@ -3572,8 +3572,8 @@ mod released_synapse_boost_tests {
 
     #[test]
     fn a_layer_the_morphology_lacks_is_skipped_not_a_panic() {
-        // The network has 4 hidden layers; the morphology has 3 (qc02 and
-        // qc03, 7 Dec 2026: index out of bounds, the len is 3 but the index is 3).
+        // The network has 4 hidden layers; the morphology has 3 (cpu-c and
+        // cpu-d, 7 Dec 2026: index out of bounds, the len is 3 but the index is 3).
         let mut morph = Morphology::default();
         morph.axons = vec![Vec::new(); 3];
         morph.dendrites = vec![Vec::new(); 3];

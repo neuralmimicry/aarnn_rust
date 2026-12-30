@@ -5284,7 +5284,7 @@ mod tests {
 
         // Generous bound: on a loaded CI runner the first reconcile tick and
         // the workspace import can take several seconds (main failed at 3 s
-        // on sm00, 1 Dec 2026). The test asserts that reconcile happens after
+        // on gpu-a, 1 Dec 2026). The test asserts that reconcile happens after
         // the delay, not how fast the host is.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
@@ -5309,8 +5309,8 @@ mod tests {
         ContinuumAutoscalerConfig {
             base_url: "http://127.0.0.1:8080".to_string(),
             bearer_token: None,
-            recruit_hosts: vec!["192.168.1.60".to_string()],
-            recruit_user: "pbisaacs".to_string(),
+            recruit_hosts: vec!["192.0.2.60".to_string()],
+            recruit_user: "aarnn".to_string(),
             ssh_key_path: Some("/opt/nmc/.nmc/recruit_id_ed25519".to_string()),
             node_type: "kubernetes".to_string(),
             region: Some("eu-west-2".to_string()),
@@ -5431,8 +5431,8 @@ mod tests {
             None,
         );
 
-        let payload = autoscaler.build_recruit_payload("192.168.1.60");
-        assert_eq!(payload["tracey"]["agent_id"], "aarnn-192-168-1-60");
+        let payload = autoscaler.build_recruit_payload("192.0.2.60");
+        assert_eq!(payload["tracey"]["agent_id"], "aarnn-192-0-2-60");
         assert_eq!(payload["tracey"]["auto_discovery"], true);
         assert!(payload["tracey"]["status_addr"].is_null());
     }
@@ -5441,17 +5441,14 @@ mod tests {
     fn recruit_payload_respects_tracey_overrides() {
         let mut config = test_autoscaler_config();
         config.tracey_agent_prefix = "tenant-edge".to_string();
-        config.tracey_status_addr = Some("http://192.168.1.60:48000".to_string());
+        config.tracey_status_addr = Some("http://192.0.2.60:48000".to_string());
         config.tracey_auto_discovery = false;
         let autoscaler =
             ContinuumAutoscaler::new(config, 8, Path::new("/tmp/aarnn-runtime-tests"), None);
 
-        let payload = autoscaler.build_recruit_payload("192.168.1.60");
-        assert_eq!(payload["tracey"]["agent_id"], "tenant-edge-192-168-1-60");
-        assert_eq!(
-            payload["tracey"]["status_addr"],
-            "http://192.168.1.60:48000"
-        );
+        let payload = autoscaler.build_recruit_payload("192.0.2.60");
+        assert_eq!(payload["tracey"]["agent_id"], "tenant-edge-192-0-2-60");
+        assert_eq!(payload["tracey"]["status_addr"], "http://192.0.2.60:48000");
         assert_eq!(payload["tracey"]["auto_discovery"], false);
     }
 
@@ -5470,13 +5467,13 @@ mod tests {
     #[test]
     fn clear_stale_cluster_telemetry_error_preserves_non_telemetry_messages() {
         let mut last_action =
-            Some("recruited Continuum host '192.168.1.60' due to local load ratio".to_string());
+            Some("recruited Continuum host '192.0.2.60' due to local load ratio".to_string());
 
         clear_stale_cluster_telemetry_error(&mut last_action);
 
         assert_eq!(
             last_action,
-            Some("recruited Continuum host '192.168.1.60' due to local load ratio".to_string())
+            Some("recruited Continuum host '192.0.2.60' due to local load ratio".to_string())
         );
     }
 }

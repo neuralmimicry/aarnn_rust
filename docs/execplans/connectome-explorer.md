@@ -64,7 +64,7 @@ The M0-M10 milestones below, plus G1 (applied to the real designed circuits) and
 
 Recorded 2026-11-26 22:50Z.
 
-- Workspace root `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`. Branch `connectome-explorer`, created from `main` at `f767570ff20ebd32918d71a71fbc9ed2cb3e8be2` without touching the working tree.
+- Workspace root `~/Developer/neuralmimicry/aarnn_rust`. Branch `connectome-explorer`, created from `main` at `f767570ff20ebd32918d71a71fbc9ed2cb3e8be2` without touching the working tree.
 - 249 dirty paths belong to unrelated earlier work and are preserved:
   - `src/runner.rs`, `src/engine.rs`, `src/config.rs` and others: neuromodulators, touch escape, needs;
   - `adapters/mujoco`, `scripts`, `sim/content`.
@@ -236,10 +236,10 @@ Recorded 2026-11-26 22:50Z.
   - B's single-run lead (6 against 4 of 12) was run-to-run noise; runs of one network range from 2 to 7 of 12.
   - Performance verdict changed from "not shown" to "no": equal, not better. drosophila.md section 3 is updated.
 - [x] `2026-11-28 00:45Z` Cluster and release work (user request, 27 Nov):
-  - **Cross-architecture Slurm reproducibility:** `aarnn-explorer` was built as Slurm jobs on qc00 (aarch64) and sm00 (x86_64). Four stored VX-001 jobs (intact, lowered, intervention, capture) were submitted with the explorer's own `slurm submit` (new `--worker-exe` and `--sbatch-arg`), each on one aarch64 and one x86_64 node. All 8 results are identical to the development host's (2 723-188 898 leaves, timing excluded). See validation-report.md.
+  - **Cross-architecture Slurm reproducibility:** `aarnn-explorer` was built as Slurm jobs on cpu-a (aarch64) and gpu-a (x86_64). Four stored VX-001 jobs (intact, lowered, intervention, capture) were submitted with the explorer's own `slurm submit` (new `--worker-exe` and `--sbatch-arg`), each on one aarch64 and one x86_64 node. All 8 results are identical to the development host's (2 723-188 898 leaves, timing excluded). See validation-report.md.
   - **Release:** PR #44 merged (`b9647b7`) after Verify passed on X64 and ARM64. Two CI fixes:
     - a dpkg-lock wait;
-    - skipping apt when every dependency is installed. qc01's unattended-upgrade had held the lock since 14 Nov.
+    - skipping apt when every dependency is installed. cpu-b's unattended-upgrade had held the lock since 14 Nov.
   - **Test fixes found by the local Verify replay:**
     - the neuromod drive tests are gated to builds without `superdense_executor`. Release builds compile the Runner's neuromodulator update out, so environmental drives are absent there: a known gap;
     - the tonic tolerance is now 0.3 mV;
