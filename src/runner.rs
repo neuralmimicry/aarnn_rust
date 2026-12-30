@@ -41938,6 +41938,7 @@ mod tests {
             net.brain_regions.clear();
             net.neuron_types.clear();
             net.clumping_design = crate::config::ClumpingDesign::None;
+            net.num_output_neurons = 3;
             net.aarnn_bio.dendritic_active_enabled = true;
             net.aarnn_bio.neurite_filter_tau_ms = tau;
             Runner::new(
@@ -42013,6 +42014,7 @@ mod tests {
             net.brain_regions.clear();
             net.neuron_types.clear();
             net.clumping_design = crate::config::ClumpingDesign::None;
+            net.num_output_neurons = 3;
             net.aarnn_bio.neurite_filter_tau_ms = tau;
             Runner::new(
                 LIFParams::default(),
