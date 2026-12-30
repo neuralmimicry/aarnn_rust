@@ -1,10 +1,10 @@
 #!/bin/bash
 # Capacity provider for the test (NM_AUTOSCALE_SCALE_OUT_CMD): submits one
 # worker as a Slurm job and prints the job id as the ticket. Hosts are tried
-# in the order of SCALE_HOSTS (default qc04 then qc00).
+# in the order of SCALE_HOSTS (default MULTINET_HOST_B then MULTINET_HOST_A).
 BASE=$HOME/aarnn-cluster-test/multinet
-declare -A IP=([qc00]=192.168.1.60 [qc04]=192.168.1.64)
-HOSTS=${SCALE_HOSTS:-qc04 qc00}
+. "$BASE/run/site.sh"
+HOSTS=${SCALE_HOSTS:-$MULTINET_HOST_B $MULTINET_HOST_A}
 CPUS=${SCALE_CPUS:-4}
 CAP_MB=${SCALE_CAP_MB:-3500}
 MEM=${SCALE_MEM:-4G}
@@ -19,7 +19,7 @@ for h in $HOSTS; do
   job=$(sbatch --parsable --job-name=mn-auto --nodelist="$h" --cpus-per-task="$CPUS" \
         --mem="$MEM" --time=02:00:00 --output="$BASE/logs/auto-$NODE-%j.log" \
         --export=ALL,NM_PRELOAD_NODE_NETWORK=0 \
-        "$BASE/run/worker.sh" "$NODE" "$PORT" "${IP[$h]}" "$AARNN_CAPACITY_ORCHESTRATOR" "$CAP_MB" 2>&1) || continue
+        "$BASE/run/worker.sh" "$NODE" "$PORT" "$(addr "$h")" "$AARNN_CAPACITY_ORCHESTRATOR" "$CAP_MB" 2>&1) || continue
   echo "[scale-out] $(date -u +%T) node $NODE request $AARNN_CAPACITY_REQUEST_ID network $AARNN_CAPACITY_NETWORK host $h job $job" >> "$BASE/logs/provider.log"
   echo "${job%%;*}"
   exit 0

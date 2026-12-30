@@ -6,7 +6,7 @@
 # Local project root (controller)
 project_root: "{{ playbook_dir }}/.."
 
-# Remote repo path on qc01
+# Remote repo path on the build host
 repo_path: "/home/{{ ansible_user }}/Developer/neuralmimicry/aarnn_rust"
 
 # Deployment method: rsync (syncs current working tree) or git (clones/pulls)
@@ -37,7 +37,7 @@ no_cache: false
 skip_remote_manifest: true
 push_image: false
 
-# Validation command on qc01
+# Validation command on the build host
 validate_command: "podman run --rm {{ image_name }}:{{ image_tag }}-{{ image_arch }} --help"
 
 # Rsync exclusions (when deploy_method=rsync)

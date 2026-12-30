@@ -13,6 +13,11 @@ if ! command -v ansible-playbook >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ ! -f "${ANSIBLE_DIR}/inventory.ini" ]]; then
+  echo "${ANSIBLE_DIR}/inventory.ini not found: copy inventory.example.ini and set the build host." >&2
+  exit 1
+fi
+
 ansible-galaxy collection install -r "${ANSIBLE_DIR}/requirements.yml" >/dev/null
 
 ANSIBLE_CONFIG="${ANSIBLE_DIR}/ansible.cfg" \

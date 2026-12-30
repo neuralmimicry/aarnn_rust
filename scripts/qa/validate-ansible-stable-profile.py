@@ -95,7 +95,7 @@ def main() -> int:
     parser.add_argument(
         "--ansible-dir",
         type=Path,
-        default=Path("/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible"),
+        default=Path.home() / "Developer/swarmhpc/swarmhpc/ansible",
     )
     parser.add_argument("--skip-syntax-check", action="store_true")
     args = parser.parse_args()

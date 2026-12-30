@@ -28,13 +28,17 @@ readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly LOG_PREFIX="[deploy-mixed-cluster]"
 # shellcheck source=scripts/container_workloads.sh
 source "${SCRIPT_DIR}/container_workloads.sh"
+# shellcheck source=scripts/site_env.sh
+source "${SCRIPT_DIR}/site_env.sh"
+load_site_env "${SCRIPT_DIR}/.."
 
 # ------------------------------------------------------------------------------
 # Default configuration
 # ------------------------------------------------------------------------------
 
 # Worker hosts are stored in an array to preserve host boundaries safely.
-WORKER_HOSTS=("192.168.1.60" "192.168.1.72")
+# Set by --workers, else by validate_config from AARNN_WORKER_HOSTS.
+WORKER_HOSTS=()
 
 SSH_USER="${SSH_USER:-${USER}}"
 SSH_PORT="${SSH_PORT:-22}"
@@ -128,7 +132,8 @@ Actions:
   --delete                    Tear down the running mixed k3s cluster instead of deploying it.
 
 Options:
-  --workers <host1,host2>     Comma-separated worker hosts/IPs.
+  --workers <host1,host2>     Comma-separated worker hosts/IPs (default: $AARNN_WORKER_HOSTS,
+                              for example from site.local.env; see site.example.env).
   --ssh-user <user>           SSH user for worker hosts (default: current user).
   --ssh-port <port>           SSH port for worker hosts (default: 22).
   --image <repo:tag>          Base AARNN image ref used to derive workload tags.
@@ -287,10 +292,10 @@ parse_workers_csv() {
   local host
 
   IFS=',' read -r -a parsed <<<"${csv}"
-  ((${#parsed[@]} > 0)) || fail "--workers requires at least one host"
+  ((${#parsed[@]} > 0)) || fail "the worker host list needs at least one host"
 
   for host in "${parsed[@]}"; do
-    [[ -n "${host}" ]] || fail "--workers contains an empty host entry"
+    [[ -n "${host}" ]] || fail "the worker host list contains an empty entry"
   done
 
   WORKER_HOSTS=("${parsed[@]}")
@@ -432,6 +437,12 @@ parse_args() {
 }
 
 validate_config() {
+  if ((${#WORKER_HOSTS[@]} == 0)); then
+    [[ -n "${AARNN_WORKER_HOSTS:-}" ]] \
+      || fail "No worker hosts: use --workers or set AARNN_WORKER_HOSTS (see site.example.env)"
+    parse_workers_csv "${AARNN_WORKER_HOSTS}"
+  fi
+
   resolve_workload_images
 
   ensure_positive_integer "${SSH_PORT}" "SSH port"

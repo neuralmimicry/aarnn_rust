@@ -107,7 +107,7 @@ export NM_MORPHO_ASYNC="${NM_MORPHO_ASYNC:-1}"
 #   --no-build        Skip the selected brain-runtime build (reuse release binaries).
 #   --all-features    Build standalone nn_tcp_server with cargo --all-features.
 #   --engine <path>   Unreal Engine directory (…/UnrealEngine/Engine).
-#                     Default: $UE_ENGINE or /home/pbisaacs/Developer/Engine.
+#                     Default: $UE_ENGINE or $HOME/Developer/Engine.
 #   --uproject <path> Unreal .uproject to launch (default: sim/unreal/NeuralMimicrySim.uproject).
 #   --map <name>      Boot map for --sim unreal (default: Template_Default).
 #   --no-engine       For unreal/all: start brain servers only, don't launch Unreal.
@@ -198,7 +198,7 @@ CONFIG_MAP_CSV=""
 NETWORK_MAP_CSV=""
 
 # Unreal Engine launch configuration (used when --sim unreal/all).
-UE_ENGINE="${UE_ENGINE:-/home/pbisaacs/Developer/Engine}"
+UE_ENGINE="${UE_ENGINE:-$HOME/Developer/Engine}"
 UPROJECT="${UPROJECT:-$ROOT_DIR/sim/unreal/NeuralMimicrySim.uproject}"
 UE_MAP="${UE_MAP:-/Engine/Maps/Templates/Template_Default}"
 UE_GAMEMODE="/Script/NmAerBridge.NmSimGameMode"

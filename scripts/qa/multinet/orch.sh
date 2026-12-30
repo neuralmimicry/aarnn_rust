@@ -2,7 +2,8 @@
 # orch.sh PORT ADVERTISE_IP CAP_MB SPECS_FILE [extra aarnn_rust args]
 PORT=$1; ADV=$2; CAP_MB=$3; SPECS=$4; shift 4
 . "$HOME/aarnn-cluster-test/multinet/run/common.sh"
-export NM_ORCHESTRATOR_NETWORK_SPECS="$(cat "$SPECS")"
+# The specs name the network files under @MULTINET_BASE@/nets.
+export NM_ORCHESTRATOR_NETWORK_SPECS="$(sed "s#@MULTINET_BASE@#$BASE#g" "$SPECS")"
 WD=$BASE/wd/orch-$PORT; mkdir -p "$WD"; cd "$WD" || exit 1
 export AARNN_STATE=$WD/aarnn_state.bin
 echo "[orch] $(date -u +%FT%T) on $(hostname) port $PORT specs $SPECS"

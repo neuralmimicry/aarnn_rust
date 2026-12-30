@@ -5,15 +5,16 @@ BASE=$HOME/aarnn-cluster-test/multinet; cd "$BASE" || exit 1
 RUN=$1; NET=$2; FILE=$3; CAP=$4; WENV=${5:-}
 OUT=$BASE/results/e4/$RUN; mkdir -p "$OUT"
 PROBE=$BASE/bin/aarnn-multinet-probe
-ORCH=192.168.1.60:51051
+. "$BASE/run/site.sh"
+ORCH=$(addr "$MULTINET_HOST_A"):51051
 log() { echo "{\"t\": $(date +%s%3N), \"event\": \"$1\"}" | tee -a "$OUT/events.jsonl"; }
 python3 -c "import json;json.dump([{'network_id':'$NET','network_path':'$BASE/nets/$FILE'}],open('$OUT/spec.json','w'))"
 MEMG=$(( CAP / 1024 + 1 ))G
-o=$(sbatch --parsable -J mn-orch -w qc00 -c 2 --mem=3G -t 01:00:00 -o "$OUT/orch.log" \
-    --export=ALL,BRAIN=$NET run/orch.sh 51051 192.168.1.60 2800 "$OUT/spec.json")
-w=$(sbatch --parsable -J mn-w1 -w qc00 -c 8 --mem=$MEMG -t 01:00:00 -o "$OUT/w1.log" \
+o=$(sbatch --parsable -J mn-orch -w "$MULTINET_HOST_A" -c 2 --mem=3G -t 01:00:00 -o "$OUT/orch.log" \
+    --export=ALL,BRAIN=$NET run/orch.sh 51051 "${ORCH%:*}" 2800 "$OUT/spec.json")
+w=$(sbatch --parsable -J mn-w1 -w "$MULTINET_HOST_A" -c 8 --mem=$MEMG -t 01:00:00 -o "$OUT/w1.log" \
     --export=ALL,BRAIN=$NET,NM_PRELOAD_NODE_NETWORK=1,NM_AUTO_AARNN_DEPTH=0${WENV:+,$WENV} \
-    run/worker.sh w1 51061 192.168.1.60 "$ORCH" "$CAP" --network "$BASE/nets/$FILE")
+    run/worker.sh w1 51061 "${ORCH%:*}" "$ORCH" "$CAP" --network "$BASE/nets/$FILE")
 echo "$o $w" > "$OUT/jobs"
 SAMPLER=""
 cleanup() { [ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null; scancel "$o" "$w" 2>/dev/null; log end; }

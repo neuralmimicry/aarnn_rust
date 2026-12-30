@@ -5,7 +5,8 @@ BASE=$HOME/aarnn-cluster-test/multinet; cd "$BASE" || exit 1
 RUN=$1; SPEC=$2; CPUS=$3; SECS=$4
 OUT=$BASE/results/e0/$RUN; mkdir -p "$OUT"
 PROBE=$BASE/bin/aarnn-multinet-probe
-H=${HOST:-qc00}; declare -A IPS=([qc00]=192.168.1.60 [qc04]=192.168.1.64); IP=${IPS[$H]}
+. "$BASE/run/site.sh"
+H=${HOST:-$MULTINET_HOST_A}; IP=$(addr "$H")
 ORCH=$IP:51051
 log() { echo "{\"t\": $(date +%s%3N), \"event\": \"$1\"}" | tee -a "$OUT/events.jsonl"; }
 o=$(sbatch --parsable -J mn-orch -w $H -c 2 --mem=3G -t 01:00:00 -o "$OUT/orch.log" \

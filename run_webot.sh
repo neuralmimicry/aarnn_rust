@@ -53,6 +53,8 @@ aarnn_ensure_64k_hwe_nvidia "${AARNN_ENABLE_GPU:-false}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 source "$ROOT_DIR/scripts/webots_runtime_profile.sh"
+source "$ROOT_DIR/scripts/site_env.sh"
+load_site_env "$ROOT_DIR"
 
 PIDS=()
 SUPERVISED_PIDS=()
@@ -230,8 +232,9 @@ Options:
   --single-orchestrator-ui In cluster runtime, run only one orchestrator process with --ui --ipc.
                            Requires exactly one brain (e.g., --brains default).
   --remote-compute         Run cluster compute on remote hosts over SSH, while Webots stays local.
-  --remote-hosts <csv>     Remote compute hosts (default: 192.168.1.60,192.168.1.72).
-  --remote-host-weights    Optional host weights csv, e.g. 192.168.1.60=1.4,192.168.1.72=1.0.
+  --remote-hosts <csv>     Remote compute hosts (default: $NM_REMOTE_HOSTS, e.g. from
+                           site.local.env; see site.example.env).
+  --remote-host-weights    Optional host weights csv, e.g. 192.0.2.60=1.4,192.0.2.72=1.0.
   --remote-user <user>     SSH user for remote hosts (default: current user).
   --remote-root <path>     Project root on remote hosts (default: local repo root path).
   --remote-orchestrator-host <host|auto>
@@ -248,7 +251,8 @@ Options:
   --no-local-rust-ui      Disable local native rust_ui launch in remote-compute mode.
   --no-remote-pre-clean Do not stop previous remote aarnn_rust/web_ui processes before launch.
   --remote-webots-host <host>
-                           Informational local Webots host label (default: 192.168.1.70).
+                           Informational local Webots host label (default:
+                           $NM_REMOTE_WEBOTS_HOST, else localhost).
   --remote-sync-data <auto|always|never>
                            Remote dataset sync policy (default: auto).
                            auto: sync data/ once per host, then skip unless forced.
@@ -374,7 +378,7 @@ DISTRIBUTE_STARTUP_SNAPSHOT="${NM_DISTRIBUTE_STARTUP_SNAPSHOT:-auto}"
 DISTRIBUTED_AUTOSTART="${NM_DISTRIBUTED_AUTOSTART:-1}"
 PRELOAD_NODE_NETWORK="${NM_PRELOAD_NODE_NETWORK:-1}"
 REMOTE_COMPUTE="${NM_REMOTE_COMPUTE:-0}"
-REMOTE_HOSTS="${NM_REMOTE_HOSTS:-192.168.1.60,192.168.1.72}"
+REMOTE_HOSTS="${NM_REMOTE_HOSTS:-}"
 REMOTE_HOST_WEIGHTS="${NM_REMOTE_HOST_WEIGHTS:-}"
 REMOTE_USER="${NM_REMOTE_USER:-${USER:-}}"
 REMOTE_ROOT_DIR="${NM_REMOTE_ROOT:-$ROOT_DIR}"
@@ -385,7 +389,7 @@ REMOTE_WEB_UI_PORT="${NM_REMOTE_WEB_UI_PORT:-8080}"
 REMOTE_WEB_UI_API_PORT="${NM_REMOTE_WEB_UI_API_PORT:-}"
 REMOTE_UI_MODE="${NM_REMOTE_UI_MODE:-web}"
 LOCAL_RUST_UI="${NM_LOCAL_RUST_UI:-0}"
-REMOTE_WEBOTS_HOST="${NM_REMOTE_WEBOTS_HOST:-192.168.1.70}"
+REMOTE_WEBOTS_HOST="${NM_REMOTE_WEBOTS_HOST:-localhost}"
 REMOTE_SSH_OPTS="${NM_REMOTE_SSH_OPTS:-}"
 REMOTE_QUIET="${NM_REMOTE_QUIET:-1}"
 REMOTE_PRE_CLEAN="${NM_REMOTE_PRE_CLEAN:-1}"
@@ -2992,7 +2996,7 @@ start_remote_cluster_runtime() {
     init_remote_ssh
 
     if [ "${#REMOTE_HOST_LIST[@]}" -eq 0 ]; then
-        echo "No remote hosts configured. Use --remote-hosts."
+        echo "No remote hosts configured. Use --remote-hosts or NM_REMOTE_HOSTS (see site.example.env)."
         exit 1
     fi
 

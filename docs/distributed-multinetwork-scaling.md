@@ -258,7 +258,8 @@ and samples; all numbers below come from it.
   `scale_in.sh`), one driver per experiment (`e0.sh` calibration, `e1.sh`,
   `e2.sh`, `e3.sh`, `e4.sh`) and small summarisers (`summ.py`,
   `e1_analyse.py`). Recording, comparison, status sampling and injection
-  are done by `aarnn-multinet-probe` (Rust).
+  are done by `aarnn-multinet-probe` (Rust). The hosts come from
+  `multinet.local.env` beside the scripts (copy `multinet.example.env`).
 - **Compute signal.** Per-network step time is reported two ways: the
   heartbeat's moving average (what the depth controller uses) and the mean
   over a window (cumulative compute divided by steps). The moving average

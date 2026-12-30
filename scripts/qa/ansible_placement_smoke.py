@@ -242,7 +242,7 @@ def main() -> int:
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument(
         "--hosts",
-        default="localhost,qc00,qc01,qc02,qc03,qc04,qc05,sm00,sm01",
+        default="localhost",
         help="comma-separated inventory hosts to probe",
     )
     parser.add_argument(
