@@ -24,6 +24,19 @@
 //!   `--late-real-ms` of each step, and the mean threshold offset at the
 //!   end of the step.
 //!
+//! `--protocol syn` instead measures synaptic inputs per type: unitary
+//! excitatory and inhibitory inputs (one presynaptic spike of weight
+//! `±--w-unit` from a dedicated sensory cell) under voltage clamp (the
+//! synaptic current at each `--hold-offsets` potential, from a holding
+//! current that makes the holding state a fixed point, the cell reset to it
+//! every step, against a control cell, with the clamp's one-step gain
+//! calibrated by a test current; the current-voltage fit gives the
+//! reversal and the conductance) and under current clamp (the PSP at each
+//! `--cc-hold-currents` current, and the combined E+I input against the
+//! sum of the two), and a scan of a steady excitatory drive (one presynaptic
+//! spike every step) for the rate it evokes. Short-term plasticity is off
+//! unless `--keep-stp`.
+//!
 //! Times and rates are given in model units and converted to real units
 //! with `--time-scale` (model ms per real ms; the scaled fly bodies run
 //! model time sqrt(8) slower than real time).
@@ -521,6 +534,9 @@ fn main() -> Result<(), String> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SynInput {
     Control,
+    /// Voltage clamp only: the control plus a small test current
+    /// (`CLAMP_TEST_CURRENT`), which calibrates the clamp's one-step gain.
+    Test,
     E,
     I,
     EI,
@@ -544,7 +560,13 @@ struct SynCell {
     /// Voltage-clamp holding potential and recovery state.
     v_hold: f64,
     u_hold: f64,
+    /// The cell's injected current (mV/ms): under voltage clamp the current
+    /// that makes the holding state a fixed point of the intrinsic dynamics.
+    i_tonic: f64,
 }
+
+/// Test current (mV/ms) of the voltage-clamp gain calibration.
+const CLAMP_TEST_CURRENT: f64 = 0.05;
 
 /// Peak (largest magnitude, signed), its time and the decay to 1/e of it.
 fn peak_stats(x: &[f64], real: f64) -> serde_json::Value {
@@ -605,8 +627,14 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
         let rest = w_rest + shift;
         for &offset in &a.hold_offsets {
             let v_hold = rest + offset;
+            // The holding current cancels the intrinsic drive at the holding
+            // state (u on its nullcline, the type's resting threshold
+            // offset), as a clamp amplifier's feedback current does.
+            let w = v_hold - shift;
+            let i_vc = -(0.04 * w * w + (5.0 - bb) * w + 140.0) + x0;
             for input in [
                 SynInput::Control,
+                SynInput::Test,
                 SynInput::E,
                 SynInput::I,
                 SynInput::Drive(a.w_unit),
@@ -616,7 +644,13 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
                     role: SynRole::Clamp { offset },
                     input,
                     v_hold,
-                    u_hold: bb * (v_hold - shift),
+                    u_hold: bb * w,
+                    i_tonic: i_vc
+                        + if input == SynInput::Test {
+                            CLAMP_TEST_CURRENT
+                        } else {
+                            0.0
+                        },
                 });
             }
         }
@@ -628,6 +662,7 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
                     input,
                     v_hold: f64::NAN,
                     u_hold: f64::NAN,
+                    i_tonic: i_hold,
                 });
             }
         }
@@ -638,6 +673,7 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
                 input: SynInput::Drive(k as f64 * a.drive_w_step),
                 v_hold: f64::NAN,
                 u_hold: f64::NAN,
+                i_tonic: 0.0,
             });
         }
     }
@@ -647,17 +683,14 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
         .map(|(k, c)| {
             let t = types.iter().find(|t| t.name == c.ty).unwrap();
             let mut bio = t.bio_params.clone();
-            bio.tonic_current = match c.role {
-                SynRole::Current { i_hold } => i_hold,
-                _ => 0.0,
-            };
+            bio.tonic_current = c.i_tonic;
             (format!("syn:{}:{k}", c.ty), bio)
         })
         .collect();
     let mut r = build_runner(src, &cell_types, 3, (!a.keep_stp).then_some(false))?;
     for (j, c) in cells.iter().enumerate() {
         let (e, i, d) = match c.input {
-            SynInput::Control => (0.0, 0.0, 0.0),
+            SynInput::Control | SynInput::Test => (0.0, 0.0, 0.0),
             SynInput::E => (a.w_unit, 0.0, 0.0),
             SynInput::I => (0.0, -a.w_unit, 0.0),
             SynInput::EI => (a.w_unit, -a.w_unit, 0.0),
@@ -730,7 +763,9 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
             0.0
         };
         // Voltage clamp: the synaptic current is the one-step difference
-        // from the control cell started from the same holding state.
+        // from the control cell started from the same holding state,
+        // divided by the clamp's one-step gain (the test cell's difference
+        // per unit test current).
         let mut vc = Vec::new();
         let mut iv_e = Vec::new();
         let mut iv_i = Vec::new();
@@ -740,15 +775,25 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
             let role = SynRole::Clamp { offset };
             let jc = idx(role, SynInput::Control);
             let v_hold = cells[jc].v_hold;
+            let jt = idx(role, SynInput::Test);
+            let gains: Vec<f64> = (warm..warm + psp)
+                .map(|k| (v_rec[jt][at(k)] - v_rec[jc][at(k)]) / CLAMP_TEST_CURRENT)
+                .collect();
+            let gain = gains.iter().sum::<f64>() / gains.len() as f64;
+            let gain_spread = gains
+                .iter()
+                .map(|g| (g - gain).abs())
+                .fold(0.0f64, f64::max);
+            let control_drift = (v_rec[jc][at(warm)] - v_hold).abs();
             let cur = |j: usize, t0: usize, len: usize| -> Vec<f64> {
                 (t0..t0 + len)
-                    .map(|k| v_rec[j][at(k)] - v_rec[jc][at(k)])
+                    .map(|k| (v_rec[j][at(k)] - v_rec[jc][at(k)]) / gain)
                     .collect()
             };
             let je = idx(role, SynInput::E);
             let ji = idx(role, SynInput::I);
             let jd = idx(role, SynInput::Drive(a.w_unit));
-            for j in [jc, je, ji, jd] {
+            for j in [jc, jt, je, ji, jd] {
                 clamp_spikes += spikes[j].len();
             }
             let ie = cur(je, warm, psp);
@@ -764,6 +809,10 @@ fn run_syn(a: &Args, src: &NetworkConfig, types: &[NeuronTypeConfig]) -> Result<
             vc.push(serde_json::json!({
                 "offset_mv": offset,
                 "v_hold_mv": v_hold,
+                "holding_current": cells[jc].i_tonic,
+                "clamp_gain": gain,
+                "clamp_gain_max_dev": gain_spread,
+                "control_one_step_drift_mv": control_drift,
                 "epsc": pe,
                 "ipsc": pi,
                 "drive_steady_current": i_ss,
