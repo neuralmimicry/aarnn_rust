@@ -328,6 +328,21 @@ pub struct IzhikevichParams {
     /// integration; see `AarnnBioParams::inhibitory_weight_reference`.
     #[serde(default, skip_serializing_if = "InhibitoryWeightReference::is_default")]
     pub inh_weight_reference: InhibitoryWeightReference,
+    /// Shift (mV) of the intrinsic voltage frame: the quadratic, the
+    /// recovery coupling, the reset `c` and the peak `v_th` act on
+    /// `v - v_shift_mv`, while the synaptic reversals stay absolute. 0 (the
+    /// default) is the preset's frame, unchanged. Set from
+    /// `AarnnBioParams::izh_rest_mv` by `aarnn::dynamics::izh_params_for`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub v_shift_mv: f64,
+    /// The shifted cell's resting potential (mV), which is also its synaptic
+    /// reference potential; `None` with no shift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_mv: Option<f64>,
+}
+
+fn is_zero_f64(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// How an inhibitory synaptic weight is turned into a conductance under
@@ -410,6 +425,8 @@ impl IzhikevichParams {
             inh_reversal_mv: None,
             exc_reversal_mv: None,
             inh_weight_reference: InhibitoryWeightReference::DrivingForce,
+            v_shift_mv: 0.0,
+            rest_mv: None,
         }
     }
 }
@@ -577,6 +594,42 @@ pub struct AarnnBioParams {
     /// time that is not positive, are refused at import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neurite_filter_tau_ms: Option<f64>,
+
+    /// Measured resting membrane potential of the cell type (mV), for an
+    /// Izhikevich-type cell. `None` (the default): the preset's own voltage
+    /// frame (RS rests at -70 mV with its saddle at -50 mV, the cortical
+    /// values of Izhikevich 2003), unchanged.
+    ///
+    /// `Some(r)`: the cell's intrinsic dynamics (the quadratic, the recovery
+    /// variable's voltage coupling, the reset and the spike peak) run in a
+    /// frame shifted by `r - v*`, where `v*` is the preset's stable rest at
+    /// the type's resting threshold offset `x0` (0 clamped into
+    /// `[adaptive_threshold_min, adaptive_threshold_max]`, the value the
+    /// adaptive offset decays to; 0 with the adaptive threshold off). The
+    /// unstimulated cell then rests at `r`. Rest, saddle (spike threshold),
+    /// reset and peak move together, so the rest-to-threshold gap, the
+    /// rheobase, the input resistance and every other intrinsic property are
+    /// unchanged. What changes is where the cell sits against the synaptic
+    /// reversals: `E_exc`, `E_inh`, the NMDA reversal and the NMDA gate stay
+    /// in absolute mV, and the synaptic reference potential (a weight is the
+    /// current its synapse carries at the cell's rest) is `r`.
+    ///
+    /// Drosophila front-leg tibia flexor motor neurons rest at -68 (fast),
+    /// -60 (intermediate) and -48 mV (slow), class means of in vivo
+    /// whole-cell recordings with the fly not moving (Azevedo et al. 2020,
+    /// eLife 9:e56754, doi:10.7554/eLife.56754, Fig 3C). These are
+    /// in-network values (synaptic input present). With the class offsets of
+    /// the fly importer (fast 12, intermediate 6.24, slow 0) they put every
+    /// class's saddle at -28 mV, the equal spike threshold the offsets
+    /// assume.
+    ///
+    /// Opt-in per cell type. Refused at import when not finite, on a graded
+    /// (non-spiking) type, or for a preset with no resting state at `x0`.
+    /// The device (OpenCL) transitions do not implement the shift: a network
+    /// that sets it runs the CPU transition and says so. The batch simulator
+    /// refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub izh_rest_mv: Option<f64>,
 
     /// Izhikevich preset name (e.g. "RS", "FS", "IB").
     pub izh_preset: String,
@@ -828,6 +881,7 @@ impl Default for AarnnBioParams {
             dendritic_plateau_gain: 0.40,
             dendritic_pic: None,
             neurite_filter_tau_ms: None,
+            izh_rest_mv: None,
             izh_preset: "RS".to_string(),
             adaptive_threshold_enabled: true,
             adaptive_threshold_tau_ms: 200.0,

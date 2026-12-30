@@ -6111,6 +6111,32 @@ impl Runner {
         if self.net.aarnn_bio.inhibitory_reversal_mv.is_some() || self.synaptic_split() {
             return false;
         }
+        // Nor the shifted voltage frame of a measured resting potential:
+        // refused loudly (once per network), the CPU transition runs.
+        if self.izh_rest_configured() {
+            let types: Vec<&str> = self
+                .net
+                .neuron_types
+                .iter()
+                .filter(|t| t.bio_params.izh_rest_mv.is_some())
+                .map(|t| t.name.as_str())
+                .collect();
+            let msg = format!(
+                "izh_rest_mv (a measured resting potential) is set on {}: the device \
+                 Izhikevich transition does not implement the shifted voltage frame, so this \
+                 network runs the CPU transition",
+                if types.is_empty() {
+                    "the network default".to_string()
+                } else {
+                    format!("cell types {}", types.join(", "))
+                }
+            );
+            if first_report(&msg) {
+                eprintln!("[error] [rest] {msg}");
+                nm_log!("[error] [rest] {msg}");
+            }
+            return false;
+        }
         #[cfg(feature = "growth3d")]
         {
             let reference = &self.net.aarnn_bio;
@@ -6420,6 +6446,77 @@ impl Runner {
             ));
         }
         None
+    }
+
+    /// Whether any cell type (or the network default) sets a measured
+    /// resting potential (`AarnnBioParams::izh_rest_mv`).
+    fn izh_rest_configured(&self) -> bool {
+        self.net.aarnn_bio.izh_rest_mv.is_some()
+            || self
+                .net
+                .neuron_types
+                .iter()
+                .any(|t| t.bio_params.izh_rest_mv.is_some())
+    }
+
+    /// Why this runner's measured resting potentials cannot run as
+    /// configured: a value that is not finite, one on a graded (non-spiking)
+    /// type, which has its own `graded_v_rest_mv`, or one on a preset with no
+    /// resting state at the type's resting threshold offset. `None` when
+    /// every one runs.
+    fn izh_rest_refusal(&self) -> Option<String> {
+        if !self.izh_rest_configured() {
+            return None;
+        }
+        let types = std::iter::once(("aarnn_bio (network default)", &self.net.aarnn_bio)).chain(
+            self.net
+                .neuron_types
+                .iter()
+                .map(|t| (t.name.as_str(), &t.bio_params)),
+        );
+        for (name, bio) in types {
+            let Some(rest) = bio.izh_rest_mv else {
+                continue;
+            };
+            if !rest.is_finite() {
+                return Some(format!("type `{name}`: izh_rest_mv {rest} is not finite"));
+            }
+            if bio.graded_enabled {
+                return Some(format!(
+                    "type `{name}`: izh_rest_mv is set on a graded (non-spiking) type, whose \
+                     rest is graded_v_rest_mv"
+                ));
+            }
+            if crate::aarnn::dynamics::izh_params_for(bio, 1.0)
+                .rest_mv
+                .is_none()
+            {
+                return Some(format!(
+                    "type `{name}`: izh_rest_mv {rest} on preset {} with no resting state at \
+                     its resting threshold offset {}",
+                    bio.izh_preset,
+                    crate::aarnn::dynamics::izh_resting_threshold_offset(bio)
+                ));
+            }
+        }
+        None
+    }
+
+    /// Hidden cells whose type sets a measured resting potential
+    /// (`izh_rest_mv`), reported at import.
+    fn izh_rest_hidden_cells(&self) -> usize {
+        if !self.izh_rest_configured() {
+            return 0;
+        }
+        self.v_h
+            .iter()
+            .enumerate()
+            .map(|(layer, v)| {
+                (0..v.len())
+                    .filter(|&j| self.hidden_bio_params(layer, j).izh_rest_mv.is_some())
+                    .count()
+            })
+            .sum()
     }
 
     /// Hidden cells that run the passive neurite stage (their type sets
@@ -12402,6 +12499,20 @@ impl Runner {
                     );
                     eprintln!("[info] [neurite] {msg}");
                     nm_log!("[info] [neurite] {msg}");
+                }
+                if let Some(msg) = self.izh_rest_refusal() {
+                    eprintln!("[error] [rest] {msg}");
+                    nm_log!("[error] [rest] {msg}");
+                    anyhow::bail!(msg);
+                }
+                let hidden = self.izh_rest_hidden_cells();
+                if hidden > 0 {
+                    let msg = format!(
+                        "{hidden} hidden cells rest at their type's measured resting potential \
+                         (izh_rest_mv)"
+                    );
+                    eprintln!("[info] [rest] {msg}");
+                    nm_log!("[info] [rest] {msg}");
                 }
                 warn_per_type_biology_ignored(&self.net);
             }
@@ -42231,6 +42342,280 @@ mod tests {
         r.remove_neuron_in_layer(0, gone);
         let cells: Vec<usize> = r.neurite_i_h[0].iter().map(|&(c, _)| c).collect();
         assert_eq!(cells, after_cells);
+    }
+
+    /// A growth-off sized network (exact counts) with separate synaptic
+    /// integration whose hidden cell 1 is, by the topology as an imported
+    /// cell is, of a cell type that sets `izh_rest_mv` to `rest`; the other
+    /// cells are of the default type. `None` gives the same type no rest.
+    #[cfg(feature = "growth3d")]
+    fn rest_test_runner(rest: Option<f64>) -> Runner {
+        let mut net = NetworkConfig::default();
+        net.brain_regions.clear();
+        net.neuron_types.clear();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.num_sensory_neurons = 2;
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = 3;
+        net.num_output_neurons = 3;
+        net.growth_enabled = false;
+        net.aarnn_synaptic_integration = crate::config::SynapticIntegration::Separate;
+        let mut bio = net.aarnn_bio.clone();
+        bio.izh_rest_mv = rest;
+        net.neuron_types.push(crate::config::NeuronTypeConfig {
+            name: "MN:test".to_string(),
+            bio_params: bio,
+        });
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert_eq!(r.v_h[0].len(), 3);
+        assert_eq!(r.topo.layers[0].len(), 3);
+        r.topo.layers[0][1].type_name = Some("MN:test".to_string());
+        r.sync_bio_from_topo();
+        r.settle_izh_resting_state();
+        r
+    }
+
+    #[cfg(feature = "growth3d")]
+    #[test]
+    /// Fixed-topology unit check: growth off, so the cell counts and every
+    /// value are exact (the growth-on behaviour is
+    /// `izh_rest_with_growth_on_applies_to_cells_of_a_flagged_type_formed_by_growth`).
+    /// A slow-class rest (-48 mV, Azevedo et al. 2020) on cell 1 only: it
+    /// settles and steps there, by the shifted kernel; cells 0 and 2 stay
+    /// bit-identical to the network without it; the reversals are checked
+    /// against the measured rest; the NMDA gate reads the absolute potential;
+    /// the device transition is refused; the type and the state round-trip
+    /// through a snapshot.
+    fn fixed_topology_izh_rest_moves_only_the_flagged_cell() {
+        use crate::aarnn::dynamics::{SynapticChannels, izh_params_for};
+        let mut off = rest_test_runner(None);
+        assert!(off.izh_rest_refusal().is_none());
+        assert_eq!(off.izh_rest_hidden_cells(), 0);
+        let mut on = rest_test_runner(Some(-48.0));
+        assert!(on.izh_rest_refusal().is_none());
+        assert_eq!(on.izh_rest_hidden_cells(), 1);
+        assert!(!on.aarnn_gpu_transition_supported());
+        assert!(synaptic_reversal_refusal(&on.net).is_none());
+        // Settled: cell 1 at its measured rest; cells 0 and 2 at the RS rest,
+        // bit for bit as without the key.
+        assert_eq!(on.v_h[0][1], -48.0);
+        assert!((off.v_h[0][1] + 70.0).abs() < 1e-9);
+        for j in [0, 2] {
+            assert_eq!(on.v_h[0][j].to_bits(), off.v_h[0][j].to_bits());
+        }
+        // The NMDA gate reads the absolute potential, not the cell's frame:
+        // at one potential the shifted and an unshifted cell get the same
+        // channels.
+        let stage = |r: &Runner, vm: &Array1<f64>| {
+            let n = 3;
+            let mut exc = Array1::from_elem(n, 2.0);
+            let inh = Array1::from_elem(n, -1.0);
+            let (mut ampa, mut nmda, mut gaba) =
+                (Array1::zeros(n), Array1::zeros(n), Array1::zeros(n));
+            let d = Runner::get_decays_static(r.lif.dt, &r.net.aarnn_bio);
+            Runner::synaptic_channel_stage(
+                false,
+                r.lif.dt,
+                &r.net.aarnn_bio,
+                &mut exc,
+                &inh,
+                &mut ampa,
+                &mut nmda,
+                &mut gaba,
+                Some(vm),
+                crate::aarnn::dynamics::NmdaGate::legacy(0.03),
+                Some(&r.bio_h[0]),
+                &d,
+            )
+        };
+        let same = stage(&on, &Array1::from_elem(3, -48.0));
+        assert_eq!(same[0], same[1]);
+        let rested = stage(&on, &Array1::from_vec(on.v_h[0].to_vec()));
+        assert!(rested[1].exc > rested[0].exc, "{:?}", rested);
+        // Stepping with the same input: cells 0 and 2 bit-identical to the
+        // network without the key, cell 1 the shifted kernel exactly.
+        let ch = SynapticChannels {
+            exc: 3.0,
+            g_nmda: 0.02,
+            e_nmda: 0.0,
+            inh: 1.0,
+        };
+        let syn = vec![ch; 3];
+        let currents = [1.0; 3];
+        let p = on.effective_izh_params().unwrap();
+        let bio = on.net.aarnn_bio.clone();
+        let flagged = on.hidden_bio_params(0, 1).clone();
+        let pf = izh_params_for(&flagged, on.lif.dt);
+        assert!((pf.v_shift_mv - 22.0).abs() < 1e-9);
+        for _ in 0..400 {
+            let (v1, u1, x1) = (
+                on.v_h[0][1],
+                on.u_h.as_ref().unwrap()[0][1],
+                on.thr_offset_h[0][1],
+            );
+            let a = on.update_izh_layer_cpu(0, &currents, &syn, p, true, false, 0, &bio);
+            let b = off.update_izh_layer_cpu(0, &currents, &syn, p, true, false, 0, &bio);
+            for j in [0, 2] {
+                assert_eq!(on.v_h[0][j].to_bits(), off.v_h[0][j].to_bits());
+                assert_eq!(a[j], b[j]);
+            }
+            let want = crate::neuron_kernels::izh_transition_syn(
+                v1,
+                u1,
+                1.0,
+                Some(ch),
+                pf,
+                x1,
+                true,
+                flagged.adaptive_threshold_increment,
+                flagged.adaptive_threshold_min,
+                flagged.adaptive_threshold_max,
+                None,
+                0,
+            );
+            assert_eq!(on.v_h[0][1].to_bits(), want.voltage.to_bits());
+        }
+        assert!(on.v_h[0][1] != off.v_h[0][1]);
+        // Snapshot round trip: the type keeps its rest, the cell its state;
+        // a network without the key serialises none.
+        let json = serde_json::to_string(&on.snapshot()).unwrap();
+        assert!(json.contains("\"izh_rest_mv\":-48.0"));
+        let mut back = rest_test_runner(None);
+        back.import_network_json(&json).unwrap();
+        assert_eq!(back.hidden_bio_params(0, 1).izh_rest_mv, Some(-48.0));
+        assert_eq!(back.hidden_bio_params(0, 0).izh_rest_mv, None);
+        assert_eq!(back.v_h[0][1].to_bits(), on.v_h[0][1].to_bits());
+        assert_eq!(back.izh_rest_hidden_cells(), 1);
+        assert!(
+            !serde_json::to_string(&off.snapshot())
+                .unwrap()
+                .contains("izh_rest_mv")
+        );
+    }
+
+    #[cfg(feature = "growth3d")]
+    #[test]
+    /// Fixed-topology unit check (growth off): what the import refuses.
+    fn fixed_topology_izh_rest_refusals() {
+        let msg = rest_test_runner(Some(f64::NAN)).izh_rest_refusal().unwrap();
+        assert!(
+            msg.contains("MN:test") && msg.contains("not finite"),
+            "{msg}"
+        );
+        let mut graded = rest_test_runner(Some(-48.0));
+        graded.net.neuron_types[0].bio_params.graded_enabled = true;
+        let msg = graded.izh_rest_refusal().unwrap();
+        assert!(msg.contains("graded"), "{msg}");
+        let mut pacemaker = rest_test_runner(Some(-48.0));
+        pacemaker.net.neuron_types[0].bio_params.izh_preset = "P".to_string();
+        let msg = pacemaker.izh_rest_refusal().unwrap();
+        assert!(msg.contains("no resting state"), "{msg}");
+        // The synaptic reference is the measured rest: one 0.5 mV above
+        // E_inh (-75) leaves less than the minimum driving force.
+        let near = rest_test_runner(Some(-74.5));
+        let msg = synaptic_reversal_refusal(&near.net).unwrap();
+        assert!(msg.contains("MN:test") && msg.contains("-74.50"), "{msg}");
+        // The batch simulator does not implement it.
+        let msg = crate::sim::batch_simulator_refusal(&near.net, NeuronModel::Aarnn).unwrap();
+        assert!(msg.contains("izh_rest_mv"), "{msg}");
+    }
+
+    /// Growth on, as on every AARNN net: a fly-profile network steps with
+    /// growth passes; cells of a flagged type, including one formed by
+    /// `spawn_neuron_l0` (growth's own call) and typed through the topology
+    /// as imported cells are, take the shifted frame and no other cell does;
+    /// held without input they settle at the measured rest, the others at
+    /// the RS rest.
+    #[cfg(feature = "growth3d")]
+    #[test]
+    fn izh_rest_with_growth_on_applies_to_cells_of_a_flagged_type_formed_by_growth() {
+        let rest = -48.0;
+        let mut net = NetworkConfig::default();
+        crate::config::apply_aarnn_drosophila_biomimicry_defaults(&mut net);
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = 20;
+        net.num_sensory_neurons = 4;
+        net.num_output_neurons = 2;
+        let mut flagged_bio = net.aarnn_bio.clone();
+        flagged_bio.izh_rest_mv = Some(rest);
+        net.neuron_types.push(crate::config::NeuronTypeConfig {
+            name: "MN:test".to_string(),
+            bio_params: flagged_bio,
+        });
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert!(r.net.growth_enabled);
+        r.set_dt(1.0);
+        for _ in 0..50 {
+            r.step(None);
+        }
+        assert!(r.spawn_neuron_l0(0));
+        let formed = r.v_h[0].len() - 1;
+        let mut flagged: Vec<usize> = (0..r.v_h[0].len()).step_by(3).collect();
+        flagged.push(formed);
+        for &j in &flagged {
+            r.topo.layers[0][j].type_name = Some("MN:test".to_string());
+        }
+        r.sync_bio_from_topo();
+        assert!(r.izh_rest_refusal().is_none());
+        assert_eq!(r.izh_rest_hidden_cells(), flagged.len());
+        assert_eq!(r.hidden_bio_params(0, formed).izh_rest_mv, Some(rest));
+        for _ in 0..150 {
+            r.step(None);
+            assert!(r.v_h[0].iter().all(|v| v.is_finite()));
+            // Growth may form or retire cells; every cell of the type keeps
+            // the rest, every other cell has none.
+            for (j, node) in r.topo.layers[0].iter().enumerate().take(r.v_h[0].len()) {
+                let typed = node.type_name.as_deref() == Some("MN:test");
+                assert_eq!(
+                    r.hidden_bio_params(0, j).izh_rest_mv.is_some(),
+                    typed,
+                    "{j}"
+                );
+            }
+        }
+        assert!(r.izh_rest_hidden_cells() > 0);
+        // Held without input (offsets at rest), each flagged cell settles at
+        // the measured rest and every other cell at the RS rest.
+        let n = r.v_h[0].len();
+        let p = r.effective_izh_params().unwrap();
+        let bio = r.net.aarnn_bio.clone();
+        for j in 0..n {
+            let b = r.hidden_bio_params(0, j).clone();
+            r.thr_offset_h[0][j] = crate::aarnn::dynamics::izh_resting_threshold_offset(&b);
+        }
+        let zero = vec![0.0; n];
+        let syn = vec![crate::aarnn::dynamics::SynapticChannels::default(); n];
+        for _ in 0..6000 {
+            r.update_izh_layer_cpu(0, &zero, &syn, p, true, false, 0, &bio);
+        }
+        for j in 0..n {
+            let b = r.hidden_bio_params(0, j).clone();
+            let want = match b.izh_rest_mv {
+                Some(v) => v,
+                None => crate::neuron_kernels::izh_resting_root_mv(
+                    crate::aarnn::dynamics::izh_params_for(&b, r.lif.dt),
+                    crate::aarnn::dynamics::izh_resting_threshold_offset(&b),
+                )
+                .unwrap(),
+            };
+            assert!(
+                (r.v_h[0][j] - want).abs() < 1e-6,
+                "{j}: {} vs {want}",
+                r.v_h[0][j]
+            );
+        }
     }
 
     #[cfg(feature = "morpho")]

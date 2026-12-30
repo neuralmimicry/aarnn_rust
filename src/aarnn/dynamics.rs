@@ -177,13 +177,36 @@ pub fn precalculate_decays(dt_ms: f64, bio: &AarnnBioParams) -> AarnnDecays {
 
 /// The Izhikevich parameters of a cell type: its preset with its synaptic
 /// reversal potentials (None for both by default: the legacy current-based
-/// integration, unchanged).
+/// integration, unchanged) and, when the type sets a measured resting
+/// potential (`AarnnBioParams::izh_rest_mv`), the shift of its intrinsic
+/// voltage frame that puts its rest there.
 pub fn izh_params_for(bio: &AarnnBioParams, dt_ms: f64) -> IzhikevichParams {
     let mut p = IzhikevichParams::from_preset(&bio.izh_preset, dt_ms);
     p.inh_reversal_mv = bio.inhibitory_reversal_mv;
     p.exc_reversal_mv = bio.excitatory_reversal_mv;
     p.inh_weight_reference = bio.inhibitory_weight_reference;
+    if let Some(rest) = bio.izh_rest_mv.filter(|r| r.is_finite())
+        && let Some(root) =
+            crate::neuron_kernels::izh_resting_root_mv(p, izh_resting_threshold_offset(bio))
+    {
+        p.v_shift_mv = rest - root;
+        p.rest_mv = Some(rest);
+    }
     p
+}
+
+/// The threshold offset an unstimulated cell of type `bio` settles at: the
+/// adaptive offset decays towards 0 and is held inside
+/// `[adaptive_threshold_min, adaptive_threshold_max]` (a class offset is its
+/// floor), and it is 0 with the adaptive threshold off.
+pub fn izh_resting_threshold_offset(bio: &AarnnBioParams) -> f64 {
+    if bio.adaptive_threshold_enabled {
+        0.0f64
+            .max(bio.adaptive_threshold_min)
+            .min(bio.adaptive_threshold_max)
+    } else {
+        0.0
+    }
 }
 
 /// Dissociation constant of the NMDA Mg2+ block at 0 mV (mM), Jahr & Stevens (1990).

@@ -65,19 +65,36 @@ fn sanitize_current(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+/// Shift (mV) of a cell's intrinsic voltage frame
+/// (`IzhikevichParams::v_shift_mv`; 0 when unset or not finite).
+#[inline]
+pub(crate) fn izh_frame_shift_mv(params: IzhikevichParams) -> f64 {
+    if params.v_shift_mv.is_finite() {
+        params.v_shift_mv
+    } else {
+        0.0
+    }
+}
+
+/// The state is held inside a sanity envelope around the cell's frame: `v`
+/// is absolute (shifted by [`izh_frame_shift_mv`]), `u` is in the intrinsic
+/// frame (`u = b (v - shift)` at rest), so with no shift this is the
+/// unshifted envelope exactly.
 #[inline]
 fn sanitize_state(v: f64, u: f64, params: IzhikevichParams) -> (f64, f64, bool) {
-    let rest_v = if params.membrane_reset_potential_c.is_finite() {
+    let shift = izh_frame_shift_mv(params);
+    let reset = if params.membrane_reset_potential_c.is_finite() {
         params.membrane_reset_potential_c
     } else {
         -65.0
     };
-    let rest_u = params.recovery_sensitivity_b * rest_v;
+    let rest_v = reset + shift;
+    let rest_u = params.recovery_sensitivity_b * reset;
     if !v.is_finite() || !u.is_finite() {
         return (rest_v, rest_u, true);
     }
-    let v_min = (rest_v - 120.0).min(-150.0);
-    let v_max = (params.v_th + 80.0).max(40.0);
+    let v_min = (rest_v - 120.0).min(-150.0 + shift);
+    let v_max = (params.v_th + shift + 80.0).max(40.0 + shift);
     let u_min = (rest_u - 400.0).min(-600.0);
     let u_max = (rest_u + 400.0).max(600.0);
     (v.clamp(v_min, v_max), u.clamp(u_min, u_max), false)
@@ -105,7 +122,16 @@ pub(crate) fn izh_substeps(dt: f64) -> u32 {
 /// Solves `0.04 v^2 + (5 - b) v + 140 = 0` with `u = b v` and returns the
 /// lower (stable) root. Presets without a real fixed point (e.g. `P`, which
 /// is tonically active) fall back to `(c, b c)`.
+///
+/// A cell with a measured resting potential (`IzhikevichParams::rest_mv`,
+/// set with its frame shift) rests there, with `u` in its intrinsic frame.
 pub fn izh_resting_state(params: IzhikevichParams) -> (f64, f64) {
+    if let Some(rest) = params.rest_mv.filter(|r| r.is_finite()) {
+        return (
+            rest,
+            params.recovery_sensitivity_b * (rest - izh_frame_shift_mv(params)),
+        );
+    }
     let b = params.recovery_sensitivity_b;
     let c = if params.membrane_reset_potential_c.is_finite() {
         params.membrane_reset_potential_c
@@ -119,6 +145,17 @@ pub fn izh_resting_state(params: IzhikevichParams) -> (f64, f64) {
     }
     let v = (-k - disc.sqrt()) / (2.0 * 0.04);
     (v, b * v)
+}
+
+/// Stable resting potential (mV) of an unstimulated cell of `params`'
+/// preset, in the preset's own frame, held at threshold offset `x` (the
+/// hyperpolarising current the adaptive threshold subtracts): the lower
+/// root of `0.04 v^2 + (5 - b) v + 140 - x = 0`. `None` when the nullclines
+/// do not cross (a pacemaker, or an offset past the saddle-node).
+pub fn izh_resting_root_mv(params: IzhikevichParams, x: f64) -> Option<f64> {
+    let k = 5.0 - params.recovery_sensitivity_b;
+    let disc = k * k - 4.0 * 0.04 * (140.0 - x);
+    (k.is_finite() && disc.is_finite() && disc >= 0.0).then(|| (-k - disc.sqrt()) / (2.0 * 0.04))
 }
 
 /// One semi-implicit (backward Euler in the conductance term) sub-step of
@@ -149,7 +186,13 @@ pub(crate) fn conductance_substep(v: f64, h: f64, f: f64, g: f64, ge: f64) -> f6
 /// of each interspike interval (Strogatz 1994; Izhikevich 2007, ch. 3).
 /// That is where the two roots merge at the bifurcation, so the reference
 /// is continuous in the parameters and constant for a preset.
+///
+/// A cell with a measured resting potential (`IzhikevichParams::rest_mv`)
+/// is referred to it: that is its intrinsic rest.
 pub(crate) fn izh_synaptic_reference_mv(params: IzhikevichParams) -> f64 {
+    if let Some(rest) = params.rest_mv.filter(|r| r.is_finite()) {
+        return rest;
+    }
     let k = 5.0 - params.recovery_sensitivity_b;
     let disc = k * k - 4.0 * 0.04 * 140.0;
     if !(k.is_finite() && disc.is_finite()) {
@@ -202,6 +245,10 @@ fn integrate(
 ) -> (f64, f64, bool, bool) {
     let (mut v, mut u, reset0) = sanitize_state(old_voltage, old_recovery, params);
     let current = sanitize_current(current);
+    // The intrinsic terms act on the potential in the cell's own frame (no
+    // shift: `v - 0.0` is `v` exactly); the conductances act on the
+    // absolute potential.
+    let shift = izh_frame_shift_mv(params);
     let n = izh_substeps(params.dt);
     let h = params.dt / f64::from(n);
     let mut unstable = reset0;
@@ -217,10 +264,12 @@ fn integrate(
         // current-based input (electrical coupling, tonic, dendritic, the
         // adaptive-threshold offset), which stays a current.
         for _ in 0..n {
-            let f = 0.04 * v * v + 5.0 * v + 140.0 - u + current;
+            let w = v - shift;
+            let f = 0.04 * w * w + 5.0 * w + 140.0 - u + current;
             let next_v = conductance_substep(v, h, f, g, ge);
             let next_u = u + h
-                * (params.recovery_time_constant_a * (params.recovery_sensitivity_b * next_v - u));
+                * (params.recovery_time_constant_a
+                    * (params.recovery_sensitivity_b * (next_v - shift) - u));
             let (sv, su, reset) = sanitize_state(next_v, next_u, params);
             v = sv;
             u = su;
@@ -236,9 +285,11 @@ fn integrate(
         return (v, u, unstable, crossed);
     }
     for _ in 0..n {
-        let next_v = v + h * (0.04 * v * v + 5.0 * v + 140.0 - u + current);
+        let w = v - shift;
+        let next_v = v + h * (0.04 * w * w + 5.0 * w + 140.0 - u + current);
         let next_u = u + h
-            * (params.recovery_time_constant_a * (params.recovery_sensitivity_b * next_v - u));
+            * (params.recovery_time_constant_a
+                * (params.recovery_sensitivity_b * (next_v - shift) - u));
         let (sv, su, reset) = sanitize_state(next_v, next_u, params);
         v = sv;
         u = su;
@@ -328,19 +379,17 @@ pub(crate) fn izh_transition_syn(
         current - threshold_offset,
         syn.map(|c| izh_synaptic_conductance(c, params)),
         params,
-        params.v_th,
+        params.v_th + izh_frame_shift_mv(params),
     );
     let blocked_by_refractory = old_refractory.is_some_and(|value| value > 0);
     let fired = !unstable && !blocked_by_refractory && crossed;
+    let reset = params.membrane_reset_potential_c + izh_frame_shift_mv(params);
     let (next_voltage, next_recovery) = if fired {
-        (
-            params.membrane_reset_potential_c,
-            recovery + params.recovery_increment_d,
-        )
+        (reset, recovery + params.recovery_increment_d)
     } else if crossed {
         // A refractory-blocked crossing still resets the spike upstroke so
         // the membrane cannot sit above the peak.
-        (params.membrane_reset_potential_c, recovery)
+        (reset, recovery)
     } else {
         (voltage, recovery)
     };
@@ -1218,6 +1267,194 @@ mod tests {
                 graded_transition(v0, 3.0, 1.0, p),
                 graded_transition_syn(v0, 3.0, None, 1.0, p)
             );
+        }
+    }
+
+    /// A measured resting potential (`AarnnBioParams::izh_rest_mv`) shifts
+    /// the cell's intrinsic voltage frame; the synaptic reversals stay
+    /// absolute.
+    mod measured_rest {
+        use super::super::{
+            izh_frame_shift_mv, izh_resting_root_mv, izh_resting_state, izh_synaptic_reference_mv,
+            izh_transition_syn,
+        };
+        use crate::aarnn::dynamics::{
+            DEFAULT_INHIBITORY_REVERSAL_MV, SynapticChannels, izh_params_for,
+            izh_resting_threshold_offset, legacy_nmda_input_gate,
+        };
+        use crate::config::{AarnnBioParams, IzhikevichParams};
+
+        /// A cell type with the fly importer's class offset `x` (its floor,
+        /// with the importer's 7 of adaptation range above it) and a
+        /// measured rest.
+        fn class(x: Option<f64>, rest: Option<f64>) -> AarnnBioParams {
+            let mut b = AarnnBioParams::default();
+            if let Some(x) = x {
+                b.adaptive_threshold_min = x;
+                b.adaptive_threshold_max = x + 7.0;
+            }
+            b.izh_rest_mv = rest;
+            b
+        }
+
+        fn saddle_mv(p: IzhikevichParams, x: f64) -> f64 {
+            let k = 5.0 - p.recovery_sensitivity_b;
+            let disc = k * k - 4.0 * 0.04 * (140.0 - x);
+            (-k + disc.sqrt()) / (2.0 * 0.04) + izh_frame_shift_mv(p)
+        }
+
+        fn step(
+            v: f64,
+            u: f64,
+            current: f64,
+            syn: Option<SynapticChannels>,
+            p: IzhikevichParams,
+            b: &AarnnBioParams,
+        ) -> super::super::IzhTransition {
+            izh_transition_syn(
+                v,
+                u,
+                current,
+                syn,
+                p,
+                izh_resting_threshold_offset(b),
+                true,
+                b.adaptive_threshold_increment,
+                b.adaptive_threshold_min,
+                b.adaptive_threshold_max,
+                Some(0),
+                4,
+            )
+        }
+
+        /// The fly tibia flexor classes (Azevedo et al. 2020, Fig 3C) with
+        /// the importer's offsets: each rests at its measured potential, is
+        /// referred to it, and its saddle lands at -28 mV, the same for all
+        /// three (the equal threshold the offsets assume); unstimulated, it
+        /// stays at rest.
+        #[test]
+        fn fly_flexor_classes_rest_at_their_measured_potential_with_one_saddle() {
+            for (x, rest, shift) in [
+                (Some(12.0), -68.0, 12.0),
+                (Some(6.24), -60.0, 16.0),
+                (None, -48.0, 22.0),
+            ] {
+                let b = class(x, Some(rest));
+                let x0 = izh_resting_threshold_offset(&b);
+                assert_eq!(x0, x.unwrap_or(0.0));
+                let p = izh_params_for(&b, 0.5);
+                assert!(
+                    (izh_frame_shift_mv(p) - shift).abs() < 1e-9,
+                    "{x:?} {}",
+                    p.v_shift_mv
+                );
+                assert_eq!(p.rest_mv, Some(rest));
+                let (v0, u0) = izh_resting_state(p);
+                assert_eq!(v0, rest);
+                assert_eq!(izh_synaptic_reference_mv(p), rest);
+                assert!(
+                    (saddle_mv(p, x0) + 28.0).abs() < 1e-9,
+                    "{x:?} {}",
+                    saddle_mv(p, x0)
+                );
+                let (mut v, mut u) = (v0, u0);
+                for _ in 0..4000 {
+                    let t = step(v, u, 0.0, None, p, &b);
+                    assert!(!t.fired && !t.unstable);
+                    (v, u) = (t.voltage, t.recovery);
+                }
+                assert!((v - rest).abs() < 1e-9, "{x:?} {v}");
+            }
+        }
+
+        /// The shifted cell is the unshifted one translated by the shift,
+        /// with its reversals (excitatory, inhibitory, NMDA) left where they
+        /// are in absolute mV: a slow-class cell (offset 0, rest -48, shift
+        /// +22) at `v + 22` steps exactly as an RS cell at `v` whose
+        /// reversals sit 22 mV lower, through spikes, resets and recovery.
+        #[test]
+        fn the_shift_translates_the_frame_and_keeps_the_reversals_absolute() {
+            let shift = 22.0;
+            let mut bs = class(None, Some(-70.0 + shift));
+            bs.excitatory_reversal_mv = Some(0.0);
+            bs.inhibitory_reversal_mv = Some(DEFAULT_INHIBITORY_REVERSAL_MV);
+            let ps = izh_params_for(&bs, 0.5);
+            assert!((izh_frame_shift_mv(ps) - shift).abs() < 1e-12);
+            let mut bu = class(None, None);
+            bu.excitatory_reversal_mv = Some(0.0 - shift);
+            bu.inhibitory_reversal_mv = Some(DEFAULT_INHIBITORY_REVERSAL_MV - shift);
+            let pu = izh_params_for(&bu, 0.5);
+            assert_eq!(izh_frame_shift_mv(pu), 0.0);
+            assert!(
+                (izh_synaptic_reference_mv(ps) - shift - izh_synaptic_reference_mv(pu)).abs()
+                    < 1e-9
+            );
+            let mut checked = 0;
+            for v in [-95.0, -80.0, -70.0, -62.0, -55.0, -45.0, -20.0, 10.0, 29.0] {
+                for u in [-20.0, -14.0, -8.0, 0.0, 6.0] {
+                    for current in [-5.0, 0.0, 3.0, 12.0] {
+                        for (exc, inh, g_nmda) in [
+                            (0.0, 0.0, 0.0),
+                            (4.0, 0.0, 0.0),
+                            (0.0, 3.0, 0.0),
+                            (2.0, 1.5, 0.05),
+                        ] {
+                            let ch = |e_nmda: f64| {
+                                Some(SynapticChannels {
+                                    exc,
+                                    g_nmda,
+                                    e_nmda,
+                                    inh,
+                                })
+                            };
+                            let a = step(v + shift, u, current, ch(0.0), ps, &bs);
+                            let b = step(v, u, current, ch(0.0 - shift), pu, &bu);
+                            assert!(
+                                (a.voltage - shift - b.voltage).abs() < 1e-9,
+                                "v {v} u {u} i {current}: {} vs {}",
+                                a.voltage - shift,
+                                b.voltage
+                            );
+                            assert!((a.recovery - b.recovery).abs() < 1e-9);
+                            assert_eq!((a.fired, a.unstable), (b.fired, b.unstable));
+                            checked += usize::from(a.fired);
+                        }
+                    }
+                }
+            }
+            assert!(checked > 0, "no spike was compared");
+        }
+
+        /// Off (the default), nothing is shifted and nothing new is
+        /// serialised; a preset or an offset with no resting state gets no
+        /// shift (the import refuses it). The legacy NMDA gate reads the
+        /// absolute potential: a slow cell held at its measured rest sees
+        /// 0.44 of the gate instead of 0.29 at -70 mV.
+        #[test]
+        fn off_by_default_and_no_shift_without_a_resting_state() {
+            let b = AarnnBioParams::default();
+            let p = izh_params_for(&b, 0.5);
+            assert_eq!(p.v_shift_mv.to_bits(), 0.0f64.to_bits());
+            assert_eq!(p.rest_mv, None);
+            let json = serde_json::to_string(&b).unwrap();
+            assert!(!json.contains("izh_rest_mv"), "{json}");
+            let json = serde_json::to_string(&p).unwrap();
+            assert!(
+                !json.contains("v_shift_mv") && !json.contains("rest_mv"),
+                "{json}"
+            );
+            let mut pacemaker = class(None, Some(-48.0));
+            pacemaker.izh_preset = "P".to_string();
+            assert_eq!(izh_params_for(&pacemaker, 0.5).rest_mv, None);
+            assert!(izh_resting_root_mv(izh_params_for(&b, 0.5), -5.0).is_none());
+            // An offset held below -4 (past the saddle-node) leaves no rest.
+            let mut past = class(None, Some(-48.0));
+            past.adaptive_threshold_min = -6.0;
+            past.adaptive_threshold_max = -5.0;
+            assert_eq!(izh_resting_threshold_offset(&past), -5.0);
+            assert_eq!(izh_params_for(&past, 0.5).rest_mv, None);
+            let g = |v| legacy_nmda_input_gate(0.03, v);
+            assert!((g(-70.0) - 0.289).abs() < 1e-3 && (g(-48.0) - 0.440).abs() < 1e-3);
         }
     }
 }

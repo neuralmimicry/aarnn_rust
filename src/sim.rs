@@ -1712,6 +1712,16 @@ pub fn batch_simulator_refusal(cfg: &NetworkConfig, neuron_model: NeuronModel) -
     if reversal_set {
         asked.push("inhibitory_reversal_mv (conductance-based inhibition)");
     }
+    if matches!(neuron_model, NeuronModel::Aarnn)
+        && (cfg.aarnn_bio.izh_rest_mv.is_some()
+            || (cfg!(feature = "growth3d")
+                && cfg
+                    .neuron_types
+                    .iter()
+                    .any(|t| t.bio_params.izh_rest_mv.is_some())))
+    {
+        asked.push("izh_rest_mv (a measured resting potential)");
+    }
     (!asked.is_empty()).then(|| {
         format!(
             "{} is not implemented by the batch simulator (sim::run_snn); step the network \
