@@ -1080,3 +1080,25 @@ and measure at least 1.5 uN when they are silenced, so the implied summation is 
 - front tibia slow pool at 29.5 Hz real: 4.92 uN (regular) and 4.53 uN (Poisson), against at least 1.5;
   still rising at 500 ms, as Azevedo report;
 - the env switch leaves the linear path unchanged.
+
+## The importer keeps BANC's muscle where MANC disagrees on both sides (`crates/aarnn-connectome-import`, 30 Dec 2026)
+
+**Why.** Since 24 Dec, `fly_body.hpp` `kLabelGapFixes` row 3 gives the 26 MNs of the importer's
+MANC bilateral consensus back their BANC target (BANC is the female's own connectome). The
+importer's `mn_outputs.csv` still gave them the MANC muscle, so any tool reading the raw table
+saw a different MN complement from the body's. The levRest v1 slow-class selector did (3 tarsus
+depressors wrongly selected; 6 hind accessory flexors missed).
+
+**What.**
+- `fly_motor::resolve_target` always keeps BANC's `peripheral_target_type`; `MancRule` and
+  `map_mn_rule` are removed. A curated MANC disagreement found on both sides is recorded as
+  `two_sided` by `fly_motor::mark_two_sided` (was `bilateral_consensus`, MANC chosen). The reason
+  text is `BANC_TWO_SIDED`.
+- A test reads the row-3 entries of `fly_body.hpp` and checks that the importer gives each MN
+  the target, DOFs, model units and action of its row, and records the MANC muscle the row's
+  evidence names.
+- No change to the body or a network. Output labels carry no muscle, and the spiking classes
+  match cell types, not muscles. The generated tables (`kMnOutputs`, `fly_ltm_units_table.hpp`)
+  are not regenerated here. A regeneration would drop the 3 stale T3 rows from the LTM table
+  (95 -> 92); `assign_ltm_kinetics` already skips them because it selects by the fixed target.
+

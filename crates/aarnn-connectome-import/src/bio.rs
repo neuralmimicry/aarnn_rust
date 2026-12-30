@@ -1366,15 +1366,7 @@ fn layout(
     let bump = |m: &mut BTreeMap<String, u64>, k: String| *m.entry(k).or_default() += 1;
 
     // 1. Effector units: one per MN whose effector the body has. Every MN
-    //    is a neuron whatever happens here. MNs whose BANC target and curated
-    //    MANC type disagree are kept for the bilateral second pass (1b).
-    let mut disputed: Vec<(
-        usize,
-        Neuron,
-        fly_motor::MuscleSide,
-        Option<String>,
-        Option<String>,
-    )> = Vec::new();
+    //    is a neuron whatever happens here.
     for (i, n) in ds.neurons.iter().enumerate() {
         if n.super_class != "motor" {
             continue;
@@ -1421,32 +1413,13 @@ fn layout(
             bump(&mut lay.mn_without_unit, m.action.clone());
             continue;
         }
-        if fly_motor::consensus_key(&m).is_some() {
-            disputed.push((
-                lay.output_map.len(),
-                nn,
-                side,
-                x.target.clone(),
-                x.cell_type.clone(),
-            ));
-        }
         lay.outputs.push(i as u32);
         lay.output_map.push(m);
     }
-    // 1b. A disagreement found on both sides is systematic: those MNs take
-    //     their MANC type's muscle (fly_motor::consensus_keys).
-    let keys = fly_motor::consensus_keys(&lay.output_map);
-    for (k, nn, side, xt, xty) in disputed {
-        if fly_motor::consensus_key(&lay.output_map[k]).is_some_and(|key| keys.contains(&key)) {
-            lay.output_map[k] = fly_motor::map_mn_rule(
-                &nn,
-                xt.as_deref(),
-                xty.as_deref(),
-                &side,
-                fly_motor::MancRule::Consensus,
-            );
-        }
-    }
+    // 1b. A curated disagreement found on both sides is systematic; it is
+    //     recorded as two-sided and BANC's target is kept, as the body maps
+    //     these MNs (fly_motor::mark_two_sided).
+    fly_motor::mark_two_sided(&mut lay.output_map);
 
     // 2. Graded (non-spiking) classes, then spiking classes with their own
     //    parameters, over the whole dataset. A class with `largest_per_leg`
@@ -3403,7 +3376,7 @@ fn reports(
         "conflicts_peripheral_target_kept": kept,
         "conflicts_by_rule": conflicts_by_rule,
         "conflicts_by_type": conflicts_by_type,
-        "rules": {"bilateral_consensus": fly_motor::MANC_CONSENSUS,
+        "rules": {"two_sided": fly_motor::BANC_TWO_SIDED,
                   "one_sided": fly_motor::BANC_ONE_SIDED,
                   "automated_match": fly_motor::MANC_AUTO_KEPT},
         "table": "mn_target_conflicts.csv", "rows": conflict_rows,

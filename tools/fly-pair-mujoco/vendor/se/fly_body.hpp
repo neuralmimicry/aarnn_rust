@@ -721,8 +721,8 @@ inline constexpr std::array<LabelGapFix, 28> kLabelGapFixes{{
      "LFC_pleural_remotor_and_abductor", "ThC remotion and abduction",
      "rm MNml29 as its lm homolog (BANC lm typing, connectivity 0.958, male CNS MNml29 pool)"},
     // 3. BANC wins over the importer's MANC bilateral consensus (26 MNs, 8 keys). The import
-    //    (crates/aarnn-connectome-import/src/fly_motor.rs, MancRule::Consensus, coordinator rule b)
-    //    sends an MN to its MANC type's target where the same (BANC target, neuromere) -> MANC
+    //    (crates/aarnn-connectome-import/src/fly_motor.rs, MancRule::Consensus until 30 Dec 2026)
+    //    sent an MN to its MANC type's target where the same (BANC target, neuromere) -> MANC
     //    target disagreement is found on both sides (MANC MN types: Cheong et al. 2026 eLife 13,
     //    doi:10.7554/eLife.96084). BANC is the female's own connectome, so its typing wins over MANC
     //    (the male VNC) for the female (coordinator 24 Dec); each MN takes its BANC target with the
@@ -732,6 +732,10 @@ inline constexpr std::array<LabelGapFix, 28> kLabelGapFixes{{
     //    the lh / rh extensor pool asymmetry pool_audit found). Counts after (L / R): middle femur
     //    reductor 6 / 6 and remotor 1 / 1 (was 4 / 2 and 3 / 4 before these rows and row 2), hind femur
     //    reductor 5 / 5 and remotor 1 / 1 (was 2 / 3 and 4 / 3), hind tibia extensor 2 / 2.
+    //    Since 30 Dec 2026 the importer keeps BANC's target too (fly_motor::mark_two_sided records
+    //    these as two-sided disagreements), so these rows match a new import's table and change
+    //    nothing there; they still correct the kMnOutputs rows generated before. The importer test
+    //    the_import_resolves_the_body_banc_wins_rows_as_the_body_does reads these rows.
     {"banc", "720575941561977088", nullptr, "tarsus_depressor_muscle",
      "lf_tita", "",
      "TiTa depression (tarsus flexion)",
