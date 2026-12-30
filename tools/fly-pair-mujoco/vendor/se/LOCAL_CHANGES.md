@@ -911,7 +911,7 @@ per-side force difference, and one derived gap in the male (the LTM size-rank cl
 
 **What.**
 - `kLabelGapFixes` (28 rows) relabels BANC MNs from homology evidence or BANC's own typing (scripts
-  in target/flyc: banc_label_gaps.py on a verified copy of the qc01 BANC v888 archive, meta + edge
+  in target/flyc: banc_label_gaps.py on a verified archive copy of BANC v888, meta + edge
   list v3; Bates et al. 2026 Nature, doi:10.1038/s41586-026-10735-w). `resolve_mn_output` applies a
   row before resolving the MN and flags it `LABEL_GAP_FIX`. The network labels are unchanged: only
   the body mapping of these MNs changes.

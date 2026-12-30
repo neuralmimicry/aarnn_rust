@@ -678,7 +678,7 @@ inline MnSpec resolve_csv_row(int row) {
 // pair and none on the other is a label gap, not a biological absence. pool_audit.cpp (the static
 // L/R audit of the interface the world builds) found three in the female's BANC v888 table, each
 // of which the code turned into a per-side force difference. Each row below relabels one MN from
-// homology evidence (target/flyc/scripts/banc_label_gaps.py on the verified qc01 copy of BANC v888:
+// homology evidence (target/flyc/scripts/banc_label_gaps.py on a verified archive copy of BANC v888:
 // banc_888_meta.feather, banc_888_edgelist_simple_v3.feather; Bates et al. 2026 Nature,
 // doi:10.1038/s41586-026-10735-w, CC BY 4.0). The network's label is unchanged (the brain is
 // untouched); only the MN's body mapping changes. nullptr keeps the table's field.
