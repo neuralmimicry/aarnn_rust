@@ -1181,6 +1181,24 @@ pub fn izh_rest_input_conductance(recovery_sensitivity_b: f64) -> Option<f64> {
     (disc > 0.0).then(|| disc.sqrt())
 }
 
+/// One step of a passive neurite's low-pass
+/// ([`AarnnBioParams::neurite_filter_tau_ms`]): the current reaching the
+/// spike initiation zone, `state`, relaxes toward the cell's `input` with
+/// time constant `tau_ms` (exact exponential step, unit DC gain) and is
+/// returned. A state that is not finite (a cell that has not been filtered
+/// before) starts at the input, so switching the filter on adds no
+/// transient. A `tau_ms` that is not positive and finite passes the input
+/// through.
+pub fn neurite_lowpass_step(state: &mut f64, input: f64, dt_ms: f64, tau_ms: f64) -> f64 {
+    if !state.is_finite() || !(tau_ms.is_finite() && tau_ms > 0.0) {
+        *state = input;
+        return input;
+    }
+    let a = 1.0 - libm::exp(-dt_ms.max(0.0) / tau_ms);
+    *state += (input - *state) * a;
+    *state
+}
+
 /// One step of a dendritic persistent inward current ([`DendriticPicParams`]):
 /// advances the activation `m` toward `m_inf(V)` (rising with `tau_on_ms`,
 /// falling with `tau_off_ms`) and returns the current it adds to the cell,
@@ -1226,6 +1244,36 @@ mod tests {
         let r = DendriticPicParams::SPINAL_MOTONEURON.somatic_ratio();
         let want = (0.25 * 0.9 / 0.51) * (0.1 / (0.1 + 0.51 * 0.9));
         assert!((r - want).abs() < 1e-12 && (r - 0.0789).abs() < 1e-3, "{r}");
+    }
+
+    #[test]
+    fn neurite_lowpass_has_its_time_constant_and_unit_dc_gain() {
+        // A step of input: after one time constant the SIZ current has
+        // covered 1 - 1/e of the step, and it settles on the input.
+        let (dt, tau) = (0.25, 34.0);
+        let mut x = 0.0;
+        let steps = (tau / dt) as usize;
+        for _ in 0..steps {
+            neurite_lowpass_step(&mut x, 1.0, dt, tau);
+        }
+        assert!((x - (1.0 - (-1.0f64).exp())).abs() < 1e-9, "{x}");
+        for _ in 0..40 * steps {
+            neurite_lowpass_step(&mut x, 1.0, dt, tau);
+        }
+        assert!((x - 1.0).abs() < 1e-12, "{x}");
+        // A new cell starts at its input; no positive time constant passes
+        // the input through.
+        let mut fresh = f64::NAN;
+        assert_eq!(neurite_lowpass_step(&mut fresh, 3.5, dt, tau), 3.5);
+        let mut y = 0.0;
+        assert_eq!(neurite_lowpass_step(&mut y, -2.0, dt, 0.0), -2.0);
+        // A fast fluctuation is attenuated: a 1 ms pulse of 10 reaches
+        // under a tenth of its height through a 34 ms neurite.
+        let mut z = 0.0;
+        for _ in 0..4 {
+            neurite_lowpass_step(&mut z, 10.0, dt, tau);
+        }
+        assert!(z < 1.0 && z > 0.0, "{z}");
     }
 
     #[test]
