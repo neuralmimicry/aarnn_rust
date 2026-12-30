@@ -41931,7 +41931,10 @@ mod tests {
     }
 
     #[test]
-    fn test_output_neurite_filter_low_passes_the_whole_input_with_its_own_state() {
+    /// Fixed-topology unit check: growth off, so the cell counts and every
+    /// value are exact (the growth-on behaviour is
+    /// `neurite_filter_with_growth_on_keeps_a_state_per_formed_output_cell`).
+    fn fixed_topology_neurite_filter_low_passes_the_whole_input_with_its_own_state() {
         use crate::aarnn::dynamics::SynapticChannels;
         let build = |tau: Option<f64>| {
             let mut net = NetworkConfig::default();
@@ -42012,7 +42015,9 @@ mod tests {
     }
 
     #[test]
-    fn test_neurite_filter_counts_hidden_cells_and_refuses_bad_times() {
+    /// Fixed-topology unit check: growth off, so the hidden and output cell
+    /// counts are exact.
+    fn fixed_topology_neurite_filter_counts_hidden_cells_and_refuses_bad_times() {
         let build = |tau: Option<f64>| {
             let mut net = NetworkConfig::default();
             net.brain_regions.clear();
@@ -42045,6 +42050,80 @@ mod tests {
         // A time that is not positive is refused.
         let msg = build(Some(0.0)).neurite_filter_refusal().unwrap();
         assert!(msg.contains("output cell 0"), "{msg}");
+    }
+
+    /// Growth on, as on every AARNN net: a fly-profile network (whose mapped
+    /// I/O baseline growth keeps, append-only) steps with growth passes, and
+    /// an output node forms through `resize_output`, the call the growth
+    /// pass's output formation makes. Every output cell, the formed one
+    /// included, has its own neurite state, and one stage moves each cell's
+    /// drive from its state toward its input by 1 - exp(-dt / tau).
+    #[cfg(feature = "growth3d")]
+    #[test]
+    fn neurite_filter_with_growth_on_keeps_a_state_per_formed_output_cell() {
+        let tau = 32.3;
+        let mut net = NetworkConfig::default();
+        crate::config::apply_aarnn_drosophila_biomimicry_defaults(&mut net);
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = 20;
+        net.num_sensory_neurons = 4;
+        net.num_output_neurons = 2;
+        net.aarnn_bio.neurite_filter_tau_ms = Some(tau);
+        for t in net.neuron_types.iter_mut() {
+            t.bio_params.neurite_filter_tau_ms = Some(tau);
+        }
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert!(r.net.growth_enabled);
+        r.set_dt(1.0);
+        // One step: the output stage runs on the cells present when it runs
+        // (growth may form one later in the same step), and every cell's
+        // state is finite and its type carries the filter.
+        let step = |r: &mut Runner| {
+            let before = r.v_o.len();
+            r.step(None);
+            let n = r.v_o.len();
+            assert_eq!(n, r.net.num_output_neurons);
+            let m = r.neurite_i_o.len();
+            assert!(m == before || m == n, "{m} states, {before} -> {n} cells");
+            assert!(r.neurite_i_o.iter().all(|x| x.is_finite()));
+            assert!((0..n).all(|k| r.output_bio_params(k).neurite_filter_tau_ms == Some(tau)));
+        };
+        for _ in 0..200 {
+            step(&mut r);
+        }
+        assert!(r.net.num_output_neurons >= 2);
+        // An output node forms (growth's formation call); the next stage
+        // gives it its own state.
+        let formed = r.net.num_output_neurons + 1;
+        r.resize_output(formed);
+        for _ in 0..20 {
+            step(&mut r);
+        }
+        assert!(r.neurite_i_o.len() >= formed);
+        // The stage on the grown network moves each cell from its state toward
+        // its input (channels empty, so the input is the current).
+        let n = r.v_o.len();
+        let mut curr = Array1::from_elem(n, 5.0);
+        let mut syn = vec![crate::aarnn::dynamics::SynapticChannels::default(); n];
+        let mut before = r.neurite_i_o.clone();
+        before.resize(n, 5.0);
+        let a = 1.0 - (-r.lif.dt.max(0.001) / tau).exp();
+        r.apply_output_neurite_filter(&mut curr, &mut syn);
+        assert_eq!(r.neurite_i_o.len(), n);
+        for k in 0..n {
+            let want = before[k] + (5.0 - before[k]) * a;
+            assert!((curr[k] - want).abs() < 1e-9, "{k}: {} vs {want}", curr[k]);
+        }
+        assert!(
+            (0..n).any(|k| (curr[k] - 5.0).abs() > 1e-6),
+            "the filter changed no drive"
+        );
     }
 
     #[cfg(feature = "morpho")]
