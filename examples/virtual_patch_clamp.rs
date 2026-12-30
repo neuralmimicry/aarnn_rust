@@ -242,12 +242,24 @@ fn main() -> Result<(), String> {
             .unwrap()
             .bio_params;
         let p = izh_params_for(bio, 1.0);
-        let k = 5.0 - p.recovery_sensitivity_b;
-        let disc = (k * k - 4.0 * 0.04 * 140.0).max(0.0);
-        let v = (-k - disc.sqrt()) / 0.08;
-        r.v_h[0][j] = v;
+        let shift = if p.v_shift_mv.is_finite() {
+            p.v_shift_mv
+        } else {
+            0.0
+        };
+        // A measured rest (izh_rest_mv) shifts the intrinsic frame: v is
+        // absolute, u is in the intrinsic frame.
+        let w = match p.rest_mv.filter(|r| r.is_finite()) {
+            Some(rest) => rest - shift,
+            None => {
+                let k = 5.0 - p.recovery_sensitivity_b;
+                let disc = (k * k - 4.0 * 0.04 * 140.0).max(0.0);
+                (-k - disc.sqrt()) / 0.08
+            }
+        };
+        r.v_h[0][j] = w + shift;
         if let Some(u) = r.u_h.as_mut() {
-            u[0][j] = p.recovery_sensitivity_b * v;
+            u[0][j] = p.recovery_sensitivity_b * w;
         }
     }
     let quiet = vec![0i8; 1];
@@ -356,6 +368,24 @@ fn main() -> Result<(), String> {
             }));
         }
         let p = izh_params_for(&t.bio_params, 1.0);
+        let shift = if p.v_shift_mv.is_finite() {
+            p.v_shift_mv
+        } else {
+            0.0
+        };
+        // Analytic rest and saddle (absolute mV) at the threshold offset the
+        // cell actually held at the end of the quiet warm-up.
+        let x_held = tr[idx[0]].thr_rest;
+        let k = 5.0 - p.recovery_sensitivity_b;
+        let disc = k * k - 4.0 * 0.04 * (140.0 - x_held);
+        let (rest_analytic, saddle_analytic) = if disc >= 0.0 {
+            (
+                Some((-k - disc.sqrt()) / 0.08 + shift),
+                Some((-k + disc.sqrt()) / 0.08 + shift),
+            )
+        } else {
+            (None, None)
+        };
         report.insert(
             t.name.clone(),
             serde_json::json!({
@@ -372,6 +402,12 @@ fn main() -> Result<(), String> {
                 "homeostasis_gain": t.bio_params.homeostasis_gain,
                 "neurite_filter_tau_ms": t.bio_params.neurite_filter_tau_ms,
                 "v_rest_mv": rest,
+                "izh_rest_mv": t.bio_params.izh_rest_mv,
+                "v_shift_mv": shift,
+                "kernel_rest_mv": p.rest_mv,
+                "thr_held": x_held,
+                "rest_analytic_mv": rest_analytic,
+                "saddle_analytic_mv": saddle_analytic,
                 "rheobase": rheobase,
                 "small_steps": small,
                 "fi": fi,
