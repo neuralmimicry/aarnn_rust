@@ -72,6 +72,12 @@ network_drosophila.json
 *.7z
 *.rar
 data/
+# Chemistry tables (sourced parameters, not output). Git cannot re-include a file
+# below an ignored directory, so the root data/ is opened and its other entries
+# stay ignored.
+!/data/
+/data/*
+!/data/chem/
 # AN231E04 test fixtures: Okika designs (MIT-0) and measured sweeps (MIT).
 !crates/aarnn-an231/tests/data/
 # Freenove hexapod hardware map (documented facts with sources; MIT).

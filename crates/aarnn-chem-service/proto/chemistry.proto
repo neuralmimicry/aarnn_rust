@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//
+// The distributed chemistry service. Like the distributed physics service it
+// replicates the scenery and partitions authority: every worker builds the
+// same scenery from the same WorldSpec, and each grid tile has one owner.
+// Values travel as little-endian f64 bytes, species-major over a box of cells
+// in x-fastest order.
+syntax = "proto3";
+package aarnn.chem.v1;
+
+message Box3 {
+  repeated uint32 lo = 1;
+  repeated uint32 hi = 2;
+}
+
+// A frame's schedule and sources (aarnn_chem::transport::FramePlan as JSON).
+message Plan {
+  string plan_json = 1;
+}
+
+message LoadTileRequest {
+  // The world the tile belongs to: a coordinator draws one id per world, so
+  // several worlds can share a worker. Tile ids are unique within a world.
+  uint64 world_id = 7;
+  uint64 tile_id = 1;
+  // aarnn_chem::scenery::WorldSpec as JSON (replicated scenery).
+  string world_json = 2;
+  Box3 interior = 3;
+  uint32 halo = 4;
+  // Optional state of the tile's storage box (a transfer or a restore).
+  bytes state = 5;
+  // Fencing: a worker refuses requests for a tile with an older epoch.
+  uint64 epoch = 6;
+}
+
+message LoadTileReply {
+  Box3 storage = 1;
+  uint64 cells = 2;
+}
+
+message AdvanceRequest {
+  uint64 world_id = 7;
+  uint64 tile_id = 1;
+  uint64 epoch = 2;
+  // Sent once per frame (first round); later rounds reuse it.
+  Plan plan = 3;
+  // Substeps to run in this round (<= halo).
+  uint32 substeps = 4;
+  // The storage box minus the interior, from the merged view, in the order
+  // of the storage box's cells that are outside the interior.
+  bytes halo_values = 5;
+  // Frame sequence number; the worker refuses to go backwards.
+  uint64 frame = 6;
+}
+
+message AdvanceReply {
+  // The interior band other tiles need (cells within `halo` of the
+  // interior's faces), in the interior's x-fastest order filtered to the band.
+  bytes band_values = 1;
+  double compute_seconds = 2;
+  uint64 cells_updated = 3;
+}
+
+message SampleRequest {
+  uint64 world_id = 3;
+  uint64 tile_id = 1;
+  // Global cell indices whose values are wanted (all species).
+  repeated uint64 cells = 2;
+}
+
+message SampleReply {
+  bytes values = 1;
+}
+
+message SnapshotRequest {
+  uint64 world_id = 2;
+  uint64 tile_id = 1;
+}
+
+message TileState {
+  Box3 interior = 1;
+  bytes interior_values = 2;
+  uint64 epoch = 3;
+}
+
+message HealthRequest {}
+
+message HealthReply {
+  uint32 tiles = 1;
+  double mean_compute_seconds = 2;
+  // Host pressure as the worker measures it (load average, available memory
+  // fraction, PSI some-avg10 for CPU). Reported only: the coordinator places
+  // tiles by the compute speed it measures.
+  double load_per_core = 3;
+  double mem_available_fraction = 4;
+  double cpu_psi_avg10 = 5;
+  string host = 6;
+}
+
+message DropTileRequest {
+  uint64 world_id = 2;
+  uint64 tile_id = 1;
+}
+
+message DropTileReply {}
+
+message DropWorldRequest {
+  uint64 world_id = 1;
+}
+
+message DropWorldReply {}
+
+service ChemWorker {
+  rpc LoadTile(LoadTileRequest) returns (LoadTileReply);
+  rpc Advance(AdvanceRequest) returns (AdvanceReply);
+  rpc Sample(SampleRequest) returns (SampleReply);
+  rpc Snapshot(SnapshotRequest) returns (TileState);
+  rpc DropTile(DropTileRequest) returns (DropTileReply);
+  // Releases every tile of a world, when its coordinator closes it.
+  rpc DropWorld(DropWorldRequest) returns (DropWorldReply);
+  rpc Health(HealthRequest) returns (HealthReply);
+}
+
+message JoinRequest {
+  string worker_address = 1;
+  string host = 2;
+}
+
+message JoinReply {
+  uint64 worker_id = 1;
+}
+
+message GateRequest {
+  // Physics time at the end of the frame (s) and its length.
+  double physics_time_s = 1;
+  double dt_s = 2;
+  // aarnn_chem::transport::FrameInput as JSON (wind, emitters).
+  string input_json = 3;
+}
+
+message GateReply {
+  double chemistry_time_s = 1;
+  uint32 substeps = 2;
+  uint64 state_hash = 3;
+}
+
+message QueryRequest {
+  // Points as x, y, z triples (m).
+  repeated double points = 1;
+}
+
+message QueryReply {
+  // points x species, mol m^-3; NaN outside the simulated fluid.
+  repeated double values = 1;
+  double chemistry_time_s = 2;
+}
+
+message TileMapRequest {}
+
+message TileMapReply {
+  string map_json = 1;
+}
+
+// The coordinator: physics gates chemistry frame by frame, engines query the
+// merged view, workers join.
+service ChemCoordinator {
+  rpc Join(JoinRequest) returns (JoinReply);
+  rpc Gate(GateRequest) returns (GateReply);
+  rpc Query(QueryRequest) returns (QueryReply);
+  rpc TileMap(TileMapRequest) returns (TileMapReply);
+}

@@ -1,0 +1,953 @@
+{
+ "schema": "aarnn-chem/species/1",
+ "comment": "Physical properties of chemical species in AARNN worlds. Every value carries its provenance; values without one are refused by the loader (crates/aarnn-chem/src/species.rs). Change a value only together with its source.",
+ "bath_gas": {
+  "name": "air",
+  "molar_mass": {
+   "value": 28.96546,
+   "unit": "g mol-1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.1088/0026-1394/45/2/004",
+    "locator": "CIPM-2007 Eqs. (2)-(3): molar mass of dry air Ma = 28.96546e-3 kg mol-1 at CO2 mole fraction 0.0004"
+   }
+  },
+  "fuller_volume": {
+   "value": 19.7,
+   "unit": "1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.5194/acp-14-9233-2014",
+    "locator": "p.9236 text (air), Fuller method"
+   }
+  }
+ },
+ "fuller": {
+  "coefficient": {
+   "value": 1.0868,
+   "unit": "1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.5194/acp-14-9233-2014",
+    "locator": "Eq. 7, p.9236: D[Torr cm2 s-1] = 1.0868 T^1.75 / (sqrt(m_AB) (V_A^(1/3) + V_B^(1/3))^2), m_AB = 2/(1/m_A + 1/m_B) (Eq. 8)"
+   }
+  },
+  "temperature_exponent": {
+   "value": 1.75,
+   "unit": "1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.5194/acp-15-5585-2015",
+    "locator": "Eq. 10, p.5588"
+   }
+  },
+  "ring_correction": {
+   "value": -18.3,
+   "unit": "1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.5194/acp-15-5585-2015",
+    "locator": "p.5587: subtract 18.3 for an aromatic or heterocyclic ring"
+   }
+  },
+  "atomic_volumes": {
+   "C": {
+    "value": 15.9,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237"
+    }
+   },
+   "H": {
+    "value": 2.31,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237"
+    }
+   },
+   "O": {
+    "value": 6.11,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237"
+    }
+   },
+   "N": {
+    "value": 4.54,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237"
+    }
+   },
+   "S": {
+    "value": 22.9,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237"
+    }
+   },
+   "Cl": {
+    "value": 21.0,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237"
+    }
+   }
+  },
+  "accuracy_note": "Tang et al. report Fuller estimates within 10 % of measurements for most organics (2015, abstract) and within 30 % for inorganics (2014, abstract)."
+ },
+ "atomic_weights": {
+  "H": {
+   "value": 1.008,
+   "unit": "g mol-1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.1515/pac-2019-0603",
+    "locator": "abridged standard atomic weight (CIAAW abridged table based on the 2021 report, https://www.ciaaw.org/abridged-atomic-weights.htm)"
+   },
+   "uncertainty": 0.0002,
+   "uncertainty_kind": "abridged interval half-width"
+  },
+  "C": {
+   "value": 12.011,
+   "unit": "g mol-1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.1515/pac-2019-0603",
+    "locator": "abridged standard atomic weight (CIAAW abridged table)"
+   },
+   "uncertainty": 0.002,
+   "uncertainty_kind": "abridged interval half-width"
+  },
+  "N": {
+   "value": 14.007,
+   "unit": "g mol-1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.1515/pac-2019-0603",
+    "locator": "abridged standard atomic weight (CIAAW abridged table)"
+   },
+   "uncertainty": 0.001,
+   "uncertainty_kind": "abridged interval half-width"
+  },
+  "O": {
+   "value": 15.999,
+   "unit": "g mol-1",
+   "provenance": {
+    "kind": "measured",
+    "source": "doi:10.1515/pac-2019-0603",
+    "locator": "abridged standard atomic weight (CIAAW abridged table)"
+   },
+   "uncertainty": 0.001,
+   "uncertainty_kind": "abridged interval half-width"
+  }
+ },
+ "species": [
+  {
+   "id": "co2",
+   "name": "carbon dioxide",
+   "cas": "124-38-9",
+   "formula": "CO2",
+   "aromatic_rings": 0,
+   "henry_hcp_298": {
+    "value": 0.00034,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 124-38-9, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/124-38-9)"
+    }
+   },
+   "henry_temperature": {
+    "value": 2300,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 124-38-9, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   },
+   "note": "No measured diffusivity in Tang et al. 2014/2015; computed by the Fuller method from atomic volumes (the CO2 molecular volume of Reid et al. 1987 Table 11-1 was not read)."
+  },
+  {
+   "id": "h2o",
+   "name": "water vapour",
+   "cas": "7732-18-5",
+   "formula": "H2O",
+   "aromatic_rings": 0,
+   "fuller_volume": {
+    "value": 13.1,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237 (from Reid et al. 1987 Table 11-1)"
+    }
+   },
+   "note": "Saturation over liquid water from Wagner & Pruss 1993 (doi:10.1063/1.555926), coded in species.rs. No measured diffusivity in Tang et al.; Fuller computed with the molecular volume."
+  },
+  {
+   "id": "o2",
+   "name": "oxygen",
+   "cas": "7782-44-7",
+   "formula": "O2",
+   "aromatic_rings": 0,
+   "fuller_volume": {
+    "value": 16.3,
+    "unit": "1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-14-9233-2014",
+     "locator": "Table 1, p.9237"
+    }
+   },
+   "henry_hcp_298": {
+    "value": 1.3e-05,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 7782-44-7, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/7782-44-7)"
+    }
+   },
+   "henry_temperature": {
+    "value": 1500,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 7782-44-7, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   }
+  },
+  {
+   "id": "ethanol",
+   "name": "ethanol",
+   "cas": "64-17-5",
+   "formula": "C2H6O",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 98,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 2, p.5590, preferred value in N2 or air at 298 K; supplement 4.2 p.37"
+    },
+    "uncertainty": 7,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 1.9,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 64-17-5, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/64-17-5)"
+    }
+   },
+   "henry_temperature": {
+    "value": 6400,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 64-17-5, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 59.3,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/702",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Daubert & Danner 1989"
+     },
+     "note": "HSDB marks this value /Extrapolated/"
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/702",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "acetic_acid",
+   "name": "acetic acid",
+   "cas": "64-19-7",
+   "formula": "C2H4O2",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 94,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 2, preferred value in N2 or air at 298 K; supplement 5 p.49"
+    },
+    "uncertainty": 5,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 40.0,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 64-19-7, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/64-19-7)"
+    }
+   },
+   "henry_temperature": {
+    "value": 6200,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 64-19-7, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 15.7,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/176",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Daubert & Danner 1989"
+     },
+     "note": "HSDB marks this value /Extrapolated/"
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/176",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "methyl_acetate",
+   "name": "methyl acetate",
+   "cas": "79-20-9",
+   "formula": "C3H6O2",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 85,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 3, p.5591, preferred value in N2 or air at 298 K; supplement 7.1 pp.52-53"
+    },
+    "uncertainty": 10,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 0.085,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 79-20-9, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/79-20-9)"
+    }
+   },
+   "henry_temperature": {
+    "value": 5900,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 79-20-9, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 216.2,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/6584",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Ambrose et al. 1981, J Chem Thermodyn 13:795"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/6584",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "ethyl_acetate",
+   "name": "ethyl acetate",
+   "cas": "141-78-6",
+   "formula": "C4H8O2",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 67,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 3, preferred value in N2 or air at 298 K; supplement 7.2 p.54 (mislabelled propyl formate there; Table 3 confirms)"
+    },
+    "uncertainty": 6,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 0.065,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 141-78-6, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/141-78-6)"
+    }
+   },
+   "henry_temperature": {
+    "value": 5600,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 141-78-6, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 93.2,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/8857",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Daubert & Danner 1991"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/8857",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "propyl_acetate",
+   "name": "propyl acetate",
+   "cas": "109-60-4",
+   "formula": "C5H10O2",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 58,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 3, preferred value in N2 or air at 298 K; supplement 7.3 p.56"
+    },
+    "uncertainty": 2,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 0.044,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 109-60-4, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/109-60-4)"
+    }
+   },
+   "henry_temperature": {
+    "value": 6100,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 109-60-4, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 35.9,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/7997",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Yaws 1994, Handbook of Vapor Pressure vol. 2"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/7997",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "isoamyl_acetate",
+   "name": "isopentyl acetate",
+   "cas": "123-92-2",
+   "formula": "C7H14O2",
+   "aromatic_rings": 0,
+   "henry_hcp_298": {
+    "value": 0.021,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 123-92-2, literature-review entry Brockbank et al. 2013 (https://www.henrys-law.org/henry/casrn/123-92-2)"
+    }
+   },
+   "henry_temperature": {
+    "value": 6700,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 123-92-2, literature-review entry Brockbank et al. 2013, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 5.6,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/31276",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Daubert & Danner 1989"
+     },
+     "note": "HSDB marks this value /from experimentally derived coefficients/"
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/31276",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "ethyl_butyrate",
+   "name": "ethyl butyrate",
+   "cas": "105-54-4",
+   "formula": "C6H12O2",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 51,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 3, preferred value in N2 or air at 298 K; supplement 7.4 p.58"
+    },
+    "uncertainty": 5,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 0.025,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 105-54-4, literature-review entry Brockbank et al. 2013 (https://www.henrys-law.org/henry/casrn/105-54-4)"
+    }
+   },
+   "henry_temperature": {
+    "value": 6100,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 105-54-4, literature-review entry Brockbank et al. 2013, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 14.0,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/7762",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Daubert & Danner 1995"
+     }
+    },
+    "temperature": {
+     "value": 293.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/7762",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "diacetyl",
+   "name": "2,3-butanedione",
+   "cas": "431-03-8",
+   "formula": "C4H6O2",
+   "aromatic_rings": 0,
+   "henry_hcp_298": {
+    "value": 0.73,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 431-03-8, literature-review entry Burkholder et al. 2019 (https://www.henrys-law.org/henry/casrn/431-03-8)"
+    }
+   },
+   "henry_temperature": {
+    "value": 5700,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 431-03-8, literature-review entry Burkholder et al. 2019, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 56.8,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/650",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Boublik, Fried & Hala 1984"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/650",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "hexanol",
+   "name": "1-hexanol",
+   "cas": "111-27-3",
+   "formula": "C6H14O",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 47,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 2, preferred value in N2 or air at 298 K; supplement 4.6 p.44"
+    },
+    "uncertainty": 10,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 0.76,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 111-27-3, literature-review entry Brockbank et al. 2013 (https://www.henrys-law.org/henry/casrn/111-27-3)"
+    }
+   },
+   "henry_temperature": {
+    "value": 7800,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 111-27-3, literature-review entry Brockbank et al. 2013, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 0.928,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/8103",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Daubert & Danner 1989"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/8103",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "octanol",
+   "name": "1-octanol",
+   "cas": "111-87-5",
+   "formula": "C8H18O",
+   "aromatic_rings": 0,
+   "diffusivity_pressure_298": {
+    "value": 38,
+    "unit": "Torr cm2 s-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-15-5585-2015",
+     "locator": "Table 2, preferred value in N2 or air at 298 K; supplement 4.6 p.44"
+    },
+    "uncertainty": 11,
+    "uncertainty_kind": "uncertainty of the preferred value as given"
+   },
+   "henry_hcp_298": {
+    "value": 0.34,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 111-87-5, literature-review entry Brockbank et al. 2013 (https://www.henrys-law.org/henry/casrn/111-87-5)"
+    }
+   },
+   "henry_temperature": {
+    "value": 9000,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 111-87-5, literature-review entry Brockbank et al. 2013, d ln H / d(1/T)"
+    }
+   },
+   "note": "No vapour pressure with a verified locator yet (HSDB has none)."
+  },
+  {
+   "id": "isoamyl_alcohol",
+   "name": "3-methyl-1-butanol",
+   "cas": "123-51-3",
+   "formula": "C5H12O",
+   "aromatic_rings": 0,
+   "henry_hcp_298": {
+    "value": 0.82,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 123-51-3, literature-review entry Brockbank et al. 2013 (https://www.henrys-law.org/henry/casrn/123-51-3)"
+    }
+   },
+   "henry_temperature": {
+    "value": 8000,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 123-51-3, literature-review entry Brockbank et al. 2013, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 2.37,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/31260",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Riddick, Bunger & Sakano 1985, p.211"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/31260",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "benzaldehyde",
+   "name": "benzaldehyde",
+   "cas": "100-52-7",
+   "formula": "C7H6O",
+   "aromatic_rings": 1,
+   "henry_hcp_298": {
+    "value": 0.4,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 100-52-7, literature-review entry Brockbank et al. 2013 (https://www.henrys-law.org/henry/casrn/100-52-7)"
+    }
+   },
+   "henry_temperature": {
+    "value": 5200,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 100-52-7, literature-review entry Brockbank et al. 2013, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 1.27,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/240",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Ambrose et al. 1975, J Chem Thermodyn 7:1143"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/240",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "heptanone",
+   "name": "2-heptanone",
+   "cas": "110-43-0",
+   "formula": "C7H14O",
+   "aromatic_rings": 0,
+   "henry_hcp_298": {
+    "value": 0.068,
+    "unit": "mol m-3 Pa-1",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 110-43-0, literature-review entry Brockbank et al. 2013 (https://www.henrys-law.org/henry/casrn/110-43-0)"
+    }
+   },
+   "henry_temperature": {
+    "value": 6800,
+    "unit": "K",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.5194/acp-23-10901-2023",
+     "locator": "compilation v5.0.0, CAS 110-43-0, literature-review entry Brockbank et al. 2013, d ln H / d(1/T)"
+    }
+   },
+   "vapour_pressure": {
+    "pressure": {
+     "value": 3.85,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/8051",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Ambrose et al. 1975, J Chem Thermodyn 7:453"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/8051",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "butanone",
+   "name": "2-butanone",
+   "cas": "78-93-3",
+   "formula": "C4H8O",
+   "aromatic_rings": 0,
+   "vapour_pressure": {
+    "pressure": {
+     "value": 90.6,
+     "unit": "mmHg",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/6569",
+      "locator": "Experimental Properties > Vapor Pressure, HSDB entry citing Alarie et al. 1995, Toxicol Appl Pharmacol 134:92"
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "https://pubchem.ncbi.nlm.nih.gov/compound/6569",
+      "locator": "temperature stated with the vapour pressure"
+     }
+    }
+   }
+  },
+  {
+   "id": "cva",
+   "name": "11-cis-vaccenyl acetate",
+   "cas": "6186-98-7",
+   "formula": "C20H38O2",
+   "aromatic_rings": 0,
+   "vapour_pressure": {
+    "pressure": {
+     "value": 0.00041,
+     "unit": "Pa",
+     "uncertainty": 0.00026,
+     "uncertainty_kind": "expanded uncertainty as given for the proxy",
+     "provenance": {
+      "kind": "derived",
+      "method": "isomer proxy: no vapour pressure of cVA itself is published; (Z)-13-octadecenyl acetate has the same formula, ester group and one C=C",
+      "inputs": [
+       "doi:10.1021/acs.jced.5b00892 (Goodrich et al. 2016, correlation gas chromatography, 4.1e-7 kPa at 298.15 K; values read from the NIST ThermoML record https://trc.nist.gov/ThermoML/10.1021/acs.jced.5b00892.json)",
+       "cross-check doi:10.5194/acp-8-2773-2008 (SIMPOL.1, Eq. 6 and 8 with Table 5 groups 0, 1, 5, 11; computed in species.rs): about 1.2e-3 Pa, a factor 2.9 above the proxy, against a SIMPOL.1 fit sigma of 0.34 log10 units"
+      ]
+     }
+    },
+    "temperature": {
+     "value": 298.15,
+     "unit": "K",
+     "provenance": {
+      "kind": "measured",
+      "source": "doi:10.1021/acs.jced.5b00892",
+      "locator": "temperature of the proxy value"
+     }
+    }
+   },
+   "note": "Diffusivity by the Fuller method (no measurement)."
+  }
+ ]
+}

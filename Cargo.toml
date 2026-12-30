@@ -9,7 +9,7 @@ version = "0.1.82"
 edition = "2024"
 
 [workspace]
-members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-sonata", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "crates/aarnn-ames-web", "adapters/mujoco", "adapters/webots", "crates/nm-gpu", "crates/aarnn-body-freenove", "crates/aarnn-experiment", "crates/aarnn-mcp"]
+members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-sonata", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "crates/aarnn-ames-web", "adapters/mujoco", "adapters/webots", "crates/nm-gpu", "crates/aarnn-body-freenove", "crates/aarnn-experiment", "crates/aarnn-mcp", "crates/aarnn-chem", "crates/aarnn-chem-ffi", "crates/aarnn-chem-service"]
 default-members = ["."]
 resolver = "2"
 
@@ -309,6 +309,11 @@ opt-level = 3
 # The AMES web service autoroutes PCBs in its tests; optimise the crate
 # itself in dev builds for the same reason.
 [profile.dev.package.aarnn-ames-web]
+opt-level = 3
+
+# The transport tests of the chemistry crate step whole worlds; unoptimised
+# they would take minutes.
+[profile.dev.package.aarnn-chem]
 opt-level = 3
 
 # nm-gpu does arithmetic on MiB figures other users write into the shared

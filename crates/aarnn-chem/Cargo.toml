@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-chem"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Simulated chemistry for AARNN worlds: species with sourced physical properties, advection-diffusion transport bounded by the world's solid geometry, and receptor transduction with provenance-checked parameters"
+
+[features]
+default = []
+# Updates tiles in parallel (one tile per Rayon task). The result is
+# bit-identical to the serial update.
+parallel = ["dep:rayon"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+rayon = { version = "1.12", optional = true }
+
+[lib]
+name = "aarnn_chem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chem-door-import"
+path = "src/bin/chem-door-import.rs"
