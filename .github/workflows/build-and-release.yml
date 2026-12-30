@@ -178,6 +178,15 @@ jobs:
           done < <(git ls-files | grep -iE '(^|/)(containerfile|dockerfile)[^/]*$|\.(containerfile|dockerfile)(\.j2)?$' | grep -viE '\.(md|py|sh|txt|ya?ml|json)$')
           exit "$status"
 
+      # This repository is public. Tracked files carry no internal host name,
+      # private address or home path; the script's header says what is checked
+      # and how to fix a finding. About 20 s, no build.
+      - name: Check for internal hosts, addresses and home paths
+        if: matrix.runner_arch == 'X64'
+        run: |
+          python3 scripts/qa/check_internal_hosts.py --self-test
+          python3 scripts/qa/check_internal_hosts.py --tree
+
       - name: Prepare self-hosted verification runner disk
         if: runner.environment == 'self-hosted'
         shell: bash
