@@ -673,10 +673,10 @@ pub struct SnapshotRuntimeState {
     pub stp_x_h: Vec<Vec<f64>>,
     pub dend_ca_h: Vec<Vec<f64>>,
     pub dend_plateau_h: Vec<Vec<f64>>,
-    /// [`Runner::neurite_i_o`]; absent while no output cell has a neurite
+    /// [`Runner::neurite_i_h`]; absent while no hidden cell has a neurite
     /// filter (a restored filter without it restarts at its cells' input).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub neurite_i_o: Vec<f64>,
+    pub neurite_i_h: Vec<Vec<(usize, f64)>>,
     pub x_pre_in: Vec<f64>,
     pub pred_s: Vec<f64>,
     pub x_post_h: Vec<Vec<f64>>,
@@ -5229,10 +5229,11 @@ pub struct Runner {
     pub dend_ca_h: Vec<Array1<f64>>,
     /// Dendritic plateau state per hidden neuron.
     pub dend_plateau_h: Vec<Array1<f64>>,
-    /// Passive-neurite state per output cell: the input current reaching
-    /// its spike initiation zone (`AarnnBioParams::neurite_filter_tau_ms`).
-    /// Empty while no output cell has a neurite filter.
-    pub neurite_i_o: Vec<f64>,
+    /// Passive-neurite state per hidden layer, for the flagged cells only
+    /// (`AarnnBioParams::neurite_filter_tau_ms`): (cell, input current
+    /// reaching its spike initiation zone), sorted by cell. Empty while no
+    /// hidden cell has a neurite filter.
+    pub neurite_i_h: Vec<Vec<(usize, f64)>>,
 
     pub x_pre_in: Array1<f64>,
     pub pred_s: Array1<f64>,
@@ -7953,69 +7954,124 @@ impl Runner {
         }
     }
 
-    /// Output cells with a passive neurite
-    /// (`AarnnBioParams::neurite_filter_tau_ms`, AARNN only): the cell's
-    /// whole input, its current plus its synaptic channels' current at the
-    /// pre-transition potential (`GE - G V`, the conductances the transition
-    /// would integrate), passes a first-order low-pass of the neurite's
-    /// time constant and reaches the spike generator as a current; the
-    /// cell's channels are then empty for this step. Cells without a filter
-    /// are not changed. A state that is new (after an import, or a restore
-    /// without one) starts at the cell's input. The state is the cell's own
-    /// ([`Runner::neurite_i_o`]); no dendritic compartment state is read or
-    /// written.
-    fn apply_output_neurite_filter(
+    /// Whether any cell type (or the network default) sets
+    /// `neurite_filter_tau_ms`: the gate that keeps the neurite stage free
+    /// on every network that does not use it.
+    fn neurite_filter_configured(&self) -> bool {
+        self.net.aarnn_bio.neurite_filter_tau_ms.is_some()
+            || self
+                .net
+                .neuron_types
+                .iter()
+                .any(|t| t.bio_params.neurite_filter_tau_ms.is_some())
+    }
+
+    /// Hidden cells with a passive neurite
+    /// (`AarnnBioParams::neurite_filter_tau_ms`, AARNN only), the site
+    /// between a unipolar insect neuron's synapses and its axonal spike
+    /// initiation zone: the cell's whole input, its current plus its
+    /// synaptic channels' current at the pre-transition potential
+    /// (`GE - G V`, the conductances the transition would integrate), passes
+    /// a first-order low-pass of the neurite's time constant and reaches the
+    /// spike generator as a current; the cell's channels are then empty for
+    /// this step. Runs after the dendritic compartment and the tonic
+    /// currents, reads and writes no dendritic compartment state, and
+    /// leaves cells without a filter untouched. State is kept for the
+    /// flagged cells only ([`Runner::neurite_i_h`]); a state that is new
+    /// (after an import, a restore without one, or a cell newly flagged or
+    /// formed by growth) starts at the cell's input.
+    fn apply_hidden_neurite_filter(
         &mut self,
+        layer: usize,
         curr: &mut Array1<f64>,
         syn: &mut [crate::aarnn::dynamics::SynapticChannels],
     ) {
-        let n = curr.len();
-        if !matches!(self.neuron_model, NeuronModel::Aarnn)
-            || !(0..n).any(|k| self.output_bio_params(k).neurite_filter_tau_ms.is_some())
-        {
-            self.neurite_i_o.clear();
+        if !matches!(self.neuron_model, NeuronModel::Aarnn) || !self.neurite_filter_configured() {
+            if let Some(state) = self.neurite_i_h.get_mut(layer) {
+                state.clear();
+            }
             return;
         }
+        if self.neurite_i_h.len() <= layer {
+            self.neurite_i_h.resize_with(layer + 1, Vec::new);
+        }
+        let n = curr.len().min(self.v_h.get(layer).map_or(0, |v| v.len()));
         let dt = self.lif.dt.max(0.001);
-        let mut state = std::mem::take(&mut self.neurite_i_o);
-        state.resize(n, f64::NAN);
-        for (k, x) in state.iter_mut().enumerate() {
-            let bio = self.output_bio_params(k);
-            let mut input = curr[k];
+        let old = std::mem::take(&mut self.neurite_i_h[layer]);
+        let mut old = old.into_iter().peekable();
+        let mut state = Vec::new();
+        for j in 0..n {
+            let bio = self.hidden_bio_params(layer, j);
             let Some(tau) = bio.neurite_filter_tau_ms else {
-                // No neurite stage: no state (finite, so snapshots stay JSON).
-                *x = 0.0;
                 continue;
             };
-            if let Some(c) = syn.get_mut(k) {
+            while old.next_if(|&(c, _)| c < j).is_some() {}
+            let mut x = old.next_if(|&(c, _)| c == j).map_or(f64::NAN, |(_, x)| x);
+            let mut input = curr[j];
+            if let Some(c) = syn.get_mut(j) {
                 let params = crate::aarnn::dynamics::izh_params_for(bio, self.lif.dt);
                 let (g, ge) = crate::neuron_kernels::izh_synaptic_conductance(*c, params);
-                input += ge - g * self.v_o.get(k).copied().unwrap_or(0.0);
+                input += ge - g * self.v_h[layer][j];
                 c.exc = 0.0;
                 c.g_nmda = 0.0;
                 c.inh = 0.0;
             }
-            curr[k] = crate::aarnn::dynamics::neurite_lowpass_step(x, input, dt, tau);
+            curr[j] = crate::aarnn::dynamics::neurite_lowpass_step(&mut x, input, dt, tau);
+            state.push((j, x));
         }
-        self.neurite_i_o = state;
+        self.neurite_i_h[layer] = state;
     }
 
-    /// Why this runner's neurite filters cannot run as configured: an
-    /// output cell's time constant that is not positive and finite. `None`
-    /// when every output filter runs.
+    /// Why this runner's neurite filters cannot run as configured: a hidden
+    /// cell's time constant that is not positive and finite, or the key on
+    /// an output or sensory cell. The stage runs on hidden cells only: in
+    /// the imported connectomes an output node is a 1:1 relay of a hidden
+    /// motor cell, so a filter there would filter a relay (and the motor
+    /// neuron twice). `None` when every filter runs.
     fn neurite_filter_refusal(&self) -> Option<String> {
-        (0..self.net.num_output_neurons).find_map(|k| {
-            let tau = self.output_bio_params(k).neurite_filter_tau_ms?;
-            (!(tau.is_finite() && tau > 0.0)).then(|| {
-                format!("neurite_filter_tau_ms {tau} on output cell {k} is not a positive time")
-            })
-        })
+        if !self.neurite_filter_configured() {
+            return None;
+        }
+        for (layer, v) in self.v_h.iter().enumerate() {
+            for j in 0..v.len() {
+                if let Some(tau) = self.hidden_bio_params(layer, j).neurite_filter_tau_ms {
+                    if !(tau.is_finite() && tau > 0.0) {
+                        return Some(format!(
+                            "neurite_filter_tau_ms {tau} on hidden cell {layer}/{j} is not a \
+                             positive time"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(k) = (0..self.net.num_output_neurons)
+            .find(|&k| self.output_bio_params(k).neurite_filter_tau_ms.is_some())
+        {
+            return Some(format!(
+                "neurite_filter_tau_ms is set on output cell {k}: the passive neurite stage runs \
+                 on hidden cells only (an output node relays a hidden motor cell 1:1)"
+            ));
+        }
+        #[cfg(feature = "growth3d")]
+        if let Some(i) = self
+            .bio_s
+            .iter()
+            .position(|b| b.neurite_filter_tau_ms.is_some())
+        {
+            return Some(format!(
+                "neurite_filter_tau_ms is set on sensory cell {i}: the passive neurite stage \
+                 runs on hidden cells only"
+            ));
+        }
+        None
     }
 
-    /// Hidden cells whose type sets `neurite_filter_tau_ms`: the passive
-    /// neurite stage exists for output cells only, so these run without it
-    /// (reported loudly at import, never silently).
-    fn neurite_filter_unfiltered_hidden_cells(&self) -> usize {
+    /// Hidden cells that run the passive neurite stage (their type sets
+    /// `neurite_filter_tau_ms`), reported at import.
+    fn neurite_filter_hidden_cells(&self) -> usize {
+        if !self.neurite_filter_configured() {
+            return 0;
+        }
         self.v_h
             .iter()
             .enumerate()
@@ -12403,7 +12459,7 @@ impl Runner {
             shard_rows: None,
             dend_ca_h: (0..l_count).map(|_| Array1::<f64>::zeros(h_size)).collect(),
             dend_plateau_h: (0..l_count).map(|_| Array1::<f64>::zeros(h_size)).collect(),
-            neurite_i_o: Vec::new(),
+            neurite_i_h: Vec::new(),
             x_pre_in,
             pred_s,
             x_post_h,
@@ -12918,7 +12974,7 @@ impl Runner {
             stp_x_h: vec_from_layers_f64(&self.stp_x_h),
             dend_ca_h: vec_from_layers_f64(&self.dend_ca_h),
             dend_plateau_h: vec_from_layers_f64(&self.dend_plateau_h),
-            neurite_i_o: self.neurite_i_o.clone(),
+            neurite_i_h: self.neurite_i_h.clone(),
             x_pre_in: vec_from_arr1_f64(&self.x_pre_in),
             pred_s: vec_from_arr1_f64(&self.pred_s),
             x_post_h: vec_from_layers_f64(&self.x_post_h),
@@ -13177,7 +13233,7 @@ impl Runner {
         self.stp_x_h = layers_from_vec_f64(&state.stp_x_h, &hidden_sizes);
         self.dend_ca_h = layers_from_vec_f64(&state.dend_ca_h, &hidden_sizes);
         self.dend_plateau_h = layers_from_vec_f64(&state.dend_plateau_h, &hidden_sizes);
-        self.neurite_i_o = state.neurite_i_o.clone();
+        self.neurite_i_h = state.neurite_i_h.clone();
         self.x_pre_in = array1_from_vec_f64(&state.x_pre_in, self.net.num_sensory_neurons);
         self.pred_s = array1_from_vec_f64(&state.pred_s, self.net.num_sensory_neurons);
         self.x_post_h = layers_from_vec_f64(&state.x_post_h, &hidden_sizes);
@@ -13923,15 +13979,14 @@ impl Runner {
                     nm_log!("[error] [neurite] {msg}");
                     anyhow::bail!(msg);
                 }
-                let hidden = self.neurite_filter_unfiltered_hidden_cells();
+                let hidden = self.neurite_filter_hidden_cells();
                 if hidden > 0 {
                     let msg = format!(
-                        "{hidden} hidden cells have a type with neurite_filter_tau_ms; the \
-                         passive neurite stage exists for output cells only, so they run \
-                         without it"
+                        "{hidden} hidden cells run the passive neurite stage \
+                         (neurite_filter_tau_ms)"
                     );
-                    eprintln!("[warn] [neurite] {msg}");
-                    nm_log!("[warn] [neurite] {msg}");
+                    eprintln!("[info] [neurite] {msg}");
+                    nm_log!("[info] [neurite] {msg}");
                 }
                 warn_per_type_biology_ignored(&self.net);
             }
@@ -21236,6 +21291,7 @@ impl Runner {
             self.add_tonic_currents_h(0, &mut i_h0);
             Self::sanitize_current_array(&mut i_h0);
             Self::sanitize_synaptic_channels(&mut syn_h0);
+            self.apply_hidden_neurite_filter(0, &mut i_h0, &mut syn_h0);
 
             // Update hidden layer 0 (parallel-friendly via temporary buffers)
             let graded_pre_h0 = self.graded_pre_state_h(0);
@@ -23708,6 +23764,7 @@ impl Runner {
                 Self::sanitize_current_array(&mut i_f);
                 Self::sanitize_current_array(&mut i_b);
                 Self::sanitize_synaptic_channels(&mut syn_l);
+                self.apply_hidden_neurite_filter(l, &mut i_f, &mut syn_l);
 
                 #[cfg(any(feature = "ui", feature = "growth3d"))]
                 {
@@ -25173,7 +25230,6 @@ impl Runner {
         self.add_tonic_currents_o(&mut i_o);
         Self::sanitize_current_array(&mut i_o);
         Self::sanitize_synaptic_channels(&mut syn_o);
-        self.apply_output_neurite_filter(&mut i_o, &mut syn_o);
         #[cfg(any(feature = "ui", feature = "growth3d"))]
         {
             self.last_i_o = Some(if !syn_o.is_empty() {
@@ -33889,6 +33945,15 @@ impl Runner {
         self.since_growth_ms[l] = Self::remove_idx(&self.since_growth_ms[l], j);
         self.since_last_bouton_ms[l] = Self::remove_idx(&self.since_last_bouton_ms[l], j);
         self.bio_h[l].remove(j);
+        if let Some(state) = self.neurite_i_h.get_mut(l) {
+            // The removed cell's neurite state goes; later cells move down one.
+            state.retain(|&(c, _)| c != j);
+            for (c, _) in state.iter_mut() {
+                if *c > j {
+                    *c -= 1;
+                }
+            }
+        }
         if let Some(izh_ref) = self.izh_refr_h.as_mut() {
             izh_ref[l] = Self::remove_idx(&izh_ref[l], j);
         }
@@ -43769,73 +43834,98 @@ mod tests {
         assert!(m_rest < 0.02 && m_dep > 5.0 * m_rest, "{m_rest} {m_dep}");
     }
 
+    /// A growth-off sized network (exact counts) whose hidden cell 1 is of a
+    /// cell type that sets `neurite_filter_tau_ms` (the gate) and whose other
+    /// cells are not; `None` adds no such type.
+    #[cfg(feature = "growth3d")]
+    fn neurite_test_runner(tau: Option<f64>) -> Runner {
+        let mut net = NetworkConfig::default();
+        net.brain_regions.clear();
+        net.neuron_types.clear();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.num_sensory_neurons = 2;
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = 3;
+        net.num_output_neurons = 3;
+        net.growth_enabled = false;
+        net.aarnn_bio.dendritic_active_enabled = true;
+        let mut bio = net.aarnn_bio.clone();
+        bio.neurite_filter_tau_ms = tau;
+        if tau.is_some() {
+            net.neuron_types.push(crate::config::NeuronTypeConfig {
+                name: "MN:test".to_string(),
+                bio_params: bio.clone(),
+            });
+        }
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert_eq!(r.v_h[0].len(), 3);
+        r.bio_h[0][1] = bio;
+        r
+    }
+
+    #[cfg(feature = "growth3d")]
     #[test]
     /// Fixed-topology unit check: growth off, so the cell counts and every
     /// value are exact (the growth-on behaviour is
-    /// `neurite_filter_with_growth_on_keeps_a_state_per_formed_output_cell`).
-    fn fixed_topology_neurite_filter_low_passes_the_whole_input_with_its_own_state() {
+    /// `neurite_filter_with_growth_on_keeps_a_state_per_flagged_hidden_cell`).
+    fn fixed_topology_neurite_filter_low_passes_a_flagged_hidden_cell_only() {
         use crate::aarnn::dynamics::SynapticChannels;
-        let build = |tau: Option<f64>| {
-            let mut net = NetworkConfig::default();
-            net.brain_regions.clear();
-            net.neuron_types.clear();
-            net.clumping_design = crate::config::ClumpingDesign::None;
-            net.num_sensory_neurons = 2;
-            net.num_hidden_layers = 1;
-            net.num_hidden_per_layer_initial = 3;
-            net.num_output_neurons = 3;
-            net.growth_enabled = false;
-            net.aarnn_bio.dendritic_active_enabled = true;
-            net.aarnn_bio.neurite_filter_tau_ms = tau;
-            Runner::new(
-                LIFParams::default(),
-                STDPParams::default(),
-                net,
-                NeuronModel::Aarnn,
-                Learning::Aarnn,
-            )
-        };
         let channels = || SynapticChannels {
             exc: 2.0,
             g_nmda: 0.0,
             e_nmda: 0.0,
             inh: 0.5,
         };
+        let same = |a: &SynapticChannels, b: &SynapticChannels| {
+            a.exc.to_bits() == b.exc.to_bits()
+                && a.g_nmda.to_bits() == b.g_nmda.to_bits()
+                && a.e_nmda.to_bits() == b.e_nmda.to_bits()
+                && a.inh.to_bits() == b.inh.to_bits()
+        };
         // Off (the default): nothing changes, bit for bit, and no state.
-        let mut off = build(None);
-        let n = off.v_o.len();
-        assert!(n > 0);
-        let mut curr = Array1::from_elem(n, 1.0);
-        let mut syn = vec![channels(); n];
-        off.apply_output_neurite_filter(&mut curr, &mut syn);
-        assert!(curr.iter().all(|&c| c == 1.0));
-        assert!(syn.iter().all(|c| c.exc == 2.0 && c.inh == 0.5));
-        assert!(off.neurite_i_o.is_empty());
+        let mut off = neurite_test_runner(None);
+        let mut curr = Array1::from_elem(3, 1.0);
+        let mut syn = vec![channels(); 3];
+        off.apply_hidden_neurite_filter(0, &mut curr, &mut syn);
+        assert!(curr.iter().all(|&c| c.to_bits() == 1.0f64.to_bits()));
+        assert!(syn.iter().all(|c| same(c, &channels())));
+        assert!(off.neurite_i_h.iter().all(Vec::is_empty));
 
-        // On: the current plus the channels' current at the potential reaches
-        // the spike generator through the neurite; the channels are emptied.
+        // On for cell 1: its current plus its channels' current at the
+        // potential reaches the spike generator through the neurite and its
+        // channels are emptied; cells 0 and 2 and every dendritic slot stay
+        // bit-identical.
         let tau = 34.0;
-        let mut r = build(Some(tau));
-        r.v_o.fill(-70.0);
-        // Distinct dendritic compartment state, which must not be touched.
+        let mut r = neurite_test_runner(Some(tau));
+        r.v_h[0].fill(-70.0);
         for layer in r.dend_ca_h.iter_mut().chain(r.dend_plateau_h.iter_mut()) {
             for (j, x) in layer.iter_mut().enumerate() {
                 *x = 0.25 + j as f64;
             }
         }
         let (ca0, pl0) = (r.dend_ca_h.clone(), r.dend_plateau_h.clone());
-        let params = crate::aarnn::dynamics::izh_params_for(r.output_bio_params(0), r.lif.dt);
+        let params = crate::aarnn::dynamics::izh_params_for(r.hidden_bio_params(0, 1), r.lif.dt);
         let (g, ge) = crate::neuron_kernels::izh_synaptic_conductance(channels(), params);
         let input = 1.0 + ge - g * -70.0;
         let step = |r: &mut Runner, base: f64| {
-            let mut curr = Array1::from_elem(n, base);
-            let mut syn = vec![channels(); n];
-            r.apply_output_neurite_filter(&mut curr, &mut syn);
-            assert!(
-                syn.iter()
-                    .all(|c| c.exc == 0.0 && c.g_nmda == 0.0 && c.inh == 0.0)
-            );
-            curr[0]
+            let mut curr = Array1::from_elem(3, base);
+            let mut syn = vec![channels(); 3];
+            r.apply_hidden_neurite_filter(0, &mut curr, &mut syn);
+            for j in [0, 2] {
+                assert_eq!(curr[j].to_bits(), base.to_bits());
+                assert!(same(&syn[j], &channels()));
+            }
+            let c = syn[1];
+            assert!(c.exc == 0.0 && c.g_nmda == 0.0 && c.inh == 0.0);
+            assert_eq!(r.neurite_i_h[0].len(), 1);
+            assert_eq!(r.neurite_i_h[0][0].0, 1);
+            curr[1]
         };
         // A new state starts at the input, and a steady input passes at
         // unit gain.
@@ -43848,58 +43938,47 @@ mod tests {
         let dt = r.lif.dt.max(0.001);
         let moved = step(&mut r, 2.0) - input;
         assert!((moved - (1.0 - (-dt / tau).exp())).abs() < 1e-12, "{moved}");
-        assert_eq!(r.neurite_i_o.len(), n);
         assert_eq!(r.dend_ca_h, ca0);
         assert_eq!(r.dend_plateau_h, pl0);
+        // The state round-trips through the runtime snapshot.
+        let saved = r.snapshot_runtime_state();
+        assert_eq!(saved.neurite_i_h, r.neurite_i_h);
     }
 
+    #[cfg(feature = "growth3d")]
     #[test]
     /// Fixed-topology unit check: growth off, so the hidden and output cell
     /// counts are exact.
-    fn fixed_topology_neurite_filter_counts_hidden_cells_and_refuses_bad_times() {
-        let build = |tau: Option<f64>| {
-            let mut net = NetworkConfig::default();
-            net.brain_regions.clear();
-            net.neuron_types.clear();
-            net.clumping_design = crate::config::ClumpingDesign::None;
-            net.num_sensory_neurons = 2;
-            net.num_hidden_layers = 1;
-            net.num_hidden_per_layer_initial = 3;
-            net.num_output_neurons = 3;
-            net.growth_enabled = false;
-            net.aarnn_bio.neurite_filter_tau_ms = tau;
-            Runner::new(
-                LIFParams::default(),
-                STDPParams::default(),
-                net,
-                NeuronModel::Aarnn,
-                Learning::Aarnn,
-            )
-        };
-        let none = build(None);
+    fn fixed_topology_neurite_filter_counts_hidden_cells_and_refuses_output_cells_and_bad_times() {
+        let none = neurite_test_runner(None);
         assert!(none.neurite_filter_refusal().is_none());
-        assert_eq!(none.neurite_filter_unfiltered_hidden_cells(), 0);
-        // Every cell has it: the hidden cells are counted (they run
-        // without the stage), the output cells' filters run.
-        let all = build(Some(34.0));
-        let hidden: usize = all.v_h.iter().map(|v| v.len()).sum();
-        assert!(hidden > 0);
-        assert_eq!(all.neurite_filter_unfiltered_hidden_cells(), hidden);
-        assert!(all.neurite_filter_refusal().is_none());
+        assert_eq!(none.neurite_filter_hidden_cells(), 0);
+        let one = neurite_test_runner(Some(34.0));
+        assert!(one.neurite_filter_refusal().is_none());
+        assert_eq!(one.neurite_filter_hidden_cells(), 1);
         // A time that is not positive is refused.
-        let msg = build(Some(0.0)).neurite_filter_refusal().unwrap();
+        let msg = neurite_test_runner(Some(0.0))
+            .neurite_filter_refusal()
+            .unwrap();
+        assert!(msg.contains("hidden cell 0/1"), "{msg}");
+        // The key on an output cell (a relay of a hidden motor cell) is
+        // refused, never run twice or silently skipped.
+        let mut out = neurite_test_runner(Some(34.0));
+        out.bio_o[0].neurite_filter_tau_ms = Some(34.0);
+        let msg = out.neurite_filter_refusal().unwrap();
         assert!(msg.contains("output cell 0"), "{msg}");
     }
 
-    /// Growth on, as on every AARNN net: a fly-profile network (whose mapped
-    /// I/O baseline growth keeps, append-only) steps with growth passes, and
-    /// an output node forms through `resize_output`, the call the growth
-    /// pass's output formation makes. Every output cell, the formed one
-    /// included, has its own neurite state, and one stage moves each cell's
-    /// drive from its state toward its input by 1 - exp(-dt / tau).
+    /// Growth on, as on every AARNN net: a fly-profile network steps with
+    /// growth passes; hidden cells of a flagged type (including one formed
+    /// by `spawn_neuron_l0`, growth's own call) get a neurite state each and
+    /// no other cell does; one stage moves each flagged cell's drive from its
+    /// state toward its input by 1 - exp(-dt / tau) and leaves the other
+    /// cells' drive and every dendritic slot bit-identical; removing a
+    /// flagged cell removes its state and renumbers the rest.
     #[cfg(feature = "growth3d")]
     #[test]
-    fn neurite_filter_with_growth_on_keeps_a_state_per_formed_output_cell() {
+    fn neurite_filter_with_growth_on_keeps_a_state_per_flagged_hidden_cell() {
         let tau = 32.3;
         let mut net = NetworkConfig::default();
         crate::config::apply_aarnn_drosophila_biomimicry_defaults(&mut net);
@@ -43907,10 +43986,12 @@ mod tests {
         net.num_hidden_per_layer_initial = 20;
         net.num_sensory_neurons = 4;
         net.num_output_neurons = 2;
-        net.aarnn_bio.neurite_filter_tau_ms = Some(tau);
-        for t in net.neuron_types.iter_mut() {
-            t.bio_params.neurite_filter_tau_ms = Some(tau);
-        }
+        let mut flagged_bio = net.aarnn_bio.clone();
+        flagged_bio.neurite_filter_tau_ms = Some(tau);
+        net.neuron_types.push(crate::config::NeuronTypeConfig {
+            name: "MN:test".to_string(),
+            bio_params: flagged_bio.clone(),
+        });
         let mut r = Runner::new(
             LIFParams::default(),
             STDPParams::default(),
@@ -43920,49 +44001,75 @@ mod tests {
         );
         assert!(r.net.growth_enabled);
         r.set_dt(1.0);
-        // One step: the output stage runs on the cells present when it runs
-        // (growth may form one later in the same step), and every cell's
-        // state is finite and its type carries the filter.
-        let step = |r: &mut Runner| {
-            let before = r.v_o.len();
+        for _ in 0..50 {
             r.step(None);
-            let n = r.v_o.len();
-            assert_eq!(n, r.net.num_output_neurons);
-            let m = r.neurite_i_o.len();
-            assert!(m == before || m == n, "{m} states, {before} -> {n} cells");
-            assert!(r.neurite_i_o.iter().all(|x| x.is_finite()));
-            assert!((0..n).all(|k| r.output_bio_params(k).neurite_filter_tau_ms == Some(tau)));
-        };
-        for _ in 0..200 {
-            step(&mut r);
         }
-        assert!(r.net.num_output_neurons >= 2);
-        // An output node forms (growth's formation call); the next stage
-        // gives it its own state.
-        let formed = r.net.num_output_neurons + 1;
-        r.resize_output(formed);
-        for _ in 0..20 {
-            step(&mut r);
+        // Flag every third hidden cell, then form one by growth's call and
+        // flag it too.
+        let mut flagged: Vec<usize> = (0..r.v_h[0].len()).step_by(3).collect();
+        assert!(r.spawn_neuron_l0(0));
+        let formed = r.v_h[0].len() - 1;
+        flagged.push(formed);
+        for &j in &flagged {
+            r.bio_h[0][j] = flagged_bio.clone();
         }
-        assert!(r.neurite_i_o.len() >= formed);
-        // The stage on the grown network moves each cell from its state toward
-        // its input (channels empty, so the input is the current).
-        let n = r.v_o.len();
+        let has = |r: &Runner, j: usize| r.hidden_bio_params(0, j).neurite_filter_tau_ms.is_some();
+        for _ in 0..150 {
+            let before = r.v_h[0].len();
+            r.step(None);
+            // Every state belongs to a flagged cell, once, in order; a flagged
+            // cell without one can only be a cell growth formed after this
+            // step's stage ran.
+            let cells: Vec<usize> = r.neurite_i_h[0].iter().map(|&(c, _)| c).collect();
+            assert!(cells.windows(2).all(|w| w[0] < w[1]));
+            assert!(cells.iter().all(|&j| has(&r, j)));
+            let want: Vec<usize> = (0..r.v_h[0].len()).filter(|&j| has(&r, j)).collect();
+            assert!(
+                want.iter().all(|j| cells.contains(j) || *j >= before),
+                "{cells:?} {want:?}"
+            );
+            assert!(r.neurite_i_h[0].iter().all(|&(_, x)| x.is_finite()));
+        }
+        assert!(r.neurite_i_h[0].iter().any(|&(c, _)| c == formed));
+        // One stage, channels empty, so each flagged cell's input is the
+        // current.
+        let n = r.v_h[0].len();
+        for layer in r.dend_ca_h.iter_mut().chain(r.dend_plateau_h.iter_mut()) {
+            for (j, x) in layer.iter_mut().enumerate() {
+                *x = 0.5 + j as f64;
+            }
+        }
+        let (ca0, pl0) = (r.dend_ca_h.clone(), r.dend_plateau_h.clone());
+        let before: Vec<(usize, f64)> = r.neurite_i_h[0].clone();
         let mut curr = Array1::from_elem(n, 5.0);
         let mut syn = vec![crate::aarnn::dynamics::SynapticChannels::default(); n];
-        let mut before = r.neurite_i_o.clone();
-        before.resize(n, 5.0);
         let a = 1.0 - (-r.lif.dt.max(0.001) / tau).exp();
-        r.apply_output_neurite_filter(&mut curr, &mut syn);
-        assert_eq!(r.neurite_i_o.len(), n);
-        for k in 0..n {
-            let want = before[k] + (5.0 - before[k]) * a;
-            assert!((curr[k] - want).abs() < 1e-9, "{k}: {} vs {want}", curr[k]);
+        r.apply_hidden_neurite_filter(0, &mut curr, &mut syn);
+        for j in 0..n {
+            match before.iter().find(|&&(c, _)| c == j) {
+                Some(&(_, x)) => {
+                    let want = x + (5.0 - x) * a;
+                    assert!((curr[j] - want).abs() < 1e-9, "{j}: {} vs {want}", curr[j]);
+                }
+                None => assert_eq!(curr[j].to_bits(), 5.0f64.to_bits(), "{j}"),
+            }
         }
         assert!(
-            (0..n).any(|k| (curr[k] - 5.0).abs() > 1e-6),
+            (0..n).any(|j| (curr[j] - 5.0).abs() > 1e-6),
             "the filter changed no drive"
         );
+        assert_eq!(r.dend_ca_h, ca0);
+        assert_eq!(r.dend_plateau_h, pl0);
+        // Removing a flagged cell takes its state and renumbers the rest.
+        let gone = flagged[1];
+        let after_cells: Vec<usize> = r.neurite_i_h[0]
+            .iter()
+            .filter(|&&(c, _)| c != gone)
+            .map(|&(c, _)| if c > gone { c - 1 } else { c })
+            .collect();
+        r.remove_neuron_in_layer(0, gone);
+        let cells: Vec<usize> = r.neurite_i_h[0].iter().map(|&(c, _)| c).collect();
+        assert_eq!(cells, after_cells);
     }
 
     #[cfg(feature = "morpho")]

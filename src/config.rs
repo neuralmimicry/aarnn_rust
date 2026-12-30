@@ -569,9 +569,12 @@ pub struct AarnnBioParams {
     /// Measured adult fly values: MN5 C 127 pF x R_in 97 MOhm, about 12 ms
     /// (Herrera-Valdez et al. 2013, doi:10.1007/s10827-012-0416-6); antennal
     /// lobe PN Rm Cm about 16.6 ms (Gouwens & Wilson 2009). `None` (the
-    /// default) keeps the input unfiltered. Implemented for output cells; a
-    /// hidden cell of such a type runs without it (counted and reported at
-    /// import), and a time that is not positive is refused at import.
+    /// default) keeps the input unfiltered. Implemented for hidden cells,
+    /// the cells that integrate synapses (in the imported fly connectomes
+    /// the motor neurons are hidden "motor" cells, and each output node is a
+    /// 1:1 "Effector" relay of one of them); per-cell state is kept for the
+    /// flagged cells only. An output or sensory cell with the key, and a
+    /// time that is not positive, are refused at import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neurite_filter_tau_ms: Option<f64>,
 
