@@ -917,6 +917,7 @@ async fn exports_are_serialised_per_owner_node_and_parallel_across_nodes() {
         neuron_model: String::new(),
         prune: false,
         for_retire: false,
+        round: None,
     };
     // Each network's own gate is free: only the owner's slot can serialise.
     let export = |job: OwnerBackupJob, timeout: Duration| {
@@ -1013,6 +1014,7 @@ async fn scheduled_job(orchestrator: &DistributedNode) -> OwnerBackupJob {
         neuron_model: String::new(),
         prune: true,
         for_retire: false,
+        round: None,
     }
 }
 

@@ -515,13 +515,17 @@ pub async fn write_snapshot_stream_to_file_seeded<S>(
 where
     S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
 {
-    write_snapshot_stream(stream, path, skip, true).await
+    Ok(write_snapshot_stream(stream, path, None, skip, true)
+        .await?
+        .map(|(metadata, seed, _)| (metadata, seed)))
 }
 
 /// [`write_snapshot_stream_to_file_seeded`] into a file that must not exist
 /// yet: an existing `path` is never replaced (the transfer fails instead).
-/// Central owner backups are written this way, so no backup file is ever
-/// overwritten.
+/// Central owner backups are written this way (through
+/// [`write_snapshot_stream_to_new_file_or_delta`]), so no backup file is
+/// ever overwritten.
+#[allow(dead_code)]
 pub async fn write_snapshot_stream_to_new_file_seeded<S>(
     stream: S,
     path: &std::path::Path,
@@ -530,19 +534,155 @@ pub async fn write_snapshot_stream_to_new_file_seeded<S>(
 where
     S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
 {
-    write_snapshot_stream(stream, path, skip, false).await
+    Ok(write_snapshot_stream(stream, path, None, skip, false)
+        .await?
+        .map(|(metadata, seed, _)| (metadata, seed)))
+}
+
+/// The full backup an incremental one is written against, and the name the
+/// delta file takes ([`write_snapshot_stream_to_new_file_or_delta`]).
+#[derive(Clone, Debug)]
+pub struct DeltaTarget {
+    pub base_path: std::path::PathBuf,
+    pub base_bytes: u64,
+    pub base_sha256: String,
+    pub delta_path: std::path::PathBuf,
+}
+
+/// [`write_snapshot_stream_to_new_file_seeded`], as an incremental backup
+/// when `delta` names a base: the snapshot is then not written out, but a
+/// delta of it against the base ([`crate::backup_delta`]), encoded on a
+/// blocking thread as the frames arrive (a bounded channel between them:
+/// memory stays at a few frames) and placed create-new at
+/// [`DeltaTarget::delta_path`]. Size and SHA-256 are checked against the
+/// transfer metadata as for a full file, and the load seed is of the
+/// snapshot. A base that cannot be opened, or is not of its recorded size,
+/// writes the full file at `path` instead. The third value is the delta's
+/// statistics when one was written.
+pub async fn write_snapshot_stream_to_new_file_or_delta<S>(
+    stream: S,
+    path: &std::path::Path,
+    delta: Option<DeltaTarget>,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<
+    Option<(
+        NetworkSnapshotTransferMetadata,
+        u64,
+        Option<crate::backup_delta::DeltaStats>,
+    )>,
+    String,
+>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    write_snapshot_stream(stream, path, delta, skip, false).await
+}
+
+/// Frames to channel ahead of a delta encoder.
+const DELTA_ENCODER_QUEUE_FRAMES: usize = 16;
+
+/// Where a snapshot stream's frames go.
+enum FrameSink {
+    File(tokio::fs::File),
+    Delta {
+        frames: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+        encoder: tokio::task::JoinHandle<std::io::Result<crate::backup_delta::DeltaStats>>,
+    },
+}
+
+impl FrameSink {
+    async fn write(&mut self, payload: Vec<u8>, temp: &std::path::Path) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        match self {
+            FrameSink::File(file) => file
+                .write_all(&payload)
+                .await
+                .map_err(|error| format!("cannot write {}: {error}", temp.display())),
+            FrameSink::Delta { frames, encoder } => {
+                let sent = match frames.as_ref() {
+                    Some(frames) => frames.send(payload).await.is_ok(),
+                    None => false,
+                };
+                if sent {
+                    return Ok(());
+                }
+                // The encoder stopped early: its error says why.
+                frames.take();
+                Err(match encoder.await {
+                    Ok(Err(error)) => format!("cannot encode {}: {error}", temp.display()),
+                    Ok(Ok(_)) => format!("the delta encoder of {} stopped early", temp.display()),
+                    Err(error) => {
+                        format!("the delta encoder of {} failed: {error}", temp.display())
+                    }
+                })
+            }
+        }
+    }
+
+    /// Flush the file (the encoder flushes its own): the delta's
+    /// statistics, for a delta.
+    async fn finish(
+        self,
+        temp: &std::path::Path,
+    ) -> Result<Option<crate::backup_delta::DeltaStats>, String> {
+        match self {
+            FrameSink::File(file) => {
+                file.sync_all()
+                    .await
+                    .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+                Ok(None)
+            }
+            FrameSink::Delta { frames, encoder } => {
+                drop(frames);
+                match encoder.await {
+                    Ok(Ok(stats)) => Ok(Some(stats)),
+                    Ok(Err(error)) => Err(format!("cannot encode {}: {error}", temp.display())),
+                    Err(error) => Err(format!(
+                        "the delta encoder of {} failed: {error}",
+                        temp.display()
+                    )),
+                }
+            }
+        }
+    }
+}
+
+/// Open `target`'s base for a delta (blocking): `None`, with the reason,
+/// when it is missing or not of its recorded size.
+fn open_delta_base(target: &DeltaTarget) -> Result<std::fs::File, String> {
+    let base = std::fs::File::open(&target.base_path)
+        .map_err(|error| format!("cannot open {}: {error}", target.base_path.display()))?;
+    let len = base
+        .metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", target.base_path.display()))?
+        .len();
+    if len != target.base_bytes {
+        return Err(format!(
+            "{} has {len} bytes, not the {} recorded",
+            target.base_path.display(),
+            target.base_bytes
+        ));
+    }
+    Ok(base)
 }
 
 async fn write_snapshot_stream<S>(
     mut stream: S,
     path: &std::path::Path,
+    delta: Option<DeltaTarget>,
     skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
     replace: bool,
-) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
+) -> Result<
+    Option<(
+        NetworkSnapshotTransferMetadata,
+        u64,
+        Option<crate::backup_delta::DeltaStats>,
+    )>,
+    String,
+>
 where
     S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
 {
-    use tokio::io::AsyncWriteExt;
     let first = next_frame(&mut stream).await?;
     if first.sequence != 0 {
         return Err("snapshot chunk sequence is invalid".to_owned());
@@ -560,6 +700,36 @@ where
     if metadata.snapshot_bytes == 0 {
         return Err("the node returned an empty snapshot".to_owned());
     }
+    // An incremental backup only over a base that is there as recorded;
+    // otherwise the full file.
+    let base = match delta {
+        Some(target) => {
+            let opened = {
+                let target = target.clone();
+                tokio::task::spawn_blocking(move || open_delta_base(&target))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|opened| opened)
+            };
+            match opened {
+                Ok(base) => Some((target, base)),
+                Err(error) => {
+                    nm_err!(
+                        "[warn] {}: its base is not usable ({}); the full snapshot is written",
+                        target.delta_path.display(),
+                        error
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let path = base.as_ref().map_or_else(
+        || path.to_path_buf(),
+        |(target, _)| target.delta_path.clone(),
+    );
+    let path = path.as_path();
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -581,9 +751,40 @@ where
     // its partial file all the same: it can be as large as the snapshot.
     let mut partial = PartialFile(Some(temp.clone()));
     let result = async {
-        let mut file = tokio::fs::File::create(&temp)
+        let file = tokio::fs::File::create(&temp)
             .await
             .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        let mut sink = match base {
+            None => FrameSink::File(file),
+            Some((target, base)) => {
+                let out = file.into_std().await;
+                let (frames, received) = tokio::sync::mpsc::channel(DELTA_ENCODER_QUEUE_FRAMES);
+                let header = crate::backup_delta::DeltaHeader {
+                    version: crate::backup_delta::DELTA_VERSION,
+                    base_file: target
+                        .base_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    base_bytes: target.base_bytes,
+                    base_sha256: target.base_sha256.clone(),
+                    bytes: metadata.snapshot_bytes,
+                    sha256: hex_digest(&metadata.snapshot_sha256),
+                };
+                let encoder = tokio::task::spawn_blocking(move || {
+                    crate::backup_delta::encode_open_file(
+                        base,
+                        &header,
+                        crate::backup_delta::ChannelReader::new(received),
+                        out,
+                    )
+                });
+                FrameSink::Delta {
+                    frames: Some(frames),
+                    encoder,
+                }
+            }
+        };
         let mut hasher = Sha256::new();
         let mut seed = crate::central_backup::LoadSeed::new(metadata.snapshot_bytes);
         let mut written = 0u64;
@@ -611,10 +812,9 @@ where
                 }
                 hasher.update(&chunk.payload);
                 seed.update(&chunk.payload);
-                file.write_all(&chunk.payload)
-                    .await
-                    .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
                 written += chunk.payload.len() as u64;
+                sink.write(std::mem::take(&mut chunk.payload), &temp)
+                    .await?;
             }
             if chunk.final_chunk {
                 break;
@@ -629,10 +829,7 @@ where
                 metadata.snapshot_bytes
             ));
         }
-        file.sync_all()
-            .await
-            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
-        drop(file);
+        let delta_stats = sink.finish(&temp).await?;
         // A new file placed under its name: a write dropped from then until
         // it returns leaves an orphan, logged (see `Placing`).
         let mut placed = None;
@@ -677,11 +874,11 @@ where
         if let Some(mut placed) = placed {
             placed.0 = None;
         }
-        Ok(seed.finish())
+        Ok((seed.finish(), delta_stats))
     }
     .await;
     let result = match result {
-        Ok(seed) => Ok(Some((metadata, seed))),
+        Ok((seed, delta_stats)) => Ok(Some((metadata, seed, delta_stats))),
         Err(error) => {
             let _ = tokio::fs::remove_file(&temp).await;
             Err(error)

@@ -36,6 +36,9 @@ pub mod authoritative_shard;
 /// Orchestrator capacity policy: more nodes and FPAA offload before any
 /// automatic AARNN depth reduction.
 pub mod autoscale;
+/// Incremental owner backups: a backup stored as a delta against a full
+/// base, and its composition back into the exact snapshot.
+pub mod backup_delta;
 /// Whole-brain transfer session composing stable executor sources, durable
 /// destination reconstruction, group fencing and placement publication.
 pub mod brain_migration_session;

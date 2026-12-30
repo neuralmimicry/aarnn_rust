@@ -1949,10 +1949,13 @@ fn decode_snapshot_metadata_from_bytes(payload: &[u8]) -> anyhow::Result<Snapsho
 
 /// Stream a snapshot file's configuration and matrix dimensions without
 /// reading the (possibly multi-GB) payload into memory.
+///
+/// An incremental owner backup is read as the snapshot it composes with its
+/// base ([`crate::backup_delta::open_snapshot`]).
 pub fn decode_snapshot_metadata_from_path(
     path: &std::path::Path,
 ) -> anyhow::Result<SnapshotMetadata> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::backup_delta::open_snapshot(path)?.reader;
     decode_snapshot_metadata_from_reader(std::io::BufReader::with_capacity(1 << 20, file))
 }
 
