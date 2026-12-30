@@ -42400,6 +42400,7 @@ mod tests {
         let mut on = rest_test_runner(Some(-48.0));
         assert!(on.izh_rest_refusal().is_none());
         assert_eq!(on.izh_rest_hidden_cells(), 1);
+        #[cfg(feature = "opencl")]
         assert!(!on.aarnn_gpu_transition_supported());
         assert!(synaptic_reversal_refusal(&on.net).is_none());
         // Settled: cell 1 at its measured rest; cells 0 and 2 at the RS rest,
