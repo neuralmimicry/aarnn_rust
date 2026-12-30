@@ -324,6 +324,50 @@ pub struct IzhikevichParams {
     /// see `AarnnBioParams::excitatory_reversal_mv`. None = 0 mV there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exc_reversal_mv: Option<f64>,
+    /// How an inhibitory weight becomes a conductance under separate
+    /// integration; see `AarnnBioParams::inhibitory_weight_reference`.
+    #[serde(default, skip_serializing_if = "InhibitoryWeightReference::is_default")]
+    pub inh_weight_reference: InhibitoryWeightReference,
+}
+
+/// How an inhibitory synaptic weight is turned into a conductance under
+/// separate synaptic integration (`NetworkConfig::aarnn_synaptic_integration
+/// = separate`), per cell type (`AarnnBioParams::inhibitory_weight_reference`).
+///
+/// A weight is a synapse's strength (in the connectome imports, its synapse
+/// count scaled by the postsynaptic input resistance). The default refers
+/// each channel's weight to its own driving force at the cell type's
+/// synaptic reference potential `V_ref` (its intrinsic rest): the weight is
+/// the current the synapse carries at rest, so an inhibitory weight `w` is
+/// the conductance `w / (V_ref - E_inh)` and an excitatory one
+/// `w / (E_exc - V_ref)`. With `E_inh` -75 mV and `V_ref` -70 mV that makes
+/// one unit of inhibitory weight 14 times the conductance of one unit of
+/// excitatory weight. The other forms give an inhibitory weight the
+/// conductance of an excitatory weight of the same size (or the geometric
+/// middle of the two, for a dose response), so the synapse count sets the
+/// conductance whatever the channel's reversal. They are opt-in per network
+/// for a pre-registered fly sensitivity experiment (owner decision, 29 Dec
+/// 2026); the default is unchanged and bit-identical.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InhibitoryWeightReference {
+    /// `g_i = w / (V_ref - E_inh)`: the weight is the inhibitory current at
+    /// rest (the engine's form; the default).
+    #[default]
+    DrivingForce,
+    /// `g_i = w / (E_exc - V_ref)`: equal conductance per unit weight for
+    /// the excitatory and inhibitory channels, `E_inh` unchanged.
+    EqualConductance,
+    /// `g_i = w / sqrt((E_exc - V_ref) (V_ref - E_inh))`: the geometric
+    /// middle of the two forms above (the dose-response arm).
+    GeometricMean,
+}
+
+impl InhibitoryWeightReference {
+    /// True for the default form (used to keep it out of serialised files).
+    pub fn is_default(&self) -> bool {
+        *self == Self::DrivingForce
+    }
 }
 
 impl IzhikevichParams {
@@ -365,6 +409,7 @@ impl IzhikevichParams {
             dt,
             inh_reversal_mv: None,
             exc_reversal_mv: None,
+            inh_weight_reference: InhibitoryWeightReference::DrivingForce,
         }
     }
 }
@@ -393,6 +438,81 @@ impl Default for STDPParams {
             w_min: 0.0,
             w_max: 1.0,
         }
+    }
+}
+
+/// A voltage-gated dendritic persistent inward current (PIC): the L-type
+/// (Cav1.3) Ca2+ current in motoneuron dendrites that gives plateau
+/// potentials and self-sustained firing. It replaces the calcium-integrator
+/// plateau, whose time constants, threshold and gain have no published
+/// source, for a cell type whose biology has a dendritic PIC.
+///
+/// One compartment carries it: activation `m` follows
+/// `m_inf(V) = 1 / (1 + exp((v_half - V) / slope))` with `tau_on_ms` while
+/// rising and `tau_off_ms` while falling, and the cell gets
+/// `I = r g_L m (E - V)`, where `g_L` is the cell's own input conductance at
+/// its intrinsic rest and `r` is the somatic share of the dendritic
+/// conductance in the Booth-Rinzel-Kiehn two-compartment motoneuron:
+/// `r = g_pic (1 - p) / g_leak * g_c / (g_c + g_leak (1 - p))`, with `p` the
+/// soma's share of the membrane area. The gate follows the soma's voltage
+/// (the dendrite's own voltage is not modelled).
+///
+/// [`DendriticPicParams::SPINAL_MOTONEURON`] holds the published values. No
+/// value is known for an adult Drosophila neuron: leg motoneurons show no
+/// plateau (Azevedo et al. 2020), and central neurons integrate passively
+/// (Gouwens & Wilson 2009; Gruntman & Turner 2013). A fly network keeps it
+/// off.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DendriticPicParams {
+    /// Half-activation voltage (mV).
+    pub v_half_mv: f64,
+    /// Activation slope factor (mV).
+    pub slope_mv: f64,
+    /// Activation time constant (ms).
+    pub tau_on_ms: f64,
+    /// Deactivation time constant (ms).
+    pub tau_off_ms: f64,
+    /// Reversal potential (mV).
+    pub reversal_mv: f64,
+    /// Dendritic PIC conductance density (mS/cm2).
+    pub g_pic_ms_cm2: f64,
+    /// Leak conductance density (mS/cm2).
+    pub g_leak_ms_cm2: f64,
+    /// Soma-dendrite coupling conductance (mS/cm2).
+    pub g_coupling_ms_cm2: f64,
+    /// Soma's share of the membrane area (0-1).
+    pub soma_area_fraction: f64,
+}
+
+impl DendriticPicParams {
+    /// Mammalian spinal motoneuron. Gating voltage, slope, reversal and the
+    /// conductances: the Booth-Rinzel-Kiehn model as tabulated by Kurian,
+    /// Crook & Jung 2011 (J Comput Neurosci 31:625, doi:10.1007/s10827-011-0324-1,
+    /// Table 1; from Booth et al. 1997, doi:10.1152/jn.1997.78.6.3371):
+    /// theta -40 mV, k 7 mV, E_Ca +80 mV, g_CaP 0.25, g_L 0.51, g_c 0.1
+    /// mS/cm2, p 0.1. Kinetics measured in rat motoneurons (Li & Bennett
+    /// 2003, J Neurophysiol 90:857, doi:10.1152/jn.00236.2003): the
+    /// nimodipine-sensitive L-type PIC activates in > 250 ms and deactivates
+    /// in > 300 ms (the bounds are used).
+    pub const SPINAL_MOTONEURON: Self = Self {
+        v_half_mv: -40.0,
+        slope_mv: 7.0,
+        tau_on_ms: 250.0,
+        tau_off_ms: 300.0,
+        reversal_mv: 80.0,
+        g_pic_ms_cm2: 0.25,
+        g_leak_ms_cm2: 0.51,
+        g_coupling_ms_cm2: 0.1,
+        soma_area_fraction: 0.1,
+    };
+
+    /// The somatic share `r` of the dendritic PIC conductance, as a fraction
+    /// of the cell's input conductance.
+    pub fn somatic_ratio(&self) -> f64 {
+        let dend = (1.0 - self.soma_area_fraction).clamp(0.0, 1.0);
+        let gl = self.g_leak_ms_cm2.max(1e-12);
+        let gc = self.g_coupling_ms_cm2.max(0.0);
+        (self.g_pic_ms_cm2.max(0.0) * dend / gl) * (gc / (gc + gl * dend).max(1e-12))
     }
 }
 
@@ -430,6 +550,13 @@ pub struct AarnnBioParams {
     pub dendritic_plateau_threshold: f64,
     /// Maximum multiplicative gain contributed by dendritic plateau state.
     pub dendritic_plateau_gain: f64,
+    /// A voltage-gated dendritic persistent inward current (an L-type Ca2+
+    /// PIC) for this cell type, in place of the calcium-integrator plateau
+    /// above. `None` (the default) keeps that plateau; with
+    /// `dendritic_active_enabled` false neither runs (a passive dendrite).
+    /// See [`DendriticPicParams`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dendritic_pic: Option<DendriticPicParams>,
 
     /// Izhikevich preset name (e.g. "RS", "FS", "IB").
     pub izh_preset: String,
@@ -482,6 +609,11 @@ pub struct AarnnBioParams {
     /// net integration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excitatory_reversal_mv: Option<f64>,
+    /// How this cell type's inhibitory weights become conductances under
+    /// separate integration ([`InhibitoryWeightReference`]). Default
+    /// `driving_force`: unchanged. Opt-in; not written when default.
+    #[serde(default, skip_serializing_if = "InhibitoryWeightReference::is_default")]
+    pub inhibitory_weight_reference: InhibitoryWeightReference,
     /// Neuromodulation enabled (affects plasticity/excitability).
     pub neuromodulation_enabled: bool,
     /// Dopaminergic gain multiplier for plasticity.
@@ -674,6 +806,7 @@ impl Default for AarnnBioParams {
             dendritic_ca_influx_gain: 0.10,
             dendritic_plateau_threshold: 1.0,
             dendritic_plateau_gain: 0.40,
+            dendritic_pic: None,
             izh_preset: "RS".to_string(),
             adaptive_threshold_enabled: true,
             adaptive_threshold_tau_ms: 200.0,
@@ -686,6 +819,7 @@ impl Default for AarnnBioParams {
             homeostasis_gain: 0.25,
             inhibitory_reversal_mv: None,
             excitatory_reversal_mv: None,
+            inhibitory_weight_reference: InhibitoryWeightReference::DrivingForce,
             neuromodulation_enabled: true,
             dopamine_gain: 1.0,
             acetylcholine_gain: 1.0,

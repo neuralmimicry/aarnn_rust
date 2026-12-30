@@ -13,7 +13,7 @@
 use crate::aarnn::dynamics::{
     DEFAULT_EXCITATORY_REVERSAL_MV, DEFAULT_INHIBITORY_REVERSAL_MV, SynapticChannels,
 };
-use crate::config::{AarnnBioParams, IzhikevichParams, LIFParams};
+use crate::config::{AarnnBioParams, InhibitoryWeightReference, IzhikevichParams, LIFParams};
 
 /// Result of one LIF transition.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,10 +169,11 @@ pub(crate) fn izh_synaptic_conductance(
 ) -> (f64, f64) {
     let reference = izh_synaptic_reference_mv(params);
     let finite = |x: Option<f64>, d: f64| x.filter(|v| v.is_finite()).unwrap_or(d);
-    let (g, ge) = channels.conductance(
+    let (g, ge) = channels.conductance_with(
         reference,
         finite(params.exc_reversal_mv, DEFAULT_EXCITATORY_REVERSAL_MV),
         finite(params.inh_reversal_mv, DEFAULT_INHIBITORY_REVERSAL_MV),
+        params.inh_weight_reference,
     );
     if g.is_finite() && ge.is_finite() && g >= 0.0 {
         (g, ge)
@@ -377,6 +378,7 @@ pub(crate) struct GradedParams {
     pub plateau_slope: f64,
     pub e_exc: f64,
     pub e_inh: f64,
+    pub inh_weight_reference: InhibitoryWeightReference,
 }
 
 impl GradedParams {
@@ -399,6 +401,7 @@ impl GradedParams {
             plateau_slope: finite(bio.graded_plateau_slope_mv, 3.0).max(0.1),
             e_exc: finite(bio.graded_e_exc_mv, 0.0).max(v_rest + 1.0),
             e_inh: finite(bio.graded_e_inh_mv, -80.0).min(v_rest - 1.0),
+            inh_weight_reference: bio.inhibitory_weight_reference,
         })
     }
 
@@ -506,7 +509,7 @@ pub(crate) fn graded_transition_syn(
             // Rest-equivalent channel drive -> conductance relative to the
             // leak, `g (E - V_rest) = R I`; the NMDA conductance times R.
             let r = p.input_resistance;
-            let (gs, ges) = c.conductance(p.v_rest, p.e_exc, p.e_inh);
+            let (gs, ges) = c.conductance_with(p.v_rest, p.e_exc, p.e_inh, p.inh_weight_reference);
             let (gs, ges) = if gs.is_finite() && ges.is_finite() && gs >= 0.0 {
                 (r * gs, r * ges)
             } else {

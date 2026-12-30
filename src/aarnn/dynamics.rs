@@ -20,7 +20,10 @@
 use ndarray::Array1;
 use std::collections::HashMap;
 
-use crate::config::{AarnnBioParams, IzhikevichParams, NetworkConfig, NmdaGateModel};
+use crate::config::{
+    AarnnBioParams, DendriticPicParams, InhibitoryWeightReference, IzhikevichParams, NetworkConfig,
+    NmdaGateModel,
+};
 use crate::neuron_kernels::izh_resting_state;
 
 /// Precomputed exponential decays and derived gains for one biological parameter set.
@@ -179,6 +182,7 @@ pub fn izh_params_for(bio: &AarnnBioParams, dt_ms: f64) -> IzhikevichParams {
     let mut p = IzhikevichParams::from_preset(&bio.izh_preset, dt_ms);
     p.inh_reversal_mv = bio.inhibitory_reversal_mv;
     p.exc_reversal_mv = bio.excitatory_reversal_mv;
+    p.inh_weight_reference = bio.inhibitory_weight_reference;
     p
 }
 
@@ -735,8 +739,38 @@ impl SynapticChannels {
     /// conductance, it never moves the reversal).
     #[inline]
     pub fn conductance(&self, ref_mv: f64, e_exc: f64, e_inh: f64) -> (f64, f64) {
-        let g_e = self.exc / (e_exc - ref_mv).max(MIN_DRIVING_FORCE_MV);
-        let g_i = self.inh / (ref_mv - e_inh).max(MIN_DRIVING_FORCE_MV);
+        self.conductance_with(
+            ref_mv,
+            e_exc,
+            e_inh,
+            InhibitoryWeightReference::DrivingForce,
+        )
+    }
+
+    /// [`Self::conductance`] with the inhibitory weight referred as
+    /// `inh_ref` says ([`InhibitoryWeightReference`]): the default divides
+    /// it by its own driving force at the reference, `V_ref - E_inh`;
+    /// `EqualConductance` by the excitatory one, `E_exc - V_ref`, so one unit
+    /// of weight is the same conductance on both channels; `GeometricMean`
+    /// by the geometric mean of the two. The excitatory and NMDA channels
+    /// and every reversal are the same in all three.
+    #[inline]
+    pub fn conductance_with(
+        &self,
+        ref_mv: f64,
+        e_exc: f64,
+        e_inh: f64,
+        inh_ref: InhibitoryWeightReference,
+    ) -> (f64, f64) {
+        let exc_force = (e_exc - ref_mv).max(MIN_DRIVING_FORCE_MV);
+        let inh_force = (ref_mv - e_inh).max(MIN_DRIVING_FORCE_MV);
+        let g_e = self.exc / exc_force;
+        let g_i = self.inh
+            / match inh_ref {
+                InhibitoryWeightReference::DrivingForce => inh_force,
+                InhibitoryWeightReference::EqualConductance => exc_force,
+                InhibitoryWeightReference::GeometricMean => libm::sqrt(exc_force * inh_force),
+            };
         (
             g_e + self.g_nmda + g_i,
             g_e * e_exc + self.g_nmda * self.e_nmda + g_i * e_inh,
@@ -1136,10 +1170,96 @@ pub fn update_active_dendritic_compartment(
     Some((1.0 + plateau_gain * plateau * branch_factor).clamp(1.0, 3.0))
 }
 
+/// Input conductance (per ms) of a canonical Izhikevich cell
+/// (`v' = 0.04 v^2 + 5 v + 140 - u + I`, `u' = a (b v - u)`) at its intrinsic
+/// rest: with `u = b v` the rest is the lower root of
+/// `0.04 v^2 + (5 - b) v + 140`, where the slope of the steady-state current
+/// is `-sqrt((5 - b)^2 - 4 * 0.04 * 140)`. `None` when the cell has no rest.
+pub fn izh_rest_input_conductance(recovery_sensitivity_b: f64) -> Option<f64> {
+    let k = 5.0 - recovery_sensitivity_b;
+    let disc = k * k - 4.0 * 0.04 * 140.0;
+    (disc > 0.0).then(|| disc.sqrt())
+}
+
+/// One step of a dendritic persistent inward current ([`DendriticPicParams`]):
+/// advances the activation `m` toward `m_inf(V)` (rising with `tau_on_ms`,
+/// falling with `tau_off_ms`) and returns the current it adds to the cell,
+/// `r g_input m (E - V)`, in the cell's current units (`g_input` from
+/// [`izh_rest_input_conductance`]).
+pub fn dendritic_pic_step(
+    v_mv: f64,
+    activation: &mut f64,
+    dt_ms: f64,
+    pic: &DendriticPicParams,
+    g_input: f64,
+) -> f64 {
+    let slope = pic.slope_mv.max(1e-6);
+    let m_inf = 1.0 / (1.0 + libm::exp((pic.v_half_mv - v_mv) / slope));
+    let tau = if m_inf > *activation {
+        pic.tau_on_ms
+    } else {
+        pic.tau_off_ms
+    }
+    .max(1e-6);
+    let a = 1.0 - libm::exp(-dt_ms.max(0.0) / tau);
+    *activation = (*activation + (m_inf - *activation) * a).clamp(0.0, 1.0);
+    pic.somatic_ratio() * g_input.max(0.0) * *activation * (pic.reversal_mv - v_mv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::arr1;
+
+    #[test]
+    fn izh_rest_input_conductance_matches_the_rs_cell() {
+        // RS (b 0.2): (5 - 0.2)^2 - 22.4 = 0.64.
+        let g = izh_rest_input_conductance(0.2).unwrap();
+        assert!((g - 0.8).abs() < 1e-12, "{g}");
+        // b past the saddle-node point: no rest.
+        assert!(izh_rest_input_conductance(0.3).is_none());
+    }
+
+    #[test]
+    fn dendritic_pic_somatic_ratio_is_the_published_table() {
+        // Kurian et al. 2011 Table 1: g_CaP 0.25, g_L 0.51, g_c 0.1, p 0.1.
+        let r = DendriticPicParams::SPINAL_MOTONEURON.somatic_ratio();
+        let want = (0.25 * 0.9 / 0.51) * (0.1 / (0.1 + 0.51 * 0.9));
+        assert!((r - want).abs() < 1e-12 && (r - 0.0789).abs() < 1e-3, "{r}");
+    }
+
+    #[test]
+    fn dendritic_pic_is_voltage_gated_with_measured_kinetics() {
+        let pic = DendriticPicParams::SPINAL_MOTONEURON;
+        let g = izh_rest_input_conductance(0.2).unwrap();
+        let full = |v: f64| pic.somatic_ratio() * g * (pic.reversal_mv - v);
+        // At rest (-70 mV) the activation settles at m_inf(-70) = 1 / (1 + e^(30/7)):
+        // after 2 s (8 tau_on) within e^-8 of it.
+        let mut m = 0.0;
+        let mut i = 0.0;
+        for _ in 0..20_000 {
+            i = dendritic_pic_step(-70.0, &mut m, 0.1, &pic, g);
+        }
+        let m_rest = 1.0 / (1.0 + (30.0f64 / 7.0).exp());
+        assert!(
+            (m / m_rest - 1.0).abs() < 1e-3 && i / full(-70.0) < 0.02,
+            "{m} {i}"
+        );
+        // A step to -20 mV opens it with tau_on (250 ms): 1 - 1/e of the way at 250 ms.
+        let m_inf = 1.0 / (1.0 + (-20.0f64 / 7.0).exp());
+        let mut m = 0.0;
+        for _ in 0..2_500 {
+            dendritic_pic_step(-20.0, &mut m, 0.1, &pic, g);
+        }
+        assert!((m / m_inf - (1.0 - (-1.0f64).exp())).abs() < 1e-3, "{m}");
+        // Back at rest it closes with tau_off (300 ms), slower than it opened.
+        let m0 = m;
+        for _ in 0..3_000 {
+            dendritic_pic_step(-70.0, &mut m, 0.1, &pic, g);
+        }
+        let want = m_rest + (m0 - m_rest) * (-1.0f64).exp();
+        assert!((m - want).abs() < 1e-3, "{m} {want}");
+    }
 
     fn nmda_only(d_nmda: f64) -> SynapticDriveParams {
         SynapticDriveParams {
@@ -1793,5 +1913,57 @@ mod tests {
         assert_eq!(bad.exc, 0.0);
         assert_eq!(bad.inh, 0.0);
         assert!(bad.g_nmda.is_finite() && bad.e_nmda == 0.0);
+    }
+
+    /// The inhibitory weight reference: the default is `conductance`
+    /// bit for bit; equal conductance gives one unit of inhibitory weight
+    /// the excitatory channel's conductance per unit weight (E_inh kept);
+    /// the geometric mean sits between the two.
+    #[test]
+    fn inhibitory_weight_reference_forms() {
+        let c = SynapticChannels {
+            exc: 7.0,
+            g_nmda: 0.01,
+            e_nmda: 0.0,
+            inh: 3.0,
+        };
+        let (rest, e_exc, e_inh) = (-70.0, 0.0, -75.0);
+        assert_eq!(
+            c.conductance(rest, e_exc, e_inh),
+            c.conductance_with(rest, e_exc, e_inh, InhibitoryWeightReference::DrivingForce)
+        );
+        let g_i = |r| {
+            let only = SynapticChannels {
+                inh: 3.0,
+                ..Default::default()
+            };
+            let (g, ge) = only.conductance_with(rest, e_exc, e_inh, r);
+            assert!((ge / g - e_inh).abs() < 1e-12, "reversal kept");
+            g
+        };
+        let g_e = 1.0 / 70.0;
+        assert!((g_i(InhibitoryWeightReference::DrivingForce) - 3.0 / 5.0).abs() < 1e-12);
+        assert!((g_i(InhibitoryWeightReference::EqualConductance) - 3.0 * g_e).abs() < 1e-12);
+        let mid = g_i(InhibitoryWeightReference::GeometricMean);
+        assert!((mid - 3.0 / (350.0f64).sqrt()).abs() < 1e-12, "{mid}");
+        assert!(InhibitoryWeightReference::default().is_default());
+        let bio: AarnnBioParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            bio.inhibitory_weight_reference,
+            InhibitoryWeightReference::DrivingForce
+        );
+        let text = serde_json::to_string(&bio).unwrap();
+        assert!(
+            !text.contains("inhibitory_weight_reference"),
+            "default not written"
+        );
+        let mut eq = bio.clone();
+        eq.inhibitory_weight_reference = InhibitoryWeightReference::EqualConductance;
+        let text = serde_json::to_string(&eq).unwrap();
+        assert!(text.contains("\"inhibitory_weight_reference\":\"equal_conductance\""));
+        assert_eq!(
+            izh_params_for(&eq, 1.0).inh_weight_reference,
+            InhibitoryWeightReference::EqualConductance
+        );
     }
 }
