@@ -42519,9 +42519,21 @@ mod tests {
         assert!(msg.contains("no resting state"), "{msg}");
         // The synaptic reference is the measured rest: one 0.5 mV above
         // E_inh (-75) leaves less than the minimum driving force.
-        let near = rest_test_runner(Some(-74.5));
+        let mut near = rest_test_runner(Some(-48.0));
+        near.net.neuron_types[0].bio_params.izh_rest_mv = Some(-74.5);
         let msg = synaptic_reversal_refusal(&near.net).unwrap();
         assert!(msg.contains("MN:test") && msg.contains("-74.50"), "{msg}");
+        // and no runner is built on it
+        assert!(
+            Runner::try_new(
+                LIFParams::default(),
+                STDPParams::default(),
+                near.net.clone(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            )
+            .is_err()
+        );
         // The batch simulator does not implement it.
         let msg = crate::sim::batch_simulator_refusal(&near.net, NeuronModel::Aarnn).unwrap();
         assert!(msg.contains("izh_rest_mv"), "{msg}");
@@ -42532,7 +42544,7 @@ mod tests {
     /// `spawn_neuron_l0` (growth's own call) and typed through the topology
     /// as imported cells are, take the shifted frame and no other cell does;
     /// held without input they settle at the measured rest, the others at
-    /// the RS rest.
+    /// the RS rest of the threshold offset they hold.
     #[cfg(feature = "growth3d")]
     #[test]
     fn izh_rest_with_growth_on_applies_to_cells_of_a_flagged_type_formed_by_growth() {
@@ -42603,11 +42615,13 @@ mod tests {
         }
         for j in 0..n {
             let b = r.hidden_bio_params(0, j).clone();
+            // a cell without the key rests at the RS root of the threshold
+            // offset it holds (the runner's adaptation sets it)
             let want = match b.izh_rest_mv {
                 Some(v) => v,
                 None => crate::neuron_kernels::izh_resting_root_mv(
                     crate::aarnn::dynamics::izh_params_for(&b, r.lif.dt),
-                    crate::aarnn::dynamics::izh_resting_threshold_offset(&b),
+                    r.thr_offset_h[0][j],
                 )
                 .unwrap(),
             };
