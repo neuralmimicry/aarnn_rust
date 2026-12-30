@@ -23,6 +23,9 @@ on:
       # container-only changes do not need the Rust release matrix.
       - .github/workflows/build-and-release.yml
       - .github/workflows/webots-container.yml
+      # The weekly stable release promotes an existing build; changing it
+      # must not start (or cancel) a main build.
+      - .github/workflows/stable-release.yml
       - webots_service/**
       - webots_world/**
     # Version tags are publication metadata for the branch build. They must
@@ -971,6 +974,9 @@ jobs:
           fi
 
           title="AARNN Rust ${RELEASE_TAG}"
+          if [[ "${RELEASE_TAG}" == "latest" ]]; then
+            title="AARNN Rust latest (rolling main build)"
+          fi
           prerelease="${MANUAL_PRERELEASE}"
           if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" && "${RELEASE_TAG}" == *-* ]]; then
             prerelease="true"
@@ -980,10 +986,15 @@ jobs:
             if [[ "${RELEASE_TAG}" == "latest" ]]; then
               # The rolling release must contain only the newest successful
               # package set and must point at the commit that produced it.
+              # It is a prerelease: the release GitHub marks Latest is the
+              # newest stable vX.Y.Z, which stable-release.yml promotes
+              # weekly from a proven build. Deployments read this release
+              # by its tag (releases/tags/latest), which works either way.
               gh release edit "${RELEASE_TAG}" \
                 --target "${GITHUB_SHA}" \
                 --title "${title}" \
-                --prerelease=false
+                --prerelease \
+                --latest=false
               # Deleting a large accumulated rolling release serially can make
               # the runner appear frozen for tens of minutes.  Keep the
               # cleanup bounded and fail the job if any deletion fails.
@@ -1036,8 +1047,9 @@ jobs:
             args+=(--draft)
           fi
           if [[ "${RELEASE_TAG}" == "latest" ]]; then
-            # Make /releases/latest resolve to this rolling successful build.
-            prerelease="false"
+            # The rolling build is never GitHub's Latest release; that is
+            # the newest stable vX.Y.Z (see stable-release.yml).
+            args+=(--prerelease --latest=false)
           elif [[ "${prerelease}" == "true" ]]; then
             args+=(--prerelease)
           fi
