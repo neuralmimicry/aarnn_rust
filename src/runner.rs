@@ -41938,7 +41938,11 @@ mod tests {
             net.brain_regions.clear();
             net.neuron_types.clear();
             net.clumping_design = crate::config::ClumpingDesign::None;
+            net.num_sensory_neurons = 2;
+            net.num_hidden_layers = 1;
+            net.num_hidden_per_layer_initial = 3;
             net.num_output_neurons = 3;
+            net.growth_enabled = false;
             net.aarnn_bio.dendritic_active_enabled = true;
             net.aarnn_bio.neurite_filter_tau_ms = tau;
             Runner::new(
@@ -41978,7 +41982,7 @@ mod tests {
             }
         }
         let (ca0, pl0) = (r.dend_ca_h.clone(), r.dend_plateau_h.clone());
-        let params = crate::aarnn::dynamics::izh_params_for(&r.net.aarnn_bio, r.lif.dt);
+        let params = crate::aarnn::dynamics::izh_params_for(r.output_bio_params(0), r.lif.dt);
         let (g, ge) = crate::neuron_kernels::izh_synaptic_conductance(channels(), params);
         let input = 1.0 + ge - g * -70.0;
         let step = |r: &mut Runner, base: f64| {
@@ -42014,7 +42018,11 @@ mod tests {
             net.brain_regions.clear();
             net.neuron_types.clear();
             net.clumping_design = crate::config::ClumpingDesign::None;
+            net.num_sensory_neurons = 2;
+            net.num_hidden_layers = 1;
+            net.num_hidden_per_layer_initial = 3;
             net.num_output_neurons = 3;
+            net.growth_enabled = false;
             net.aarnn_bio.neurite_filter_tau_ms = tau;
             Runner::new(
                 LIFParams::default(),
