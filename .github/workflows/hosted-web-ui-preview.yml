@@ -1,25 +1,13 @@
 name: Hosted web-ui preview image
 
-# A reviewable branch's web_ui as a small image for an isolated sandbox,
-# built on GitHub-hosted runners so it does not depend on (or load) the
-# self-hosted runners on the AARNN hosts. Only on demand or on preview
-# branches; never main, never latest or environment tracks.
+# A reviewable branch's web_ui as a small image for an isolated sandbox.
+# Only started by hand, because it runs on a GitHub-hosted runner; never
+# main, never latest or environment tracks.
 #
 # Feature set: engine_runtime without opencl (hosted brains run on CPU
 # nodes); the binary is cross-compiled for arm64, so no emulation.
 on:
   workflow_dispatch:
-  push:
-    branches: ['feat/hosted-tenancy', 'preview/**']
-    paths:
-      - 'src/**'
-      - 'web_ui/**'
-      - 'proto/**'
-      - 'build.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'Containerfile.hosted-preview'
-      - '.github/workflows/hosted-web-ui-preview.yml'
 
 permissions:
   contents: read
