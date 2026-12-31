@@ -1,0 +1,68 @@
+{
+ "schema": "aarnn-chem/sources/1",
+ "comment": "What fruit flies and the air around them put into a chemistry world (MIT, our compilation). Every number has its provenance; SPECULATIVE marks choices no source measures.",
+ "ambient": [
+  {
+   "species": "co2",
+   "concentration": {
+    "value": 425.63,
+    "unit": "ppm",
+    "uncertainty": 0.05,
+    "uncertainty_kind": "as listed by the source",
+    "provenance": {
+     "kind": "measured",
+     "source": "https://gml.noaa.gov/webdata/ccgg/trends/co2/co2_annmean_gl.txt",
+     "locator": "NOAA Global Monitoring Laboratory, globally averaged marine surface annual mean, year 2025"
+    }
+   }
+  }
+ ],
+ "emissions": [
+  {
+   "id": "fly_co2",
+   "species": "co2",
+   "rate": {
+    "value": 3.23,
+    "unit": "uL h-1 (STP)",
+    "uncertainty": 0.12,
+    "uncertainty_kind": "SE, n = 48",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.1371/journal.pone.0001267",
+     "locator": "Results and Discussion, 'Single reperfusion': mean CO2 production before anoxia, active male D. melanogaster of 0.804 mg at 25 C"
+    },
+    "note": "Read as a volume at STP, the respirometry convention; the paper does not say. As a volume at 25 C the amount is 8 % lower. The female's own rate is not in this source, so both sexes use this value."
+   }
+  },
+  {
+   "id": "fly_water",
+   "species": "h2o",
+   "rate": {
+    "value": 0.0617,
+    "unit": "mg h-1",
+    "uncertainty": 0.0034,
+    "uncertainty_kind": "SE, n = 48",
+    "provenance": {
+     "kind": "measured",
+     "source": "doi:10.1371/journal.pone.0001267",
+     "locator": "Results and Discussion, 'Single reperfusion': mean water loss rate before anoxia, active male D. melanogaster of 0.804 mg at 25 C, in dry air"
+    },
+    "note": "Measured in dry air. In humid air the loss falls with the vapour pressure deficit; the world scales it by 1 - RH."
+   }
+  }
+ ],
+ "saturated_surfaces": [
+  {
+   "id": "male_cva",
+   "species": "cva",
+   "radius": {
+    "value": 0.1,
+    "unit": "mm",
+    "provenance": {
+     "kind": "speculative",
+     "basis": "the male's cVA leaves a patch at the abdomen tip the size of his terminalia, held at the saturated vapour of pure cVA; no source measures a male's cVA release rate, so this is an upper bound"
+    }
+   }
+  }
+ ]
+}

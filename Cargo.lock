@@ -86,6 +86,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "aarnn-chem"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aarnn-chem-ffi"
+version = "0.1.0"
+dependencies = [
+ "aarnn-chem",
+ "serde_json",
+]
+
+[[package]]
+name = "aarnn-chem-service"
+version = "0.1.0"
+dependencies = [
+ "aarnn-chem",
+ "futures-util",
+ "prost",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "aarnn-connectome-import"
 version = "0.1.0"
 dependencies = [

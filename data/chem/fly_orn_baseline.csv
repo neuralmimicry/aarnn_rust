@@ -1,0 +1,5 @@
+receptor,sensillum_neuron,glomerulus,spontaneous_hz,uncertainty_hz,uncertainty_kind,n,source,locator,note
+Or47b,at4,VA1v,40,2,SEM,26,doi:10.1371/journal.pone.0162761,"Results, 'Or47b neurons produce large amplitude action potentials...': 40 +/- 2 spikes/s for wild type; Fig. 1B legend n = 26; Fig. 1 legend error bars SEM","large-amplitude spike class of at4 (Or47b); isogenized w1118, both sexes, 1-4 days old"
+Or88a,at4,VA1d,8.8,0.5,SEM,26,doi:10.1371/journal.pone.0162761,"Results: 8.8 +/- 0.5 spikes/s in wild type (Fig. 1A and 1C); Fig. 1C legend n = 26; error bars SEM","small-amplitude spike class of at4: mostly Or88a with an Or65abc contribution"
+Or22a,ab3A,DM2,9.6,1.1,SEM (stated for panel B; panel A likely),26,doi:10.3390/ijms25137125,"Fig. 2 legend, panel A: ab3A neurons 9.6 +/- 1.1 spikes/s (1 s window), n_Or22a = 26",
+Or56a,ab4B,DA2,6.8,0.6,SEM (stated for panel B; panel A likely),44,doi:10.3390/ijms25137125,"Fig. 2 legend, panel A: ab4B neurons 6.8 +/- 0.6 spikes/s (1 s window), n_Or56a = 44",

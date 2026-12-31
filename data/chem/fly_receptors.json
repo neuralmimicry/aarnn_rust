@@ -1,0 +1,362 @@
+{
+ "schema": "aarnn-chem/receptors/1",
+ "comment": "Drosophila chemoreceptor classes compiled from the cited primary sources (MIT, our compilation). ORN classes derived from DoOR are built at load time from data/chem/door/ (CC BY-SA 4.0). Every number has its provenance; SPECULATIVE marks choices no source measures.",
+ "classes": [
+  {
+   "id": "gr21a_gr63a",
+   "stimulus": "air",
+   "ligands": [
+    {
+     "model": "points",
+     "ligand": "co2",
+     "concentration": [
+      {
+       "value": 0.01,
+       "unit": "%",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1371/journal.pone.0056361",
+        "locator": "Discussion, 'Special Properties of CO2-sensitive Neurons': firing rates increased from 10-70 spikes/s between 0.01 and 0.1 % (concentrations at the fly)"
+       }
+      },
+      {
+       "value": 0.03,
+       "unit": "%",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1371/journal.pone.0056361",
+        "locator": "Results, 'Coding Properties of CO2-sensitive ab1C Neurons', Fig. 3C: a response of 20 spikes/s to 0.03 % CO2"
+       }
+      },
+      {
+       "value": 0.1,
+       "unit": "%",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1371/journal.pone.0056361",
+        "locator": "Discussion: firing rates increased from 10-70 spikes/s between 0.01 and 0.1 %"
+       }
+      }
+     ],
+     "evoked": [
+      {
+       "value": 10.0,
+       "unit": "Hz",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1371/journal.pone.0056361",
+        "locator": "Discussion: 10 spikes/s at 0.01 %, pre-stimulus rate subtracted (Methods)"
+       }
+      },
+      {
+       "value": 20.0,
+       "unit": "Hz",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1371/journal.pone.0056361",
+        "locator": "Results, Fig. 3C: 20 spikes/s at 0.03 %, pre-stimulus rate subtracted; mean of n = 6-12 males, 7-9 females"
+       },
+       "note": "pulses of 500 ms into CO2-free air"
+      },
+      {
+       "value": 70.0,
+       "unit": "Hz",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1371/journal.pone.0056361",
+        "locator": "Discussion: 70 spikes/s at 0.1 %, pre-stimulus rate subtracted"
+       }
+      }
+     ]
+    }
+   ],
+   "adaptation": {
+    "model": "subtractive",
+    "tau": {
+     "value": 0.79,
+     "unit": "s",
+     "provenance": {
+      "kind": "speculative",
+      "basis": "1/beta with beta = 1.26 s-1, the slow gain-adaptation rate of the ab3A neuron model in Gorur-Shandilya et al. 2017 (doi:10.7554/eLife.27670), applied to this class; its own time course is figure-only"
+     }
+    },
+    "background": [
+     {
+      "value": 0.03,
+      "unit": "%",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1371/journal.pone.0056361",
+       "locator": "Results, Fig. 3B: spontaneous activity in ambient air (about 0.03 %)"
+      }
+     },
+     {
+      "value": 0.07,
+      "unit": "%",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1371/journal.pone.0056361",
+       "locator": "Results, Fig. 3B: spontaneous activity in room air (about 0.07 %)"
+      }
+     },
+     {
+      "value": 0.5,
+      "unit": "%",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1371/journal.pone.0056361",
+       "locator": "Results, 'No Evidence for Direct or Indirect Interaction...', Fig. 4A: 30 s of 0.5 % CO2 (N = 6)"
+      }
+     }
+    ],
+    "residual": [
+     {
+      "value": 0.0,
+      "unit": "1",
+      "provenance": {
+       "kind": "derived",
+       "method": "a steady background leaves no evoked rate: 'CO2 background concentration did not affect spontaneous firing' (N = 17-23, Kruskal-Wallis p > 0.05)",
+       "inputs": [
+        "doi:10.1371/journal.pone.0056361 Results, Fig. 3B"
+       ]
+      }
+     },
+     {
+      "value": 0.0,
+      "unit": "1",
+      "provenance": {
+       "kind": "derived",
+       "method": "as above, room-air background",
+       "inputs": [
+        "doi:10.1371/journal.pone.0056361 Results, Fig. 3B"
+       ]
+      }
+     },
+     {
+      "value": 0.35,
+      "unit": "1",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1371/journal.pone.0056361",
+       "locator": "Results, Fig. 4A: the ab1C neuron adapted during the long stimulation, dropping its firing rate to about 35 % of the initial response"
+      }
+     }
+    ]
+   },
+   "notes": [
+    "ab1C neuron, glomerulus V. Responses are increases over the pre-stimulus rate; the world adds the class's spontaneous rate (no source yet).",
+    "Between the measured backgrounds the residual is interpolated in log concentration; the adaptation time constant is SPECULATIVE."
+   ]
+  },
+  {
+   "id": "or67d",
+   "stimulus": "air",
+   "ligands": [
+    {
+     "model": "anchor",
+     "ligand": "cva",
+     "concentration": {
+      "value": 1.65e-08,
+      "unit": "mol m-3",
+      "provenance": {
+       "kind": "speculative",
+       "basis": "air at the antenna about 0.1 mm from a filter paper with 2 ul of 10 % v/v cVA in paraffin oil (Gomez-Diaz et al. 2013) taken as the paper's headspace: c = 0.1 p_sat / (R T) with p_sat = 4.1e-4 Pa (isomer proxy, species.json) at 298.15 K, using the volume fraction for the mole fraction"
+      },
+      "note": "0.1 x 4.1e-4 Pa / (8.314 J mol-1 K-1 x 298.15 K)"
+     },
+     "evoked": {
+      "value": 112.2,
+      "unit": "Hz",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1371/journal.pbio.1001546",
+       "locator": "Results, 'Requirement for LUSH Can Be Bypassed...', Fig. 6A: mean corrected response upon first stimulus approach, wild type (w1118), n = 12"
+      },
+      "uncertainty": 8.4,
+      "uncertainty_kind": "SEM"
+     },
+     "hill_n": {
+      "value": 1.0,
+      "unit": "1",
+      "provenance": {
+       "kind": "speculative",
+       "basis": "single-site binding (Hill coefficient 1); no dose-response with a fitted slope is published for this pair"
+      }
+     },
+     "shape": {
+      "kind": "speculative",
+      "basis": "Hill curve through the one measured point with half-maximal response at that concentration; the true K and maximum are unmeasured"
+     }
+    }
+   ],
+   "notes": [
+    "at1 neuron, glomerulus DA1. The stimulus concentration is SPECULATIVE; no wild-type spontaneous rate is stated in the source (the 1-3 spikes/s in its Fig. 4B are rescue lines)."
+   ]
+  },
+  {
+   "id": "gr5a_gr64f",
+   "stimulus": "contact",
+   "ligands": [
+    {
+     "model": "anchor",
+     "ligand": "sucrose",
+     "concentration": {
+      "value": 100.0,
+      "unit": "mM",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1038/nature09011",
+       "locator": "labellar L-type sensilla, sugar-cell response to 100 mM sucrose"
+      }
+     },
+     "evoked": {
+      "value": 58.9,
+      "unit": "Hz",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1038/nature09011",
+       "locator": "labellar L-type sensilla, sugar-cell response to 100 mM sucrose"
+      },
+      "uncertainty": 3.3,
+      "uncertainty_kind": "as reported",
+      "note": "total rate; the sugar cell's spontaneous rate is not subtracted"
+     },
+     "hill_n": {
+      "value": 1.0,
+      "unit": "1",
+      "provenance": {
+       "kind": "speculative",
+       "basis": "single-site binding (Hill coefficient 1); no dose-response with a fitted slope is published for this pair"
+      }
+     },
+     "shape": {
+      "kind": "speculative",
+      "basis": "Hill curve through the one measured point with half-maximal response at that concentration; the true K and maximum are unmeasured"
+     }
+    }
+   ],
+   "notes": [
+    "Sugar-sensing GRN. Other sugars have no sourced anchor and add nothing (an underestimate in mixtures)."
+   ]
+  },
+  {
+   "id": "gr66a_gr33a",
+   "stimulus": "contact",
+   "ligands": [
+    {
+     "model": "anchor",
+     "ligand": "caffeine",
+     "concentration": {
+      "value": 10.0,
+      "unit": "mM",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1016/j.neuron.2011.01.001",
+       "locator": "Results: S5 sensillum response to 10 mM caffeine (n = 34)"
+      }
+     },
+     "evoked": {
+      "value": 60.8,
+      "unit": "Hz",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1016/j.neuron.2011.01.001",
+       "locator": "Results: S5 sensillum response to 10 mM caffeine (n = 34)"
+      },
+      "uncertainty": 3.3,
+      "uncertainty_kind": "as reported"
+     },
+     "hill_n": {
+      "value": 1.0,
+      "unit": "1",
+      "provenance": {
+       "kind": "speculative",
+       "basis": "single-site binding (Hill coefficient 1); no dose-response with a fitted slope is published for this pair"
+      }
+     },
+     "shape": {
+      "kind": "speculative",
+      "basis": "Hill curve through the one measured point with half-maximal response at that concentration; the true K and maximum are unmeasured"
+     }
+    },
+    {
+     "model": "anchor",
+     "ligand": "berberine",
+     "concentration": {
+      "value": 1.0,
+      "unit": "mM",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1016/j.neuron.2011.01.001",
+       "locator": "Results: I-a sensillum response to 1 mM berberine"
+      }
+     },
+     "evoked": {
+      "value": 28.0,
+      "unit": "Hz",
+      "provenance": {
+       "kind": "measured",
+       "source": "doi:10.1016/j.neuron.2011.01.001",
+       "locator": "Results: I-a sensillum response to 1 mM berberine"
+      },
+      "uncertainty": 3.0,
+      "uncertainty_kind": "as reported"
+     },
+     "hill_n": {
+      "value": 1.0,
+      "unit": "1",
+      "provenance": {
+       "kind": "speculative",
+       "basis": "single-site binding (Hill coefficient 1); no dose-response with a fitted slope is published for this pair"
+      }
+     },
+     "shape": {
+      "kind": "speculative",
+      "basis": "Hill curve through the one measured point with half-maximal response at that concentration; the true K and maximum are unmeasured"
+     }
+    }
+   ],
+   "notes": [
+    "Bitter-sensing GRN; the two anchors come from different sensillum classes (S5, I-a) and compete for one site (SPECULATIVE)."
+   ]
+  },
+  {
+   "id": "ppk28",
+   "stimulus": "contact",
+   "unknown_if_other_solutes": true,
+   "ligands": [
+    {
+     "model": "points",
+     "ligand": "water",
+     "concentration": [
+      {
+       "value": 1.0,
+       "unit": "aw",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1038/nature09011",
+        "locator": "water stimulus (pure water, water activity 1 by definition)"
+       }
+      }
+     ],
+     "evoked": [
+      {
+       "value": 12.0,
+       "unit": "Hz",
+       "provenance": {
+        "kind": "measured",
+        "source": "doi:10.1038/nature09011",
+        "locator": "labellar L-type sensilla, water-cell response to water"
+       },
+       "uncertainty": 0.9,
+       "uncertainty_kind": "as reported"
+      }
+     ]
+    }
+   ],
+   "notes": [
+    "Water-sensing GRN. Its inhibition by solutes has no sourced dose-response, so any solute makes the response unknown and the neuron stays at its spontaneous rate."
+   ]
+  }
+ ]
+}

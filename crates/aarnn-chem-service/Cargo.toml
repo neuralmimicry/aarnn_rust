@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+license = "MIT"
+name = "aarnn-chem-service"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Distributed chemistry service: a coordinator and workers that own grid tiles, exchange halos, checkpoint and answer merged queries, with tiles placed by measured compute speed"
+
+[dependencies]
+aarnn-chem = { path = "../aarnn-chem" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+tonic = { version = "0.14", features = ["zstd"] }
+tonic-prost = "0.14"
+prost = "0.14"
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[lib]
+name = "aarnn_chem_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chem-worker"
+path = "src/bin/chem-worker.rs"
+
+[[bin]]
+name = "chem-coordinator"
+path = "src/bin/chem-coordinator.rs"
+
+[[bin]]
+name = "chem-bench"
+path = "src/bin/chem-bench.rs"

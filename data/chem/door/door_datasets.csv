@@ -1,0 +1,43 @@
+dataset,study,data_type,technique,concentration,sfr_reported,sfr_subtracted,solvents,doi,range_min,range_max,range_n_odors
+Bruyne.1999.WT,de Bruyne et.al. 1999,spikes,electrophysiology,10^-2,yes,yes,paraffin oil,,3.833,183.56,18
+Bruyne.2001.RR,de Bruyne et.al. 2001,spikes,electrophysiology,10^-2,no,no,paraffin oil,10.1016/S0896-6273(01)00289-6,0,203,50
+Bruyne.2001.WT,de Bruyne et.al. 2001,spikes,electrophysiology,10^-2,yes,yes,paraffin oil,10.1016/S0896-6273(01)00289-6,-1.2,234.667,13
+Bruyne.2010.WT,de Bruyne et.al. 2010,spikes,electrophysiology,10^-2 -  (vol/vol),no,yes,paraffin oil,10.1007/s00359-009-0496-6,-5.25,268.667,13
+Dobritsa.2003.EN,Dobritsa et.al. 2003,spikes,electrophysiology,10^-2 -  (vol/vol),no,no,paraffin oil,10.1016/S0896-6273(03)00094-1,0,276,19
+Dobritsa.2003.WT,Dobritsa et.al. 2003,spikes,electrophysiology,10^-2 -  (vol/vol),no,no,,10.1016/S0896-6273(03)00094-1,0,114,12
+Dweck.2013.WT,Dweck et al.  2013,spikes,electrophysiology,10^-2 -  (vol/vol),no,yes,mineral oil?,10.1016/j.cub.2013.10.047,-10,178,474
+Dweck.2015.EN,Dweck et al.  2015a,spikes,electrophysiology,10^-2 -  (vol/vol),no,yes,,10.1016/j.cub.2014.11.062,-20.4,248.8,12
+Dweck.2015.WT,Dweck et al.  2015a,spikes,electrophysiology,10^-2 -  (vol/vol),no,yes,,10.1016/j.cub.2014.11.062,-34,207.333,101
+Dweck.2015b.WT,Dweck et al.  2015b,spikes,electrophysiology,,no,yes,,10.1073/pnas.1504527112,-16,202,43
+Gabler.2013.AL,Galbler et al. 2013,normalized mean deltaF/F,calcium imaging,10^-2 -  (vol/vol),no SFR,no SFR,mineral oil,10.1002/minf.201300037,-0.15,0.8,22
+Galizia.2009.nmr,Galizia et. al. 2009,normalized mean deltaF/F,calcium imaging,,no SFR,no SFR,mineral oil,10.1093/chemse/bjq042,0,1.24280422381079,107
+Goldman.2005.EN,Goldman et.al. 2005,spikes,electrophysiology,"1% v/v, while solids were dissolved at 10 mg/ml paraffin oil",no,yes,paraffin oil,10.1016/j.neuron.2005.01.025,-14,276,12
+Goldman.2005.WT,Goldman et.al. 2005,spikes,electrophysiology,"1% v/v, while solids were dissolved at 10 mg/ml paraffin oil",no,yes,paraffin oil,10.1016/j.neuron.2005.01.025,-29,259,12
+Hallem.2004.EN,Hallem et.al. 2004,spikes,electrophysiology,,yes,only in datasets with inhibition,"Acetoin and 1-propanethiol were diluted in water, all others odors in paraffin oil",10.1016/j.cell.2004.05.012,-17.417,255.833,56
+Hallem.2004.WT,Hallem et.al. 2004,spikes,electrophysiology,,yes,only in datasets with inhibition,"Acetoin and 1-propanethiol were diluted in water, all others odors in paraffin oil",10.1016/j.cell.2004.05.012,-2.621,257.833,45
+Hallem.2006.EN,Hallem et.al. 2006,spikes,electrophysiology,10^-2,yes,yes,"methanol, ethanol, acetaldehyde, acetic acid, propionic acid, butyric acid, valeric acid, hexanoic acid, isobutyric acid, isovaleric acid, pyruvic acid, lactic acid, formic acid,ammonium hydroxide, putrescine, and cadaverine were diluted in H2O ; all other odorants were diluted in paraffin oil",10.1016/j.cell.2006.01.050,-24,294,111
+Kreher.2005.EN,Kreher et.al. 2005,spikes,electrophysiology,,yes,no,"paraffin oil, exception propionic acid was diluted in waster,",10.1016/j.neuron.2005.04.007,0,301,32
+Kreher.2008.EN,Kreher et.al. 2008,spikes,electrophysiology,,yes,yes,,10.1016/j.neuron.2008.06.010,-31,297,30
+Kwon.2007.EN,Kwon et.al. 2007,spikes,electrophysiology,,yes,yes,CO2 was diluted in N2.,10.1073/pnas.0700079104,-1.7,78.3,14
+Kwon.2007.WT,Kwon et.al. 2007,spikes,electrophysiology,,no,yes,CO2 was diluted in N2.,10.1073/pnas.0700079104,-31,68,14
+Marshall.2010.WT,Marshall et.al. 2010,spikes,electrophysiology,10^-2 -  (vol/vol),no,yes,"paraffin oil, water, acetonitrile",10.1093/chemse/bjq050,-34,246,44
+Montague.2011.EN,Montague et al. 2011,spikes,electrophysiology,,no,yes,,10.1523/JNEUROSCI.6254-10.2011,-14,155,28
+Muench.2015.AntGC1,Muench et al. 2016,mean deltaF/F,calcium imaging,10^-2 -  (vol/vol),no SFR,no SFR,mineral oil,,,,
+Muench.2015.AntGC3,Muench et al. 2016,mean deltaF/F,calcium imaging,10^-2 -  (vol/vol),no SFR,no SFR,mineral oil,,,,
+Nissler.2007.EC50,Nissler et.al. 2007,normalized mean deltaF/F,calcium imaging,,no SFR,no SFR,mineral oil,10.1093/chemse/bjq042,0,5.47,18
+Nissler.2007.nmr,Nissler et.al. 2007,EC50,calcium imaging,10^-2 -  (vol/vol),no SFR,no SFR,mineral oil,10.1093/chemse/bjq042,-0.129294,1.3446,111
+Pelz.2005.ALnmr,Pelz et.al. 2005,normalized mean deltaF/F,calcium imaging,10^-2 (vol/vol),no SFR,no SFR,mineral oil,,0,0.896,70
+Pelz.2005.Antnmr,Pelz et.al. 2005,normalized mean deltaF/F,calcium imaging,10^-2 (vol/vol),no SFR,no SFR,mineral oil,,-0.38,0.58,72
+Pelz.2005.Or47bnmr,Pelz et.al. 2005,normalized mean deltaF/F,calcium imaging,10^-2 (vol/vol),no SFR,no SFR,mineral oil,,-6.41,2.75,12
+Pelz.2006.ALEC50,Pelz et.al. 2006,EC50,calcium imaging,10^-2 -  (vol/vol),no SFR,no SFR,mineral oil,10.1002/neu.20333,1.97,6.9,40
+Pelz.2006.AntEC50,Pelz et.al. 2006,EC50,calcium imaging,10^-2 -  (vol/vol),no SFR,no SFR,mineral oil,10.1002/neu.20333,2.04,6.62,26
+Ronderos.2014.WT,Ronderos et al. 2014,spikes,electrophysiology,,no,yes,,10.1523/JNEUROSCI.4582-13.2014,-17,200,125
+Schmuker.2007.TR,Schmuker et.al. 2007,spikes,electrophysiology,,yes,yes,,10.1186/1752-153X-1-11,-6,200,49
+Silbering.2011.AL,Silbering et al. 2011,spikes,calcium imaging,,no SFR,no SFR,,10.1523/JNEUROSCI.2360-11.2011,-8.543,28.479,24
+Silbering.2011.AL_8a,Silbering et al. 2011,spikes,calcium imaging,,no SFR,no SFR,,10.1523/JNEUROSCI.2360-11.2011,-6.167,29.234,24
+Silbering.2011.WT,Silbering et al. 2011,spikes,electrophysiology,,no,yes,,10.1523/JNEUROSCI.2360-11.2011,-51.5,203,172
+Stensmyr.2003.WT,Stensmyr et.al. 2003,spikes,electrophysiology,,no,no,"GC coupled odor presentation ; Tested odorants were diluted in paraffin oil (except acetoin, which was diluted in water)",10.1242/jeb.00143,0,150,25
+Stensmyr.2012.WT,Stensmyr et al. 2012,spikes,electrophysiology,,no,yes,,10.1016/j.cell.2012.09.046,-20,174,103
+Turner.2009.SC,Turner et. Al.  2009,spikes,electrophysiology,10^-2 -  (vol/vol),no,yes,paraffin oil,10.1038/nature08295,-40,96,48
+van.der.Goes.van.Naters.2007.EN,Van der Goes van Naters et.al. 2007,spikes,electrophysiology,,yes,no,paraffin oil,10.1016/j.cub.2007.02.043,0.029,111.796,7
+Yao.2005.WT,Yao et.al. 2005,spikes,electrophysiology,,yes,yes,paraffin oil,10.1523/JNEUROSCI.2432-05.2005,-6,314,48

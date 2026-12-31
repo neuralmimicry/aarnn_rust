@@ -100,3 +100,27 @@ path = [".claude-plugin/**", ".claude/skills/**", "integrations/claude-plugin/**
 precedence = "aggregate"
 SPDX-FileCopyrightText = "masterkiga"
 SPDX-License-Identifier = "MIT"
+
+# Chemistry parameters compiled by this project from the primary sources named
+# in each entry.
+[[annotations]]
+path = [
+    "data/chem/fly_orn_baseline.csv",
+    "data/chem/fly_receptors.json",
+    "data/chem/fly_sources.json",
+    "data/chem/species.json",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "masterkiga"
+SPDX-License-Identifier = "MIT"
+
+# ORN response tables derived from DoOR.data 2.0. ShareAlike applies to these
+# data files and to works derived from them, not to the code that reads them.
+[[annotations]]
+path = ["data/chem/door/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = [
+    "Daniel Münch, C. Giovanni Galizia, Shouwen Ma, Martin Strauch and Anja Nissler (DoOR.data 2.0)",
+    "2026 masterkiga (derived tables)",
+]
+SPDX-License-Identifier = "CC-BY-SA-4.0"
