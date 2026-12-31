@@ -3754,6 +3754,35 @@ mod snapshot_payload_tests {
         assert_eq!(decoded.w_in.data, vec![0.25, 0.75]);
     }
 
+    /// A snapshot without tags gets them from its channel names: the worm's
+    /// repellent cells are noxious, never food. Saved tags are kept.
+    #[test]
+    fn snapshot_channel_names_tag_repellents_as_noxious() {
+        let names = [
+            "celegans_s_12_taste_front_center",
+            "celegans_s_13_taste_front_left",
+            "celegans_s_15_chem_left",
+            "celegans_s_18_chem_rear_right",
+            "beak_taste_water",
+        ];
+        let mut value = serde_json::to_value(Snapshot::default()).expect("snapshot");
+        value["net"]["num_sensory_neurons"] = serde_json::json!(names.len());
+        value["connectome_labels"] = serde_json::json!({ "sensory_nodes": names });
+        let decode = |value: &serde_json::Value| {
+            decode_snapshot_with_profile_backfill(&value.to_string())
+                .expect("decode snapshot")
+                .net
+                .aarnn_sensory_modalities
+        };
+        assert_eq!(
+            decode(&value),
+            ["food", "noxious", "food", "noxious", "other"]
+        );
+        let saved = ["food"; 5];
+        value["net"]["aarnn_sensory_modalities"] = serde_json::json!(saved);
+        assert_eq!(decode(&value), saved);
+    }
+
     #[test]
     fn plain_network_config_is_not_accepted_as_a_snapshot() {
         let payload = serde_json::to_string(&NetworkConfig::default()).expect("serialize config");
@@ -47034,6 +47063,28 @@ mod neuromod_transmission_tests {
         );
         // Telemetry history is recorded.
         assert!(!food.neuromod_history.is_empty());
+    }
+
+    /// The same firing in the worm's repellent cells (ASH, ADL, PHA, PHB) as
+    /// in its attractant cells raises noradrenaline and leaves dopamine and
+    /// serotonin at their baselines.
+    #[test]
+    fn repellents_do_not_drive_the_food_modulators() {
+        for name in [
+            "celegans_s_13_taste_front_left",
+            "celegans_s_17_chem_rear_left",
+        ] {
+            let r = drive(name, 1, 2500);
+            let levels = r.neuromod_levels();
+            assert_eq!(r.neuromod_drives.food, 0.0, "{name}");
+            assert!(
+                (levels.dopamine - 1.0).abs() < 1e-3 && (levels.serotonin - 1.0).abs() < 1e-3,
+                "{name}: {levels:?}"
+            );
+            assert!(levels.noradrenaline > 1.05, "{name}: {levels:?}");
+        }
+        let attractant = drive("celegans_s_12_taste_front_center", 1, 2500);
+        assert!(attractant.neuromod_dopamine > 1.3);
     }
 
     #[test]

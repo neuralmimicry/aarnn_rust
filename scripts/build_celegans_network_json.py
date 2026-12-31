@@ -45,6 +45,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import celegans_anatomy as anatomy  # noqa: E402
+from aarnn_circuit import sensory_modality  # noqa: E402
 
 DEF_RE = re.compile(r"^def\s+([A-Za-z0-9_]+)\s*\(")
 # Signed synapse counts. celegans.py encodes inhibitory (GABAergic and RID/RIV)
@@ -2169,6 +2170,9 @@ def main() -> None:
     net = dict(template.get("net", {}))
 
     net["num_sensory_neurons"] = sensory_count
+    # What each channel reports, for the neuromodulator drives: the repellent
+    # cells (ASH, ADL, PHA, PHB) are noxious, not food.
+    net["aarnn_sensory_modalities"] = [sensory_modality({"name": n}) for n in sensory_channels]
     net["num_hidden_layers"] = 1
     net["num_hidden_per_layer_initial"] = hidden_count
     net["num_output_neurons"] = output_count

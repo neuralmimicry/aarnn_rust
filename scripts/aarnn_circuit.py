@@ -1228,6 +1228,13 @@ def _place_learner_cells(snap: dict, profile: Optional[str]) -> None:
         node.update(x=x + jx, y=y + jy, z=z + jz, region_name=region)
 
 
+def chemical_channel_modalities() -> Dict[str, str]:
+    """The chemical channels of the IO contracts and what each reports: the
+    table the runtime reads too (src/aarnn/neuromodulation.rs)."""
+    table = json.loads((ROOT / "configs/chemical_channels.json").read_text(encoding="utf-8"))
+    return {c["name"]: c["modality"] for c in table["channels"]}
+
+
 def sensory_modality(sensor: dict) -> str:
     """Neuromodulator-drive modality of one IO-contract sensor: light, heat,
     food, noxious, energy or other (see src/aarnn/neuromodulation.rs).
@@ -1238,6 +1245,9 @@ def sensory_modality(sensor: dict) -> str:
     name = str(sensor.get("name", "")).lower()
     kind = str(sensor.get("kind", "")).lower()
     mode = str(sensor.get("mode", "")).lower()
+    known = chemical_channel_modalities().get(name)
+    if known is not None:
+        return known
     # Energy needs (needs-v1): intake (food at the mouth, charge current) is
     # food for the modulators (reward dopamine, satiety serotonin); the
     # reserve is energy; the cue is an odour for animals, a beacon (other)
@@ -1262,8 +1272,11 @@ def sensory_modality(sensor: dict) -> str:
         return "noxious"
     if has("thermo", "heat", "temperat", "warm", "cold"):
         return "heat"
-    if has("taste", "gustat", "attract", "odour", "odor", "food", "nutri", "sugar"):
+    if has("attract", "food", "nutri", "sugar"):
         return "food"
+    # A chemical word alone may name a repellent, water or a pheromone.
+    if has("taste", "gustat", "chem", "odour", "odor", "olfact"):
+        return "other"
     if has("light", "photo", "retina", "camera", "_lum", "lumin", "irradian", "ocell", "eye"):
         return "light"
     return "other"

@@ -35,6 +35,9 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from aarnn_circuit import sensory_modality  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Zebrafish Webots sensor channel names (32 channels)
@@ -751,6 +754,9 @@ def main() -> None:
     net = dict(template.get("net", {}))
 
     net["num_sensory_neurons"]         = NUM_SENSORY
+    # What each channel reports, for the neuromodulator drives: the
+    # "olfactory" channels are range rays, so they are not food.
+    net["aarnn_sensory_modalities"]    = [sensory_modality({"name": n}) for n in ZEBRAFISH_SENSOR_CHANNELS]
     net["num_hidden_layers"]           = 1
     net["num_hidden_per_layer_initial"] = h
     net["num_output_neurons"]          = o

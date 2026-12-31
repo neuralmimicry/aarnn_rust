@@ -16,7 +16,8 @@
 //!
 //! The levels are global pools (volume transmission). The environment drives
 //! them:
-//! - food (taste, attractant odour) raises DA and 5-HT;
+//! - food (the taste or odour of food, not chemical input in general) raises
+//!   DA and 5-HT;
 //! - a high energy reserve (satiety) and light raise 5-HT;
 //! - heat, noxious input and sensory novelty raise NA;
 //! - motor activity raises DA;
@@ -72,14 +73,51 @@ impl SensoryModality {
     }
 }
 
-/// Classify a sensory channel from its name, region or type label (fallback
-/// when the builder did not tag modalities). Order matters: interoceptive and
-/// aversive words win over the generic chemical ones.
+/// The chemical channels of the IO contracts and what each reports.
+const CHEMICAL_CHANNELS: &str = include_str!("../../configs/chemical_channels.json");
+
+/// The modality of a known chemical channel, by its exact IO-contract name
+/// (`configs/chemical_channels.json`). `None` for any other label.
+pub fn chemical_channel_modality(name: &str) -> Option<SensoryModality> {
+    #[derive(Deserialize)]
+    struct Channel {
+        name: String,
+        modality: SensoryModality,
+    }
+    #[derive(Deserialize)]
+    struct Table {
+        channels: Vec<Channel>,
+    }
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<String, SensoryModality>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let table: Table = serde_json::from_str(CHEMICAL_CHANNELS)
+                .expect("configs/chemical_channels.json is part of the build and tested");
+            table
+                .channels
+                .into_iter()
+                .map(|c| (c.name, c.modality))
+                .collect()
+        })
+        .get(name.trim())
+        .copied()
+}
+
+/// Classify a sensory channel that carries no explicit tag, from its name,
+/// region or type label. Known chemical channels take their entry in
+/// `configs/chemical_channels.json`. For the rest, interoceptive and aversive
+/// words win, and only words that say the stimulus is food make it food:
+/// "taste", "odour" or "chemo" alone may be a repellent, water or a pheromone,
+/// so such a channel is `Other` until it is tagged.
 pub fn classify_sensory_modality(label: &str) -> SensoryModality {
     if let Some(tag) = SensoryModality::from_tag(label) {
         if !label.trim().is_empty() {
             return tag;
         }
+    }
+    if let Some(modality) = chemical_channel_modality(label) {
+        return modality;
     }
     let s = label.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
@@ -91,10 +129,12 @@ pub fn classify_sensory_modality(label: &str) -> SensoryModality {
         SensoryModality::Noxious
     } else if has(&["thermo", "heat", "temperat", "warm", "cold"]) {
         SensoryModality::Heat
-    } else if has(&[
-        "taste", "gustat", "chem", "odour", "odor", "olfact", "food", "nutri", "attract", "sugar",
-    ]) {
+    } else if has(&["food", "nutri", "attract", "sugar"]) {
         SensoryModality::Food
+    } else if has(&["taste", "gustat", "chem", "odour", "odor", "olfact"]) {
+        // Before the light words, as it always was: a chemical channel is
+        // never light.
+        SensoryModality::Other
     } else if has(&[
         "light", "photo", "retina", "ocell", "_lum", "lumin", "camera", "irradian", "visual",
         "opsin", "eye",
@@ -441,6 +481,45 @@ mod tests {
     }
 
     #[test]
+    fn chemical_channels_are_food_only_when_they_report_food() {
+        use SensoryModality::*;
+        // The worm's attractant cells are food; its repellent cells are not.
+        for (name, want) in [
+            ("celegans_s_12_taste_front_center", Food),
+            ("celegans_s_13_taste_front_left", Noxious),
+            ("celegans_s_14_taste_front_right", Noxious),
+            ("celegans_s_15_chem_left", Food),
+            ("celegans_s_16_chem_right", Food),
+            ("celegans_s_17_chem_rear_left", Noxious),
+            ("celegans_s_18_chem_rear_right", Noxious),
+            ("zebrafish_s_20_olfactory_l", Other),
+            ("zebrafish_s_23_olfactory_rear", Other),
+            ("beak_taste_food", Food),
+            ("beak_taste_water", Other),
+        ] {
+            assert_eq!(chemical_channel_modality(name), Some(want), "{name}");
+            assert_eq!(classify_sensory_modality(name), want, "{name}");
+        }
+        // A chemical word alone does not say what the stimulus is.
+        for label in [
+            "suboesophageal_zone_gustatory",
+            "olfactory_bulb",
+            "s_15_chem_left",
+            "rf_tarsomere1_taste",
+            "odour_left",
+        ] {
+            assert_eq!(chemical_channel_modality(label), None, "{label}");
+            assert_eq!(classify_sensory_modality(label), Other, "{label}");
+        }
+        // Words that do say it, and an explicit tag, still decide.
+        assert_eq!(classify_sensory_modality("grn_rlab_l_sugar"), Food);
+        assert_eq!(classify_sensory_modality("olfactory_attractant"), Food);
+        assert_eq!(classify_sensory_modality("taste_repellent"), Noxious);
+        assert_eq!(classify_sensory_modality("food"), Food);
+        assert_eq!(classify_sensory_modality("noxious"), Noxious);
+    }
+
+    #[test]
     fn classification() {
         use SensoryModality::*;
         assert_eq!(
@@ -448,7 +527,6 @@ mod tests {
             Light
         );
         assert_eq!(classify_sensory_modality("eye_left_lum"), Light);
-        assert_eq!(classify_sensory_modality("s_15_chem_left"), Food);
         assert_eq!(
             classify_sensory_modality("s_13_chem_repellent_left"),
             Noxious

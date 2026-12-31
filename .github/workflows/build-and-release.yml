@@ -287,6 +287,9 @@ jobs:
       - name: Verify browser service-access level normalization
         run: node scripts/qa/test_service_access.cjs
 
+      - name: Verify the chemical channels' modality tags
+        run: python3 scripts/qa/test_chemical_channels.py
+
       - name: Verify simulator content and generated worlds
         run: cargo xtask qa run --suite simulator-content
 
