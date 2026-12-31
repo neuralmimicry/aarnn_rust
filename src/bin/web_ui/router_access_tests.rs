@@ -16,6 +16,9 @@ use aarnn_rust::service_access::access_at_least;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+#[path = "oidc_token_tests.rs"]
+mod oidc_tokens;
+
 /// Temporary directory removed when the test ends.
 struct TempRoot(PathBuf);
 
@@ -55,6 +58,8 @@ struct GatewayOptions {
     mirror_activity_peers: Vec<String>,
     /// Authentication off (`--auth-mode none`) instead of local sessions.
     auth_none: bool,
+    /// Sign-in through this OIDC client (`--auth-mode oidc`).
+    oidc: Option<OidcClient>,
     default_runtime_user: Option<String>,
     /// `None` keeps the loopback default.
     trusted_proxies: Option<TrustedProxies>,
@@ -125,6 +130,8 @@ impl TestGateway {
             auth: AuthConfig {
                 mode: if options.auth_none {
                     AuthMode::None
+                } else if options.oidc.is_some() {
+                    AuthMode::Oidc
                 } else {
                     AuthMode::Local
                 },
@@ -132,7 +139,12 @@ impl TestGateway {
                 allow_signup: false,
                 session_ttl_secs: 3600,
                 session_cookie_secure: false,
-                oidc: None,
+                oidc: options.oidc.clone().map(|client| OidcConfig {
+                    client,
+                    http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                    issuer: test_tokens::ISSUER.to_owned(),
+                    pending: Arc::new(FileOidcPendingStore::new(root.0.join("oidc"))),
+                }),
                 central: None,
                 billing: None,
             },

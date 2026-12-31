@@ -12141,6 +12141,10 @@ where
 mod router_access_tests;
 
 #[cfg(test)]
+#[path = "../test_tokens.rs"]
+mod test_tokens;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use aarnn_rust::distributed::proto::SpikeIndices;
