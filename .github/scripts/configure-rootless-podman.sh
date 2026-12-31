@@ -65,8 +65,12 @@ else
   echo "Neither runc nor crun is available." >&2
   exit 1
 fi
-printf '[engine]\nruntime = "%s"\ncgroup_manager = "cgroupfs"\n' \
-  "${oci_runtime}" > "${conf_dir}/containers.conf"
+# Network definitions do not follow --root: rootless Podman keeps them in one
+# folder under ~/.config for all jobs of the runner user, and the "system
+# prune" of one job then deletes the networks of a job that is still running.
+mkdir -p "${conf_dir}/networks"
+printf '[engine]\nruntime = "%s"\ncgroup_manager = "cgroupfs"\n[network]\nnetwork_config_dir = "%s"\n' \
+  "${oci_runtime}" "${conf_dir}/networks" > "${conf_dir}/containers.conf"
 
 # Podman can reuse the user's existing libpod database even when storage.conf
 # changes. Explicit CLI roots prevent build layers from returning to the
