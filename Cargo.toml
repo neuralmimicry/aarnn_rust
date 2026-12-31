@@ -45,7 +45,7 @@ rayon = { version = "1.12", optional = true }
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 argon2 = "0.5"
-openidconnect = { version = "4", features = ["reqwest"] }
+openidconnect = { version = "4.1", features = ["reqwest"] }
 reqwest = { version = "0.13", features = ["blocking", "cookies", "json"] }
 fs2 = "0.4"
 hex = "0.4"
@@ -53,7 +53,7 @@ sha2 = "0.10"
 # Incremental owner backups compress their delta operations (already in the
 # build through tonic).
 zstd = "0.13"
-jsonwebtoken = { version = "10.1", default-features = false, features = ["rust_crypto", "use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 time = "0.3"
 opencl3 = { version = ">=0.12.3", optional = true }
 cudarc = { version = ">=0.19.3", optional = true, default-features = false, features = ["std", "driver", "runtime", "nvrtc", "fallback-dynamic-loading", "cuda-12000"] }
