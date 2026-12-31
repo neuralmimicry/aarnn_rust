@@ -521,6 +521,7 @@ Verification proves the mechanism is implemented correctly. Validation separatel
 - Work on a task branch or isolated worktree, not directly on the protected main branch.
 - Make small reviewable changes aligned to one ExecPlan milestone.
 - Do not use destructive reset/checkout/clean commands on user work.
+- This repository is public. Do not put internal host names, private addresses or home paths in tracked files, branch names, commit messages or pull requests. Use role labels (`cpu-a`, `gpu-b`), RFC 5737 addresses and untracked `*.local.env` files. `scripts/qa/check_internal_hosts.py` checks the files (CI runs `--tree`).
 - Do not amend or squash user commits without explicit instruction.
 - Do not deploy, publish, rotate credentials, mutate live brains or perform irreversible migrations unless the user explicitly authorises that action.
 - Do not upload an application to App Store Connect/Google Play, change signing identities, register bundle/package identifiers or mutate store metadata without explicit authorisation. Local unsigned/simulator and authorised development-device builds are verification, not publication.

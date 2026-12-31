@@ -1,7 +1,8 @@
 #!/bin/bash
-# E1 with per-network pools (A on one seeded thread), on qc00.
-cd ~/aarnn-cluster-test/multinet
-export HOST=qc00 CPUS=8 WMEM=4G WCAP=3500 REC_SECONDS=${REC_SECONDS:-150}
+# E1 with per-network pools (A on one seeded thread), on host A.
+cd ~/aarnn-cluster-test/multinet || exit 1
+. run/site.sh
+export HOST=$MULTINET_HOST_A CPUS=8 WMEM=4G WCAP=3500 REC_SECONDS=${REC_SECONDS:-150}
 export WORKER_ENV="NM_NETWORK_THREAD_POOLS=1,NM_NETWORK_THREADS=celegans=1${EXTRA_WORKER_ENV:+,$EXTRA_WORKER_ENV}"
 P=${PREFIX:-P}
 for r in ${RUNS:-a1 a2}; do

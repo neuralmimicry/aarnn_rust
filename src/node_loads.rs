@@ -1683,7 +1683,7 @@ mod tests {
         assert_eq!(share.run(4, rayon::current_num_threads), 4);
     }
 
-    /// M0d (22 Dec 2026): after qc04's upgrade, its layer 0 owner restore
+    /// M0d (22 Dec 2026): after cpu-e's upgrade, its layer 0 owner restore
     /// ran 52 min beside a tenant warm-copy import, and BANC's owner load
     /// waited 3,050 s behind them. Owner restores go first: one queued after
     /// a warm copy starts before it, and the warm copy waits while it runs

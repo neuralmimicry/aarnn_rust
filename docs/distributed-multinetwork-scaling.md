@@ -43,7 +43,7 @@ interface (`OffloadSource`); this is stated wherever it matters.
 
 ### Networks
 
-All networks are the production snapshots from sm00
+All networks are the production snapshots from gpu-a
 (`/opt/aarnn-sim/aarnn_rust`) with the production `config.json`, unchanged.
 
 | id | file | hidden layers | sensory | outputs | AARNN depth | seed | growth |
@@ -63,7 +63,7 @@ separate networks loaded from the same file; they share nothing at run time.
 Test processes never talk to production. Every test process runs with
 `NM_DISCOVERY_DISABLE_DEFAULTS=1`, `NM_DISCOVERY_TARGETS=127.0.0.1:59999`,
 `NM_MANAGEMENT_ENABLED=0`, `NM_DISABLE_OPENCL=1`, gRPC ports 51051 and up,
-and a test brain id. Workers are Slurm jobs on qc00 and qc04 with a CPU
+and a test brain id. Workers are Slurm jobs on cpu-a and cpu-e with a CPU
 count (pinned by `task/affinity`) and a memory cap; the production node on
 each host keeps priority (test jobs run at `nice 10`).
 
@@ -83,7 +83,7 @@ coupling between networks (it lowers a network's depth when its step takes
 longer, which co-resident load causes); E1d measures that coupling and E2
 tests the fix.
 
-Runs (one worker W1, 8 CPUs, on qc00, plus the orchestrator):
+Runs (one worker W1, 8 CPUs, on cpu-a, plus the orchestrator):
 
 - E1a: A alone, twice (R1, R2). Record steps 1 to 3000.
 - E1b: A together with B = `nao`, C = `hexapod`, D = `zebrafish` on the same
@@ -130,7 +130,7 @@ Metrics and pass thresholds:
 
 The orchestrator runs the capacity policy (`NM_AUTOSCALE=1`) with the
 command provider: scale-out runs `sbatch --parsable` of a worker script
-(qc04 first, then qc00) and returns the Slurm job id as the ticket;
+(cpu-e first, then cpu-a) and returns the Slurm job id as the ticket;
 scale-in runs `scancel <ticket>`. Depth control is on with the production
 behaviour (it lowers depth unless the orchestrator holds it). The FPAA pool
 is modelled with 0 free units in E2a and 2 free units in E2b.
@@ -188,7 +188,7 @@ over target; after the leave, every network steps again within 60 s.
 
 ### E4. Large networks
 
-BANC on one worker on qc00, memory-capped at 16 GB, three ways:
+BANC on one worker on cpu-a, memory-capped at 16 GB, three ways:
 (a) the distributed worker as deployed (it preloads the file; the
 orchestrator holds only the configuration, because the snapshot is over
 256 MiB); (b) as (a) with `NM_REALTIME_IPC=1`, which turns morphology off as
@@ -196,7 +196,7 @@ orchestrator holds only the configuration, because the snapshot is over
 peak and steady resident memory, load time, step time. Pass: BANC is hosted
 and steps within 16 GB in (a). FAFB is tried only if BANC (a) stays under
 8 GB, since FAFB needed twice BANC's memory in `nn_tcp_server` (3.9 GB
-against 1.95 GB on sm00); otherwise the blocker is stated with the fix.
+against 1.95 GB on gpu-a); otherwise the blocker is stated with the fix.
 
 ## Changes to the engine
 
@@ -209,7 +209,7 @@ about each. Every change is off or behaviour-preserving unless stated.
 | AARNN depth controller acts per network on its own step time | a neighbour's load lowers another network's depth, so its biology changes | the orchestrator can hold depth (`aarnn_depth_hold_networks` in the heartbeat response, 30 s lease) while it adds compute; depth drops only when the capacity policy permits it |
 | No way to add nodes; single-target networks never move when a node joins | more nodes did not help networks already placed | capacity policy (`src/autoscale.rs`, `NM_AUTOSCALE=1`): other node, then new node through a `CapacityProvider`, then FPAA pool, then depth; scale-in of idle provisioned nodes; Prometheus metrics |
 | Moving a network sent the startup snapshot | a moved network lost its learned state | exact stop-copy-start handoff: the source pauses the network and returns a live snapshot (`pause_for_handoff`), the target starts from it |
-| Initial placement chose the best node for every network in one pass | all networks of a pass landed on one node (seen in the earlier cluster test: all three on sm01) | new placements are spread (`capacity / (1 + networks already projected there)`); networks already running keep their node |
+| Initial placement chose the best node for every network in one pass | all networks of a pass landed on one node (seen in the earlier cluster test: all three on gpu-b) | new placements are spread (`capacity / (1 + networks already projected there)`); networks already running keep their node |
 | First node to join after an orchestrator start took every network | same | optional placement quorum `NM_PLACEMENT_MIN_NODES` with `NM_PLACEMENT_QUORUM_WAIT_S` (default 1 node: unchanged) |
 | A node told to run a large (preload-only) network it had not preloaded built an empty network from the bare configuration | the connectome was silently replaced by a random network of the same shape | the orchestrator only places a preload-only network on nodes that report it; otherwise it logs and waits. With the D7 owner backups holding a restore point for every layer, nodes load from the backups instead and the guard does not apply |
 | No per-network accounting | no way to see which network uses a node | each network reports step compute (moving average and total), steps, current and configured depth, depth reductions and holds in the heartbeat; `GetSystemStatus` lists them per node |
@@ -235,9 +235,9 @@ and samples; all numbers below come from it.
 
 ## Setup
 
-- **Hosts.** qc00 (46-core Qualcomm Falkor, 63 GB) and qc04 (same CPU,
+- **Hosts.** cpu-a (46-core Qualcomm Falkor, 63 GB) and cpu-e (same CPU,
   31 GB), Ubuntu 24.04, kernel 7.0.0-1025. Both also run their production
-  `aarnn-node` (qc00 used about 27 cores and 12 GB, qc04 about 18 cores and
+  `aarnn-node` (cpu-a used about 27 cores and 12 GB, cpu-e about 18 cores and
   10 GB during the runs) and a llama-server. Test processes ran at `nice 10`,
   so production kept priority; the timing numbers below are therefore taken
   on shared, busy hosts and vary with production load.
@@ -251,14 +251,15 @@ and samples; all numbers below come from it.
   `NM_DISABLE_OPENCL=1`, ports 51051 and up, brain id `mn-test`. Nothing
   pointed at the production orchestrator.
 - **Build.** This branch (`aarnn_rust` 0.1.66), `cargo build --release
-  --all-features` on qc00 (Rust 1.92.0, aarch64), the same feature set as
+  --all-features` on cpu-a (Rust 1.92.0, aarch64), the same feature set as
   production.
 - **Harness.** `scripts/qa/multinet/`: launch scripts (`orch.sh`,
   `worker.sh`, `ctl.sh`), the Slurm capacity provider (`scale_out.sh`,
   `scale_in.sh`), one driver per experiment (`e0.sh` calibration, `e1.sh`,
   `e2.sh`, `e3.sh`, `e4.sh`) and small summarisers (`summ.py`,
   `e1_analyse.py`). Recording, comparison, status sampling and injection
-  are done by `aarnn-multinet-probe` (Rust).
+  are done by `aarnn-multinet-probe` (Rust). The hosts come from
+  `multinet.local.env` beside the scripts (copy `multinet.example.env`).
 - **Compute signal.** Per-network step time is reported two ways: the
   heartbeat's moving average (what the depth controller uses) and the mean
   over a window (cumulative compute divided by steps). The moving average
@@ -311,9 +312,9 @@ and samples; all numbers below come from it.
 Deviations from the preregistration, decided before looking at the
 outcome they affect:
 
-- E1 ran twice: first as registered but on qc04 (qc00 was building), with
+- E1 ran twice: first as registered but on cpu-e (cpu-a was building), with
   the one Rayon pool every worker had until now ("shared pool"); then, after
-  the shared pool turned out to be the main coupling, again on qc00 with
+  the shared pool turned out to be the main coupling, again on cpu-a with
   per-network pools (`NM_NETWORK_THREAD_POOLS=1`, A given one thread, the
   others eight; "pooled"). Both are reported.
 - `NM_DISTRIBUTED_AUTOSTART=0` did not keep networks paused, so every network
@@ -325,9 +326,9 @@ outcome they affect:
   the same blocks is given as well.
 - The capacity policy's actions are named `fpaa` and `depth_permit` in the
   code and metrics (registered as `fpaa_offload` and `permit_depth`).
-- E2's scale-out target was qc00 instead of qc04 (qc04 was busy with E3).
+- E2's scale-out target was cpu-a instead of cpu-e (cpu-e was busy with E3).
 
-### E0. Cost of each network alone (qc04, one worker, 4 CPUs)
+### E0. Cost of each network alone (cpu-e, one worker, 4 CPUs)
 
 | Network | Cells at start | Steps/s | Mean step compute | Rise in worker memory |
 |---|---|---|---|---|
@@ -359,7 +360,7 @@ to the statistical test. The alone-against-alone difference itself is
 2.8 % of A's mean hidden activity (paired 95 % CI 2.5 % to 3.0 %; Welch CI
 0.9 % to 4.6 %), so two runs of one network alone differ by about 3 %.
 
-**Shared pool (qc04, 8 CPUs).** A next to `nao`, `hexapod` and `zebrafish`:
+**Shared pool (cpu-e, 8 CPUs).** A next to `nao`, `hexapod` and `zebrafish`:
 
 | Run | Matched blocks | A's hidden activity, change against alone | Welch 95 % CI | Paired 95 % CI | A's sensory digest equal | A's median steps/s (alone 127) | Longest stall |
 |---|---|---|---|---|---|---|---|
@@ -395,7 +396,7 @@ paired interval is the sharper test.)
   steps, step compute and depth next to the worker's resident memory and
   CPU. Worker memory: 113-123 MB with A alone, 657-841 MB with all four.
 
-**Per-network pools, step only (qc00, 8 CPUs, build 4928).** A in a
+**Per-network pools, step only (cpu-a, 8 CPUs, build 4928).** A in a
 one-thread pool, each other network in an eight-thread pool:
 
 | Run | Matched blocks | A's hidden activity, change against alone | Welch 95 % CI | Paired 95 % CI | A's input frame and sensory digest equal | A's median steps/s (alone 100) | p05 steps/s | Longest stall (alone 4.2 s) | A's step compute p50 / p95 |
@@ -436,7 +437,7 @@ one-thread pool, each other network in an eight-thread pool:
 
 **Morphology job inside the network's pool (F runs, tried and reverted).**
 A build that spawned the morphology job into the network's own pool was run
-as F-a1 (alone, 700 s), F-a2 (alone), F-b1 and F-c1 (qc00, same settings).
+as F-a1 (alone, 700 s), F-a2 (alone), F-b1 and F-c1 (cpu-a, same settings).
 With A in a one-thread pool, A's seconds-long morphology jobs then run on
 A's only thread between steps: A's median step compute alone rose from
 6.5-7.9 ms to 0.8-1.4 s, its median rate fell to under 1 step per second,
@@ -450,7 +451,7 @@ kept its PID, B was loaded again after 30 s and stepping after 46 s.
 ### E1d. Depth control couples networks
 
 With the production depth controller on (target 10 ms per step, shared
-pool, qc04):
+pool, cpu-e):
 
 | Network | Configured depth | Alone: lowest / last depth (reductions) | With B, C, D: lowest / last depth (reductions) |
 |---|---|---|---|
@@ -464,7 +465,7 @@ neighbours, A and `nao` were taken to depth 0: a neighbour's load changed
 A's biology. `zebrafish` did not step during this recording. This is the
 coupling the capacity policy's depth hold removes (E2).
 
-### E2. Autoscaling (qc00, target 50 ms per step)
+### E2. Autoscaling (cpu-a, target 50 ms per step)
 
 E2a: one static worker `w1` (4 CPUs) with `nao-1`, `nao-2`, `hexapod-1`,
 `hexapod-2`; capacity policy on; Slurm provider; up to 3 nodes; per-network
@@ -518,7 +519,7 @@ The policy's reason text prints `step compute 29.0 ms > target 50.0 ms`
 when the trigger was in fact the worker having lowered depth (`depth 3/4`);
 the text should name the trigger.
 
-### E3. Scaling (qc04, 4 CPUs per worker, shared pool, 3 repeats)
+### E3. Scaling (cpu-e, 4 CPUs per worker, shared pool, 3 repeats)
 
 | Configuration | Workers asked / used per run | Networks moved during measurement | Aggregate steps/s, mean [95 % CI] | Per-network steps/s |
 |---|---|---|---|---|
@@ -548,7 +549,7 @@ the measurement window and only 2 workers stepped.
   The placement-dynamics run (workers joining and leaving with the policy
   on) was not made.
 
-### E4. Large network: BANC (qc00, one worker, cap 16 GB)
+### E4. Large network: BANC (cpu-a, one worker, cap 16 GB)
 
 | Run | Load time | Resident memory, peak / steady | Steps in the 2-minute window | Step compute |
 |---|---|---|---|---|
@@ -566,12 +567,12 @@ about 2 times.
 - FAFB was not tried: the registered rule allowed it only if BANC (a)
   stayed under 8 GB, and it used 9.7 GB. Scaled by the BANC ratio, FAFB
   would need about 15-20 GB steady in the distributed worker: more than
-  the 16 GB caps on qc02, qc03 and sm00; only qc00 (20/24 GB) could try it,
+  the 16 GB caps on cpu-c, cpu-d and gpu-a; only cpu-a (20/24 GB) could try it,
   with real-time IPC.
 
 **Why the distributed path costs 4-5 times `nn_tcp_server`'s memory.**
 Measured: BANC needs 7.8 GB steady in the distributed worker with real-time
-IPC and 9.7 GB without, against 1.95 GB in `nn_tcp_server` on sm00. From
+IPC and 9.7 GB without, against 1.95 GB in `nn_tcp_server` on gpu-a. From
 the code (not measured item by item):
 
 1. `nn_tcp_server` runs with real-time IPC, which turns off growth,
@@ -602,10 +603,10 @@ needs its own measurement before a fix is chosen; the cheapest to test are
 Round 1 left three gaps: moved networks did not run on added nodes, workers
 lowered depth without a permit, and placement neither spread networks over
 the workers nor held still while measuring. The engine changes are the
-"(Round 2)" rows of the table above. All round-2 timing runs are on qc04
-(no CI runner); the E2 runs on qc00 are functional, not timed.
+"(Round 2)" rows of the table above. All round-2 timing runs are on cpu-e
+(no CI runner); the E2 runs on cpu-a are functional, not timed.
 
-### E2, round 2 (qc00, per-network pools, depth held by default)
+### E2, round 2 (cpu-a, per-network pools, depth held by default)
 
 - **E2a2, target 50 ms:** with depth held, no network went over 50 ms
   (step compute 11-33 ms), so the policy correctly did nothing: no
@@ -724,13 +725,13 @@ the workers nor held still while measuring. The engine changes are the
   - Drain and scale-in were not reached in E2a5 or E2a6 (the load stayed
     near the target); E2a4 showed both.
 
-### E3, round 2 (qc04, per-network pools, single-target, placement frozen)
+### E3, round 2 (cpu-e, per-network pools, single-target, placement frozen)
 
 Build 8e1dfc65 (all round-2 fixes, 147 unit tests pass). Every worker is a
-Slurm job on qc04 with 4 CPUs (`NM_NETWORK_THREAD_POOLS=1`, depth control
+Slurm job on cpu-e with 4 CPUs (`NM_NETWORK_THREAD_POOLS=1`, depth control
 off). Networks are single-target (set in the spec). Measurement starts only
 once every network runs on exactly one worker and every worker runs its
-share (N/n); placement is then frozen. qc04 has 46 CPUs and no CI runner,
+share (N/n); placement is then frozen. cpu-e has 46 CPUs and no CI runner,
 but its production worker and a language model ran throughout (load
 average 32-42).
 
@@ -819,20 +820,20 @@ the policy on (no provider, so it can only move networks). `w2`, `w3` and
   co-resident runs share only 3 to 8 blocks (300 to 800 steps) with the
   alone run in the shared-pool runs. The intervals are honest but wide.
 - **One step-time limit is at the edge even alone.** A's 95th percentile
-  step compute alone is 9.8-10.1 ms on qc00 and 24-35 ms on the busier
-  qc04, against the 10 ms target, because of A's own occasional morphology
+  step compute alone is 9.8-10.1 ms on cpu-a and 24-35 ms on the busier
+  cpu-e, against the 10 ms target, because of A's own occasional morphology
   and growth steps. Co-resident it is 16-18 ms with per-network pools.
-- **qc00 also runs the organisation's ARM64 GitHub Actions runner**
+- **cpu-a also runs the organisation's ARM64 GitHub Actions runner**
   (outside Slurm). Its journal shows a `Package Linux (ubuntu25.04 arm64)`
   job from 21:54 to 00:27 UTC and `Verify (ARM64)` jobs from 00:28 on
-  9-10 Dec. Every round-1 qc00 run overlapped one of them: E1 pooled
+  9-10 Dec. Every round-1 cpu-a run overlapped one of them: E1 pooled
   (P-a1 to P-c1, 23:02-23:30), E2a and E2b (23:30-23:53), E4 (23:53-00:10)
   and the F runs (00:10-00:48). The alone and co-resident E1 runs share the
   same background job, so the comparisons between them stand, but absolute
-  rates and step times on qc00 (including A's 0.6 rate ratio) may be lower
-  than on a quiet host. qc04 has no runner; round-1 E1 (shared pool), E1d
-  and E3 ran there. Round 2 runs every timing measurement on qc04.
-- **Hosts were shared with production.** qc00 and qc04 ran their production
+  rates and step times on cpu-a (including A's 0.6 rate ratio) may be lower
+  than on a quiet host. cpu-e has no runner; round-1 E1 (shared pool), E1d
+  and E3 ran there. Round 2 runs every timing measurement on cpu-e.
+- **Hosts were shared with production.** cpu-a and cpu-e ran their production
   workers and a language model during every run. Timings vary with that
   load; the comparisons are within runs made close together.
 - **`NM_DISTRIBUTED_AUTOSTART=0` is not honoured** for networks loaded
@@ -847,7 +848,7 @@ the policy on (no provider, so it can only move networks). `w2`, `w3` and
 - **Round-1 E3 is superseded.** It used the shared pool and, as round 2
   found, the networks were sharded and the first placement put every
   network on one worker; its numbers are kept above only as history.
-- **Round-2 E3 ran on one host.** All workers were Slurm jobs on qc04
+- **Round-2 E3 ran on one host.** All workers were Slurm jobs on cpu-e
   (4 CPUs each, 16 of 46), beside its production worker and a language
   model. Workers on separate hosts add network latency that these runs do
   not include, but the networks did not exchange spikes, so it matters
@@ -864,7 +865,7 @@ the policy on (no provider, so it can only move networks). `w2`, `w3` and
   an individual-only deployment into `distributed` + `sharded`. The startup
   spec (`execution_modes`) works and now reaches placement.
 - **Scale-out stayed on the test hosts.** The Slurm provider added workers
-  on qc00; NMC as the production provider is specified (below) but not
+  on cpu-a; NMC as the production provider is specified (below) but not
   built.
 - **Morphology still runs in the global pool, and per-network pools are
   not pinned to cores.** Moving morphology into a one-thread network pool
@@ -880,12 +881,12 @@ the policy on (no provider, so it can only move networks). `w2`, `w3` and
   while computing.
 
 **Next steps** (after round 2), in order: (1) cost-weighted single-target
-placement, then repeat weak scaling at n = 4 and 8 across hosts (qc04,
-qc05, sm01); (2) lock-step sharding, so one network can use more than one
+placement, then repeat weak scaling at n = 4 and 8 across hosts (cpu-e,
+cpu-f, gpu-b); (2) lock-step sharding, so one network can use more than one
 worker, which is the only way past E(4) for a fixed set of networks;
 (3) a per-network morphology pool or per-network core sets, then re-run
 E1b for I5; (4) BANC (a) first-step time, `MALLOC_ARENA_MAX=2`, then FAFB
-on qc00. Round 1's steps (handoff, depth hold, placement quorum and
+on cpu-a. Round 1's steps (handoff, depth hold, placement quorum and
 freeze) are done.
 
 ## Production rollout proposal
@@ -921,7 +922,7 @@ Order, with a way back at each step:
    policy moves networks between the existing workers and holds depth
    while it does; depth is permitted only when no worker has room.
 5. **Provider.** Until NMC serves `/aarnn/capacity/requests`, a command
-   provider can start an extra worker instance through Slurm on the qc
+   provider can start an extra worker instance through Slurm on the cpu-x
    hosts (the scripts in `scripts/qa/multinet/` show the shape; production
    needs a `aarnn-node@.service` template unit so a second instance runs
    under the same `aarnn` user and under the host's AARNN memory budget).
@@ -976,8 +977,8 @@ contract the orchestrator now offers and what each of them has to add.
    `DELETE /aarnn/capacity/requests/<ticket>` (same style as the existing
    `/aarnn/inventory`, `/aarnn/runtime/resources` and
    `/providers/compute/jobs/<id>` routes; no `/api` prefix). On a request it
-   picks a host in the compute order (qc0x, then sm0x, then n1sdp, then
-   dpslotx; never rk1), skipping any host whose `aarnn-node` cap
+   picks a host in the compute order (cpu-x, then gpu-x, then llm-host, then
+   pi-x; never ctl-host), skipping any host whose `aarnn-node` cap
    (swarmhpc #345) or current headroom (`/aarnn/runtime/resources`) is below
    `min_memory_bytes`, and starts a worker there with the given `node_id`
    and orchestrator address. Starting can reuse `/node/recruit` (SSH

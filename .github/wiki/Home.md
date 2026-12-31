@@ -219,6 +219,7 @@ The Ansible playbook provisions the host end-to-end:
 
 ```bash
 cd ansible/
+cp inventory.example.ini inventory.ini   # then set your build host
 ansible-playbook -i inventory.ini playbooks/site.yml
 ```
 

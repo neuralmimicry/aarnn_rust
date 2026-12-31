@@ -5,7 +5,8 @@ BASE=$HOME/aarnn-cluster-test/multinet; cd "$BASE" || exit 1
 RUN=$1; MODE=$2; T=$3
 OUT=$BASE/results/e2/$RUN; mkdir -p "$OUT"
 PROBE=$BASE/bin/aarnn-multinet-probe
-ORCH=192.168.1.60:51051
+. "$BASE/run/site.sh"
+ORCH=$(addr "$MULTINET_HOST_A"):51051
 SETTLE=${SETTLE_S:-420}; TAIL=${TAIL_S:-360}
 log() { echo "{\"t\": $(date +%s%3N), \"event\": \"$1\"}" | tee -a "$OUT/events.jsonl"; }
 rm -f run/scale.counter
@@ -16,10 +17,10 @@ else
   POLICY="NM_AUTOSCALE_MAX_NODES=1,NM_AUTOSCALE_FPAA_UNITS=${FPAA_UNITS:-2},NM_AUTOSCALE_PROVIDER=command,NM_AUTOSCALE_SCALE_OUT_CMD=$BASE/run/scale_out.sh,NM_AUTOSCALE_SCALE_IN_CMD=$BASE/run/scale_in.sh"
 fi
 OENV="ALL,$COMMON,NM_AUTOSCALE=1,NM_AUTOSCALE_TARGET_STEP_MS=$T,NM_AUTOSCALE_SUSTAIN_S=15,NM_AUTOSCALE_HEADROOM=0.6,NM_AUTOSCALE_COOLDOWN_S=30,NM_AUTOSCALE_SCALE_IN_AFTER_S=90,NM_AUTOSCALE_MIN_RESIDENCE_S=30,NM_AUTOSCALE_TICK_MS=2000,NM_AUTOSCALE_ORCHESTRATOR_ADDR=$ORCH,NM_AUTOSCALE_METRICS_ADDR=0.0.0.0:51151,NM_AUTOSCALE_NODE_PREFIX=auto-$RUN,$POLICY"
-o=$(sbatch --parsable -J mn-orch -w qc00 -c 2 --mem=3G -t 02:00:00 -o "$OUT/orch.log" --export="$OENV" \
-    run/orch.sh 51051 192.168.1.60 2800 specs/${E2_SPEC:-e2.json})
-w=$(sbatch --parsable -J mn-w1 -w qc00 -c 4 --mem=6G -t 02:00:00 -o "$OUT/w1.log" \
-    --export="ALL,$COMMON,NM_AUTO_AARNN_DEPTH=1" run/worker.sh w1 51061 192.168.1.60 "$ORCH" 5500)
+o=$(sbatch --parsable -J mn-orch -w "$MULTINET_HOST_A" -c 2 --mem=3G -t 02:00:00 -o "$OUT/orch.log" --export="$OENV" \
+    run/orch.sh 51051 "${ORCH%:*}" 2800 specs/${E2_SPEC:-e2.json})
+w=$(sbatch --parsable -J mn-w1 -w "$MULTINET_HOST_A" -c 4 --mem=6G -t 02:00:00 -o "$OUT/w1.log" \
+    --export="ALL,$COMMON,NM_AUTO_AARNN_DEPTH=1" run/worker.sh w1 51061 "${ORCH%:*}" "$ORCH" 5500)
 echo "$o $w" > "$OUT/jobs"
 SAMPLER=""; METRICS=""
 cleanup() {

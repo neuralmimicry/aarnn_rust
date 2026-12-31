@@ -245,8 +245,8 @@ mod tests {
         let cfg = DemandReportConfig {
             hub_url: "http://hub".into(),
             token_file: None,
-            node_id: "qc01_mpi0".into(),
-            host: "qc01".into(),
+            node_id: "cpu_b_mpi0".into(),
+            host: "cpu-b".into(),
             brain_id: "brain-a".into(),
             interval_s: 30.0,
             software_kernel_instances: [("active_dendrite".to_string(), 3)].into_iter().collect(),
@@ -262,9 +262,9 @@ mod tests {
         snap.hardware_share
             .insert("fpaa_rhythm".into(), HardwareShare::new(1, 4));
         snap.links.push(BoardLink {
-            board_id: "crowpi2-pika".into(),
-            host: "crowpi2".into(),
-            endpoint: Some("http://crowpi2:7980".into()),
+            board_id: "pika-board".into(),
+            host: "pika-host".into(),
+            endpoint: Some("http://pika-host:7980".into()),
             same_host: false,
             rtt_ms: Some(1.23456),
             usable: true,
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(b["kernels_wanted"]["fpaa_rhythm"], 3);
         assert_eq!(b["kernels_wanted"]["active_dendrite"], 3);
         assert_eq!(b["kernels_wanted"]["synaptic_filter"], 0, "listed at zero");
-        assert_eq!(b["rtt_ms_to_boards"]["crowpi2-pika"], 1.235);
+        assert_eq!(b["rtt_ms_to_boards"]["pika-board"], 1.235);
         assert_eq!(b["hardware_share"]["fpaa_rhythm"]["share"], 0.25);
         assert_eq!(b["hardware_share"]["active_dendrite"]["total"], 3);
         assert_eq!(b["hardware_share"]["active_dendrite"]["hardware"], 0);

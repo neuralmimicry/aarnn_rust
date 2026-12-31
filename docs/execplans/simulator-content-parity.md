@@ -37,7 +37,7 @@ privileged capture, live infrastructure mutation or production peripheral cutove
 
 ## Repository orientation
 
-Root: `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`. Cargo metadata saved to
+Root: `~/Developer/neuralmimicry/aarnn_rust`. Cargo metadata saved to
 `/tmp/aarnn-sim-cargo-metadata.json` confirms root package plus tools/xtask; no second
 workspace is needed. Canonical content paths are `scripts/build_webots_*_assets.py`,
 `scripts/build_webots_multi_world.py`, `webots_world/protos/`, Unity Runtime/Robots
@@ -269,9 +269,9 @@ Recorded commands (all from the repository root):
 - `node --experimental-vm-modules scripts/qa/test_minecraft_bedrock.cjs`:
   all six profiles and participant-to-worm-touch assertion pass; native
   Bedrock client rendering was not run.
-- `/home/pbisaacs/Developer/Engine/Build/BatchFiles/Linux/Build.sh
+- `~/Developer/Engine/Build/BatchFiles/Linux/Build.sh
   NeuralMimicrySimEditor Linux Development
-  -Project=/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/sim/unreal/NeuralMimicrySim.uproject
+  -Project=$HOME/Developer/neuralmimicry/aarnn_rust/sim/unreal/NeuralMimicrySim.uproject
   -WaitMutex -NoHotReload`: passes with the final fly and worm edits.
 - From `simulation_environment`, `python3 scripts/check_aarnn_webots_parity.py`
   and `python3 scripts/sim_content.py --check --webots-only`: pass; its three
@@ -323,9 +323,9 @@ Recorded commands (all from the repository root):
   evidence is in `target/qa/simulator-content/contract-sa_o2zcg/`.
 - `python3 -m py_compile` on the changed Python sources, `node --check` on browser
   renderer/client/QA sources and Python YAML/TOML parsers pass.
-- `/home/pbisaacs/Developer/Engine/Build/BatchFiles/Linux/Build.sh
+- `~/Developer/Engine/Build/BatchFiles/Linux/Build.sh
   NeuralMimicrySimEditor Linux Development
-  -Project=/home/pbisaacs/Developer/neuralmimicry/aarnn_rust/sim/unreal/NeuralMimicrySim.uproject
+  -Project=$HOME/Developer/neuralmimicry/aarnn_rust/sim/unreal/NeuralMimicrySim.uproject
   -WaitMutex`: Unreal 5.8 editor target builds; `/tmp/aarnn-sim-unreal-build.log`.
 - Unreal render command uses the absolute project path, default template map with
   `?game=/Script/NmAerBridge.NmSimGameMode`, `-game -unattended -RenderOffscreen

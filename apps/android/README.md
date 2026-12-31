@@ -13,7 +13,7 @@ Open `apps/android` in Android Studio Quail 3 and run the `app` debug
 configuration, or use the checked-in Gradle wrapper:
 
 ```text
-ANDROID_HOME=/home/pbisaacs/Android/Sdk ./gradlew assembleDebug
+ANDROID_HOME=$HOME/Android/Sdk ./gradlew assembleDebug
 ```
 
 Add `-PwithRust=true` when the Android NDK has been installed and the shared
@@ -35,7 +35,7 @@ separate acceptance gates in the mobile ExecPlan.
 
 The shell also has an explicit, read-only remote observation form. For the
 development deployment used by the emulator, enter the gateway URL
-`http://192.168.1.2`, ingress host `aarnn.neuralmimicry.ai` and authorised
+`http://192.0.2.2`, ingress host `aarnn.neuralmimicry.ai` and authorised
 credentials. The client uses `/api/login`, then the workspace-scoped
 `/api/runtime/workspaces`, `/activity` and bounded `/topology` endpoints; the
 topology response carries a versioned generation, layer metadata, active nodes

@@ -26,7 +26,7 @@ This document records the explorer's first real connectome: a circuit-scale extr
 | Release | Harvard Dataverse publication version V3, doi:10.7910/DVN/7WTH1N; edge list `simple_v3` |
 | Specimen | one adult female *Drosophila melanogaster*, brain and ventral nerve cord |
 | Licence | CC BY 4.0 (http://creativecommons.org/licenses/by/4.0), research use |
-| Location | `qc01:/home/srv-archive/connectomes/banc_v888/` (not in Git) |
+| Location | `cpu-b:<archive>/connectomes/banc_v888/` (not in Git) |
 
 Cite both the paper and the dataset:
 
@@ -178,7 +178,7 @@ Weights are count × sign × scale. One global scale stands in for every unknown
 - the mean and maximum readout;
 - the mean pairwise cosine similarity of the tasks' motor patterns (readout-mean vectors, over the tasks with any output).
 
-Scales 0.05-0.09 were run with 400 ms trials on sm01; 0.1 and 0.25 with 600 ms trials locally.
+Scales 0.05-0.09 were run with 400 ms trials on gpu-b; 0.1 and 0.25 with 600 ms trials locally.
 
 | Scale | BDN2 | P9 | oDN1 | turn L | turn R | MDN | FeCO L | rest | Pattern cosine (mean) |
 |---|---|---|---|---|---|---|---|---|---|
@@ -229,7 +229,7 @@ The contract is motor-output equivalence of the simulated extract under these dr
 
 ## 7. Import, baseline and GNAT analysis (scale 0.05)
 
-All explorer runs used `configs/explorer/banc_leg_t1.toml` and `NM_REALTIME_IPC=1` (section 10), on sm01 inside Slurm allocations. The details:
+All explorer runs used `configs/explorer/banc_leg_t1.toml` and `NM_REALTIME_IPC=1` (section 10), on gpu-b inside Slurm allocations. The details:
 
 - 14 CPUs: 12 worker processes with one thread each.
 - Each worker ran in a systemd user scope with MemoryMax 2 GiB and no swap; the controller in a scope with MemoryMax 8 G.
@@ -274,7 +274,7 @@ GNATs per task (means over the two development trials):
 | Synapses (explorer count, incl. inputs and readouts) | 53 091 | **5 462** | **−47 629 (−89.7 %)** |
 | Synapse count carried by those edges | 975 519 | 152 070 | −84.4 % |
 | State bytes (proxy) | 85 899 760 | 5 195 760 | −94.0 % |
-| Step latency p50 (sm01, measured) | 15.8 ms | 1.66 ms | −89.6 % |
+| Step latency p50 (gpu-b, measured) | 15.8 ms | 1.66 ms | −89.6 % |
 
 **Validation** (`validate --split locked-validation`, seeds 101 and 102): `behavioural_preservation` **passed**. Every one of the 139 motor readouts, in all 8 tasks, stays within 10 % + 0.02 of the intact network. `biological_validity` is `not-assessed` and resilience `not-required`.
 
@@ -299,7 +299,7 @@ A broader contract would constrain more of the circuit and remove fewer cells. I
 
 ### Contrast: the shared-mode regime (scale 0.08)
 
-The same contract and profile were run on the 0.08 extract, on sm00 (Slurm job 4678, 8 workers, project `sm00:~/banc-leg-t1-s008/project`).
+The same contract and profile were run on the 0.08 extract, on gpu-a (Slurm job 4678, 8 workers, project `gpu-a:~/banc-leg-t1-s008/project`).
 
 - **Baselines.** The intact network passes its own contract on both splits.
 - **GNAT analysis.** 544 hidden cells participate: 197 cholinergic, 162 GABAergic and 89 glutamatergic premotor neurons, and 96 motor neurons. Threads reach depth 150, and the threshold calibration is `uncertain`.
@@ -320,7 +320,7 @@ At 0.08 the search kept 372 premotor neurons, and this candidate fails on the lo
 
 It passed on the development seeds. In the shared-mode regime the ±4 ms onset jitter changes some motor neurons' rates, and two development seeds were not enough to reject removals that break them. More of the circuit is constrained when every drive recruits the shared mode, and a reduction there needs more development seeds.
 
-**Rerun with six development seeds** (Slurm job 4748 on sm00, 29 Nov 17:19-20:41 UTC; 16 workers at nice 10 in a 28 GiB scope; project `sm00:~/banc-leg-t1-s008-dev6/project`). Same extract (`t1.sparse.json` SHA-256 `dfaabdf5…`), contract and profile. The suite `banc-leg-t1-open-loop-v1-dev6` uses development seeds 1-6 and locked seeds 101-104; seeds 101 and 102 are the ones the first candidate failed.
+**Rerun with six development seeds** (Slurm job 4748 on gpu-a, 29 Nov 17:19-20:41 UTC; 16 workers at nice 10 in a 28 GiB scope; project `gpu-a:~/banc-leg-t1-s008-dev6/project`). Same extract (`t1.sparse.json` SHA-256 `dfaabdf5…`), contract and profile. The suite `banc-leg-t1-open-loop-v1-dev6` uses development seeds 1-6 and locked seeds 101-104; seeds 101 and 102 are the ones the first candidate failed.
 
 | | Two development seeds (job 4678) | Six development seeds (job 4748) |
 |---|---|---|
@@ -328,11 +328,11 @@ It passed on the development seeds. In the shared-mode regime the ±4 ms onset j
 | Premotor neurons kept | 372 | 371 |
 | Premotor neurons removed | 1260 (−77.2 %) | 1261 (−77.3 %) |
 | Synapses | 53 091 → 18 063 | 53 091 → 18 089 (−65.9 %) |
-| Step latency p50 (sm00) | 18.1 → 4.30 ms | 17.9 → 4.10 ms |
+| Step latency p50 (gpu-a) | 18.1 → 4.30 ms | 17.9 → 4.10 ms |
 | Locked seeds | 101, 102 | 101-104 |
 | Locked validation | **failed** | **passed**: all 8 tasks in 4 of 4 trials, every readout within tolerance |
 
-The new candidate is `dd0102b4…`. `export` and `verify-bundle` give status `validated` (bundle `sm00:~/banc-leg-t1-s008-dev6/bundle`).
+The new candidate is `dd0102b4…`. `export` and `verify-bundle` give status `validated` (bundle `gpu-a:~/banc-leg-t1-s008-dev6/bundle`).
 
 The two candidates differ by 29 cells: 1246 removals are shared, 15 are only in the new one and 14 only in the first. The extra development seeds changed which few removals were accepted, not the size of the reduction. The search again stopped on its budget, so a larger budget might remove more.
 
@@ -380,7 +380,7 @@ The question: does the open-loop reduction keep in-body function, given that 141
 **Harness.** `adapters/mujoco/examples/banc_closed_loop.rs` runs the closed loop. Each 2 ms frame it decodes the readouts, steps MuJoCo once, computes the sensors and steps the real AARNN runner (`aarnn_explorer::exec::run_with`).
 
 - It is an example of `aarnn-mujoco` with `aarnn-explorer` as a dev-dependency, so the adapter's library still does not depend on the runtime.
-- It ran on sm01 (Slurm jobs 4714 and 4716): 4 runs at a time, each in a 2 GiB scope, 18-20 s per intact run and about 2 s per reduced run.
+- It ran on gpu-b (Slurm jobs 4714 and 4716): 4 runs at a time, each in a 2 GiB scope, 18-20 s per intact run and about 2 s per reduced run.
 
 **Networks.**
 
@@ -424,7 +424,7 @@ The question: does the open-loop reduction keep in-body function, given that 141
 
 **Conclusion.** The open-loop reduction keeps most of the in-body function at the contract's own tolerance, far better than chance reductions of the same size or rewired networks. It is not exact: a weak, proprioceptively recruited component of the motor output depends on cells that the open-loop contract never exercised.
 
-**At scale 0.08** (Slurm job 4749 on sm01, 29 Nov; 14 networks × 4 conditions, 4 runs at a time, 2 GiB each). The same profile config, built against the 0.08 extract (profile SHA-256 `6e3c98ac…`; the same procedure rebuilds the 0.05 profile byte for byte). The networks are the two 0.08 GNAT candidates of section 8, 5 random reductions of the same size (1261 random premotor neurons removed, seeds 1-5), 3 shuffled connectomes and the noise floor (delay 1 ms and 5 ms, gain × 1.01).
+**At scale 0.08** (Slurm job 4749 on gpu-b, 29 Nov; 14 networks × 4 conditions, 4 runs at a time, 2 GiB each). The same profile config, built against the 0.08 extract (profile SHA-256 `6e3c98ac…`; the same procedure rebuilds the 0.05 profile byte for byte). The networks are the two 0.08 GNAT candidates of section 8, 5 random reductions of the same size (1261 random premotor neurons removed, seeds 1-5), 3 shuffled connectomes and the noise floor (delay 1 ms and 5 ms, gain × 1.01).
 
 | Network | Readouts in tolerance (of 139; bdn2 / odn1 / turn-left / proprioception) | Readouts at the 0.005 floor | Posture error (rad) | Joint NRMSE | Joint-motion ratio | Hidden spikes |
 |---|---|---|---|---|---|---|
@@ -451,14 +451,14 @@ So a reduction that keeps this many cells (371 premotor) keeps the in-body funct
 - a tonic drive of every annotated front-leg proprioceptor: chordotonal and hair plate at 50 Hz, campaniform at 20 Hz. This approximates the closed-loop transducers at a mid-range posture;
 - BDN2 on top of that tonic drive.
 
-It has 4 development and 4 locked seeds. The GNAT search, validation and export ran as Slurm job 4750 on sm00, and the closed loop as job 4751 on sm01. The closed loop used the same profile (`a6864f81…`) and extract (`87ad64d1…`), and reused the deterministic intact, noise-floor, shuffle and v1-candidate traces of jobs 4714/4716.
+It has 4 development and 4 locked seeds. The GNAT search, validation and export ran as Slurm job 4750 on gpu-a, and the closed loop as job 4751 on gpu-b. The closed loop used the same profile (`a6864f81…`) and extract (`87ad64d1…`), and reused the deterministic intact, noise-floor, shuffle and v1-candidate traces of jobs 4714/4716.
 
 | | 8-task contract (v1) | 15-task contract (proprio-v1) |
 |---|---|---|
 | Search | complete, 315 proposals | complete, 396 proposals |
 | Premotor neurons kept | 80 (−95.1 %) | **139 (−91.5 %)** |
 | Synapses | 53 091 → 5 462 | 53 091 → 8 285 (−84.4 %) |
-| Step latency p50 | 15.8 → 1.66 ms (sm01) | 16.0 → 2.10 ms (sm00) |
+| Step latency p50 | 15.8 → 1.66 ms (gpu-b) | 16.0 → 2.10 ms (gpu-a) |
 | Locked validation (open loop) | passed (seeds 101-102) | passed: all 15 tasks in 4 of 4 trials (seeds 101-104) |
 
 | Network (closed loop) | Readouts in tolerance (bdn2 / odn1 / turn-left / proprioception) | At the 0.005 floor | Posture error (rad) | Joint-motion ratio | Hidden spikes vs intact |
@@ -489,9 +489,9 @@ The tonic drive is a static stand-in for the closed loop's angle, speed and load
   - All eight contract tasks give identical output and event digests with the policy and without it (scale 0.05, seed 1; Slurm job 4643).
   - The worker environment is cleared, so `crates/aarnn-explorer/src/worker.rs` now passes the variable through and records it in each job result (`meta.runner_env`).
 - **Point-only reconstruction.** A network with at most 50 000 connections gets a point-only anatomy reconstruction on every import, O(n²) in connections. It is stored only for display and export and is never read by the dynamics. The intact extract (53 091 connections) skips it, but candidates with a hundred cells removed do not: one such worker hit the one-hour timeout. `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1`, passed through in the same way, makes every candidate behave like the intact source; the timed-out job then took 134 s and passed.
-- **Step cost.** One 1 ms step of the full extract takes about 30-40 ms on one core (sm01). One contract evaluation (16 trials) takes about 133 s, and less as cells are removed.
+- **Step cost.** One 1 ms step of the full extract takes about 30-40 ms on one core (gpu-b). One contract evaluation (16 trials) takes about 133 s, and less as cells are removed.
 - **Parallelism.** Several runners in one process share the global Rayon pool, so the probe sets `RAYON_NUM_THREADS` to its thread count; the explorer uses one process per worker.
-- **Memory.** Each worker peaks at about 1.2 GB (cap 2 GiB). Runs were made inside Slurm allocations on sm01 and sm00, with systemd user scopes capping memory (`MemoryMax`, no swap), because this cluster's Slurm does not constrain memory. At least 16 GB was kept free on sm01.
+- **Memory.** Each worker peaks at about 1.2 GB (cap 2 GiB). Runs were made inside Slurm allocations on gpu-b and gpu-a, with systemd user scopes capping memory (`MemoryMax`, no swap), because this cluster's Slurm does not constrain memory. At least 16 GB was kept free on gpu-b.
 
 ## 11. Limits and open issues
 

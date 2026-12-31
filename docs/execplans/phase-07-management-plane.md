@@ -39,7 +39,7 @@ Phases 1–6 must be green. Phase 6 supplies durable operation prerequisites and
 
 ## Repository orientation
 
-The verified workspace is `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`; `cargo metadata --locked --no-deps --format-version 1` reports the root `aarnn_rust` package and `tools/xtask`. The canonical role/configuration paths for this hierarchy review are `src/main.rs` (`--brain-id` and `--node-id`, startup network specifications), `src/distributed.rs` (`JoinRequest`, heartbeats, network registry and placement), `src/ui.rs` (`NM_UI_REMOTE_ORCHESTRATORS` connections), `run_examples.sh`, `run_webcluster.sh`, `scripts/run_cluster.sh`, `run_container_cluster.sh`, `scripts/deploy_mixed_cluster.sh`, `scripts/container_entrypoint.sh` and `tools/run_ui_cluster_containers.sh`.
+The verified workspace is `~/Developer/neuralmimicry/aarnn_rust`; `cargo metadata --locked --no-deps --format-version 1` reports the root `aarnn_rust` package and `tools/xtask`. The canonical role/configuration paths for this hierarchy review are `src/main.rs` (`--brain-id` and `--node-id`, startup network specifications), `src/distributed.rs` (`JoinRequest`, heartbeats, network registry and placement), `src/ui.rs` (`NM_UI_REMOTE_ORCHESTRATORS` connections), `run_examples.sh`, `run_webcluster.sh`, `scripts/run_cluster.sh`, `run_container_cluster.sh`, `scripts/deploy_mixed_cluster.sh`, `scripts/container_entrypoint.sh` and `tools/run_ui_cluster_containers.sh`.
 
 The CLI already distinguishes stable `node_id` from the brain/network ID hosted by a worker. Join and heartbeat reports use the node identity for membership and network IDs for hosted neural workloads. However, the local example launchers pass `node_1`/`node_2` as `--brain-id` and omit `--node-id`; the heartbeat handler intentionally auto-registers an unknown reported network ID. This makes worker bootstrap runtimes appear as extra brains in the cluster dashboard. The launcher fix must give every worker the master's brain ID and a separate stable node ID, and pass the same startup config/snapshot to workers where applicable.
 
@@ -97,7 +97,7 @@ Implement resources, grants, bindings, capability reports, actuator lease record
   the browser gateway and direct gRPC snapshot RPC. `web_ui.rs::snapshot`
   tries candidate workers in sequence and returns 503 when each RPC fails;
   the orchestrator correctly reports that it does not host the shard, while
-  qc00 fails because its 130 MB checkpoint exceeds the 64 MiB shard guard.
+  cpu-a fails because its 130 MB checkpoint exceeds the 64 MiB shard guard.
   The web UI and node gRPC layers already permit 512 MiB messages. The causal
   spike-ingress path also reused the 64 MiB constant, so its admission bound
   must remain independent.
@@ -117,7 +117,7 @@ Implement resources, grants, bindings, capability reports, actuator lease record
   `/api/snapshot`; `/api/status` and `/api/activity` 503s clustered around an
   orchestrator restart. Kubernetes records the prior orchestrator termination
   as `OOMKilled`/137 with a 6 GiB limit. The pod is Ready again and its current
-  usage is about 3.1 GiB; qc01 is at 68% memory use and 41% requested, so this
+  usage is about 3.1 GiB; cpu-b is at 68% memory use and 41% requested, so this
   is a container ceiling issue with node headroom rather than cluster-wide
   exhaustion. Its cgroup CPU quota is three cores while `nproc` reports 46,
   which currently sizes both Rayon and Tokio pools to 46 workers. The Ansible
@@ -125,7 +125,7 @@ Implement resources, grants, bindings, capability reports, actuator lease record
   limit to 4/8 GiB; rollout and log verification must confirm stability.
 
 - [~] `2026-09-26 20:00Z` Investigated the live AARNN access screenshot and
-  canonical browser resolver. The authenticated `pbisaacs` session is shown as
+  canonical browser resolver. The authenticated `<user>` session is shown as
   an admin with `aarnn:control`, while the workspace selector says observation
   is not granted. Rust's `resolve_service_access` already repairs stale false
   observation flags against the effective access level; `web_ui/service-access.js`
@@ -304,7 +304,7 @@ Implement resources, grants, bindings, capability reports, actuator lease record
   integrated.
 
 - [x] `2026-09-22 09:18Z` Authenticated remote runtime access was verified
-  against `https://aarnn.neuralmimicry.ai` for `pbisaacs`. The Rust
+  against `https://aarnn.neuralmimicry.ai` for `<user>`. The Rust
   runtime client now resolves the owner returned by the authenticated
   workspace list and includes `owner=system` for the shared System Neural
   Network on detail, activity, topology, snapshot, control, import and delete
@@ -354,7 +354,7 @@ The 10-minute ingress window contained recurring snapshot 503s and a brief set
 of status/activity 503s corresponding to an orchestrator OOM kill; only snapshot
 503s continued after the orchestrator became Ready again. The orchestrator's
 6 GiB limit was reached while its worker pools were sized from 46 host CPUs
-despite a three-core cgroup quota. qc01 currently retains physical memory
+despite a three-core cgroup quota. cpu-b currently retains physical memory
 headroom; bound both pools to two and set an 8 GiB limit to avoid further
 overcommit while adding headroom above the observed peak.
 
@@ -366,7 +366,7 @@ overcommit while adding headroom above the observed peak.
 - `2026-09-28 / LOCAL-CLUSTER-IDENTITY`: Keep `BrainId` and `NodeId` separate in every example and deployment launcher. A local orchestrator with no upstream control plane is the local cluster master and the workstation-facing I/O ingress for that cell; its workers join with stable node IDs and report only the actual brain IDs they host. A UI connected to several orchestrators is an endpoint aggregator, not a delegated parent orchestrator. Same-owner grouping and cross-owner federation remain distinct: only an explicit, authorised federation link connects independent brains. Authority: Sections 11.6, 12.1–12.3, 15.1–15.2, 16.1–16.5 and `INV-001`, `INV-010`, `INV-011`, `INV-015`–`INV-017`.
 - `2026-09-27 / SNAPSHOT-SIZE-BOUND`: Permit a single-network snapshot up to 256 MiB to serve the observed 129.5 MB durable shared-network checkpoint while staying below the existing 512 MiB transport bound. Keep each shard in a multi-shard cluster cut and causal spike-ingress payloads at 64 MiB. The caps remain explicit and finite; persisted snapshot schema and live brain state are unchanged. Authority: Sections 14.3 and 14.5, `INV-012`, and Section 21's bounded-test principle.
 - `2026-09-27 / STREAMED-SNAPSHOT-SIZE`: Supersede the transitional aggregate snapshot ceiling with bounded one-MiB frames, ordered sequence/offset validation and SHA-256 verification. Apply the same bounded-frame principle to checkpoint/shard migration while allowing the aggregate to exceed 64 MiB. Keep allocation fallible and document that current receivers still assemble the full payload in memory. Routine UI rendering uses capped read-only projections. Authority: Sections 14.3 and 14.5, `INV-012`, and the scale-out requirement.
-- `2026-09-27 / ORCHESTRATOR-MEMORY-HEADROOM`: After an observed OOM kill at the 6 GiB ceiling, request 4 GiB and cap the orchestrator at 8 GiB. Set its Rayon and Tokio pools to two workers because the pod's three-core cgroup quota is not reflected by `nproc` (46 host CPUs). qc01 is 68% used with 41% of allocatable memory requested, so the additional request fits current scheduler capacity; the fixed worker pools reduce avoidable CPU/thread pressure and the higher memory ceiling adds bounded headroom. This operational change does not alter snapshot data or neural state. Validate node allocation, pod readiness, memory trend and ingress status after rollout.
+- `2026-09-27 / ORCHESTRATOR-MEMORY-HEADROOM`: After an observed OOM kill at the 6 GiB ceiling, request 4 GiB and cap the orchestrator at 8 GiB. Set its Rayon and Tokio pools to two workers because the pod's three-core cgroup quota is not reflected by `nproc` (46 host CPUs). cpu-b is 68% used with 41% of allocatable memory requested, so the additional request fits current scheduler capacity; the fixed worker pools reduce avoidable CPU/thread pressure and the higher memory ceiling adds bounded headroom. This operational change does not alter snapshot data or neural state. Validate node allocation, pod readiness, memory trend and ingress status after rollout.
 
 ## Outcomes & Retrospective
 
@@ -387,7 +387,7 @@ closure remain open; Phase 8 governed I/O cannot be promoted before this gate.
   use and control requirements for every shared-cluster route.
 - [~] Focused Rust verification is running before the ARM64 web UI image is
   published and rolled out. Live browser acceptance will verify authenticated
-  `pbisaacs`, the default System Neural Network, a neuron count above 2,100,
+  `<user>`, the default System Neural Network, a neuron count above 2,100,
   and active growth.
 
 ### Decision Log — WEB-SHARED-CLUSTER-AUTH
@@ -428,7 +428,7 @@ closure remain open; Phase 8 governed I/O cannot be promoted before this gate.
 
 ### Surprises & Discoveries — WEB-ACCESS-MONOTONIC
 
-The reported screenshot showed `pbisaacs` as an admin with `aarnn:control`,
+The reported screenshot showed `<user>` as an admin with `aarnn:control`,
 while the workspace selector denied observation. The Rust server resolver
 already repaired the stale false flag, but the browser resolver did not. The
 existing browser cache key (`af91fee`) also predated this UI revision, so the

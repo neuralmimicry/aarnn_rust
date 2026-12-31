@@ -1,6 +1,6 @@
 # AARNN integration map
 
-Inspected public `main` at `a02c9c43089b5cb488094b50124d034ae51b4ca3`, committed 2026-10-13T23:55:25Z. The recursive Git tree was complete (not truncated). The user’s `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust` checkout was not mounted here. Reconcile current local files and dirty work before implementation.
+Inspected public `main` at `a02c9c43089b5cb488094b50124d034ae51b4ca3`, committed 2026-10-13T23:55:25Z. The recursive Git tree was complete (not truncated). The user’s `~/Developer/neuralmimicry/aarnn_rust` checkout was not mounted here. Reconcile current local files and dirty work before implementation.
 
 | Responsibility | Verified canonical paths | Integration consequence |
 |---|---|---|

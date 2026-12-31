@@ -72,7 +72,7 @@ server; the AARNN MCP endpoint is the protected resource.
 
 ## M3 review checklist (AARNN side, before switching the hosted endpoint on)
 
-- Pen test of `/mcp` behind vega and Refiner: host and origin allow-lists,
+- Pen test of `/mcp` behind edge-proxy and Refiner: host and origin allow-lists,
   body limits, session handling, error leakage.
 - Verify tool policies: `use` tools act only on the caller's tenant;
   control tools need approval tokens; shared-brain tools propose only;

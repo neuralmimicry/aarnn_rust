@@ -6,7 +6,7 @@ This is a software implementation brief. It specifies software to create; it doe
 
 ## 1. Copy/paste instruction to the coding agent
 
-Implement the complete solution in this document inside the existing `github.com/neuralmimicry/aarnn_rust` Cargo workspace. The likely local checkout is `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`; discover the actual workspace root instead of assuming that path exists.
+Implement the complete solution in this document inside the existing `github.com/neuralmimicry/aarnn_rust` Cargo workspace. The likely local checkout is `~/Developer/neuralmimicry/aarnn_rust`; discover the actual workspace root instead of assuming that path exists.
 
 Create a separately runnable Rust binary named `aarnn-explorer`. It must interactively explore existing connectomes and recorded neural activity, extract Graphical Neural Activity Threads (GNATs), run controlled interventions on isolated experiment copies, optimise circuits against explicit behavioural and resilience contracts, and export executable reduced AARNN candidates with reproducible evidence.
 

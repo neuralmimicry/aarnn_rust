@@ -463,12 +463,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--web-ui-url",
         required=True,
-        help="Base web_ui URL, e.g. http://192.168.1.72:8080",
+        help="Base web_ui URL, e.g. http://192.0.2.72:8080",
     )
     parser.add_argument(
         "--orchestrator",
         required=True,
-        help="Orchestrator gRPC address, e.g. http://192.168.1.72:50051",
+        help="Orchestrator gRPC address, e.g. http://192.0.2.72:50051",
     )
     parser.add_argument("--network-id", default="default", help="Target cluster network ID.")
     parser.add_argument("--threshold", type=float, default=0.5, help="Sensory spike threshold.")

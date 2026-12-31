@@ -102,7 +102,7 @@ pub struct Submission<'a> {
     pub time: &'a str,
     pub partition: Option<&'a str>,
     /// Extra `sbatch` options, each one argument starting with `--`
-    /// (e.g. `--nodelist=qc02`), passed as structured arguments.
+    /// (e.g. `--nodelist=cpu-c`), passed as structured arguments.
     pub sbatch_args: &'a [String],
 }
 
@@ -268,7 +268,7 @@ mod tests {
         let none = Submission::default();
         let dry = submit(&job, Path::new("/x"), true, &none, &mut f).unwrap();
         assert!(f.0.is_empty(), "dry run never calls sbatch: {dry}");
-        let pin = vec!["--nodelist=qc02".to_string()];
+        let pin = vec!["--nodelist=cpu-c".to_string()];
         let opts = Submission {
             cpus: 2,
             sbatch_args: &pin,
@@ -279,10 +279,10 @@ mod tests {
             "4242"
         );
         assert_eq!(f.0[0].0, "sbatch");
-        assert_eq!(f.0[0].1[..2], ["--parsable", "--nodelist=qc02"]);
+        assert_eq!(f.0[0].1[..2], ["--parsable", "--nodelist=cpu-c"]);
         let script = std::fs::read_to_string(job.with_file_name("sbatch.sh")).unwrap();
         assert!(script.contains("--cpus-per-task=2") && script.contains("'/opt/x' worker"));
-        for bad in ["-w qc02", "--nodelist=qc02;rm", "--", "nodelist=qc02"] {
+        for bad in ["-w cpu-c", "--nodelist=cpu-c;rm", "--", "nodelist=cpu-c"] {
             let a = vec![bad.to_string()];
             let o = Submission {
                 sbatch_args: &a,

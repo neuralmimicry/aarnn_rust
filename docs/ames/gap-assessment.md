@@ -200,7 +200,7 @@ and 62.7 Hz CAB clocks, where Cout 1 and Cint 255 give tau 2.04 s and 4.07 s
    - The bridge's programming entry point, `aer_fabric_bridge/src/hardware/pika.rs:93` (`configure_fpaas`), is a stub that only logs.
    - The Okika manifests describe intended analogue stages, not CAM netlists.
 3. **One physical FPAA board is in the estate but is not usable today.**
-   - The swarmhpc inventory lists `crowpi2`: a Raspberry Pi 4 with an Okika FPAA on SPI ("awaiting configuration").
+   - The site inventory lists `pika-host`: a CrowPi 2 (Raspberry Pi 4) with an Okika FPAA on SPI ("awaiting configuration").
    - Read-only checks on 3 December found the bridge service failed since 13 November.
    - The bridge is configured with mock SPI/GPIO back ends and `force_software_fallback = true`.
    - There is no `.ahf` file and no runtime state on the board. See section 2.
@@ -219,13 +219,13 @@ and 62.7 Hz CAB clocks, where Cout 1 and Cint 255 give tau 2.04 s and 4.07 s
 
 | Item | Finding |
 |---|---|
-| Inventory | `swarmhpc/ansible/inventory/hosts.ini`: `[pi4] crowpi2 ansible_host=192.168.1.81` ("RPi4 + Okika FPAA (AARNN neuromorphic accelerator test)"); also in groups `[fpaa]` and `[aarnn_edge_devices]` ("awaiting FPAA configuration"). |
+| Inventory | `swarmhpc/ansible/inventory/hosts.ini`: `[pi4] pika-host ansible_host=192.0.2.81` ("RPi4 + Okika FPAA (AARNN neuromorphic accelerator test)"); also in groups `[fpaa]` and `[aarnn_edge_devices]` ("awaiting FPAA configuration"). |
 | Platform record | `inventory/group_vars/all/platform_nodes.yml`: "CrowPi2 (Raspberry Pi 4 Model B Rev 1.4) + Okika FPAA on SPI (/dev/spidev0.*)", verified 2026-10-04. |
 | Ansible role | `roles/fpaa_bridge_host`: `fpaa_bridge_hat_type: okika-pika`, `fpaa_bridge_chip_type: AN231E04`, `fpaa_bridge_fpaa_count: 4`, `gpio/spi_backend: mock`, and an Okika program step that runs `program_01_synaptic_filter.py` when an `.ahf` exists (policy `software_fallback`). |
 | Read-only check, 3 Dec 2026 (SSH, no writes) | Host reachable; `/dev/spidev0.0` and `/dev/spidev0.1` present; no HAT EEPROM in the device tree. This is expected, because the Pi.Ka EEPROM ships unprogrammed (PIKA-QS). `aer-fabric-bridge.service` has been failed since 2026-11-13. `/etc/aer-bridge/*.toml` has `hat_type = "okika-pika"`, `chip_type = "AN231E04"`, `fpaa_count = 4`, `gpio_backend = "mock"`, `spi_backend = "mock"`, `force_software_fallback = true`. No `.ahf` and no `fpaa/runtime_state.json` under `/opt/continuum/src/aarnn_rust/fpaa`. |
 | Passive pin read (`pinctrl get`, input levels only) | GPIO23 (Pi.Ka CFGFLGb) reads high against the Pi's internal pull-down, which is consistent with the board's open-drain pull-up. GPIO24 (ACTIVATE), GPIO25 (ERRb) and GPIO26 (RESETb) read low with pull-downs. If the board is present, its chips are therefore held in reset by the floating RESETb. |
-| Conclusion | A Pi.Ka (4 x AN231E04) is **probably** attached to crowpi2, but this was **not proven**. Proof needs an active handshake: drive RESETb high, then read back ACTIVATE, ERRb and CFGFLGb. That changes hardware state, so it was not done. Nothing else in the estate (laptop USB, other inventory hosts) shows an FPAA. |
-| How to reach it | `ssh pbisaacs@192.168.1.81` (wired) or `.82` (Wi-Fi). The user is in the `spi` and `gpio` groups. The existing loader is `fpaa/okika/common/pika_loader.py` (SPI0, CE0, 32 MHz, chips chained ADDR1 = 1..4). |
+| Conclusion | A Pi.Ka (4 x AN231E04) is **probably** attached to that host, but this was **not proven**. Proof needs an active handshake: drive RESETb high, then read back ACTIVATE, ERRb and CFGFLGb. That changes hardware state, so it was not done. Nothing else in the estate (laptop USB, other inventory hosts) shows an FPAA. |
+| How to reach it | `ssh <user>@192.0.2.81` (wired) or `.82` (Wi-Fi). The user is in the `spi` and `gpio` groups. The existing loader is `fpaa/okika/common/pika_loader.py` (SPI0, CE0, 32 MHz, chips chained ADDR1 = 1..4). |
 | What programming needs | A primary-configuration `.ahf` per chip, made in AnadigmDesigner2 from the AMES manifests (`ames compile --backend an231e04`). Then the loader, then bridge back ends switched from `mock` to `linux`. Measuring membrane trajectories needs an external ADC or scope on the Type-1 output cells: the Pi sees each chip only through two digital lines (IO5P/IO5N). |
 
 ## 3. AN231E04 resources and limits

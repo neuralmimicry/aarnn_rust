@@ -83,7 +83,7 @@ owner's directives recorded in the project memory.
 Before the new network is registered:
 
 1. **D7 recovery finished.** Step E of the D7 deploy was halted. Owners
-   qc02, qc00 and sm00 still run 388aa55, which ignores the
+   cpu-c, cpu-a and gpu-a still run 388aa55, which ignores the
    `aarnn_nmda_gate_model` field; a warm copy of an `mg_block` network
    promoted on such a node would run the legacy gate.
 2. **The Mg2+ step gate released** (if the owner keeps `mg_block`). On
@@ -95,7 +95,7 @@ Before the new network is registered:
    starts.
 3. **The old brain archived** (the owner's instruction): its D7 owner
    backups and the latest offline export copied to a dated archive directory
-   on qc01 `/home` (hard links within the store, so no extra space), with
+   on cpu-b `/home` (hard links within the store, so no extra space), with
    sha256 sums recorded here.
 4. **This branch merged and released**, so the orchestrator carries the
    shadow feed.
@@ -272,7 +272,7 @@ layer 0, layer 1 still its founder).
 
 **M0. Archive the old brain (operations; owner confirms).** Copy the D7
 owner backups of `neuralmimicry-shared-snn` and the latest offline export to
-`/home/srv-archive/aarnn-shared-brain-gen1/<date>/` on qc01 with hard links,
+`<archive>/aarnn-shared-brain-gen1/<date>/` on cpu-b with hard links,
 record sha256 sums here. Nothing restarts.
 
 **M1. Code (this branch).** Shadow feed and seed, with tests. Done; see
@@ -289,8 +289,8 @@ quiet window, owner OK).** In one tenant change:
   `shared_brain_gen2.seed.json` (pinned sha256 and size), I/O contract the
   same file, `num_sensory_neurons: 32`, `num_output_neurons: 16`,
   `desired_shards: 1`;
-- layer pins `shared-brain-gen2: {"0": native-qc03, "1": native-qc03, "2":
-  native-qc03}` (O6);
+- layer pins `shared-brain-gen2: {"0": native-cpu-d, "1": native-cpu-d, "2":
+  native-cpu-d}` (O6);
 - a ConfigMap `aarnn-shadow-feeds` mounted as a directory on the
   orchestrator, and `NM_ORCHESTRATOR_SHADOW_FEEDS_FILE` pointing at its file,
   holding the route `neuralmimicry-shared-snn -> shared-brain-gen2` (32
@@ -305,7 +305,7 @@ quiet window, owner OK).** In one tenant change:
 
 Check after the window: both links of the old brain (Gail
 `GAIL_AUDIT_AARNN_MIRROR_RESPONSE ... accepted=true`; Webots frames
-admitted), `[shadow-feed] installed`, the new brain placed on qc03 and
+admitted), `[shadow-feed] installed`, the new brain placed on cpu-d and
 reported loaded, `delivered` rising and `not_ready` flat.
 
 **M4. Shadow period.** At least seven days. Measure on the cadence below;
@@ -409,7 +409,7 @@ consecutive daily checkpoints after at least seven days of shadow feed.
 
 Cadence: P4 and the live part of P5 (step time, depth, panics) every 30 min
 from the orchestrator status; P1-P3 and the rest of P5 daily, offline, from
-the 00:00 owner backup, on a host that owns no layer (not qc03). The early
+the 00:00 owner backup, on a host that owns no layer (not cpu-d). The early
 brain is small, so the daily run is cheap; it grows with the network.
 
 ## Rollout, compatibility and rollback
@@ -543,7 +543,7 @@ seed is inert unless a startup spec names it.
   profile receives them from `ensure_default_neuron_types`; the human regions
   never place them) and no `aarnn_nmda_gate_model` field.
 - Every native node holds a copy of every network (status at 00:20 UTC);
-  qc03 and qc04 own no layers, at 22 / 65 GB and 11 / 32 GB.
+  cpu-d and cpu-e own no layers, at 22 / 65 GB and 11 / 32 GB.
 
 ## Decision Log
 
@@ -563,8 +563,8 @@ option of each ("merge #137 with the recommended decisions after the
 deploy"): O1 (a) two hidden layers of one founder; O2 `shared-brain-gen2`;
 O3 (a) `mg_block` with the operating-band rule; O4 (a) 32/16 during the
 shadow period, NAO+ at or after the switch; O5 the operator route is enough
-for the shadow period (see O5); O6 all layers on native-qc03, warm copy on
-qc04, no growth cap, review at about 2,000 hidden neurons; O7 P1-P5 for at
+for the shadow period (see O5); O6 all layers on native-cpu-d, warm copy on
+cpu-e, no growth cap, review at about 2,000 hidden neurons; O7 P1-P5 for at
 least seven days with two consecutive daily passes; O8 M2 and M3 in the next
 release window after step E; O9 seven days with the old brain fed; O10 (a)
 the hot-reloaded brain-id alias (separate PR). The options as they were put:
@@ -598,9 +598,9 @@ the hot-reloaded brain-id alias (separate PR). The options as they were put:
   (remove the route) and visible (logged when installed, with delivered and
   dropped counters). The peripheral grants that M3 adds for the new brain
   serve the switch-over, when clients send to it directly.
-- **O6. Placement.** All layers pinned to native-qc03 (owns nothing today,
+- **O6. Placement.** All layers pinned to native-cpu-d (owns nothing today,
   43 GB free), one shard while small so each backup is a whole network; warm
-  copy on qc04; scale out before any depth cut. Whether to cap its growth
+  copy on cpu-e; scale out before any depth cut. Whether to cap its growth
   (`max_total_neurons`) during the shadow period: recommended no cap, with a
   review at about 2,000 hidden neurons.
 - **O7. Criteria and duration.** P1-P5 as above, at least seven days, two

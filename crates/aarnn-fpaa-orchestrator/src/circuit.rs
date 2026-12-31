@@ -1271,28 +1271,28 @@ mod tests {
         let r = sample_record();
         let local = r.id.clone();
         let mut a = r.clone();
-        assign_global_id(&mut a, Some("qc01_mpi0"), Some("qc01"));
+        assign_global_id(&mut a, Some("cpu_b_mpi0"), Some("cpu-b"));
         let mut b = r.clone();
-        assign_global_id(&mut b, Some("qc04_mpi0"), Some("qc04"));
+        assign_global_id(&mut b, Some("cpu_e_mpi0"), Some("cpu-e"));
         assert_ne!(a.id, b.id, "two nodes, one configuration");
         let mut later = r.clone();
         later.logged_unix_s = 1.0;
-        assign_global_id(&mut later, Some("qc01_mpi0"), Some("qc01"));
+        assign_global_id(&mut later, Some("cpu_b_mpi0"), Some("cpu-b"));
         assert_ne!(a.id, later.id, "one node, two events of one configuration");
         let mut again = r.clone();
-        assign_global_id(&mut again, Some("qc01_mpi0"), Some("qc01"));
+        assign_global_id(&mut again, Some("cpu_b_mpi0"), Some("cpu-b"));
         assert_eq!(a.id, again.id, "the same event gets the same id");
         let origin = a.origin.clone().unwrap();
         assert_eq!(origin.local_id, local);
-        assert_eq!(origin.node_id.as_deref(), Some("qc01_mpi0"));
+        assert_eq!(origin.node_id.as_deref(), Some("cpu_b_mpi0"));
         // Assigned once: a second call keeps the id.
         let id = a.id.clone();
         assign_global_id(&mut a, Some("other"), None);
         assert_eq!(a.id, id);
         // Legacy records are named by the host.
         let mut legacy = r.clone();
-        assign_global_id(&mut legacy, None, Some("qc05"));
-        assert!(legacy.id.starts_with("qc05-"), "{}", legacy.id);
+        assign_global_id(&mut legacy, None, Some("cpu-f"));
+        assert!(legacy.id.starts_with("cpu-f-"), "{}", legacy.id);
         assert_eq!(legacy.origin.unwrap().node_id, None);
         // Nothing to name it by: unchanged.
         let mut anon = r.clone();
@@ -1320,7 +1320,7 @@ mod tests {
     fn body_hash_ignores_identity_only() {
         let r = sample_record();
         let mut g = r.clone();
-        assign_global_id(&mut g, Some("qc01_mpi0"), None);
+        assign_global_id(&mut g, Some("cpu_b_mpi0"), None);
         assert_ne!(g.id, r.id);
         assert_eq!(body_hash(&g), body_hash(&r));
         let mut other = r.clone();

@@ -7431,7 +7431,7 @@ mod tests {
             runner.reset_lineage_ms = lineage;
             let source = root.join(format!("{name}.snapshot.json"));
             std::fs::write(&source, runner.export_network_json().unwrap()).unwrap();
-            let entry = register_file(&root, "net", &source, &[0], "qc02", now_ms).unwrap();
+            let entry = register_file(&root, "net", &source, &[0], "cpu-c", now_ms).unwrap();
             assert_eq!(entry.reset_lineage_ms, lineage, "read from the file");
             entry
         };
@@ -7554,7 +7554,7 @@ mod tests {
         assert_eq!((catalogs, errors.len()), (vec![catalog], 0));
         let mut records = BTreeMap::new();
         records.insert(
-            "qc02".to_owned(),
+            "cpu-c".to_owned(),
             LoadSourceRecord {
                 hosted: vec![0, 1],
                 redundant: vec![],
@@ -7635,7 +7635,7 @@ mod tests {
         }
     }
 
-    /// The shared brain today: qc02 owns layers 0-1, qc00 layer 2.
+    /// The shared brain today: cpu-c owns layers 0-1, cpu-a layer 2.
     fn two_owner_catalog() -> BackupCatalog {
         catalog(vec![
             entry(1, &[0, 1], 1_000),
@@ -7688,7 +7688,7 @@ mod tests {
 
     #[test]
     fn restores_place_layers_on_any_node_set() {
-        // Backups taken on qc02 and qc00 restore onto sm00 and qc03 (D9):
+        // Backups taken on cpu-c and cpu-a restore onto gpu-a and cpu-d (D9):
         // only the layers matter, never the node a backup came from.
         let catalog = two_owner_catalog();
         for (hosted, expected) in [
@@ -7826,7 +7826,7 @@ mod tests {
             Some(&catalog),
             1,
         )));
-        // qc00 failed: qc02 now also owns layer 2. It is sent no payload (a
+        // cpu-a failed: cpu-c now also owns layer 2. It is sent no payload (a
         // placement-only change on the worker), and told layer 2 lags.
         let (source, moved, reason, warning) = issued(plan_load(&input(
             &[0, 1, 2],
@@ -8065,7 +8065,7 @@ mod tests {
     fn registered_files_are_copied_digested_and_restorable() {
         let root = std::env::temp_dir().join(format!("nm-register-{}", fastrand::u64(..)));
         std::fs::create_dir_all(&root).unwrap();
-        let source = root.join("qc02.snapshot.json");
+        let source = root.join("cpu-c.snapshot.json");
         let snapshot = crate::runner::Runner::new(
             crate::config::LIFParams::default(),
             crate::config::STDPParams::default(),
@@ -8076,7 +8076,7 @@ mod tests {
         .export_network_json()
         .unwrap();
         std::fs::write(&source, &snapshot).unwrap();
-        let entry = register_file(&root, "shared", &source, &[1, 0], "native-qc02", 42).unwrap();
+        let entry = register_file(&root, "shared", &source, &[1, 0], "native-cpu-c", 42).unwrap();
         assert_eq!(entry.layers, vec![0, 1]);
         assert_eq!(entry.bytes, snapshot.len() as u64);
         assert_eq!(
@@ -8101,77 +8101,77 @@ mod tests {
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
         let known = BTreeSet::from(["shared".to_owned()]);
         let directives =
-            ForceRestores::parse(r#"{"shared":{"native-qc02":5,"native-qc00":5}}"#).unwrap();
+            ForceRestores::parse(r#"{"shared":{"native-cpu-c":5,"native-cpu-a":5}}"#).unwrap();
         store.set_force_restores(directives.clone(), &known, 9);
         assert!(store.referenced_seqs("shared").contains(&5));
-        // qc00 is planned to own layer 1, which backup 5 does not hold: it
+        // cpu-a is planned to own layer 1, which backup 5 does not hold: it
         // is handled normally and the directive stays pending...
         assert!(
             store
-                .forced_restore_for("shared", "native-qc00", &[1])
+                .forced_restore_for("shared", "native-cpu-a", &[1])
                 .is_none()
         );
-        assert!(store.force_restores["shared"].contains_key("native-qc00"));
+        assert!(store.force_restores["shared"].contains_key("native-cpu-a"));
         // ...until a placement the backup covers.
         assert_eq!(
             store
-                .forced_restore_for("shared", "native-qc00", &[0])
+                .forced_restore_for("shared", "native-cpu-a", &[0])
                 .map(|entry| entry.seq),
             Some(5)
         );
         let entry = store
-            .forced_restore_for("shared", "native-qc02", &[0])
+            .forced_restore_for("shared", "native-cpu-c", &[0])
             .expect("forced");
         assert_eq!(entry.seq, 5);
         // Planned is not applied: only the forced load's fingerprint
         // confirms it.
         assert_eq!(
-            store.forced_step("shared", "native-qc02", 5, 77, Some(70), false),
+            store.forced_step("shared", "native-cpu-c", 5, 77, Some(70), false),
             ForcedStep::Load
         );
         assert!(
             store
-                .confirm_forced_restore("shared", "native-qc02", 76, 10)
+                .confirm_forced_restore("shared", "native-cpu-c", 76, 10)
                 .is_none()
         );
         assert!(
             store
-                .forced_restore_for("shared", "native-qc02", &[0])
+                .forced_restore_for("shared", "native-cpu-c", &[0])
                 .is_some()
         );
         let write = store
-            .confirm_forced_restore("shared", "native-qc02", 77, 11)
+            .confirm_forced_restore("shared", "native-cpu-c", 77, 11)
             .expect("applied");
         // One-shot within the process...
         assert!(
             store
-                .forced_restore_for("shared", "native-qc02", &[0])
+                .forced_restore_for("shared", "native-cpu-c", &[0])
                 .is_none()
         );
         assert!(
             store
-                .confirm_forced_restore("shared", "native-qc02", 77, 12)
+                .confirm_forced_restore("shared", "native-cpu-c", 77, 12)
                 .is_none()
         );
         write.write().unwrap();
         let written = load_catalog(&root, "shared").unwrap().unwrap();
         assert_eq!(
             written
-                .forced_restore_applied("native-qc02", 5)
+                .forced_restore_applied("native-cpu-c", 5)
                 .map(|applied| applied.applied_at_ms),
             Some(11)
         );
-        // ...and across a restart once recorded; qc00 never reported it.
+        // ...and across a restart once recorded; cpu-a never reported it.
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
         store.set_force_restores(directives, &known, 13);
         assert!(
             store
-                .forced_restore_for("shared", "native-qc02", &[0])
+                .forced_restore_for("shared", "native-cpu-c", &[0])
                 .is_none()
         );
         assert!(
             store
-                .forced_restore_for("shared", "native-qc00", &[0])
+                .forced_restore_for("shared", "native-cpu-a", &[0])
                 .is_some()
         );
         // Fix 2: a node that may run the forced bytes already (it reports
@@ -8179,35 +8179,35 @@ mod tests {
         // network first: no worker re-applies the bytes it last loaded. A
         // report from before the unload never confirms the restore.
         assert_eq!(
-            store.forced_step("shared", "native-qc03", 5, 66, Some(50), true),
+            store.forced_step("shared", "native-cpu-d", 5, 66, Some(50), true),
             ForcedStep::Unload
         );
         assert_eq!(
-            store.forced_step("shared", "native-qc00", 5, 88, Some(88), false),
+            store.forced_step("shared", "native-cpu-a", 5, 88, Some(88), false),
             ForcedStep::Unload
         );
         assert!(
             store
-                .confirm_forced_restore("shared", "native-qc00", 88, 14)
+                .confirm_forced_restore("shared", "native-cpu-a", 88, 14)
                 .is_none()
         );
         assert_eq!(
-            store.forced_step("shared", "native-qc00", 5, 88, Some(88), false),
+            store.forced_step("shared", "native-cpu-a", 5, 88, Some(88), false),
             ForcedStep::Unload,
             "until it no longer reports the network"
         );
         assert_eq!(
-            store.forced_step("shared", "native-qc00", 5, 88, None, false),
+            store.forced_step("shared", "native-cpu-a", 5, 88, None, false),
             ForcedStep::Load
         );
         assert!(
             store
-                .confirm_forced_restore("shared", "native-qc00", 87, 14)
+                .confirm_forced_restore("shared", "native-cpu-a", 87, 14)
                 .is_none()
         );
         assert!(
             store
-                .confirm_forced_restore("shared", "native-qc00", 88, 15)
+                .confirm_forced_restore("shared", "native-cpu-a", 88, 15)
                 .is_some(),
             "the forced load, reported after the unload"
         );
@@ -8262,7 +8262,7 @@ mod tests {
         )
         .export_network_json()
         .unwrap();
-        let source = root.join("imports/l0-qc02.snapshot.json");
+        let source = root.join("imports/l0-cpu-c.snapshot.json");
         std::fs::write(&source, &snapshot).unwrap();
         let sha256 = digest_file(&source).unwrap().1;
         let known = BTreeSet::from(["shared".to_owned()]);
@@ -8271,7 +8271,7 @@ mod tests {
                 format!(r#","sha256":"{}""#, sha256.to_ascii_uppercase())
             });
             ForceRestores::parse(&format!(
-                r#"{{"shared":{{"native-qc02":{{"import":"{file}","layers":[0],"source_node":"native-qc02"{sha256}}}}}}}"#
+                r#"{{"shared":{{"native-cpu-c":{{"import":"{file}","layers":[0],"source_node":"native-cpu-c"{sha256}}}}}}}"#
             ))
             .unwrap()
         };
@@ -8293,7 +8293,7 @@ mod tests {
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
         // A digest mismatch or a missing file: [alert], skipped, running.
         store.set_force_restores(
-            directive("imports/l0-qc02.snapshot.json", Some(&"0".repeat(64))),
+            directive("imports/l0-cpu-c.snapshot.json", Some(&"0".repeat(64))),
             &known,
             1,
         );
@@ -8309,19 +8309,19 @@ mod tests {
             &root,
             &store.catalogs.clone(),
             &known,
-            directive("imports/l0-qc02.snapshot.json", Some(&sha256)),
+            directive("imports/l0-cpu-c.snapshot.json", Some(&sha256)),
         );
         assert!(source.is_file() && entries(&store) == 0, "not yet moved");
         assert_eq!(leftovers(), 0, "digested in place, not copied");
         for write in store.install_force_restores(prepared, 2) {
             write.write().unwrap();
         }
-        let pending = store.force_restores["shared"]["native-qc02"].clone();
+        let pending = store.force_restores["shared"]["native-cpu-c"].clone();
         assert_eq!(pending.sha256.as_deref(), Some(sha256.as_str()));
         let entry = store.catalogs["shared"].entry(pending.seq).unwrap().clone();
         assert_eq!(
             (entry.layers.as_slice(), entry.source_node.as_str()),
-            (&[0][..], "native-qc02")
+            (&[0][..], "native-cpu-c")
         );
         assert_eq!(entry.sha256, sha256);
         verify_entry(&root, "shared", &entry).unwrap();
@@ -8334,27 +8334,27 @@ mod tests {
         for sha256 in [None, Some(sha256.as_str())] {
             let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
             store.set_force_restores(
-                directive("imports/l0-qc02.snapshot.json", sha256),
+                directive("imports/l0-cpu-c.snapshot.json", sha256),
                 &known,
                 3,
             );
-            assert_eq!(store.force_restores["shared"]["native-qc02"], pending);
+            assert_eq!(store.force_restores["shared"]["native-cpu-c"], pending);
             assert_eq!((entries(&store), leftovers()), (1, 0));
         }
         // Applied once the node reports it; never again after a restart.
         assert_eq!(
-            store.forced_step("shared", "native-qc02", pending.seq, 5, None, false),
+            store.forced_step("shared", "native-cpu-c", pending.seq, 5, None, false),
             ForcedStep::Load
         );
         store
-            .confirm_forced_restore("shared", "native-qc02", 5, 4)
+            .confirm_forced_restore("shared", "native-cpu-c", 5, 4)
             .expect("applied")
             .write()
             .unwrap();
         for sha256 in [None, Some(sha256.as_str())] {
             let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
             store.set_force_restores(
-                directive("imports/l0-qc02.snapshot.json", sha256),
+                directive("imports/l0-cpu-c.snapshot.json", sha256),
                 &known,
                 6,
             );
@@ -8364,7 +8364,7 @@ mod tests {
         let applied = load_catalog(&root, "shared").unwrap().unwrap();
         assert_eq!(
             applied
-                .forced_import_applied("native-qc02", &sha256)
+                .forced_import_applied("native-cpu-c", &sha256)
                 .map(|applied| applied.seq),
             Some(pending.seq)
         );
@@ -8372,15 +8372,15 @@ mod tests {
         // new import (a different size or time); then reused by path.
         std::fs::write(&source, format!("{snapshot}\n")).unwrap();
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
-        store.set_force_restores(directive("imports/l0-qc02.snapshot.json", None), &known, 7);
-        let second = store.force_restores["shared"]["native-qc02"].clone();
+        store.set_force_restores(directive("imports/l0-cpu-c.snapshot.json", None), &known, 7);
+        let second = store.force_restores["shared"]["native-cpu-c"].clone();
         assert_ne!(second.seq, pending.seq);
         assert_ne!(second.sha256.as_deref(), Some(sha256.as_str()));
         assert!(!source.is_file());
         assert_eq!((entries(&store), leftovers()), (2, 0));
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
-        store.set_force_restores(directive("imports/l0-qc02.snapshot.json", None), &known, 8);
-        assert_eq!(store.force_restores["shared"]["native-qc02"], second);
+        store.set_force_restores(directive("imports/l0-cpu-c.snapshot.json", None), &known, 8);
+        assert_eq!(store.force_restores["shared"]["native-cpu-c"], second);
         assert_eq!(entries(&store), 2);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -8426,7 +8426,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
         store.set_force_restores(
-            import_directive(&[("shared", "native-qc02")], "imports/link.snapshot.json"),
+            import_directive(&[("shared", "native-cpu-c")], "imports/link.snapshot.json"),
             &BTreeSet::from(["shared".to_owned()]),
             1,
         );
@@ -8483,12 +8483,12 @@ mod tests {
         save_catalog(&root, &catalog).unwrap();
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
         store.set_force_restores(
-            ForceRestores::parse(r#"{"shared":{"native-qc02":5,"native-qc00":5}}"#).unwrap(),
+            ForceRestores::parse(r#"{"shared":{"native-cpu-c":5,"native-cpu-a":5}}"#).unwrap(),
             &BTreeSet::from(["shared".to_owned()]),
             9,
         );
         let forced = store
-            .forced_restore_for("shared", "native-qc02", &[0])
+            .forced_restore_for("shared", "native-cpu-c", &[0])
             .expect("forced");
         let mut plan = input(&[0], &[], None, None, Some(&catalog), 10);
         plan.forced = Some(&forced);
@@ -8496,11 +8496,11 @@ mod tests {
         assert_eq!(record.forced_seq, Some(5));
         let fingerprint = record.fingerprint;
         let mut normal = record.clone();
-        store.set_record("shared", "native-qc02", record);
+        store.set_record("shared", "native-cpu-c", record);
         assert_eq!(
             store.forced_step(
                 "shared",
-                "native-qc02",
+                "native-cpu-c",
                 5,
                 fingerprint,
                 Some(fingerprint),
@@ -8510,15 +8510,15 @@ mod tests {
         );
         assert!(
             store
-                .confirm_forced_restore("shared", "native-qc02", fingerprint, 11)
+                .confirm_forced_restore("shared", "native-cpu-c", fingerprint, 11)
                 .is_some()
         );
         normal.forced_seq = None;
-        store.set_record("shared", "native-qc00", normal);
+        store.set_record("shared", "native-cpu-a", normal);
         assert_eq!(
             store.forced_step(
                 "shared",
-                "native-qc00",
+                "native-cpu-a",
                 5,
                 fingerprint,
                 Some(fingerprint),
@@ -8539,16 +8539,16 @@ mod tests {
         save_catalog(&root, &catalog).unwrap();
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
         store.set_force_restores(
-            ForceRestores::parse(r#"{"shared":{"native-qc02":5}}"#).unwrap(),
+            ForceRestores::parse(r#"{"shared":{"native-cpu-c":5}}"#).unwrap(),
             &BTreeSet::from(["shared".to_owned()]),
             9,
         );
         assert_eq!(
-            store.forced_step("shared", "native-qc02", 5, 77, None, false),
+            store.forced_step("shared", "native-cpu-c", 5, 77, None, false),
             ForcedStep::Load
         );
         let write = store
-            .confirm_forced_restore("shared", "native-qc02", 77, 11)
+            .confirm_forced_restore("shared", "native-cpu-c", 77, 11)
             .expect("applied");
         assert!(store.confirmation_unwritten("shared"));
         // The write fails: the catalog's path is a directory.
@@ -8578,7 +8578,7 @@ mod tests {
             load_catalog(&root, "shared")
                 .unwrap()
                 .unwrap()
-                .forced_restore_applied("native-qc02", 5)
+                .forced_restore_applied("native-cpu-c", 5)
                 .is_some()
         );
         let _ = std::fs::remove_dir_all(root);
@@ -8709,16 +8709,16 @@ mod tests {
             entry(2, &[2], 2_000),
             entry(3, &[0], 3_000),
         ];
-        entries[0].source_node = "qc02".to_owned();
-        entries[1].source_node = "qc00".to_owned();
-        entries[2].source_node = "qc03".to_owned();
+        entries[0].source_node = "cpu-c".to_owned();
+        entries[1].source_node = "cpu-a".to_owned();
+        entries[2].source_node = "cpu-d".to_owned();
         let catalog = catalog(entries);
         assert_eq!(
             catalog.seed_placement(4),
             BTreeMap::from([
-                ("qc00".to_owned(), vec![2, 3]),
-                ("qc02".to_owned(), vec![1]),
-                ("qc03".to_owned(), vec![0]),
+                ("cpu-a".to_owned(), vec![2, 3]),
+                ("cpu-c".to_owned(), vec![1]),
+                ("cpu-d".to_owned(), vec![0]),
             ]),
             "layer 3 has no backup: it joins the node with most layers (tie: smallest id)"
         );
@@ -9148,11 +9148,11 @@ mod tests {
                 layers: vec![0],
                 file: backup_file_name(7, &[0]),
                 step: 700,
-                source_node: "qc02".to_owned(),
+                source_node: "cpu-c".to_owned(),
             }],
             source_sha256: Some(RETIRED_SOURCE.to_owned()),
             prepared_sha256: Some(RETIRED_PREPARED.to_owned()),
-            holders: vec!["qc02".to_owned()],
+            holders: vec!["cpu-c".to_owned()],
             unreadable: false,
             directory: safe_name(network_id),
         }
@@ -9521,11 +9521,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// An entry of one line (layers [0], node "qc02"), full or a delta of
+    /// An entry of one line (layers [0], node "cpu-c"), full or a delta of
     /// `base`.
     fn line_entry(seq: u64, written_at_ms: u64, base: Option<&BackupEntry>) -> BackupEntry {
         let mut entry = entry(seq, &[0], written_at_ms);
-        entry.source_node = "qc02".to_owned();
+        entry.source_node = "cpu-c".to_owned();
         entry.sha256 = format!("{seq:064x}");
         entry.bytes = 1_000;
         if let Some(base) = base {
@@ -9655,11 +9655,11 @@ mod tests {
     fn the_delta_policy_rebases_by_age_size_line_and_replacement() {
         let policy = policy();
         let mut catalog = BackupCatalog::new("net");
-        assert_eq!(catalog.delta_base_for(&[0], "qc02", 2_000, &policy), None);
+        assert_eq!(catalog.delta_base_for(&[0], "cpu-c", 2_000, &policy), None);
         let base = line_entry(1, 1_000, None);
         catalog.record(base.clone());
         let planned = catalog
-            .delta_base_for(&[0], "qc02", 2_000, &policy)
+            .delta_base_for(&[0], "cpu-c", 2_000, &policy)
             .expect("a base");
         assert_eq!(
             (planned.base_seq, planned.base_file.as_str()),
@@ -9668,35 +9668,35 @@ mod tests {
         assert_eq!(planned.base_sha256, base.sha256);
         // Another layer group or node is another line.
         assert_eq!(
-            catalog.delta_base_for(&[0, 1], "qc02", 2_000, &policy),
+            catalog.delta_base_for(&[0, 1], "cpu-c", 2_000, &policy),
             None
         );
-        assert_eq!(catalog.delta_base_for(&[0], "qc03", 2_000, &policy), None);
+        assert_eq!(catalog.delta_base_for(&[0], "cpu-d", 2_000, &policy), None);
         // Too old.
         let late = 1_000 + policy.rebase_after.as_millis() as u64;
-        assert_eq!(catalog.delta_base_for(&[0], "qc02", late, &policy), None);
+        assert_eq!(catalog.delta_base_for(&[0], "cpu-c", late, &policy), None);
         // The latest delta outgrew the ratio.
         let mut grown = line_entry(2, 2_000, Some(&base));
         grown.delta.as_mut().unwrap().file_bytes = 600;
         let mut outgrown = catalog.clone();
         outgrown.record(grown);
-        assert_eq!(outgrown.delta_base_for(&[0], "qc02", 3_000, &policy), None);
+        assert_eq!(outgrown.delta_base_for(&[0], "cpu-c", 3_000, &policy), None);
         let mut small = catalog.clone();
         small.record(line_entry(2, 2_000, Some(&base)));
         assert_eq!(
             small
-                .delta_base_for(&[0], "qc02", 3_000, &policy)
+                .delta_base_for(&[0], "cpu-c", 3_000, &policy)
                 .map(|base| base.base_seq),
             Some(1)
         );
         // An operator replacement since the base.
         let mut replaced = catalog.clone();
         replaced.replaced_at_ms = 1_500;
-        assert_eq!(replaced.delta_base_for(&[0], "qc02", 3_000, &policy), None);
+        assert_eq!(replaced.delta_base_for(&[0], "cpu-c", 3_000, &policy), None);
         // A Reset in force that the base predates.
         let mut reset = catalog.clone();
         reset.reset = issued_reset(1_500, 2);
-        assert_eq!(reset.delta_base_for(&[0], "qc02", 3_000, &policy), None);
+        assert_eq!(reset.delta_base_for(&[0], "cpu-c", 3_000, &policy), None);
     }
 
     /// Every reader of a backup file sees an incremental backup as the

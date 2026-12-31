@@ -76,9 +76,9 @@ the orchestrator at one replica, expose its gRPC listener on an address reachabl
 from the native hosts, and give workers one or more preferred endpoints:
 
 ```bash
-NM_ORCHESTRATOR_ADDRS=http://192.168.1.61:50051 \
-NM_ADVERTISE_ADDR=192.168.1.60:50051 \
-NM_NODE_ID=native-qc00 \
+NM_ORCHESTRATOR_ADDRS=http://192.0.2.61:50051 \
+NM_ADVERTISE_ADDR=192.0.2.60:50051 \
+NM_NODE_ID=native-cpu-a \
 NM_PRELOAD_NODE_NETWORK=0 \
 aarnn_rust --node --grpc-addr 0.0.0.0:50051
 ```
@@ -86,7 +86,7 @@ aarnn_rust --node --grpc-addr 0.0.0.0:50051
 Workers try configured endpoints in order, use UDP discovery as a fallback, and
 continue reconnecting after startup or heartbeat failures. An orchestrator can
 send discovery beacons to routed LAN hosts with
-`NM_DISCOVERY_TARGETS=192.168.1.60,192.168.1.62`. Both web and desktop UIs obtain
+`NM_DISCOVERY_TARGETS=192.0.2.60,192.0.2.62`. Both web and desktop UIs obtain
 the combined Kubernetes/native membership view from the singleton orchestrator.
 See [docs/operations.md](docs/operations.md) for deployment checks.
 

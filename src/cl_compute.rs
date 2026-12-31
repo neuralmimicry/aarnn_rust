@@ -47,7 +47,7 @@ use std::{fs, process::Command};
 
 /// Which backend won the start-up latency probe on this host, remembered
 /// so a restart builds and certifies only that one (the probe built and
-/// gated both: 57 s on sm01). The key covers everything that can change the
+/// gated both: 57 s on gpu-b). The key covers everything that can change the
 /// answer: the driver version and GPU UUIDs, the device index, both kernel
 /// sources and the binary's version. The cache only skips the losing
 /// backend; the bit-exact gate always runs. `NM_GPU_PROBE_CACHE=0` turns it

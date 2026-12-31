@@ -98,7 +98,7 @@ pub fn quantise_up(ms: f64, quantum: f64) -> f64 {
 
 #[derive(Debug, Clone)]
 pub struct RemoteBoardConfig {
-    /// The gateway's base URL (`http://crowpi2:7980`).
+    /// The gateway's base URL (`http://pika-host:7980`).
     pub endpoint: String,
     pub node_id: String,
     pub node_host: String,
@@ -1075,23 +1075,23 @@ mod tests {
     #[test]
     fn gateway_status_parses() {
         let v = json!({
-            "gateway_id": "crowpi2", "host": "crowpi2", "hardware": true,
+            "gateway_id": "pika-host", "host": "pika-host", "hardware": true,
             "board": {"ready": true, "needs_heal": false, "primary": "fnv1a64:x", "error": null},
             "boards": [
-                {"board_id": "crowpi2:0", "usable": true, "primary": "p0"},
-                {"board_id": "crowpi2:1", "usable": false, "needs_heal": true},
+                {"board_id": "pika-host:0", "usable": true, "primary": "p0"},
+                {"board_id": "pika-host:1", "usable": false, "needs_heal": true},
             ],
             "slots": [
-                {"chip": 0, "cab": 1, "board_id": "crowpi2:0", "local_chip": 0,
+                {"chip": 0, "cab": 1, "board_id": "pika-host:0", "local_chip": 0,
                  "circuit": "sine_oscillator", "measurable": true, "state": "free"},
-                {"chip": 4, "cab": 1, "board_id": "crowpi2:1", "local_chip": 0,
+                {"chip": 4, "cab": 1, "board_id": "pika-host:1", "local_chip": 0,
                  "circuit": "sine_oscillator", "measurable": true, "state": "shared",
-                 "nodes": ["qc01", "qc02"]},
+                 "nodes": ["cpu-b", "cpu-c"]},
             ],
             "reach_hz": [0.5, 120.0], "stopped": false
         });
         let i = parse_gateway_status(&v).unwrap();
-        assert_eq!(i.gateway_id, "crowpi2");
+        assert_eq!(i.gateway_id, "pika-host");
         assert_eq!(i.slots.len(), 2);
         assert!(
             i.slots.iter().all(|s| s.pin.is_none()),

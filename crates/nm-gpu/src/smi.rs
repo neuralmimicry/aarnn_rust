@@ -341,14 +341,14 @@ pub fn parse_xml_processes(text: &str) -> Result<Vec<SmiXmlProcess>, String> {
 mod tests {
     use super::*;
 
-    // Captured on sm00 (16 Dec 2026) with the field order of GPU_QUERY.
-    const SM00_GPU: &str = "0, GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 00000000:81:00.0, 12288, 9168, 2742, 90, 610.43.02, NVIDIA GeForce RTX 3060\n";
-    const SM00_APPS: &str = "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3349448, 5452, /opt/llama.cpp/build-sm00/bin/llama-server\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 621043, 136, /usr/bin/aarnn_rust\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3155429, 3354, /opt/llama.cpp/build-sm00/bin/llama-server\n";
-    const SM00_INFO: &str = "Model: \t\t NVIDIA GeForce RTX 3060\nIRQ:   \t\t 66\nGPU UUID: \t GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e\nVideo BIOS: \t 94.06.14.00.a1\nBus Type: \t PCIe\nDMA Size: \t 47 bits\nDMA Mask: \t 0x7fffffffffff\nBus Location: \t 0000:81:00.0\nDevice Minor: \t 0\nGPU Firmware: \t 610.43.02\nGPU Excluded:\t No\n";
+    // Captured on gpu-a (16 Dec 2026) with the field order of GPU_QUERY.
+    const GPU_A_GPU: &str = "0, GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 00000000:81:00.0, 12288, 9168, 2742, 90, 610.43.02, NVIDIA GeForce RTX 3060\n";
+    const GPU_A_APPS: &str = "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3349448, 5452, /opt/llama.cpp/build-gpu-a/bin/llama-server\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 621043, 136, /usr/bin/aarnn_rust\nGPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e, 3155429, 3354, /opt/llama.cpp/build-gpu-a/bin/llama-server\n";
+    const GPU_A_INFO: &str = "Model: \t\t NVIDIA GeForce RTX 3060\nIRQ:   \t\t 66\nGPU UUID: \t GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e\nVideo BIOS: \t 94.06.14.00.a1\nBus Type: \t PCIe\nDMA Size: \t 47 bits\nDMA Mask: \t 0x7fffffffffff\nBus Location: \t 0000:81:00.0\nDevice Minor: \t 0\nGPU Firmware: \t 610.43.02\nGPU Excluded:\t No\n";
 
     #[test]
     fn parses_a_real_gpu_row() {
-        let rows = parse_gpu_rows(SM00_GPU).unwrap();
+        let rows = parse_gpu_rows(GPU_A_GPU).unwrap();
         assert_eq!(
             rows,
             vec![SmiGpuRow {
@@ -394,13 +394,13 @@ mod tests {
 
     #[test]
     fn parses_real_compute_apps() {
-        let apps = parse_compute_apps(SM00_APPS);
+        let apps = parse_compute_apps(GPU_A_APPS);
         assert_eq!(apps.len(), 3);
         assert_eq!(apps[0].pid, 3349448);
         assert_eq!(apps[0].used_mib, Some(5452));
         assert_eq!(
             apps[0].process_name,
-            "/opt/llama.cpp/build-sm00/bin/llama-server"
+            "/opt/llama.cpp/build-gpu-a/bin/llama-server"
         );
         assert_eq!(apps[1].process_name, "/usr/bin/aarnn_rust");
         assert!(parse_compute_apps("").is_empty());
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn parses_real_proc_files() {
-        let info = parse_proc_information(SM00_INFO);
+        let info = parse_proc_information(GPU_A_INFO);
         assert_eq!(info.model, "NVIDIA GeForce RTX 3060");
         assert_eq!(info.uuid, "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e");
         assert_eq!(info.bus_location, "0000:81:00.0");
@@ -469,7 +469,7 @@ mod tests {
 				<compute_instance_id>N/A</compute_instance_id>
 				<pid>3349448</pid>
 				<type>C</type>
-				<process_name>/opt/llama.cpp/build-sm00/bin/llama-server</process_name>
+				<process_name>/opt/llama.cpp/build-gpu-a/bin/llama-server</process_name>
 				<used_memory>5452 MiB</used_memory>
 			</process_info>
 			<process_info>

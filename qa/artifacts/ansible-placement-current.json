@@ -95,12 +95,12 @@
       "thermal_pressure_milli": 940
     },
     {
-      "node_id": "qc00",
-      "device_id": "qc00-cpu",
+      "node_id": "cpu-a",
+      "device_id": "cpu-a-cpu",
       "healthy": true,
       "enrolled": true,
       "compute_authorised": true,
-      "failure_domain": "host:qc00",
+      "failure_domain": "host:cpu-a",
       "numerical_profiles": [
         "reference-cpu-v1"
       ],
@@ -118,12 +118,12 @@
       "thermal_pressure_milli": 500
     },
     {
-      "node_id": "qc01",
-      "device_id": "qc01-cpu",
+      "node_id": "cpu-b",
+      "device_id": "cpu-b-cpu",
       "healthy": true,
       "enrolled": false,
       "compute_authorised": false,
-      "failure_domain": "host:qc01",
+      "failure_domain": "host:cpu-b",
       "numerical_profiles": [
         "reference-cpu-v1"
       ],
@@ -141,12 +141,12 @@
       "thermal_pressure_milli": 497
     },
     {
-      "node_id": "qc02",
-      "device_id": "qc02-cpu",
+      "node_id": "cpu-c",
+      "device_id": "cpu-c-cpu",
       "healthy": true,
       "enrolled": true,
       "compute_authorised": true,
-      "failure_domain": "host:qc02",
+      "failure_domain": "host:cpu-c",
       "numerical_profiles": [
         "reference-cpu-v1"
       ],
@@ -164,12 +164,12 @@
       "thermal_pressure_milli": 543
     },
     {
-      "node_id": "qc03",
-      "device_id": "qc03-cpu",
+      "node_id": "cpu-d",
+      "device_id": "cpu-d-cpu",
       "healthy": true,
       "enrolled": true,
       "compute_authorised": true,
-      "failure_domain": "host:qc03",
+      "failure_domain": "host:cpu-d",
       "numerical_profiles": [
         "reference-cpu-v1"
       ],
@@ -187,12 +187,12 @@
       "thermal_pressure_milli": 524
     },
     {
-      "node_id": "qc04",
-      "device_id": "qc04-cpu",
+      "node_id": "cpu-e",
+      "device_id": "cpu-e-cpu",
       "healthy": true,
       "enrolled": true,
       "compute_authorised": true,
-      "failure_domain": "host:qc04",
+      "failure_domain": "host:cpu-e",
       "numerical_profiles": [
         "reference-cpu-v1"
       ],
@@ -210,12 +210,12 @@
       "thermal_pressure_milli": 521
     },
     {
-      "node_id": "sm00",
-      "device_id": "sm00-cpu",
+      "node_id": "gpu-a",
+      "device_id": "gpu-a-cpu",
       "healthy": true,
       "enrolled": true,
       "compute_authorised": true,
-      "failure_domain": "host:sm00",
+      "failure_domain": "host:gpu-a",
       "numerical_profiles": [
         "reference-cpu-v1"
       ],
@@ -233,12 +233,12 @@
       "thermal_pressure_milli": 500
     },
     {
-      "node_id": "sm01",
-      "device_id": "sm01-cpu",
+      "node_id": "gpu-b",
+      "device_id": "gpu-b-cpu",
       "healthy": true,
       "enrolled": true,
       "compute_authorised": true,
-      "failure_domain": "host:sm01",
+      "failure_domain": "host:gpu-b",
       "numerical_profiles": [
         "reference-cpu-v1"
       ],

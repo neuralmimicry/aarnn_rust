@@ -5,7 +5,8 @@ BASE=$HOME/aarnn-cluster-test/multinet; cd "$BASE" || exit 1
 RUN=$1; SPEC=$2; MODE=$3
 OUT=$BASE/results/e1/$RUN; mkdir -p "$OUT"
 PROBE=$BASE/bin/aarnn-multinet-probe
-H=${HOST:-qc00}; declare -A IPS=([qc00]=192.168.1.60 [qc04]=192.168.1.64); IP=${IPS[$H]}
+. "$BASE/run/site.sh"
+H=${HOST:-$MULTINET_HOST_A}; IP=$(addr "$H")
 ORCH=$IP:51051
 DEPTH=${AUTODEPTH:-0}
 SECONDS_REC=${REC_SECONDS:-150}

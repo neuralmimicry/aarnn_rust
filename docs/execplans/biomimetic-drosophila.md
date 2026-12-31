@@ -21,7 +21,7 @@ When this plan is done, the following will be true for the two fly robots (`AARN
    - Johnston's organ: gravity and airflow;
    - photoreceptors, through a compound-eye sampling: vision.
 4. **Appearance.** The body looks like *Drosophila melanogaster*: red compound eyes with an ommatidial lattice, aristate antennae, a tan bristled thorax, a banded abdomen, clear veined wings folded over the abdomen at rest, knobbed halteres, and segmented legs with tarsi and claws. Proportions and joint positions come from a micro-CT-derived model. It stands level on six legs.
-5. **Physics budget.** One fly costs at most one agent step of physics (32 ms wall per 32 ms simulated) on a soak worker (2 CPUs, qc03 arm64 or sm01 amd64), at the unchanged 8 ms `basicTimeStep`.
+5. **Physics budget.** One fly costs at most one agent step of physics (32 ms wall per 32 ms simulated) on a soak worker (2 CPUs, cpu-d arm64 or gpu-b amd64), at the unchanged 8 ms `basicTimeStep`.
 
 Observable checks are listed under Validation and acceptance below.
 
@@ -43,7 +43,7 @@ Observable checks are listed under Validation and acceptance below.
 
 ## Prerequisites and phase boundary
 
-- BANC v888 is available read-only on qc01 (`/home/srv-archive/connectomes/banc_v888/`) under CC BY 4.0. The local BANC v626 and FAFB v783 tables are in `data/drosophila/`.
+- BANC v888 is available read-only on cpu-b (`<archive>/connectomes/banc_v888/`) under CC BY 4.0. The local BANC v626 and FAFB v783 tables are in `data/drosophila/`.
 - The flygym repository (NeLy-EPFL, Apache-2.0) supplies the NeuroMechFly v2 meshes, rigging, colours and compound-eye map. It also has the flybody (DeepMind, Apache-2.0) fly with three-DOF wings, and the Özdil et al. 2026 musculoskeletal leg model. Assets are fetched by pinned commit into a quarantined directory and converted by our own scripts. The licence and both citations are kept with every derived file.
 - This plan does not deploy to the fleet. The fleet switch (milestone M7) waits for the owner's approval of the behaviour change. At that point the fly brains are re-imported, and the old fly network files and snapshots are archived first.
 
@@ -247,7 +247,7 @@ Each milestone is independently verifiable. None changes the running fleet befor
   - Controls: power MNs silenced → no flight; haltere afferents ablated → crash; shuffled labels → fail.
   - Risk: the 32 ms agent step is about 11 real-fly ms after the √8 stretch, slower than the 3–5 ms haltere reflex (see Risks). A cadence change needs the owner's approval.
   - *Check:* video and trajectories for the flight and the three controls.
-- **M6 – Pace in the distributed world.** Two flies in the soak topology. *Check:* the per-worker cost of one fly is ≤ 32 ms per agent step on qc03 and on sm01, and handoffs between amd64 and arm64 work (see the swap OOM finding under Risks).
+- **M6 – Pace in the distributed world.** Two flies in the soak topology. *Check:* the per-worker cost of one fly is ≤ 32 ms per agent step on cpu-d and on gpu-b, and handoffs between amd64 and arm64 work (see the swap OOM finding under Risks).
 - **M7 – Fleet switch (owner approval).**
   - Code (this plan, PRs with green CI, not merged; simulation_environment #23): the MN decoder `drosophila_mn_muscles_v1` over the networks' own labels, the per-sex muscle layer, the slot 06/09 bindings, the Hinge2 default and the bodies in the fleet world (M7 results).
   - Deploy (the owner): archive the current fly networks and snapshots, stage the new networks, deploy the PROTOs, controllers and bindings through Ansible, and release the slots from `held_back` one at a time.
@@ -255,7 +255,7 @@ Each milestone is independently verifiable. None changes the running fleet befor
 
 ## Progress
 
-- [x] 2026-12-14 07:15Z: Read-only identity map of the 48 outputs and 418 inputs, from BANC v888 on qc01 (agent study):
+- [x] 2026-12-14 07:15Z: Read-only identity map of the 48 outputs and 418 inputs, from BANC v888 on cpu-b (agent study):
   - outputs: 27 DNs and 21 MNs;
   - 12 of 26 joints covered by an MN;
   - no flexors;
@@ -308,7 +308,7 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-14 15:20–15:28Z: Final renders: both sexes, the proboscis in McKellar's feeding pose, and the male sex comb.
 - [x] 2026-12-14 15:34–15:45Z: D33 (coordinator, under the owner's rule to take the option closest to biomimicry): the rostrum and haustellum retraction stops moved 0.10 rad down; both PROTOs regenerated and mirrored, parity, unit tests, the proboscis probe and the standing PD test of both sexes rerun.
 - [x] M1c, on the laptop. **Not done:** the male controller tables (M4), the wing base (M5b), labellum force sensing (M3 if needed), the soak-host cost (M6) and the owner's review of the renders.
-- [x] 2026-12-14 (to 22:39Z): M3 sensory channel table. `docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv` (322 groups, 4828 channels, contract `drosophila_senses_v1`; naming rule in that folder's README) and `ommatidia_types.csv` (pale/yellow type of the 721 NeuroMechFly ommatidia), from BANC v888 (qc01, read-only), the male CNS v1.0 segment properties and the taste/feeding record. Commit 31144050e21daaf19bceea46abd7f41c4589a68d.
+- [x] 2026-12-14 (to 22:39Z): M3 sensory channel table. `docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv` (322 groups, 4828 channels, contract `drosophila_senses_v1`; naming rule in that folder's README) and `ommatidia_types.csv` (pale/yellow type of the 721 NeuroMechFly ommatidia), from BANC v888 (cpu-b, read-only), the male CNS v1.0 segment properties and the taste/feeding record. Commit 31144050e21daaf19bceea46abd7f41c4589a68d.
 - [x] 2026-12-14 22:39–23:11Z: The table is authoritative from here on. One later change: the `response` text of the 24 `ppk23` and `ppk23_ppk25` rows now names Thistle et al. 2012's M cells (ppk23⁺ ppk25⁻, 7-tricosene) and F cells (ppk23⁺ ppk25⁺, 7,11-heptacosadiene); the commit had the two names swapped (the taste record has them right). Every other column, the labels and the counts are unchanged; the M4 import (aarnn_rust #146) does not read `response`.
 - [x] 2026-12-14 22:39–23:11Z: aarnn_rust generator: the eye cameras and ommatidium axes (D46), the cuticle substance table in the PROTO `description` field (D45), the `eyes`, `cuticle` and `senses` blocks in `body_spec.json`, `DEF <NAME>_VIS` on visual transforms (so the eyes can hide them). simulation_environment: the PROTOs, meshes and table mirrored (parity list extended), `fly_sense_tables.hpp` generated from `body_spec.json` and the CSV, `fly_senses.hpp` (the afferent models, Webots-free), `fly_senses_io.hpp` (the physical state from Webots: joints, contacts and substances, motion, flight, chemistry, eyes), the controller wiring behind the opt-in contract (D44), and unit tests (22380 checks).
 - [x] 2026-12-14 23:18–23:59Z: Senses probe (`drosophila_muscle_probe mode=senses`, tethered). The first run showed three faults, all fixed: contact ids could not be matched to body parts (Webots refuses `getId()` on a PROTO's internal nodes; parts are now matched by node through `getFromId`); the unlit floor rendered white, so the eyes saw the legs move (the probe world now has a dark floor and no lights); and the probe's sugar block was compared with a dry block, so the hygroreceptors changed too (each tastant is now compared with its solvent). The abdomen hangs on its ventral stop at rest, so the abdominal probe lifts it (Surprises). At rest the head capsule meets a surface before the labellum, so the labellar trials hold the proboscis extended with probe torques.
@@ -325,7 +325,7 @@ Each milestone is independently verifiable. None changes the running fleet befor
   - abdominal tone (M4/M5);
   - the owner calls in the M3 results.
 
-- [x] 2026-12-14 (evening): M4 data, read-only from the qc01 archive to `~/.cache/aarnn-assets/connectomes/` (0.98 GB, checksums verified): BANC v888 meta and edge list; male CNS v1.0 annotations, transmitters and the significant-only weights (the full 1.05 GB weights table was not copied). Importer modules `dataset.rs` (both releases into one neuron/edge model), `fly_motor.rs` (MN → muscle, action, DOFs, model units, class), `bio.rs` and the `inspect` subcommand.
+- [x] 2026-12-14 (evening): M4 data, read-only from the cpu-b archive to `~/.cache/aarnn-assets/connectomes/` (0.98 GB, checksums verified): BANC v888 meta and edge list; male CNS v1.0 annotations, transmitters and the significant-only weights (the full 1.05 GB weights table was not copied). Importer modules `dataset.rs` (both releases into one neuron/edge model), `fly_motor.rs` (MN → muscle, action, DOFs, model units, class), `bio.rs` and the `inspect` subcommand.
 - [x] 2026-12-14 22:45Z: M3 contract fetched (`feat/fly-m3-senses` 31144050, `sensory_channels.csv`); inputs rewired to one node per channel (`channels.rs`, D39).
 - [x] 2026-12-14 22:50–23:05Z: Size benchmarks of the dense runner (8,175 / 12,175 / 15,996 hidden cells); the 16,000-cell VNC core is killed at 8 GB (D35).
 - [x] 2026-12-14 23:00–23:15Z: Fill sweep (VNC/brain splits, premotor-first tiers, edge threshold 3 vs 5); premotor-first 6,000/2,000/2,669 chosen (D35, D40).
@@ -344,14 +344,14 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-15 04:07–05:20Z: the male NaN, isolated (M7 results). It is the male body, not M7's code: with every muscle torque masked to zero the passive male goes NaN after 2–25 s in 5 of 5 starts, with Hinge2 or hinge pairs alike; the female passes 5 of 5. **Not fixed.** Slot 09 stays in `held_back` until it is. (Fixed in the engine: next entry.)
 - [x] 2026-12-15 (to 05:50Z): the male NaN root-caused and fixed in the engine (M7 results, D60). ODE's LCP solver lost every digit of its factorization when a row left the active set, for bodies this light. Fix and regression test in the Webots fork: neuralmimicry/webots#8 (`fix/ode-ldlt-remove-conditioning` ca929d18; trace branch `diag/ode-nan-trace` f576ff8d). With the fixed libode the male and the female each pass 5 of 5 passive starts, the female at the male's size passes, and both sexes' decoder runs finish without a NaN. Release and pin are the coordinator's. The revert of slot 09's dphys drop is staged in simulation_environment `feat/fly-m7-slot09-return` (f2a08b2), to land with that pin.
 
-- [x] 2026-12-15 08:20–08:33Z: M6 kit, on the coordinator's brief. A project from simulation_environment main 944def7e (both PROTOs, the network label files, the `fly_probe` timing supervisor). The fleet controller is copied from the acoustics-4 worker image into the project at the start of each run, as the deployment does. A stub AARNN API runs inside the container on 127.0.0.1. The probe was built on the laptop in the amd64 devel image under MemoryMax, for the PD stand on sm01 only. Images: dphys-images run 49493420308 from 944def7e (swarmhpc #421 pins them). Laptop smoke runs.
-- [x] 2026-12-15 08:33–09:13Z: step cost on qc03 (arm64) and sm01 (amd64), one run at a time per host, two rounds of each variant (M6 results). Then an eyes-on round with `LP_NUM_THREADS` 1 and 2, a 64 ms eye-period round, and two reruns on a 48 m floor. The reruns were needed because the female flew off the 4.8 m floor in two qc03 runs.
-- [x] 2026-12-15 09:15Z: cross-arch handoff, first attempt. w1 on qc03 died 10 s after start and never joined. qc03 has no user lingering, so the systemd user manager stops about 10 s after the last ssh session ends, and the rootless container stops with it. w0 had removed the fly at start, because the config gives it to w1, so nobody held it.
+- [x] 2026-12-15 08:20–08:33Z: M6 kit, on the coordinator's brief. A project from simulation_environment main 944def7e (both PROTOs, the network label files, the `fly_probe` timing supervisor). The fleet controller is copied from the acoustics-4 worker image into the project at the start of each run, as the deployment does. A stub AARNN API runs inside the container on 127.0.0.1. The probe was built on the laptop in the amd64 devel image under MemoryMax, for the PD stand on gpu-b only. Images: dphys-images run 49493420308 from 944def7e (swarmhpc #421 pins them). Laptop smoke runs.
+- [x] 2026-12-15 08:33–09:13Z: step cost on cpu-d (arm64) and gpu-b (amd64), one run at a time per host, two rounds of each variant (M6 results). Then an eyes-on round with `LP_NUM_THREADS` 1 and 2, a 64 ms eye-period round, and two reruns on a 48 m floor. The reruns were needed because the female flew off the 4.8 m floor in two cpu-d runs.
+- [x] 2026-12-15 09:15Z: cross-arch handoff, first attempt. w1 on cpu-d died 10 s after start and never joined. cpu-d has no user lingering, so the systemd user manager stops about 10 s after the last ssh session ends, and the rootless container stops with it. w0 had removed the fly at start, because the config gives it to w1, so nobody held it.
 - [x] 2026-12-15 09:18–09:22Z: second attempt, with w1 run in the foreground of an open ssh session. Four cross-arch handoffs, each one clean (M6 results).
 - [x] 2026-12-15 09:25Z: eye-sampling check of the pixels each ommatidium pools, at the current and lower render resolutions (M6 results).
-- [x] M6, on qc03 and sm01, not the soak topology. **Not done:**
+- [x] M6, on cpu-d and gpu-b, not the soak topology. **Not done:**
   - two flies in the soak world (needs the soak deployment, the ecology supervisor and the orchard);
-  - the PD stand on qc03 (no arm64 build of the probe; skipped by the coordinator).
+  - the PD stand on cpu-d (no arm64 build of the probe; skipped by the coordinator).
   **Owner call:** the eyes (M6 results).
 
 ### M1 results (2026-12-14, laptop)
@@ -961,13 +961,13 @@ With the decoder cycling every output and aerodynamics on, the male flipped onto
 - FETi/SETi identity of the male's two "Ti extensor MN"s (equal shares until typed).
 - The orchard has no `nm_substances` surfaces yet, so the flies cannot taste or feed there (the M5 arena brings fruit and droplets).
 - Rate coding: at most one output spike per frame (D58).
-- The soak-host step time (M6) before the slots leave `held_back`. Measured (M6 results): inside the 32 ms budget on qc03 and sm01 with the eyes off, as the slots are bound; the eyes are over it (owner call).
+- The soak-host step time (M6) before the slots leave `held_back`. Measured (M6 results): inside the 32 ms budget on cpu-d and gpu-b with the eyes off, as the slots are bound; the eyes are over it (owner call).
 
-### M6 results (2026-12-15, qc03 and sm01; nothing deployed)
+### M6 results (2026-12-15, cpu-d and gpu-b; nothing deployed)
 
 **Hosts.** Note which is which:
-- qc03 is aarch64: a Qualcomm Falkor with 46 cores. It ran on the arm64 worker image `sha256:cdf312dd…0462`. During the runs it also carried Gail job 5400 and llama-server, at load 14–21.
-- sm01 is x86_64: two Xeon E5-2620 v4. It ran on the amd64 worker image `sha256:d99bd43f…d9e374`. It was at load 9–11 (a Gail job and a CI build), and about 3 for the eye-period runs.
+- cpu-d is aarch64: a Qualcomm Falkor with 46 cores. It ran on the arm64 worker image `sha256:cdf312dd…0462`. During the runs it also carried Gail job 5400 and llama-server, at load 14–21.
+- gpu-b is x86_64: two Xeon E5-2620 v4. It ran on the amd64 worker image `sha256:d99bd43f…d9e374`. It was at load 9–11 (a Gail job and a CI build), and about 3 for the eye-period runs.
 
 Both images are `nm-r2027a-acoustics-4` builds from simulation_environment 944def7e.
 
@@ -975,14 +975,14 @@ Both images are `nm-r2027a-acoustics-4` builds from simulation_environment 944de
 - **Fleet runs.** The fly runs the fleet controller `nm_api_robot_controller` from the worker image (sha256 a33ed0a8… amd64, d3938fd5… arm64). The slot 06/09 bindings match the site profile (`drosophila_senses_v1`, `drosophila_mn_muscles_v1`, 250 ms inference interval).
 - **Stub API.** A stub AARNN API answers inject and activity. In each frame every output index spikes with probability 0.25, which is 182 of the female's 727 outputs and 192 of the male's 764. The connectome MN decoder therefore drives every muscle, the wings included. "Bound, silent" is the same binding with no output.
 - **Eyes and aerodynamics.** The eyes are switched by the binding's `fly_eyes`, aerodynamics by `NM_FLY_AERO`.
-- **PD stand.** Measured with `drosophila_muscle_probe` (`mode=cost pd=1 senses=1`, all 4824/4828 sense channels), built in the amd64 devel image `sha256:779330dc…`. sm01 only.
+- **PD stand.** Measured with `drosophila_muscle_probe` (`mode=cost pd=1 senses=1`, all 4824/4828 sense channels), built in the amd64 devel image `sha256:779330dc…`. gpu-b only.
 - **Container.** The deployed worker's limits (`worker.container.j2`): `--cpus=2` (a CFS quota, so the container still sees every host core), `--memory=3g`, nice 10, inside a systemd-run MemoryMax scope. Also `--network=none` and `--mode=fast`.
 - **World.** One fly on a flat 4.8 m floor, auto-disable off, `basicTimeStep` 8.
-- **Timing.** `fly_probe` gives ms of wall time per 32 ms agent step over simulated 5–35 s. Two runs per variant, alternated. Logs are `res/{qc03,sm01}/` in the scratchpad (not kept).
+- **Timing.** `fly_probe` gives ms of wall time per 32 ms agent step over simulated 5–35 s. Two runs per variant, alternated. Logs are `res/{cpu-d,gpu-b}/` in the scratchpad (not kept).
 
 **Step cost** (median / p95 ms per 32 ms agent step, the mean of two runs; budget 32 ms):
 
-| variant | qc03 female | qc03 male | sm01 female | sm01 male |
+| variant | cpu-d female | cpu-d male | gpu-b female | gpu-b male |
 |---|---|---|---|---|
 | bound, silent | 20.5 / 29.4 | 19.4 / 26.4 | 16.3 / 22.8 | 16.1 / 18.9 |
 | decoder driven | 20.4 / 26.7 | 20.3 / 28.5 | 16.4 / 19.3 | 16.2 / 18.8 |
@@ -995,27 +995,27 @@ Both images are `nm-r2027a-acoustics-4` builds from simulation_environment 944de
 | PD stand (probe), eyes on | – | – | 30.0 / **44.3** | 30.3 / **43.8** |
 | probe, every MN cycled, eyes off / with aerodynamics | – | – | 18.1 / 20.9; 19.7 / 23.3 | 17.5 / 20.7; 16.1 / 20.9 |
 
-- **Eyes off.** As the slots are bound, every variant is inside the budget on both hosts. The worst single-run p95 is 30.1 ms (qc03, male, decoder driven), and qc03 carried a Gail training job throughout.
+- **Eyes off.** As the slots are bound, every variant is inside the budget on both hosts. The worst single-run p95 is 30.1 ms (cpu-d, male, decoder driven), and cpu-d carried a Gail training job throughout.
 - **Decoder.** It costs nothing measurable: the silent and driven runs are the same.
 - **Aerodynamics.** They add 1.3–1.7 ms for the female. The male gets cheaper, because with powered wings and no flight control he flips onto his back, with fewer contacts.
 - **Stability and memory.** No run produced a NaN. The container peak was 0.31–0.59 GB against the 3 GB cap.
-- **Laptop ratio.** One laptop run of the same image (female, decoder and aerodynamics) took 14.9 / 18.5 ms. That puts sm01 at about 1.2× the laptop and qc03, under load, at about 1.5×. The 13 December soak-host ratio of 2.1–2.6× came from the legacy fly and does not hold for this body.
+- **Laptop ratio.** One laptop run of the same image (female, decoder and aerodynamics) took 14.9 / 18.5 ms. That puts gpu-b at about 1.2× the laptop and cpu-d, under load, at about 1.5×. The 13 December soak-host ratio of 2.1–2.6× came from the legacy fly and does not hold for this body.
 
-**The eyes are over budget**: on median and p95 on qc03, and on p95 on sm01. They add 20–30 ms per agent step on qc03 and about 12 ms on sm01. The container's cgroup `cpu.stat` shows where the time goes:
+**The eyes are over budget**: on median and p95 on cpu-d, and on p95 on gpu-b. They add 20–30 ms per agent step on cpu-d and about 12 ms on gpu-b. The container's cgroup `cpu.stat` shows where the time goes:
 
 | | eyes off | eyes on, default | eyes on, `LP_NUM_THREADS=2` |
 |---|---|---|---|
 | CPUs used | 1.1 | 1.8 (at the quota) | 1.2–1.3 |
-| CPU per agent step, qc03 | 31 ms | 87 ms | 61 ms |
-| CPU per agent step, sm01 | 24 ms | 65 ms | 39 ms |
-| 100 ms periods throttled | 2 % | 67 % qc03, 44 % sm01 | 1 % |
+| CPU per agent step, cpu-d | 31 ms | 87 ms | 61 ms |
+| CPU per agent step, gpu-b | 24 ms | 65 ms | 39 ms |
+| 100 ms periods throttled | 2 % | 67 % cpu-d, 44 % gpu-b | 1 % |
 | system time per run | 2–3 s | 17–30 s | 3–6 s |
 
-- **llvmpipe starts 32 render threads in a 2-CPU container.** It sizes its pool from the host's cores, capped at 32, not from the CFS quota; 32 llvmpipe threads were counted in Webots on qc03.
-- **`LP_NUM_THREADS=2` fixes the throttling.** Throttling and the system time disappear, and the CPU per step falls by about 30 %. The p95 on sm01 falls from 41–44 to 32 ms. `LP_NUM_THREADS=1` is worse than the default. The coordinator has added `LP_NUM_THREADS=2` to the dphys worker environment in swarmhpc.
-- **What remains is mostly serial.** It is the physics thread plus the two renders. More CPUs per worker would not bring qc03's eyes under 32 ms.
+- **llvmpipe starts 32 render threads in a 2-CPU container.** It sizes its pool from the host's cores, capped at 32, not from the CFS quota; 32 llvmpipe threads were counted in Webots on cpu-d.
+- **`LP_NUM_THREADS=2` fixes the throttling.** Throttling and the system time disappear, and the CPU per step falls by about 30 %. The p95 on gpu-b falls from 41–44 to 32 ms. `LP_NUM_THREADS=1` is worse than the default. The coordinator has added `LP_NUM_THREADS=2` to the dphys worker environment in swarmhpc.
+- **What remains is mostly serial.** It is the physics thread plus the two renders. More CPUs per worker would not bring cpu-d's eyes under 32 ms.
 - **Cost depends on what the eyes see.** A fly standing with its head pitched at the floor costs most. One lying on its side or back costs least. Flat-floor figures are therefore a lower bound for the orchard.
-- **Longer eye period: measured, not proposed.** A 64 ms eye period with `LP_NUM_THREADS=2` gave a mean of 34 ms on qc03 and 22–23 ms on sm01. Photoreceptors sampled every 64 ms model time are much slower than fly vision, so this would be a step away from biomimicry.
+- **Longer eye period: measured, not proposed.** A 64 ms eye period with `LP_NUM_THREADS=2` gave a mean of 34 ms on cpu-d and 22–23 ms on gpu-b. Photoreceptors sampled every 64 ms model time are much slower than fly vision, so this would be a step away from biomimicry.
 
 **Eye sampling at a lower render resolution.**
 
@@ -1038,8 +1038,8 @@ So halving the render resolution would change what about a seventh of the photor
 
 **Cross-arch handoffs** (second attempt; first attempt under Progress):
 - **Setup.**
-  - The coordinator ran from simulation_environment 944def7e on sm01. It used balanced placement, swap handoff, and the host policy with sm01 enabled.
-  - w0 ran on sm01 (amd64) and w1 on qc03 (arm64). Both used their worker images with `--network=host --cpus=2 --memory=3g`, real-time mode, and the dphys agent from the same commit.
+  - The coordinator ran from simulation_environment 944def7e on gpu-b. It used balanced placement, swap handoff, and the host policy with gpu-b enabled.
+  - w0 ran on gpu-b (amd64) and w1 on cpu-d (arm64). Both used their worker images with `--network=host --cpus=2 --memory=3g`, real-time mode, and the dphys agent from the same commit.
   - One female fly started on w1 in a worker world made by `make_worker_world.py --keep-controller`. It ran the real fleet controller against a stub API on each host.
   - A driver drained the fly's owner four times through `/drain`: w1 → w0 → w1 → w0 → w1.
 - **Result.** 4 `migrate_done`, 0 `migrate_abort`, 0 `swap_fallback`, 0 recoveries.
@@ -1071,7 +1071,7 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 
 ## Risks and mitigations
 
-- **Physics cost.** M1 measured 10.7–12.5 ms per agent step on the laptop with the motors in torque mode, and 25 ms in position hold (see M1 results). The hinge pairs of D18 raise this: 22–23 ms in torque mode and 45 ms in hold on the laptop (M2 results), about 1.6× the Hinge2 body in the same session. At the 13 December ratio of 2.1–2.6× for the soak hosts that is about 47–60 ms, over the 32 ms budget. Measured in M6 on the Hinge2 bodies with the decoder and aerodynamics, eyes off: 21.7 / 29.5 ms (female) and 17.3 / 24.0 ms (male) on qc03, 18.1 / 21.7 and 14.1 / 17.2 ms on sm01, inside the budget; the soak hosts run this body at about 1.2–1.5× the laptop, not 2.1–2.6× (M6 results). Keep the motors in torque mode once the muscles drive them (M2); do not leave a fleet fly in position hold. If a soak host misses the budget, options in order:
+- **Physics cost.** M1 measured 10.7–12.5 ms per agent step on the laptop with the motors in torque mode, and 25 ms in position hold (see M1 results). The hinge pairs of D18 raise this: 22–23 ms in torque mode and 45 ms in hold on the laptop (M2 results), about 1.6× the Hinge2 body in the same session. At the 13 December ratio of 2.1–2.6× for the soak hosts that is about 47–60 ms, over the 32 ms budget. Measured in M6 on the Hinge2 bodies with the decoder and aerodynamics, eyes off: 21.7 / 29.5 ms (female) and 17.3 / 24.0 ms (male) on cpu-d, 18.1 / 21.7 and 14.1 / 17.2 ms on gpu-b, inside the budget; the soak hosts run this body at about 1.2–1.5× the laptop, not 2.1–2.6× (M6 results). Keep the motors in torque mode once the muscles drive them (M2); do not leave a fleet fly in position hold. If a soak host misses the budget, options in order:
   1. Fix the Hinge2Joint axis-2 stop sign in the Webots fork and go back to Hinge2 joints. Done in the engine (D18): 0.6× the hinge-pair cost in the same session (15.6–16.5 vs 26.5–26.9 ms on a loaded laptop). It applies once the fly runs on the fixed Webots release; the soak-host figure still comes from M6.
   2. Fewer passive tarsal joints.
   3. A two-DOF ThC.
@@ -1081,9 +1081,9 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 
   The M3 senses add little without the eyes: +1.2 ms under `mode=cost` and +0.2 ms on the PD stand, on 10.8 / 12.8 ms in the same session. The eyes add 5.7–9.7 ms: two software-rendered cameras every 32 ms (M3 results). Scaled to the 15.1 / 16.6 ms M1c + hinge2 baseline, that is about 16.3–16.7 ms without the eyes and 24.7–29.0 ms with them. A soak host at 2.1–2.6× would miss the budget with the eyes on, and probably with them off too, because the hinge2 body alone scales to 32–43 ms. The eye fallbacks, in order: half the camera resolution, a longer eye period, then eyes off (owner call, M3 results). Measure on a soak host in M6.
 
-  M6 measured the eyes over budget on qc03: 41–50 ms median and 55–63 ms p95 standing. On sm01 they are inside on the median (29 ms) but not on p95 (41–44 ms).
-  - **llvmpipe.** It started 32 render threads in the 2-CPU worker container and was throttled in 44–67 % of CPU periods. `LP_NUM_THREADS=2` removes that and brings sm01's p95 to 32 ms. Done in swarmhpc by the coordinator: the dphys worker environment sets it.
-  - **What is left on qc03 is serial.** It is physics plus two renders, 38–45 ms median, so more CPUs per worker would not fix it.
+  M6 measured the eyes over budget on cpu-d: 41–50 ms median and 55–63 ms p95 standing. On gpu-b they are inside on the median (29 ms) but not on p95 (41–44 ms).
+  - **llvmpipe.** It started 32 render threads in the 2-CPU worker container and was throttled in 44–67 % of CPU periods. `LP_NUM_THREADS=2` removes that and brings gpu-b's p95 to 32 ms. Done in swarmhpc by the coordinator: the dphys worker environment sets it.
+  - **What is left on cpu-d is serial.** It is physics plus two renders, 38–45 ms median, so more CPUs per worker would not fix it.
   - **Half resolution is not neutral.** 104 of the 721 ommatidia, those within 44° of the camera axis, would pool fewer than 2 pixels inside their acceptance angle (M6 results).
   - **A longer eye period is not proposed.** It would sample the photoreceptors far slower than a fly's.
   The eyes stay off in the slot bindings (`fly_eyes: false`). Options for the owner: a camera geometry with even angular pitch, which keeps every ommatidium's pixels with fewer rendered (not yet measured); eyes only on hosts that fit them; or eyes off until the networks have eye channels (D37).
@@ -1101,13 +1101,13 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
   - No ocellar photoreceptor type was found (unverified).
 - **Taste and feeding gaps.** The proboscis does not reach the floor from the NeuroMechFly standing pose (M1c results). Decided: no anatomy change; M3b gives the arena raised food drops of realistic height, and lowering the body or pitching the head is left to learning. No verified EC50 values or adaptation constants for the GRN dose–responses; no high-salt, acid or carbonation labels in BANC; no ovipositor GRNs; the AKH cells, gut and crop muscles lie outside the volume, so crop and haemolymph state are a body model. The wing-margin taste bristles (BANC: 304 `wing_margin_taste_bristle_gustatory_neuron`, 290 `wing_margin_bristle_neuron`) have no channels in `drosophila_senses_v1`: the wings are kinematic with no collider, so nothing can touch them; they need a wing collider and new table rows together (owner decision). Labellar contact chatters: the bumper lobes rock on a surface and the labellar bristles report each new touch (M3 results); a force-sensing lobe would need D32 revisited.
 - **Swap OOM.** The 14 December soak found two out-of-memory kills of an amd64 worker (3 GB cap), about 3 s after a fly was swapped onto it. Root cause pending. Re-test with the new body in M6.
-  M6 re-tested it with the new body, one female fly and two workers: w0 amd64 on sm01, w1 arm64 on qc03, each with a 3 GB cap.
+  M6 re-tested it with the new body, one female fly and two workers: w0 amd64 on gpu-b, w1 arm64 on cpu-d, each with a 3 GB cap.
   - Four swap handoffs, w1 → w0 → w1 → w0 → w1, all `migrate_done`, with no abort and no fallback.
   - Memory: 331–333 MiB on w0 and 538–576 MiB on w1. Each adoption added at most 26 MiB within 10 s, and `oom_kill` stayed 0.
   - Positions were continuous to 0.08 mm. Every source's controller exited cleanly, and every target's controller restarted.
   The OOM did not recur. It was a legacy-fly finding until the soak topology (two flies, the orchard, the ecology supervisor) shows otherwise (M6 results).
 - **Drive depends on host speed (D56).** The fleet controller's frames follow a wall-clock inference interval, so the simulated time between two network frames shrinks on a slow host, and grows on a fast one.
-  - In M6 the same stub output drove the female harder per simulated second on qc03 than on sm01. With aerodynamics and the eyes she flew off a 4.8 m floor in two qc03 runs, and never on sm01.
+  - In M6 the same stub output drove the female harder per simulated second on cpu-d than on gpu-b. With aerodynamics and the eyes she flew off a 4.8 m floor in two cpu-d runs, and never on gpu-b.
   - A trained network would see its body's time base change with the host it is placed on, and change again after each cross-host handoff.
   - Recommendation: frames on simulated time in the fleet controller (the D56 follow-up), before learning results are compared across hosts.
 - **Lost learning.** Re-importing the networks discards the current fly brains' learned state. They are archived, and the owner approves at M7.
@@ -1170,8 +1170,8 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - 2026-12-15 (M7): The male body (D30) goes NaN within seconds when it lies passive on its abdomen and rostrum, and so does the female generated at the male's size; the female at her own size does not. A 4 ms time step, a ten times larger world CFM, softer or harder contacts and an inertia floor do not prevent it. The NaN appears in one step from rest, with no LCP error and finite contacts (M7 results).
 - 2026-12-15 (M7): ODE's Dantzig solver can return NaN for every force, with no error message, from a well-posed LCP. Its factorization update, when a row leaves the active set, used unit constants and lost every digit once the diagonal of A reached about 1e11 (light bodies, small inertias). Its `s <= 0` guard does not catch a NaN step length (D60).
 - 2026-12-15 (M7): The physics plugin's collision callback runs after the world step in Webots (`dWorldStepAndSpaceCollide` steps first, then collides), so the contacts a step uses are the ones collected at the end of the step before.
-- 2026-12-15 (M6): llvmpipe sizes its render thread pool from the host's cores, capped at 32, not from the container's CFS quota. In a `--cpus=2` worker on a 46- or 32-core host the eye cameras ran 32 threads: 67 % of CPU periods throttled on qc03, and 17–30 s of system time per 45 s run. `LP_NUM_THREADS=2` removes both; `LP_NUM_THREADS=1` is slower than the default.
-- 2026-12-15 (M6): qc03 has no user lingering (sm01 has). A rootless container started from an ssh session there dies about 10 s after the session ends, when the systemd user manager stops. The cost runs survived only because other ssh sessions overlapped them. The deployed workers are not affected: the dphys role enables lingering for its service user (swarmhpc `webots_distributed_physics` tasks/host.yml).
+- 2026-12-15 (M6): llvmpipe sizes its render thread pool from the host's cores, capped at 32, not from the container's CFS quota. In a `--cpus=2` worker on a 46- or 32-core host the eye cameras ran 32 threads: 67 % of CPU periods throttled on cpu-d, and 17–30 s of system time per 45 s run. `LP_NUM_THREADS=2` removes both; `LP_NUM_THREADS=1` is slower than the default.
+- 2026-12-15 (M6): cpu-d has no user lingering (gpu-b has). A rootless container started from an ssh session there dies about 10 s after the session ends, when the systemd user manager stops. The cost runs survived only because other ssh sessions overlapped them. The deployed workers are not affected: the dphys role enables lingering for its service user (swarmhpc `webots_distributed_physics` tasks/host.yml).
 - 2026-12-15 (M6): The eye cameras' render cost depends on what they see. A standing fly whose head is pitched at the floor costs most, a fly on its back or side least. Flat-floor eye costs are a lower bound for the orchard.
 
 ## Decision Log

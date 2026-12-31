@@ -267,8 +267,8 @@ Files:
 **Where each seed ran.**
 - Both networks of a seed ran on the same host, so every seed is a matched pair:
   - cortex, x86_64: seeds 4-6 and 18-20;
-  - Slurm on qc00, qc02 and qc04 (aarch64) and sm01 (x86_64): seeds 7-16 and 21-26 (`target/qa/vx001d/cluster/replicate_task.sh`);
-  - n1sdp, aarch64, outside Slurm: seed 17.
+  - Slurm on cpu-a, cpu-c and cpu-e (aarch64) and gpu-b (x86_64): seeds 7-16 and 21-26 (`target/qa/vx001d/cluster/replicate_task.sh`);
+  - llm-host, aarch64, outside Slurm: seed 17.
 - The cluster runs used `--no-orchestrator-ui`, because the nodes have no display.
 - In every neuromodulated run, dopamine rose from 1.00 to a peak of 1.61-1.72 and serotonin from 1.00 to 2.00. In every non-neuromodulated run both stayed at 1.00. These figures come from each run's `neuromod/*.neuromod.jsonl` trace.
 
@@ -342,20 +342,20 @@ Releases reached per run, seeds 27-46:
 - Reach-rate CMH: p 0.92. Average success does not differ, as in seeds 0-26.
 
 **Extensions.**
-- sm00, seeds 47-52 (Amendment 1):
+- gpu-a, seeds 47-52 (Amendment 1):
   - non-neuromodulated runs collapsed on 4 seeds (47, 50, 51, 52), neuromodulated on 1 (50); 3 discordant pairs against 0, one-sided p 0.125 on its own;
   - releases reached: 32/72 neuromodulated against 13/72 non-neuromodulated;
   - per run, neuromodulated: 10, 6, 5, 1, 5, 5; non-neuromodulated: 0, 5, 6, 1, 0, 1;
-  - **harness amendment, discovery isolation.** The first sm00 tasks ran with a harness whose loopback test orchestrator also beaconed on the default discovery targets, so the production AARNN worker on sm00 (`native-sm00`) joined four runs: `walk_d1_nonmod_s47`, `walk_d1_mod_s48`, `walk_d1_mod_s49` and `walk_d1_nonmod_s49`. From 29 Nov 14:08 UTC the harness sets `NM_DISCOVERY_DISABLE_DEFAULTS=1` with `NM_DISCOVERY_TARGETS=127.0.0.1:59999`, and the test worker joins its orchestrator by address. Each affected run was re-run once on sm00 under the registered failure rule, and every run was checked by searching its own cluster log for `native-sm00`. The 12 runs above are the isolated ones, all with 0 intruder lines. The other three runs that started before the change (`walk_d1_mod_s47`, `walk_d1_nonmod_s48`, `walk_d1_mod_s50`) had 0 intruder lines and were kept;
-  - the intruded copies are kept as `*.intruded` and `walk_d1_mod_s48.compromised`. Three of them completed, and their `needs.txt` files are byte-identical to the isolated re-runs, so the intrusion did not change the fly's behaviour. Substituting them gives the same test (`analyse_sm00_intrusion.py`, `sm00_intrusion_summary.json`). `walk_d1_mod_s48.compromised` did not complete;
+  - **harness amendment, discovery isolation.** The first gpu-a tasks ran with a harness whose loopback test orchestrator also beaconed on the default discovery targets, so the production AARNN worker on gpu-a (`native-gpu-a`) joined four runs: `walk_d1_nonmod_s47`, `walk_d1_mod_s48`, `walk_d1_mod_s49` and `walk_d1_nonmod_s49`. From 29 Nov 14:08 UTC the harness sets `NM_DISCOVERY_DISABLE_DEFAULTS=1` with `NM_DISCOVERY_TARGETS=127.0.0.1:59999`, and the test worker joins its orchestrator by address. Each affected run was re-run once on gpu-a under the registered failure rule, and every run was checked by searching its own cluster log for `native-gpu-a`. The 12 runs above are the isolated ones, all with 0 intruder lines. The other three runs that started before the change (`walk_d1_mod_s47`, `walk_d1_nonmod_s48`, `walk_d1_mod_s50`) had 0 intruder lines and were kept;
+  - the intruded copies are kept as `*.intruded` and `walk_d1_mod_s48.compromised`. Three of them completed, and their `needs.txt` files are byte-identical to the isolated re-runs, so the intrusion did not change the fly's behaviour. Substituting them gives the same test (`analyse_gpu_a_intrusion.py`, `gpu_a_intrusion_summary.json`). `walk_d1_mod_s48.compromised` did not complete;
   - the code fix for the cause, discovery that joins only configured orchestrators (aarnn_rust a170776), is in the release awaiting deployment.
-- qc03, seeds 53-58 (Amendment 2):
+- cpu-d, seeds 53-58 (Amendment 2):
   - non-neuromodulated runs collapsed on 4 seeds, neuromodulated on none: one-sided p 0.0625 on its own;
   - releases reached: 26/72 neuromodulated against 9/72 non-neuromodulated.
-- sm01, seeds 59-62 (Amendment 3):
+- gpu-b, seeds 59-62 (Amendment 3):
   - non-neuromodulated runs collapsed on 2 seeds, neuromodulated on none: one-sided p 0.25 on its own;
   - releases reached: 23/48 neuromodulated against 12/48 non-neuromodulated;
-  - `walk_d1_mod_s62` was re-run, as registered, because a production AARNN worker on sm01 joined the run's loopback orchestrator for its last minutes. The re-run gave the same arrival time on all 12 releases. Only 3 of 16,641 trace lines differ, all in the `exchanges` field, so the intrusion did not change the fly's behaviour. During the re-run that worker joined only the production orchestrator. Both copies are kept (`walk_d1_mod_s62` and `walk_d1_mod_s62.compromised`), and the numbers above are unchanged by the re-run.
+  - `walk_d1_mod_s62` was re-run, as registered, because a production AARNN worker on gpu-b joined the run's loopback orchestrator for its last minutes. The re-run gave the same arrival time on all 12 releases. Only 3 of 16,641 trace lines differ, all in the `exchanges` field, so the intrusion did not change the fly's behaviour. During the re-run that worker joined only the production orchestrator. Both copies are kept (`walk_d1_mod_s62` and `walk_d1_mod_s62.compromised`), and the numbers above are unchanged by the re-run.
 - Pooled confirmatory set, seeds 27-62 (primary seeds and all three extensions), secondary: 15 discordant pairs against 0, one-sided p 0.00003 (0.5^15). Collapsed runs: 2 of 36 neuromodulated (seeds 42 and 50, both concordant) against 17 of 36 non-neuromodulated. Releases reached: 154/432 neuromodulated against 109/432 non-neuromodulated.
 - Seeds 0-46 together, exploratory and confirmatory, not a test:
   - collapsed runs: 1 of 47 with neuromodulation, 15 of 47 without;
@@ -363,14 +363,14 @@ Releases reached per run, seeds 27-46:
 - Seeds 0-62 together, not a test: collapsed runs 2 of 63 with neuromodulation, 25 of 63 without; releases reached 277 against 223 of 756.
 
 **Collapses by host (non-neuromodulated).**
-- qc00: 1 of 6 seeds.
-- qc02: 4 of 6.
-- qc04: 0 of 2.
+- cpu-a: 1 of 6 seeds.
+- cpu-c: 4 of 6.
+- cpu-e: 0 of 2.
 - cortex: 2 of 5.
-- n1sdp: 0 of 1.
-- Extensions: sm00 4 of 6, qc03 4 of 6, sm01 2 of 4.
+- llm-host: 0 of 1.
+- Extensions: gpu-a 4 of 6, cpu-d 4 of 6, gpu-b 2 of 4.
 
-Each pair ran on one host, so a host effect common to both networks cancels. A host-by-network interaction cannot be excluded from these numbers. The neuromodulated network did not collapse on qc02.
+Each pair ran on one host, so a host effect common to both networks cancels. A host-by-network interaction cannot be excluded from these numbers. The neuromodulated network did not collapse on cpu-c.
 
 **What this means.**
 - Neuromodulation does not raise how often the fly reaches food. Its effect is reliability: it prevents the run-level failure in which a brain never forms the hunger-to-approach behaviour during the 400 s care period.
@@ -390,7 +390,7 @@ Each pair ran on one host, so a host effect common to both networks cancels. A h
 - the hypothesis HC: candidate C (the GNAT reduction from the true trained state, 139 hidden cells against 143) collapses less often than the non-neuromodulated network;
 - the primary test: seeds 27-38, exact one-sided McNemar on the C against non-neuromodulated discordant pairs, alpha 0.05;
 - the secondary tests: C against the neuromodulated original, collapse (exact two-sided McNemar) and reach rate (CMH);
-- the extensions: Amendment 1 (qc04 seeds 39-40, qc03 seeds 53-58) and Amendment 2 (sm01 seeds 15, 16, 21, 22 and 59-62), reported separately and pooled only as a secondary estimate.
+- the extensions: Amendment 1 (cpu-e seeds 39-40, cpu-d seeds 53-58) and Amendment 2 (gpu-b seeds 15, 16, 21, 22 and 59-62), reported separately and pooled only as a secondary estimate.
 
 Every seed is a matched triple on one host, with the same build and places as that seed's two existing runs. The analysis is `target/qa/vx001d/analyse_gnatc.py`, which writes `gnatc_summary.json`.
 

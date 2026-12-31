@@ -6,13 +6,13 @@ This pack contains the research, licensed design sources and implementation inst
 
 ## Start in RustRover
 
-1. Extract this archive. Open `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust` as the RustRover project root.
+1. Extract this archive. Open `~/Developer/neuralmimicry/aarnn_rust` as the RustRover project root.
 2. From the extracted pack, run the installer below. It copies this pack into `.agent/robot-expansion/`; it does not edit the root `AGENTS.md`, simulator code, a brain or an existing network.
 3. Paste the complete text of `START_HERE.md` into the Codex interface. The prompt explicitly loads the task instructions; nested `AGENTS.md` files in this pack do not automatically govern unrelated `src/` or `sim/` directories.
 
 ```bash
-python3 tools/install.py --repo /home/pbisaacs/Developer/neuralmimicry/aarnn_rust
-python3 tools/install.py --repo /home/pbisaacs/Developer/neuralmimicry/aarnn_rust --apply
+python3 tools/install.py --repo ~/Developer/neuralmimicry/aarnn_rust
+python3 tools/install.py --repo ~/Developer/neuralmimicry/aarnn_rust --apply
 ```
 
 The first command previews the copy. The second performs the reversible additive install. Different existing destination files cause refusal; identical files are safe to reuse. Keep any existing repository instructions.
@@ -46,7 +46,7 @@ The CC0 crow Blender model is identified at [BlendSwap](https://blendswap.com/bl
 ```bash
 python3 tools/validate_pack.py
 python3 -m unittest discover -s tests -v
-python3 tools/repo_audit.py --repo /home/pbisaacs/Developer/neuralmimicry/aarnn_rust
+python3 tools/repo_audit.py --repo ~/Developer/neuralmimicry/aarnn_rust
 ```
 
 The first two verify this deliverable’s structure and helpers. The third reads local repository state. None proves simulator dynamics or neural behaviour. `tools/fetch_assets.py --group galbot` restores missing pinned source files if needed and verifies SHA-256 without executing downloaded content. Bundled assets already have the expected bytes.

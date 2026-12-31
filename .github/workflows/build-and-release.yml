@@ -178,6 +178,15 @@ jobs:
           done < <(git ls-files | grep -iE '(^|/)(containerfile|dockerfile)[^/]*$|\.(containerfile|dockerfile)(\.j2)?$' | grep -viE '\.(md|py|sh|txt|ya?ml|json)$')
           exit "$status"
 
+      # This repository is public. Tracked files carry no internal host name,
+      # private address or home path; the script's header says what is checked
+      # and how to fix a finding. About 20 s, no build.
+      - name: Check for internal hosts, addresses and home paths
+        if: matrix.runner_arch == 'X64'
+        run: |
+          python3 scripts/qa/check_internal_hosts.py --self-test
+          python3 scripts/qa/check_internal_hosts.py --tree
+
       - name: Prepare self-hosted verification runner disk
         if: runner.environment == 'self-hosted'
         shell: bash
@@ -407,7 +416,7 @@ jobs:
         # crates/nm-gpu (GPU detector and arbiter) is a workspace crate
         # outside the default members. Its tests replay nvidia-smi output and
         # proc trees captured on the GPU hosts, so they need no GPU. Runs on
-        # both architectures (n1sdp is aarch64).
+        # both architectures (llm-host is aarch64).
         run: cargo test --locked -p nm-gpu
 
       - name: Run Freenove hexapod body crate tests
@@ -586,14 +595,14 @@ jobs:
             echo "publish_release=$publish_release"
           } >> "$GITHUB_OUTPUT"
 
-      # The estate has one ARM64 runner (qc00), which also hosts a production
+      # The estate has one ARM64 runner (cpu-a), which also hosts a production
       # AARNN node. Each ARM64 package build takes one to two and a half
       # hours, so packaging ARM64 for every pull request queued the next
       # pull request's ARM64 verification behind it and competed with the
       # live brain. Pull requests package X64 only; a push to main, a manual
       # run, or a pull request labelled `package-arm64` packages everything.
       # The X64 package builds take about 90 minutes on each of the two X64
-      # runners (sm00, sm01). On 22-23 Dec 2026 they held both runners for
+      # runners (gpu-a, gpu-b). On 22-23 Dec 2026 they held both runners for
       # pull requests while main's release waited for its X64 manifest and
       # promote jobs. Pull requests therefore package nothing unless they are
       # labelled `package` (X64) or `package-arm64` (everything); packaging is
@@ -662,7 +671,7 @@ jobs:
       max-parallel: 4
       # Release Metadata's "Select package targets" step builds the target
       # list (X64 and ARM64 on Ubuntu 24.04 and 25.04). ARM64 runs on the
-      # estate's native runner (qc00: 46 cores, 64 GB), because the hosted
+      # estate's native runner (cpu-a: 46 cores, 64 GB), because the hosted
       # arm runner lost contact about 70 minutes into this build (v0.1.37,
       # twice). Pull requests package X64 only unless labelled
       # `package-arm64`.

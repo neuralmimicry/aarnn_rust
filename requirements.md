@@ -18,7 +18,7 @@ Requirements Register:
 - REQ-010: Use the selected canary or red-green rollout strategy and verify the post-rollout health window.
 - REQ-011: Automatically revert the exact produced commit without rewriting history if health or verification degrades.
 - REQ-012: Verify rollback readiness and recovery before finalising the delivery.
-- REQ-013: When runtime rollout or restart work is needed, use the available Ansible automation context: {"ansible_root":"/srv/swarmhpc/ansible","config_path":"/srv/swarmhpc/ansible/ansible.cfg","host_targets":["rk1"],"hosts":["spirit"],"inventory_path":"/srv/swarmhpc/ansible/inventory/hosts.ini","playbooks":["continuum_tenant_aarnn_site.yml","continuum_tenant_nmchain_site.yml"],"repo_root":"/srv/swarmhpc","roles_path":"/srv/swarmhpc/ansible/roles","secrets_root":"/srv/swarmhpc/ansible/.secrets"}.
+- REQ-013: When runtime rollout or restart work is needed, use the available Ansible automation context: {"ansible_root":"/srv/swarmhpc/ansible","config_path":"/srv/swarmhpc/ansible/ansible.cfg","host_targets":["ctl-host"],"hosts":["deploy-host"],"inventory_path":"/srv/swarmhpc/ansible/inventory/hosts.ini","playbooks":["continuum_tenant_aarnn_site.yml","continuum_tenant_nmchain_site.yml"],"repo_root":"/srv/swarmhpc","roles_path":"/srv/swarmhpc/ansible/roles","secrets_root":"/srv/swarmhpc/ansible/.secrets"}.
 
 Work Item Summary:
 AARNN is configured as a singleton web UI. Externalize session and runtime coordination before scaling the control surface horizontally.
@@ -39,7 +39,7 @@ Requirements Register:
 - REQ-004: Execute the smallest safe operation by refactoring the session handler to utilise an external store.
 - REQ-005: Introduce a minimal regression test baseline to verify session persistence and isolation across multiple worker instances.
 - REQ-006: Execute the new tests using cargo test to confirm the baseline is stable and non-destructive.
-- REQ-007: Apply the code changes to the canary host 'spirit' using the Ansible playbook continuum_tenant_aarnn_site.yml.
+- REQ-007: Apply the code changes to the canary host 'deploy-host' using the Ansible playbook continuum_tenant_aarnn_site.yml.
 - REQ-008: Monitor the canary rollout for a health window, verifying that session coordination functions correctly under load.
 - REQ-009: Ensure automatic rollback on degradation if health checks fail during the canary phase.
 - REQ-010: Verify rollback readiness and recovery procedures before finalising the deployment.

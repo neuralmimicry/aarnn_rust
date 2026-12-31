@@ -16,12 +16,12 @@ The owner's directive, 22 Dec 2026, verbatim:
 
 What prompted it (21-22 Dec, the #194 rollout):
 
-- sm00 refused BANC's owner load. The modelled import peak was 46,095 MB; sm00
+- gpu-a refused BANC's owner load. The modelled import peak was 46,095 MB; gpu-a
   could allocate 15,960 MB inside its 24G/28G cap.
-- BANC then went to qc04, beside the shared brain's layer 0 owner. qc04's
+- BANC then went to cpu-e, beside the shared brain's layer 0 owner. cpu-e's
   import peaked at about 53 GB of worker memory. The steady state is a few GB.
 - Beside BANC, layer 0 slowed from 299 to 275 steps/min (about 8 %). BANC runs
-  about 25 % slower than it did on sm00. Gail was unaffected (0 rejected).
+  about 25 % slower than it did on gpu-a. Gail was unaffected (0 rejected).
 - That was the right safe outcome, but it was reactive. Nothing will move BANC
   off layer 0's node when room appears elsewhere: today's placement is sticky
   (`preserve_sharded_node_assignments_with`), owners move only when a node
@@ -48,7 +48,7 @@ When this plan is complete:
    streaming load M3 and sub-layer shards M4; see the sub-shard section).
 5. **Import peak is a first-class constraint.** Placement admits a move by
    its import peak, not its steady state. The model is reconciled with
-   measurement (46 GB modelled vs 53 GB measured on qc04), and the peak is
+   measurement (46 GB modelled vs 53 GB measured on cpu-e), and the peak is
    cut.
 6. **Explained decisions.** Every decision (move, stay, refuse, roll back,
    freeze) is logged once, when it changes, with its inputs and reason. It is
@@ -142,8 +142,8 @@ Rollout state on 22 Dec:
 
 The coordinator owns the deploy side:
 
-- the control plane's `nodeSelector` on qc05, which remains. What ties the
-  control plane to qc05 is its advertised host-network address, not storage
+- the control plane's `nodeSelector` on cpu-f, which remains. What ties the
+  control plane to cpu-f is its advertised host-network address, not storage
   (see G). Relocating it is the coordinator's part of M10;
 - every rollout.
 
@@ -172,8 +172,8 @@ stable executor is out of scope.
    plan's M3/M4 provide shard-local state.
 5. Import peak: reconcile the model with measurement, cut the peak, and admit
    moves by it.
-6. Estate-wide, GPU-aware placement in the compute order qc0x > sm0x > n1sdp >
-   dpslot > rk1, as a preference and never as a pin.
+6. Estate-wide, GPU-aware placement in the compute order cpu-x > gpu-x > llm-host >
+   pi-x > ctl-host, as a preference and never as a pin.
 7. Decision reporting through logs, status, metrics and MCP.
 8. Fix the per-pass log spam. This is M0 and in review now.
 
@@ -203,7 +203,7 @@ Discovered on 22 Dec 2026 on origin/main 932348fe.
     `NM_DISABLE_OPENCL=1` on the laptop.
   - Format: `rustfmt --edition 2024 <file>`.
   - Laptop builds run one at a time through
-    `~/.cache/aarnn-coordinator/cool-run`. Long suites run on sm01's capped
+    `~/.cache/aarnn-coordinator/cool-run`. Long suites run on gpu-b's capped
     slice (`~/flyc-remote/bin/fly-run`).
 - **Orchestrator placement** (`src/distributed.rs`):
   - `DistributedNode::rebalance_networks` → `rebalance_networks_locked` runs
@@ -336,8 +336,8 @@ explanation.
     step_watch, per (network, node).
   - Contention: multiplied by a factor learned from the co-resident networks'
     compute share over the node's cores and `load1`.
-  - The 22 Dec data point: layer 0 runs 8 % slower beside BANC on qc04, and
-    BANC runs 25 % slower on qc04 than on sm00.
+  - The 22 Dec data point: layer 0 runs 8 % slower beside BANC on cpu-e, and
+    BANC runs 25 % slower on cpu-e than on gpu-a.
 - **C_lat, latency weighted by traffic.**
   - Inter-layer traffic: the sum over cross-node layer edges of bytes/s
     times the RTT between the two nodes.
@@ -351,8 +351,8 @@ explanation.
   - Web UI viewers.
   - A protected network keeps a weight floor whatever the demand.
 - **C_class, compute-order bias.**
-  - A small additive tie-break, in the order qc0x < sm0x < n1sdp < dpslot <
-    rk1.
+  - A small additive tie-break, in the order cpu-x < gpu-x < llm-host < pi-x <
+    ctl-host.
   - Eligibility: a node class is eligible only when the unit's import peak
     fits it.
   - GPU bonus: given only where the unit's kernels have a validated GPU path.
@@ -382,7 +382,7 @@ on smoothed inputs.
    measured contention. This applies to both the import transient and the
    steady state.
 2. A move that takes load *off* a protected owner's node is preferred. For
-   example, BANC leaving qc04 gives layer 0 back its 8 %.
+   example, BANC leaving cpu-e gives layer 0 back its 8 %.
 3. A protected network moves only for its own benefit. It moves only when a
    cut it can afford is available (the v2 delta cut, below) and Gail's mirror
    has been quiet for `NM_PLACEMENT_PROTECTED_QUIET_S`. Gail's
@@ -404,8 +404,8 @@ layer 0 at −8 %.
 
 The 22 Dec case, worked through:
 
-- **Today.** No node but qc04 can hold BANC's 46 GB import peak, so the
-  policy records "BANC stays on qc04: no other node can hold its 46,095 MB
+- **Today.** No node but cpu-e can hold BANC's 46 GB import peak, so the
+  policy records "BANC stays on cpu-e: no other node can hold its 46,095 MB
   import peak; layer 0 is 8 % slower beside it" and does not move it.
 - **Later.** Once the import peak falls (M7), or a node gains room, the
   same pass proposes the move and the gate lets it through.
@@ -578,7 +578,7 @@ Plan:
 
 - **The discrepancy.** The audit's model, using BANC v888 counts (188,508
   cells, 13.64 M synapses), gives about 5-9 GB. #194 modelled 46,095 MB, and
-  qc04 measured about 53 GB.
+  cpu-e measured about 53 GB.
 - **A hypothesis, unverified.** A dense matrix, for example `w_out` at
   727 × 188,508 = 137 M cells, may be charged per cell at the 336 B
   morphology-synapse rate, or the production checkpoint really holds dense
@@ -597,7 +597,7 @@ Plan:
     - the morphology synapse count;
     - what `estimate_runner_memory` would charge for each section.
   - The coordinator then runs
-    `ssh qc01 cat <checkpoint> | mem_audit --counts-only -` on the laptop,
+    `ssh cpu-b cat <checkpoint> | mem_audit --counts-only -` on the laptop,
     under a small `MemoryMax`, through cool-run.
   - The section that the 46 GB charge comes from is the one to explain. The
     `w_out` × 336 B hypothesis is the first thing to test.
@@ -621,7 +621,7 @@ Plan:
     metadata decoder counts the non-zero values of dense `data`, and the
     estimate charges those. A failing fixture test comes first. Admission
     does not change in the `--counts-only` PR. The corrected model must
-    still cover the 53 GB measured on qc04, unless the measurement explains
+    still cover the 53 GB measured on cpu-e, unless the measurement explains
     that peak by something else: an under-estimate is the dangerous
     direction (the 20 Dec out-of-memory cascade).
   - Read the worker's `memory.peak` around one import.
@@ -647,7 +647,7 @@ Plan:
 
 - **Node class.**
   - Declared by the worker through `NM_NODE_CLASS`. The default comes from the
-    hostname prefix: qc, sm, n1sdp, dpslot, rk.
+    hostname prefix: cpu, gpu, llm, pi, ctl.
   - Reported in the heartbeat.
   - Used only as the C_class bias and for eligibility.
 - **GPU.**
@@ -655,29 +655,29 @@ Plan:
     `/dev/nvidia*`, `/dev/dri`), without Tracey.
   - Reported with device memory.
   - Preferred only for kernels with a validated GPU path.
-- **Small nodes.** dpslot (CM5, 8-16 GB) and rk1 are eligible for units whose
-  import peak fits them. n1sdp serves the 27B LLM, so it carries a low class
+- **Small nodes.** pi-x (CM5, 8-16 GB) and ctl-host are eligible for units whose
+  import peak fits them. llm-host serves the 27B LLM, so it carries a low class
   bias and its measured contention.
 - **The control plane itself is pinned.** These are the coordinator's
   findings from a read-only look at k3s on 22 Dec.
-  - **Storage is not what ties it to qc05.** The orchestrator's data volume
+  - **Storage is not what ties it to cpu-f.** The orchestrator's data volume
     (the owner backups) and the web UI's data use the PVC
     `aarnn-web-ui-data`. Its storage class is `continuum-shared`, the NFS
-    subdir provisioner that qc01 serves. Any node that can mount it already
+    subdir provisioner that cpu-b serves. Any node that can mount it already
     reaches the backups.
   - **The network address is.**
-    - The orchestrator runs with `hostNetwork=true` and advertises qc05's LAN
+    - The orchestrator runs with `hostNetwork=true` and advertises cpu-f's LAN
       address (`continuum_tenant_aarnn_orchestrator_advertise_host`).
-    - The native workers, which run outside the k3s overlay (qc00, qc02-qc04,
-      sm00, sm01), connect to that address.
+    - The native workers, which run outside the k3s overlay (cpu-a, cpu-c to cpu-e,
+      gpu-a, gpu-b), connect to that address.
     - Gail's mirror input enters there.
   - **The other two selectors have no storage reason.** The web UI and
-    control API are plain hostname pins to qc05.
-  - **The engine DaemonSet is held on qc01** because its image is the
+    control API are plain hostname pins to cpu-f.
+  - **The engine DaemonSet is held on cpu-b** because its image is the
     64K-page HWE variant. That should become a capability requirement, a
     page-size node label, rather than a hostname pin.
-  - **The k3s nodes today** are dpslot1, dpslot3, dpslot4, qc01, qc05 and
-    spirit, all arm64.
+  - **The k3s nodes today** are pi-1, pi-3, pi-4, cpu-b, cpu-f and
+    deploy-host, all arm64.
   - **Relocation therefore needs two things before the hostname selector can
     go:** a stable floating address, and adopt-on-start.
     - The floating address is either a LAN VIP that follows the orchestrator
@@ -713,9 +713,9 @@ Plan:
     through the same gate.
   - Authorisation uses the shared `service_access` contract
     (`aarnn:observe`, `aarnn:control`).
-- **Plain English.** Explanations read like: "BANC stays on qc04: no other
+- **Plain English.** Explanations read like: "BANC stays on cpu-e: no other
   node can hold its 46 GB import peak; layer 0 is 8 % slower beside it; it
-  moves when sm00 or qc00 has room."
+  moves when gpu-a or cpu-a has room."
 - **Non-blocking.** The policy is pure and runs on a snapshot taken off the
   cluster lock. A pass is bounded (O(units × nodes)) and never blocks a
   heartbeat.
@@ -785,13 +785,13 @@ Plan:
   - **Rollout note:** if a live network has a split owner set when this is
     deployed, the first pass moves the stray layers once, with the alert.
     Checked on 22 Dec (read-only, the orchestrator log over 90 minutes): none
-    has one, so the rollout moves nothing. The shared SNN is [0] on qc04 and
-    [1, 2] on qc00; BANC is [0] on qc04; tenant-aarnn and nao_0 are on the
-    qc01 engine; the warm sets are contiguous.
+    has one, so the rollout moves nothing. The shared SNN is [0] on cpu-e and
+    [1, 2] on cpu-a; BANC is [0] on cpu-e; tenant-aarnn and nao_0 are on the
+    cpu-b engine; the warm sets are contiguous.
   - **Rollback:** revert. Nothing is persisted.
 - **M0d. Owner restores take import priority over warm copies on a node.**
   - **Evidence, 22 Dec** (coordinator):
-    - After qc04's upgrade, the import for the shared brain's layer 0 owner
+    - After cpu-e's upgrade, the import for the shared brain's layer 0 owner
       ran from 16:18:55 to 17:10:55, which is 52 minutes.
     - A tenant-aarnn warm-copy import ran on the same node at the same time.
       The two imports shared the `nm-import` threads, with 37 cores busy.
@@ -873,8 +873,8 @@ old worker with the new orchestrator, and the reverse).
   - the gate from C.
 - `src/placement_sim.rs` (tests and an example binary):
   - a deterministic fake clock;
-  - fixtures modelled on the estate: qc00-qc05, sm00 and sm01, n1sdp, dpslot
-    and rk1, with today's caps;
+  - fixtures modelled on the estate: cpu-a to cpu-f, gpu-a and gpu-b, llm-host, pi-x
+    and ctl-host, with today's caps;
   - networks: the shared brain (per layer), BANC (a 46 GB import peak and a
     few GB steady), tenant-aarnn, the fleet networks and a Pi-sized network;
   - demand traces: Gail bursts, NAO frames;
@@ -894,7 +894,7 @@ old worker with the new orchestrator, and the reverse).
   - **determinism:** the same seed gives the same decision digest.
 - Named scenarios:
   - `banc_stays_beside_l0_until_a_node_can_hold_its_import_peak`;
-  - `banc_leaves_l0_when_sm00_gains_room`;
+  - `banc_leaves_l0_when_gpu_a_gains_room`;
   - `a_node_join_draws_work_without_moving_protected_owners`;
   - `noisy_step_times_do_not_flap`;
   - `a_failed_migration_backs_off`.
@@ -932,7 +932,7 @@ old worker with the new orchestrator, and the reverse).
   - `a_stale_term_frame_is_rejected`;
   - `inputs_during_the_cut_are_buffered_or_counted`;
   - `no_other_network_pauses_during_a_move`.
-- Long suites run on sm01 through fly-run.
+- Long suites run on gpu-b through fly-run.
 
 **M7 — Import-peak reconciliation and reduction.**
 
@@ -1901,7 +1901,7 @@ Rollback:
     threads are limited during the import.
 - **The 46 GB model is wrong in either direction.**
   - Mitigation: M7.1 measures before M6 moves BANC.
-- **Orchestrator restart, or qc05 loss, mid-migration.**
+- **Orchestrator restart, or cpu-f loss, mid-migration.**
   - Mitigation: the persisted record and adopt-on-start (M10). Relocating the
     control plane is the coordinator's deploy work.
 - **Signal overhead.**
@@ -1911,7 +1911,7 @@ Rollback:
   - Mitigation: verify in M5 that warm copies are not stepped (Pi 5 plan
     M1). A warm copy that has grown is not a valid cut-A base.
 - **Laptop thermal limits.**
-  - Mitigation: heavy suites run on sm01's slice, one job at a time.
+  - Mitigation: heavy suites run on gpu-b's slice, one job at a time.
 
 ## Surprises & Discoveries
 
@@ -1955,7 +1955,7 @@ Rollback:
     morphology has no synapses.
   - `Runner::new` of that configuration, which every dense load built
     before importing, is 39.4 GiB of the modelled 45.6 GiB import peak.
-    That explains the 46-53 GB measured on qc04. M7.2a removes it.
+    That explains the 46-53 GB measured on cpu-e. M7.2a removes it.
 - `2026-12-22`, `ControlUpdate::Reset` rebuilds a network with
   `Runner::new(initial_config)`.
   - After an import, `initial_config` is the imported network's
@@ -2015,7 +2015,7 @@ Rollback:
 - `2026-12-22`, the import-peak model disagrees with itself:
   - the audit model gives about 5-9 GB for BANC v888 counts;
   - #194 modelled 46 GB;
-  - qc04 measured about 53 GB.
+  - cpu-e measured about 53 GB.
 
   M7.1 resolves this.
 
@@ -2095,7 +2095,7 @@ Rollback:
   - Authority: the coordinator's review.
 - **D12, 22 Dec: BANC import-peak target.**
   - Decision: BANC must be admissible on at least one node without a
-    protected owner. At today's caps that means within sm00's allocatable
+    protected owner. At today's caps that means within gpu-a's allocatable
     budget, about 16 GB (15,960 MB measured on 21 Dec).
   - To be confirmed or revised once M7.1 has measured.
   - Authority: the coordinator's review.
@@ -2108,7 +2108,7 @@ Rollback:
   - Decision: `--counts-only` changes no admission number. Counting present
     synapses rather than cells is its own PR, after the coordinator has run
     the tool on BANC's checkpoint. The corrected model must still cover the
-    53 GB measured on qc04 unless the measurement explains that peak
+    53 GB measured on cpu-e unless the measurement explains that peak
     otherwise.
   - Why: an under-estimate is how the 20 Dec out-of-memory cascade happened.
   - Authority: the coordinator, 22 Dec.

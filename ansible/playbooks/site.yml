@@ -22,8 +22,8 @@
         chdir: "{{ project_root }}"
       when: run_local_tests | bool
 
-- name: Deploy and build on qc01
-  hosts: qc01
+- name: Deploy and build on the build host
+  hosts: aarnn_build
   gather_facts: true
   tasks:
     - name: Select git repo URL
@@ -36,7 +36,7 @@
         state: directory
         mode: "0755"
 
-    - name: Ensure git is installed on qc01
+    - name: Ensure git is installed on the build host
       ansible.builtin.command: git --version
       changed_when: false
       when: deploy_method == "git"
@@ -48,7 +48,7 @@
       environment:
         GIT_SSH_COMMAND: "{{ git_ssh_command if (git_use_ssh | bool) else omit }}"
 
-    - name: Clone or update repo on qc01 (git)
+    - name: Clone or update repo on the build host (git)
       ansible.builtin.git:
         repo: "{{ effective_git_repo_url }}"
         dest: "{{ repo_path }}"
@@ -71,12 +71,12 @@
       changed_when: false
       when: deploy_method == "rsync"
 
-    - name: Check rsync on qc01
+    - name: Check rsync on the build host
       ansible.builtin.command: rsync --version
       changed_when: false
       when: deploy_method == "rsync"
 
-    - name: Sync source to qc01 (rsync)
+    - name: Sync source to the build host (rsync)
       ansible.posix.synchronize:
         src: "{{ project_root }}/"
         dest: "{{ repo_path }}/"
@@ -108,7 +108,7 @@
       ansible.builtin.set_fact:
         image_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
 
-    - name: Build container image on qc01
+    - name: Build container image on the build host
       ansible.builtin.command: >-
         ./build_container.sh
         {{ image_name }}

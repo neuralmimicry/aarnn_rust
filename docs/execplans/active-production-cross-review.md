@@ -20,7 +20,7 @@ The detailed closure procedure is `docs/production-blocker-runbook.md`.
 
 ## Repository orientation
 
-The verified workspace root is `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`.
+The verified workspace root is `~/Developer/neuralmimicry/aarnn_rust`.
 `cargo metadata --no-deps --format-version 1` reports one root package,
 `aarnn_rust`, plus the `tools/xtask` workspace member; the illustrative
 `crates/` tree has not yet been extracted. The current distributed authority
@@ -40,7 +40,7 @@ claim durable shard ownership or quorum authority.
 ## Current status
 
 - [x] `2026-09-20` Diagnosed the Kubernetes AARNN orchestrator rollout
-  failure on `spirit`: the pod pulled the expected image and exited with code
+  failure on `deploy-host`: the pod pulled the expected image and exited with code
   1 because the shared all-feature binary started `management_v1` without
   `NM_MANAGEMENT_BEARER_TOKEN`. The ordinary Ansible deployment does not
   provide the management bearer, mTLS files or durable management state; its
@@ -118,7 +118,7 @@ claim durable shard ownership or quorum authority.
   spectral bands; the diagnostic flag controls periodic logging only. The
   focused provider test, locked UI feature check, formatting and whitespace
   checks passed. The rebuilt release launcher was then exercised with
-  `/home/pbisaacs/Downloads/message.wav`; the native UI path reached the
+  `~/Downloads/message.wav`; the native UI path reached the
   dashboard and logged `frame=120 eq_peak=0.7662 sensory_spikes=14/64` and
   `frame=180 eq_peak=0.8470 sensory_spikes=14/64` before bounded cleanup.
 
@@ -201,7 +201,7 @@ claim durable shard ownership or quorum authority.
   GPU reporting from the local standalone runner. The focused admission test,
   launcher contract tests, shell/Python checks and the live `run_examples.sh`
   relocation/growth probe passed. The WAV launcher run decoded
-  `/home/pbisaacs/Downloads/message.wav` and produced the expected EQ/spike
+  `~/Downloads/message.wav` and produced the expected EQ/spike
   diagnostics. The later accelerator parity gate extends the managed AARNN
   numeric stages as recorded below; the launcher retains CPU fallback when a
   device/profile equivalence check fails.
@@ -342,7 +342,7 @@ claim durable shard ownership or quorum authority.
 - [x] `2026-08-23 13:35Z` Reinstalled the Rust-enabled debug APK on
   `emulator-5554` after the Android safety changes. UI automation confirmed the
   remote observation form and Rust ABI availability. A deliberate invalid-login
-  probe reached `192.168.1.2` with `aarnn.neuralmimicry.ai` and returned
+  probe reached `192.0.2.2` with `aarnn.neuralmimicry.ai` and returned
   `HTTP 401 invalid_credentials`, confirming ingress routing and fail-closed
   auth. Live neural display could not be claimed because no authorised runtime
   credential was available to this lane. The release manifest rejects cleartext;
@@ -455,9 +455,9 @@ peripheral or scientific gate.
   regenerated and compiled the protobuf consumers. Android verification also
   passed with the installed Android Studio JBR and SDK explicitly selected:
   `JAVA_HOME=/snap/android-studio/current/jbr
-  ANDROID_HOME=/home/pbisaacs/Android/Sdk
-  ANDROID_SDK_ROOT=/home/pbisaacs/Android/Sdk
-  PATH=/snap/android-studio/current/jbr/bin:/home/pbisaacs/Android/Sdk/platform-tools:$PATH
+  ANDROID_HOME=$HOME/Android/Sdk
+  ANDROID_SDK_ROOT=$HOME/Android/Sdk
+  PATH=/snap/android-studio/current/jbr/bin:$HOME/Android/Sdk/platform-tools:$PATH
   ./gradlew testDebugUnitTest assembleDebug --no-daemon`. The default shell's
   Java 8/absent SDK configuration was an environment failure, not a source
   failure; no global environment or repository-local SDK configuration was
@@ -1213,8 +1213,8 @@ multi-shard WAL/output actor path remains intentionally gated.
   `cargo xtask bindings check`, `cargo fmt --all -- --check` and
   `git diff --check` passed.
 - [x] `scripts/qa/run-ansible-placement.sh` passed using the existing
-  `/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible/` inventory. The current
-  laptop and `qc00`–`qc04`, `sm00`, `sm01` were reachable; `qc05` was
+  `~/Developer/swarmhpc/swarmhpc/ansible/` inventory. The current
+  laptop and `cpu-a`–`cpu-e`, `gpu-a`, `gpu-b` were reachable; `cpu-f` was
   excluded as unreachable; only the six explicitly granted compute nodes were
   admitted.
 - [!] These checks still do not establish network consensus/election, a live
@@ -1306,7 +1306,7 @@ multi-shard WAL/output actor path remains intentionally gated.
 ## Cross-review update — 2026-09-05: cluster verification after admission integration
 
 - [x] The Ansible placement QA passed with six reachable, explicitly granted
-  compute nodes (`qc00`, `qc02`, `qc03`, `qc04`, `sm00`, `sm01`); `qc05` remains
+  compute nodes (`cpu-a`, `cpu-c`, `cpu-d`, `cpu-e`, `gpu-a`, `gpu-b`); `cpu-f` remains
   unreachable and excluded. The result was non-degraded and proposal-only.
 - [x] All-target tests passed, including the management and controller suites;
   all-feature checking, formatting, diff checks, JavaScript/shell syntax and
@@ -1486,8 +1486,8 @@ multi-shard WAL/output actor path remains intentionally gated.
   partial-shard cutover remain deliberately disabled until their evidence
   gates pass.
 - [x] The existing SwarmHPC Ansible inventory was reused for a read-only
-  placement probe over the current laptop, `qc00`–`qc04`, `sm00` and `sm01`.
-  All eight responded; `qc05` was unavailable and was safely excluded. The
+  placement probe over the current laptop, `cpu-a`–`cpu-e`, `gpu-a` and `gpu-b`.
+  All eight responded; `cpu-f` was unavailable and was safely excluded. The
   Rust planner produced a deterministic six-node enrolled proposal with
   `applied: false`.
 
@@ -1560,9 +1560,9 @@ multi-shard WAL/output actor path remains intentionally gated.
   multi-host activation, replicated quorum fencing and chaos/RPO/RTO remain
   open gates.
 - [x] The final authorized Ansible checks passed for eight-shard distribution
-  and single-host consolidation on sm00, with consolidation explicitly
-  reporting degraded durability. The existing sm00/sm01 native-node
-  validation also passed with no changes; qc00 and qc05 remained excluded by
+  and single-host consolidation on gpu-a, with consolidation explicitly
+  reporting degraded durability. The existing gpu-a/gpu-b native-node
+  validation also passed with no changes; cpu-a and cpu-f remained excluded by
   reachability.
 
 ## Verification update — 2026-09-05 23:31Z: source-scoped stable-shard receipts
@@ -1748,11 +1748,11 @@ multi-shard WAL/output actor path remains intentionally gated.
 ## Verification update — 2026-09-06: physical placement proposal probe
 
 - [x] Ran the repository's read-only Ansible placement harness against the
-  existing inventory using the configured SSH access. `qc01`–`qc04`, `sm00`
-  and `sm01` responded during the probe; `qc00` and `qc05` were excluded by
+  existing inventory using the configured SSH access. `cpu-b`–`cpu-e`, `gpu-a`
+  and `gpu-b` responded during the probe; `cpu-a` and `cpu-f` were excluded by
   reachability. Seven shards were proposed across five explicitly granted
   enrolled nodes with `degraded_durability=false` and `applied=false`.
-- [x] An explicit consolidation proposal to `sm00` was rejected when the
+- [x] An explicit consolidation proposal to `gpu-a` was rejected when the
   request retained a distinct warm-replica requirement, proving the planner
   preserves the durability constraint. The same proposal succeeded only after
   the request explicitly allowed the single-host migration tradeoff; it still
@@ -1803,7 +1803,7 @@ multi-shard WAL/output actor path remains intentionally gated.
 - [x] The exact launcher release profile passed:
   `cargo build --release --locked --no-default-features --bin aarnn_rust
   --bin web_ui --features "engine_runtime,ui"`.
-- [x] The supplied `/home/pbisaacs/Downloads/message.wav` was exercised through
+- [x] The supplied `~/Downloads/message.wav` was exercised through
   `run_examples.sh` with the native UI enabled. The orchestrator reached the
   dashboard at `http://127.0.0.1:8081`; its audio log recorded `8000 Hz`,
   `192160` mono samples, `8 EQ bands`, `S=64`, then
@@ -1833,7 +1833,7 @@ multi-shard WAL/output actor path remains intentionally gated.
   and observed growth from 551 to 555 after relocation. Launcher cleanup
   completed successfully.
 - [x] The final isolated WAV run used ports 53051/53075/53087/8380 with
-  `/home/pbisaacs/Downloads/message.wav`, `S=64`, and autoplay. The native UI
+  `~/Downloads/message.wav`, `S=64`, and autoplay. The native UI
   log recorded `8000 Hz`, `192160` samples, `8 EQ bands`, then
   `frame=60 eq_peak=0.7723 sensory_spikes=9/64` and
   `frame=120 eq_peak=0.7662 sensory_spikes=14/64`.
@@ -1854,7 +1854,7 @@ multi-shard WAL/output actor path remains intentionally gated.
   decode/Graphic EQ energy, repeatable nonzero sensory spikes, silence, and
   bounded sensory admission.
 - [x] The final native UI launcher run used the supplied
-  `/home/pbisaacs/Downloads/message.wav` with `AARNN_UI_NEURON_MODEL=lif`,
+  `~/Downloads/message.wav` with `AARNN_UI_NEURON_MODEL=lif`,
   autoplay, and isolated ports. It initialized the NVIDIA GeForce RTX 2080
   OpenCL backend and recorded `8000 Hz`, `192160` samples, `8 EQ bands`, then
   `frame=60 eq_peak=0.7723 sensory_spikes=9/64` and
@@ -1894,7 +1894,7 @@ multi-shard WAL/output actor path remains intentionally gated.
   the survivor grew from `542` to `547` after relocation. The CPU-only probe
   also passed (`567` to `571`).
 - [x] The native Rust UI run with
-  `/home/pbisaacs/Downloads/message.wav`, `AARNN_AUDIO_AUTOPLAY=1` and
+  `~/Downloads/message.wav`, `AARNN_AUDIO_AUTOPLAY=1` and
   `AARNN_AUDIO_SENSORY_NEURONS=64` logged `OpenCL GPU device: NVIDIA GeForce
   RTX 2080`, decoded `8000 Hz`, `192160` samples and `8 EQ bands`, and emitted
   nonzero sensory activity: `frame=60 eq_peak=0.7723 sensory_spikes=9/64`,
@@ -2003,7 +2003,7 @@ multi-shard WAL/output actor path remains intentionally gated.
   `cuda`, so the launched orchestrator and workers can perform that selection
   rather than being compiled OpenCL-only.
 - [x] The rebuilt launcher selected CUDA in all three local processes. Its
-  WAV-backed native UI run decoded `/home/pbisaacs/Downloads/message.wav` at
+  WAV-backed native UI run decoded `~/Downloads/message.wav` at
   `8000 Hz` with `8 EQ bands`, and emitted `frame=60 eq_peak=0.7723
   sensory_spikes=9/64` and `frame=120 eq_peak=0.7662 sensory_spikes=14/64`.
 - [x] The rebuilt launcher relocation probe passed after the CUDA profile
@@ -2061,7 +2061,7 @@ multi-shard WAL/output actor path remains intentionally gated.
 
 - [x] The release launcher was rebuilt with the explicit `engine_runtime,ui,cuda`
   profile and then exercised with
-  `/home/pbisaacs/Downloads/message.wav`, `AARNN_AUDIO_AUTOPLAY=1` and
+  `~/Downloads/message.wav`, `AARNN_AUDIO_AUTOPLAY=1` and
   `AARNN_AUDIO_SENSORY_NEURONS=64`. With both accelerators available, the
   runtime measured OpenCL at `1.545 ms` and CUDA at `0.409 ms`, selected CUDA,
   and initialized the NVIDIA device through the device-matched `sm_75` CUBIN
@@ -2167,7 +2167,7 @@ multi-shard WAL/output actor path remains intentionally gated.
   stopped the layer-0 owner, relocated to the survivor, retained 560 neurons
   and continued growth to 563. The WAV-backed native UI run selected CUDA
   after measuring OpenCL `0.845 ms` and CUDA `0.346 ms`, decoded
-  `/home/pbisaacs/Downloads/message.wav` at `8000 Hz` with 8 EQ bands, and
+  `~/Downloads/message.wav` at `8000 Hz` with 8 EQ bands, and
   logged `frame=60 eq_peak=0.7723 sensory_spikes=9/64`,
   `frame=120 eq_peak=0.7662 sensory_spikes=14/64`, and
   `frame=180 eq_peak=0.8470 sensory_spikes=14/64`.
@@ -2590,7 +2590,7 @@ no native engine content hash is presented as biological or physics equivalence.
   warnings occurred during intentional Ctrl-C shutdown after the orchestrator
   loop stopped. No persistent participant, empty-assignment, duplicate-layer,
   or missing-orchestrator-shard errors remained during the live interval.
-- [x] Cross-checked GAIL at `/home/pbisaacs/Developer/neuralmimicry/gail`.
+- [x] Cross-checked GAIL at `~/Developer/neuralmimicry/gail`.
   Both implementations use the same `AER1` format: little-endian `u64`
   timestamp followed by varint timestamp delta, address, and value triplets;
   defaults remain sensory base `4096` and output base `16384`. GAIL's
@@ -3093,12 +3093,12 @@ no native engine content hash is presented as biological or physics equivalence.
   GitHub retains only one pending request per group, so later matrix entries
   cancelled earlier pending entries even though `cancel-in-progress` was false.
   The run consequently lacked immutable ARM tags and skipped its manifest jobs.
-- [~] The active recovery is running on `qc00`; its queued entries are being
+- [~] The active recovery is running on `cpu-a`; its queued entries are being
   recovered sequentially while the registry is checked for the nine required
   immutable workload/variant tags.
 - [x] Changed package locks to be unique per runner architecture and Ubuntu
   artifact, and container locks to be unique per workload and variant. The
-  physical `qc00` runner still serializes its own jobs, while GitHub retains
+  physical `cpu-a` runner still serializes its own jobs, while GitHub retains
   every matrix entry. Container job names now include the variant.
 - [x] Reduced manual dispatch to GitHub's ten-input limit by replacing the
   separate `publish_release` boolean with `release_mode=none|release|draft|prerelease`.
@@ -3113,7 +3113,7 @@ no native engine content hash is presented as biological or physics equivalence.
   loads the device-matched CUBIN fallback and selects CUDA; this is a warning
   about the optional PTX path, not a CUDA backend initialization failure.
 - [x] Verified the remote endpoint from the workstation: DNS resolves
-  `aarnn-orchestrator.neuralmimicry.ai` to `192.168.1.61`, TCP/50051 accepts
+  `aarnn-orchestrator.neuralmimicry.ai` to `192.0.2.61`, TCP/50051 accepts
   connections, and the port returns the expected plaintext HTTP/2 gRPC
   response. The live k3s pod is Ready and its logs show eight connected nodes
   and active networks.
@@ -3173,13 +3173,13 @@ no native engine content hash is presented as biological or physics equivalence.
   `SC2016`); no new workflow expression or changed-step error was reported.
   No GHCR publication or deployment was run locally.
 - [x] Cross-repository deployment alignment completed in
-  `swarmhpc/ansible/roles/continuum_tenant_aarnn`, `host_vars/spirit.yml` and
+  `swarmhpc/ansible/roles/continuum_tenant_aarnn`, `host_vars/deploy-host.yml` and
   `scripts/deploy_mixed_cluster.sh`: default rollout tags now use `latest`,
   legacy and current base-image inputs resolve to the workflow's
   `latest-orchestrator`, `latest-node` and `latest-web-ui` aliases, and the
   full `ansible-playbook --syntax-check -i inventory
   continuum_tenant_aarnn_site.yml` passed.
-- [x] Replaced the spirit host's stale pinned orchestrator image with
+- [x] Replaced the deploy host's stale pinned orchestrator image with
   `latest-orchestrator-arm64-64k-hwe`, so the documented Ansible command with
   `continuum_tenant_aarnn_image_tag: latest` now selects a coherent latest
   HWE orchestrator, node and web UI set unless an explicit environment override
@@ -3268,7 +3268,7 @@ no native engine content hash is presented as biological or physics equivalence.
 - [x] Implement bounded runtime diagnostics for the native AARNN UI and
   compute backend, panic and signal shutdown reporting, a true `--no-log`
   switch, and bounded log retention with disk-pressure action.
-- Repository root: `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`;
+- Repository root: `~/Developer/neuralmimicry/aarnn_rust`;
   `git status --short --branch` reports a clean
   `fix/anatomical-render-stability` worktree. `cargo metadata
   --format-version 1 --no-deps` confirms the `aarnn_rust` root package, the
@@ -3562,7 +3562,7 @@ no native engine content hash is presented as biological or physics equivalence.
 
 - [x] Reproduced the live AARNN orchestrator instability: the rollback image
   had restarted six times and was again consuming memory before its 16 GiB
-  limit. The shared Webots world continues saving state on `sm00`; its fleet
+  limit. The shared Webots world continues saving state on `gpu-a`; its fleet
   configuration remains intentionally empty until AARNN ingress is stable.
 - [x] Added `SnapshotMetadata` decoding in `src/runner.rs`. It keeps profile
   backfill and exact matrix dimensions while serde skips weight arrays,
@@ -3588,24 +3588,24 @@ no native engine content hash is presented as biological or physics equivalence.
 
 ## Verification update — 2026-10-02: live shared Webots world I/O
 
-- [x] Deployed the sensory-ingress worker build serially to `qc03`, `sm00`,
-  `sm01`, `qc02`, then the active ingress owner `qc04`. Every worker service
+- [x] Deployed the sensory-ingress worker build serially to `cpu-d`, `gpu-a`,
+  `gpu-b`, `cpu-c`, then the active ingress owner `cpu-e`. Every worker service
   returned active and rejoined; the shared SNN remained playing. Both x86
   simulation hosts passed the `libgpgme.so.11` and OpenCV 4.6 runtime checks.
-- [x] The Webots acceptance playbook confirmed one world service on `sm00`,
-  `sm01` stopped, and the shared-SNN robot connected with 32 sensory inputs
+- [x] The Webots acceptance playbook confirmed one world service on `gpu-a`,
+  `gpu-b` stopped, and the shared-SNN robot connected with 32 sensory inputs
   and 16 actuator channels. The persisted world clock advanced from
   `142316.704` to `142346.336` seconds during a 35-second probe.
 - [!] Live sensory admission is present, but end-to-end I/O did not pass:
   Webots committed frames with 12 AER input spikes while the assigned output
-  layer on `sm00` returned zero output spikes and zero mapped actuators. No
+  layer on `gpu-a` returned zero output spikes and zero mapped actuators. No
   motor-application event was observed, so the acceptance playbook failed at
   its nonzero neural-output gate. The acknowledgement proves mailbox admission,
   not consumption by a biological step; sampled activity on the sensory owner
   was also zero at query time. Preserve this limitation until an explicit
   consumed-frame signal and nonzero motor response are observed.
 - [!] The shared SNN remains active and `tenant-aarnn` remains untouched. Do
-  not stop services for the paired `qc00`/`qc01` power-cycle yet; first resolve
+  not stop services for the paired `cpu-a`/`cpu-b` power-cycle yet; first resolve
   the missing neural output and pass the full live I/O gate.
 
 ## Progress update — 2026-10-06 09:06Z: Stage 5 engine-history test repair

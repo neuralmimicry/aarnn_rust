@@ -82,7 +82,7 @@ Line numbers refer to those commits. Nothing was built or run for this document.
 | V5 | **Drive the world, not the brain.** An intent becomes an in-world physical event, applied by the physics owner at a step boundary. No intent writes neuron inputs, sensory frames, AER, motor outputs, or the state of a brain-bound body. |
 | V6 | **Physics unchanged.** No viewer feature changes a timestep, solver, contact parameter or body model. Driving only moves objects that a world already declares. |
 | V7 | **Estate auth.** Viewing needs `observe`; driving needs `use` or `control`. Customers tokens stop at the gateway; physics owners only ever see an internal service credential. |
-| V8 | **Private until reviewed.** No public ingress, DNS or vega route until the owner has reviewed it. |
+| V8 | **Private until reviewed.** No public ingress, DNS or edge-proxy route until the owner has reviewed it. |
 
 ---
 
@@ -171,7 +171,7 @@ Bedrock reaches the same service through server-admin modules.
 **Deployment** (swarmhpc `webots_distributed_physics`):
 - Runs coordinator, merger and workers in rootless Podman, with an nftables allow list.
 - Off by default. Its parallel-run ports put the merger on 47492; production would use 47392.
-- The production world is still the single-instance `nm-webots-shared-world` on sm00:1234. It is streamed through the k8s `webots` namespace to webots.neuralmimicry.ai.
+- The production world is still the single-instance `nm-webots-shared-world` on gpu-a:1234. It is streamed through the k8s `webots` namespace to webots.neuralmimicry.ai.
 
 **`webots_service`** (Flask) serves the browser `webots-view`. It requires `service_access["webots"]` at `use` or above (`app.py:632`).
 
@@ -232,7 +232,7 @@ Isaac is a physics owner: PhysX through USD, using the same Rust ABI through cty
 ## 3. Architecture
 
 ```
- Webots: sm00 world + dphys workers                    aarnn-physics-service (MuJoCo, one body per process)
+ Webots: gpu-a world + dphys workers                    aarnn-physics-service (MuJoCo, one body per process)
    w0 … wN --W3D "w3d;broadcast"--> w3d_merger           physics thread --latest-wins--> pose frame (no lock wait)
                                        | W3D, read-only                                    |
                                        v                                                   v
@@ -260,7 +260,7 @@ Isaac is a physics owner: PhysX through USD, using the same Rust ABI through cty
 | Option | Verdict | Why |
 |---|---|---|
 | Keep porting physics into Unity and Unreal | Rejected by the owner | No evidence; failing energy audits; bodies rescaled ×1.8–×15. |
-| Pixel streaming (render in the cluster, send video, e.g. UE Pixel Streaming) | Rejected for now | Needs cluster GPUs, which Gail uses (sm00 and sm01 RTX 3060, n1sdp). Costs megabits per viewer and fixes one look. State streaming lets each client render locally. |
+| Pixel streaming (render in the cluster, send video, e.g. UE Pixel Streaming) | Rejected for now | Needs cluster GPUs, which Gail uses (gpu-a and gpu-b RTX 3060, llm-host). Costs megabits per viewer and fixes one look. State streaming lets each client render locally. |
 | W3D everywhere (Unity and Unreal speak W3D; MuJoCo converted to W3D) | Rejected as the contract; kept as an input | W3D is Webots-internal: XML plus JSON text, floats as strings, IDs renumbered by the merger, and no versioning promise. |
 | Off-the-shelf robotics viewers (Foxglove WebSocket with SceneUpdate/FrameTransform schemas; Rerun) | Optional sinks only | Good debug viewers. Neither gives a small embeddable client for Unity and Unreal with our auth, late-join, intent and lease semantics. Plan: record `nmview` to MCAP with the protobuf schema embedded, so standard MCAP tools can inspect captures; an optional Rerun exporter in `aarnn-viewer` for debugging. |
 | gRPC (tonic is already in the tree) | Not for viewers | Fine between services, but browsers need gRPC-web. The estate ingress already carries WebSockets (the Webots stream). One protocol on every hop is simpler. |
@@ -337,7 +337,7 @@ A `Scene` contains:
 
 **Why not a Webots supervisor exporter for the scene.** An exporter would:
 - need a controller slot in the production world and in every dphys worker;
-- run inside the simulation step, on sm00, which is already below real time;
+- run inside the simulation step, on gpu-a, which is already below real time;
 - re-solve ownership, which the merger already does.
 
 The W3D route adds no work inside Webots. A small exporter is still the right tool for the few things W3D cannot carry (§4.6).
@@ -720,15 +720,15 @@ Nothing is deleted while a consumer still uses it. Before D2, check:
   The 85-minute X64 Verify is unchanged.
 - **Not in CI:**
   - Unity: no Editor or licence.
-  - Unreal builds: no runner has UE, and an install is large. If the owner wants a lane, it would be a manual `workflow_dispatch` on a runner labelled `unreal` (the laptop or an sm0x host). Otherwise run it locally and attach the evidence.
+  - Unreal builds: no runner has UE, and an install is large. If the owner wants a lane, it would be a manual `workflow_dispatch` on a runner labelled `unreal` (the laptop or a gpu-x host). Otherwise run it locally and attach the evidence.
 - **simulation_environment changes** (the supervisor inbox, the merger asset fix) run in that repository's CI, under the existing hosted-runner exception.
 - **Implementation constraint:** at most two heavy cargo jobs at once on any host, including agents.
 
 ### 8.4 GPU hosts
 
 - **Cluster GPUs:**
-  - sm00 and sm01: RTX 3060, used for Gail inference; sm00 also runs the production Webots world;
-  - n1sdp: RTX 2000 Ada, running Gail's 27B model.
+  - gpu-a and gpu-b: RTX 3060, used for Gail inference; gpu-a also runs the production Webots world;
+  - llm-host: RTX 2000 Ada, running Gail's 27B model.
 
   None is needed. The gateway uses only CPU, and clients render on their users' machines.
 - **Rendered acceptance** for Unreal and Unity happens on the laptop's NVIDIA GPU:
@@ -746,8 +746,8 @@ Nothing is deleted while a consumer still uses it. Before D2, check:
 | Component | Where | Notes |
 |---|---|---|
 | MuJoCo source | inside each `aarnn-physics-service` | A second listener, `--view-listen`, carries `nmview` and typed intents only. Loopback by default. In k3s it binds the pod IP, with a service-account token and a NetworkPolicy that admits only the gateway. The legacy routes stay on loopback. |
-| W3D adapter | inside the gateway (k3s on a qc host), reading the merger over the LAN | Keeps XML parsing off sm00, which is below real time and which the dphys host policy limits to a 0.5 share. Add the gateway nodes' IPs to the dphys nftables allow list. Before the dphys cut-over: read sm00:1234 with `w3d;broadcast` only with owner approval, and only behind the readiness gate (F4, Q12). |
-| Gateway | k3s Deployment in namespace `aarnn-viewer`, on qc0x nodes; never sm01; not sm00, which runs the world | ClusterIP; Ingress manifest present but disabled; 1–2 CPU and at most 1 GiB per replica; Prometheus metrics |
+| W3D adapter | inside the gateway (k3s on a cpu-x host), reading the merger over the LAN | Keeps XML parsing off gpu-a, which is below real time and which the dphys host policy limits to a 0.5 share. Add the gateway nodes' IPs to the dphys nftables allow list. Before the dphys cut-over: read gpu-a:1234 with `w3d;broadcast` only with owner approval, and only behind the readiness gate (F4, Q12). |
+| Gateway | k3s Deployment in namespace `aarnn-viewer`, on cpu-x nodes; never gpu-b; not gpu-a, which runs the world | ClusterIP; Ingress manifest present but disabled; 1–2 CPU and at most 1 GiB per replica; Prometheus metrics |
 | Webots interaction inbox | ecology supervisor on the world host and on every dphys worker | Phase P8 |
 | Hosted-brain worlds | one k3s pod per customer body, running `aarnn-physics-service` with the brain bound | Headless and CPU-only. Registered in the gateway directory with a tenant ACL. |
 | Development | laptop, loopback | `aarnn-physics-service --profile crow_corvus_corone --view-listen 127.0.0.1:8093`, then `aarnn-viewer view ws://127.0.0.1:8093` |
@@ -757,7 +757,7 @@ Nothing is deleted while a consumer still uses it. Before D2, check:
 - A new `aarnn_viewer` role or manifest set, with an image pinned to an aarnn_rust release on GHCR. It uses the same pull-secret procedure as the other tenants.
 - Extend the `webots_distributed_physics` nftables allow list.
 - Reach Customers at its internal URL; keep secrets as Kubernetes Secrets.
-- No change to vega, nginx or DNS.
+- No change to edge-proxy, nginx or DNS.
 
 ### 9.3 The hosted-brain product
 
@@ -772,7 +772,7 @@ Each gate needs owner review before it opens:
 
 1. internal LAN only;
 2. staff, through VPN or `kubectl port-forward`;
-3. a public route (for example a view hostname, through vega to spirit), with TLS, egress caps and abuse limits;
+3. a public route (for example a view hostname, through edge-proxy to deploy-host), with TLS, egress caps and abuse limits;
 4. customer worlds, with billing.
 
 ---
@@ -848,7 +848,7 @@ Effort is in agent-days, including tests.
 | Q9 | NAO voice and hearing audio for viewers: later, or never? | — |
 | Q10 | Rigid graphs and their generator: delete with the factories, or regenerate and keep? | Delete |
 | Q11 | Public exposure: when, under which hostname, with what egress caps and how many viewers per world? | — |
-| Q12 | Before the dphys cut-over, may the adapter read sm00:1234 with `w3d;broadcast` behind a readiness gate, or must it wait for the production merger? Separately: should the public Webots stream go through a merger, so viewers can never pause the world again? | — |
+| Q12 | Before the dphys cut-over, may the adapter read gpu-a:1234 with `w3d;broadcast` behind a readiness gate, or must it wait for the production merger? Separately: should the public Webots stream go through a merger, so viewers can never pause the world again? | — |
 | Q13 | Default display scale for the bio fly: physics scale (×8) or true size? | — |
 | Q14 | May streams of customer worlds be recorded and kept? | — |
 | Q15 | Minecraft: stay on `/state`, or move to `nmview`? | Stay for now |

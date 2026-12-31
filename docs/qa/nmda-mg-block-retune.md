@@ -304,7 +304,7 @@ plasticity on.
 
 | Network | Source | Legacy s (/mV) | NMDA-carrying cells | Growth adds NMDA cells | Treatment |
 |---|---|---|---|---|---|
-| Shared brain `neuralmimicry-shared-snn` | production orchestrator store on qc01: snapshot by 388aa55 and the workspace manifest's engine spec | 0.04 | all 25 types (hidden and output), ratio 0.25 | yes (growth on; newborns take laminar types) | converted at load, both snapshot and manifest; ratio 0.1643 (LTS 0.1644) |
+| Shared brain `neuralmimicry-shared-snn` | production orchestrator store on cpu-b: snapshot by 388aa55 and the workspace manifest's engine spec | 0.04 | all 25 types (hidden and output), ratio 0.25 | yes (growth on; newborns take laminar types) | converted at load, both snapshot and manifest; ratio 0.1643 (LTS 0.1644) |
 | Tenant startup template (`aarnn-startup-network` ConfigMap, swarmhpc `continuum_tenant_aarnn_startup_*`) | bare config, used only when a workspace has no snapshot | not stated; `NetworkConfig::default()` (human profile) gives 0.04 | default biology and the 25 default types | yes | converted at load from the legacy defaults: 0.1643 |
 | Fleet `nao_0` | `network_nao.json` (swarmhpc #349 pin d98e16...) | 0.06 | Pyramidal, Sensory, Interneuron, Motor, Neuromodulatory, 0.25 | yes (max 874) | converted at load: 0.1173 |
 | Fleet `celegans_0` | `network_celegans_webots.json` (pin 12731f...) | 0.02 | 23 connectome types incl. muscles, 0.25 | no (growth off in the file; 302 + I/O cap) | converted at load: 0.2203 |

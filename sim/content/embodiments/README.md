@@ -32,7 +32,7 @@ record produces rigid clusters, named IO, native assets and engine maps. Engine
 adapters own only their bodies, measurements and native force application.
 
 ```bash
-export AARNN_MUJOCO_DIR=/home/pbisaacs/Developer/mujoco-3.17.0
+export AARNN_MUJOCO_DIR=$HOME/Developer/mujoco-3.17.0
 export LD_LIBRARY_PATH="$AARNN_MUJOCO_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # Persistent native Rust viewer and existing brain/orchestrator workflow.

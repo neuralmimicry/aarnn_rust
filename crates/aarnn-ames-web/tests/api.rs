@@ -568,7 +568,7 @@ async fn ingest_validates_and_stores_atomically() {
     // backfilled by hand under its legacy id) is stored once.
     let mut typed: aarnn_fpaa_orchestrator::circuit::CircuitRecord =
         serde_json::from_value(rec.clone()).unwrap();
-    aarnn_fpaa_orchestrator::circuit::assign_global_id(&mut typed, Some("qc01_mpi0"), None);
+    aarnn_fpaa_orchestrator::circuit::assign_global_id(&mut typed, Some("cpu_b_mpi0"), None);
     assert_ne!(typed.id, "osc-c9-cab1-0000000000000001");
     let (s, v) = post_json(
         &e.router,
@@ -584,7 +584,7 @@ async fn ingest_validates_and_stores_atomically() {
     other["logged_unix_s"] = json!(1_900_000_100.0);
     let mut other: aarnn_fpaa_orchestrator::circuit::CircuitRecord =
         serde_json::from_value(other).unwrap();
-    aarnn_fpaa_orchestrator::circuit::assign_global_id(&mut other, Some("qc04_mpi0"), None);
+    aarnn_fpaa_orchestrator::circuit::assign_global_id(&mut other, Some("cpu_e_mpi0"), None);
     let (s, v) = post_json(
         &e.router,
         "/api/ames/v1/circuits",
@@ -594,7 +594,7 @@ async fn ingest_validates_and_stores_atomically() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["id"], json!(other.id));
     let (_, got) = get(&e.router, &format!("/api/ames/v1/circuits/{}", other.id)).await;
-    assert_eq!(got["origin"]["node_id"], "qc04_mpi0");
+    assert_eq!(got["origin"]["node_id"], "cpu_e_mpi0");
     // Refusals.
     let mut bad = rec.clone();
     bad["schema"] = json!(2);
@@ -741,7 +741,7 @@ async fn events_stream_says_hello() {
         post_json(
             &r,
             "/api/ames/v1/fpaa/boards/heartbeat",
-            &heartbeat("pika-sse", "crowpi2", 1),
+            &heartbeat("pika-sse", "pika-host", 1),
         )
         .await;
     });
@@ -779,7 +779,7 @@ async fn fleet_registry_demand_capacity_and_metrics() {
     let (s, v) = post_json(
         &e.router,
         "/api/ames/v1/fpaa/boards/heartbeat",
-        &heartbeat("pika-crowpi2", "crowpi2", 4),
+        &heartbeat("pika-board", "pika-host", 4),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -790,10 +790,10 @@ async fn fleet_registry_demand_capacity_and_metrics() {
     assert_eq!(v["boards"][0]["status"], "live");
     assert_eq!(v["boards"][0]["leases"].as_array().unwrap().len(), 4);
     let demand = json!({
-        "node_id": "node-a", "host": "qc03", "network_id": "brain-7",
+        "node_id": "node-a", "host": "cpu-d", "network_id": "brain-7",
         "layers_total": 6, "layers_fpaa_served": 2, "layers_wanting_fpaa_unserved": 3,
         "kernels_wanted": {"fpaa_rhythm": 5, "active_dendrite": 4},
-        "rtt_ms_to_boards": {"pika-crowpi2": 12.5}, "interval_s": 15
+        "rtt_ms_to_boards": {"pika-board": 12.5}, "interval_s": 15
     });
     let (s, v) = post_json(&e.router, "/api/ames/v1/fpaa/demand", &demand).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -812,8 +812,8 @@ async fn fleet_registry_demand_capacity_and_metrics() {
         .iter()
         .map(|h| h["host"].as_str().unwrap())
         .collect();
-    assert_eq!(hosts, vec!["crowpi2", "qc03"]);
-    assert_eq!(c["by_node"][0]["nearest_board"]["board_id"], "pika-crowpi2");
+    assert_eq!(hosts, vec!["cpu-d", "pika-host"]);
+    assert_eq!(c["by_node"][0]["nearest_board"]["board_id"], "pika-board");
     let mig = c["migration"].as_array().unwrap();
     let rhythm = mig.iter().find(|m| m["kernel"] == "fpaa_rhythm").unwrap();
     assert_eq!(rhythm["hardware"], 2);
@@ -829,8 +829,8 @@ async fn fleet_registry_demand_capacity_and_metrics() {
         .iter()
         .find(|r| r["kind"] == "add_fpaa_board")
         .expect("add board");
-    assert_eq!(add["where"], "qc03");
-    assert!(add["why"].as_str().unwrap().contains("qc03"));
+    assert_eq!(add["where"], "cpu-d");
+    assert!(add["why"].as_str().unwrap().contains("cpu-d"));
     let dec = recs
         .iter()
         .find(|r| r["kind"] == "decode_or_build_kernel")
@@ -840,26 +840,26 @@ async fn fleet_registry_demand_capacity_and_metrics() {
         .iter()
         .find(|r| r["kind"] == "dedicated_pcb")
         .expect("pcb");
-    assert_eq!(pcb["where"], "qc03");
+    assert_eq!(pcb["where"], "cpu-d");
     for k in ["kind", "where", "why", "evidence"] {
         assert!(add.get(k).is_some());
     }
     let (_, _, m) = get_raw(&e.router, "/metrics").await;
     for line in [
-        "ames_fpaa_slots_total{board=\"pika-crowpi2\",host=\"crowpi2\"} 4",
-        "ames_fpaa_slots_in_use{board=\"pika-crowpi2\",host=\"crowpi2\"} 4",
-        "ames_fpaa_board_up{board=\"pika-crowpi2\",host=\"crowpi2\"} 1",
-        "ames_fpaa_demand_unmet{node=\"node-a\",host=\"qc03\"} 3",
-        "ames_fpaa_rtt_ms{node=\"node-a\",board=\"pika-crowpi2\"} 12.5",
-        "ames_fpaa_kernel_demand{kernel=\"active_dendrite\",host=\"qc03\"} 4",
+        "ames_fpaa_slots_total{board=\"pika-board\",host=\"pika-host\"} 4",
+        "ames_fpaa_slots_in_use{board=\"pika-board\",host=\"pika-host\"} 4",
+        "ames_fpaa_board_up{board=\"pika-board\",host=\"pika-host\"} 1",
+        "ames_fpaa_demand_unmet{node=\"node-a\",host=\"cpu-d\"} 3",
+        "ames_fpaa_rtt_ms{node=\"node-a\",board=\"pika-board\"} 12.5",
+        "ames_fpaa_kernel_demand{kernel=\"active_dendrite\",host=\"cpu-d\"} 4",
         "ames_hw_migration_share{kernel=\"fpaa_rhythm\"} 0.4",
-        "ames_fpaa_recommendation{kind=\"add_fpaa_board\",where=\"qc03\"} 1",
+        "ames_fpaa_recommendation{kind=\"add_fpaa_board\",where=\"cpu-d\"} 1",
         "ames_fpaa_recommendation{kind=\"decode_or_build_kernel\",where=\"active_dendrite\"} 1",
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");
     }
     // Validation and caps.
-    let mut bad = heartbeat("pika-x", "crowpi2", 1);
+    let mut bad = heartbeat("pika-x", "pika-host", 1);
     bad["slots_in_use"] = json!(9);
     assert_eq!(
         post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &bad)
@@ -896,7 +896,7 @@ async fn fleet_registry_demand_capacity_and_metrics() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pack_or_share_before_adding_boards() {
     let e = env_with("pack", |c| c.unmet_window_s = 0.0);
-    let mut hb = heartbeat("pika-a", "qc03", 2);
+    let mut hb = heartbeat("pika-a", "cpu-d", 2);
     hb["packing_efficiency"] = json!(0.5);
     hb["resources_total"] = json!({"cabs": 16, "opamps": 32});
     hb["resources_in_use"] = json!({"cabs": 8, "opamps": 10});
@@ -908,7 +908,7 @@ async fn pack_or_share_before_adding_boards() {
     let (s, v) = post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &hb).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let demand = json!({
-        "node_id": "node-b", "host": "qc03", "layers_total": 4, "layers_fpaa_served": 0,
+        "node_id": "node-b", "host": "cpu-d", "layers_total": 4, "layers_fpaa_served": 0,
         "layers_wanting_fpaa_unserved": 2, "kernels_wanted": {"fpaa_rhythm": 2},
         "rtt_ms_to_boards": {"pika-a": 0.8}, "interval_s": 15
     });
@@ -943,7 +943,7 @@ async fn pack_or_share_before_adding_boards() {
     assert_eq!(b["boards"][0]["shared_leases"], 1);
     let (_, _, m) = get_raw(&e.router, "/metrics").await;
     for line in [
-        "ames_fpaa_packing_efficiency{board=\"pika-a\",host=\"qc03\"} 0.5",
+        "ames_fpaa_packing_efficiency{board=\"pika-a\",host=\"cpu-d\"} 0.5",
         "ames_fpaa_circuit_consumers{board=\"pika-a\",circuit=\"chip0-cab1-fpaa_rhythm\"} 2",
         "ames_fpaa_circuit_consumers{board=\"pika-a\",circuit=\"chip1-cab1-fpaa_rhythm\"} 1",
         "ames_fpaa_recommendation{kind=\"pack_or_share\",where=\"pika-a\"} 1",
@@ -952,7 +952,7 @@ async fn pack_or_share_before_adding_boards() {
     }
     // Fully packed, nothing shareable for this kernel (consumers as a map):
     // now a board is recommended at the node's host.
-    let mut full = heartbeat("pika-a", "qc03", 4);
+    let mut full = heartbeat("pika-a", "cpu-d", 4);
     full["packing_efficiency"] = json!(0.95);
     full["consumers"] = json!({"chip0-cab1-active_dendrite": ["node-z"]});
     assert_eq!(
@@ -971,10 +971,10 @@ async fn pack_or_share_before_adding_boards() {
         .iter()
         .find(|r| r["kind"] == "add_fpaa_board")
         .expect("add board");
-    assert_eq!(add["where"], "qc03");
+    assert_eq!(add["where"], "cpu-d");
     assert!(add["why"].as_str().unwrap().contains("packed"));
     // Invalid packing fields are refused.
-    let mut bad = heartbeat("pika-b", "qc03", 1);
+    let mut bad = heartbeat("pika-b", "cpu-d", 1);
     bad["packing_efficiency"] = json!(1.4);
     assert_eq!(
         post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &bad)
@@ -982,7 +982,7 @@ async fn pack_or_share_before_adding_boards() {
             .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    let mut bad = heartbeat("pika-b", "qc03", 1);
+    let mut bad = heartbeat("pika-b", "cpu-d", 1);
     bad["circuits"] = json!([{"chip": 0, "cab": 1, "kernel": "Bad Kernel", "consumers": 1}]);
     assert_eq!(
         post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &bad)
@@ -995,11 +995,11 @@ async fn pack_or_share_before_adding_boards() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unmet_demand_must_persist_before_a_board_is_recommended() {
     let e = env_with("window", |c| c.unmet_window_s = 3600.0);
-    let mut full = heartbeat("pika-a", "qc03", 4);
+    let mut full = heartbeat("pika-a", "cpu-d", 4);
     full["packing_efficiency"] = json!(1.0);
     post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &full).await;
     let demand = json!({
-        "node_id": "node-b", "host": "qc03", "layers_total": 4, "layers_fpaa_served": 0,
+        "node_id": "node-b", "host": "cpu-d", "layers_total": 4, "layers_fpaa_served": 0,
         "layers_wanting_fpaa_unserved": 2, "rtt_ms_to_boards": {"pika-a": 0.8}, "interval_s": 15
     });
     post_json(&e.router, "/api/ames/v1/fpaa/demand", &demand).await;
@@ -1018,11 +1018,11 @@ async fn unmet_demand_must_persist_before_a_board_is_recommended() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn demand_for_kernels_without_hardware_does_not_buy_boards() {
     let e = env_with("nohw", |c| c.unmet_window_s = 0.0);
-    let mut full = heartbeat("pika-a", "qc03", 4);
+    let mut full = heartbeat("pika-a", "cpu-d", 4);
     full["packing_efficiency"] = json!(1.0);
     post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &full).await;
     let demand = json!({
-        "node_id": "node-b", "host": "qc03", "layers_total": 4, "layers_fpaa_served": 0,
+        "node_id": "node-b", "host": "cpu-d", "layers_total": 4, "layers_fpaa_served": 0,
         "layers_wanting_fpaa_unserved": 2, "kernels_wanted": {"active_dendrite": 2},
         "rtt_ms_to_boards": {"pika-a": 0.8}, "interval_s": 15
     });
@@ -1137,7 +1137,7 @@ async fn service_access_gates_observe_and_use() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_eq!(v["error"], "login_required");
     assert_eq!(v["login_url"], "https://neuralmimicry.ai/login");
-    let hb = heartbeat("pika-auth", "crowpi2", 0);
+    let hb = heartbeat("pika-auth", "pika-host", 0);
     // observe: GET yes, POST no.
     assert_eq!(
         with_bearer(r, "GET", "/api/ames/v1/circuits", "observer", None).await,
@@ -1282,16 +1282,16 @@ async fn several_networks_on_one_node_are_all_counted() {
     let (s, v) = post_json(
         &e.router,
         "/api/ames/v1/fpaa/boards/heartbeat",
-        &heartbeat("pika-crowpi2", "crowpi2", 4),
+        &heartbeat("pika-board", "pika-host", 4),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     for (network, unmet, wanted, rtt) in [("brain-a", 1, 2, 3.5), ("brain-b", 2, 3, 2.5)] {
         let demand = json!({
-            "node_id": "native-qc01", "host": "qc01", "network_id": network,
+            "node_id": "native-cpu-b", "host": "cpu-b", "network_id": network,
             "layers_total": 4, "layers_fpaa_served": 0, "layers_wanting_fpaa_unserved": unmet,
             "kernels_wanted": {"fpaa_rhythm": unmet, "active_dendrite": wanted},
-            "rtt_ms_to_boards": {"pika-crowpi2": rtt}, "interval_s": 15
+            "rtt_ms_to_boards": {"pika-board": rtt}, "interval_s": 15
         });
         let (s, v) = post_json(&e.router, "/api/ames/v1/fpaa/demand", &demand).await;
         assert_eq!(s, StatusCode::OK, "{v}");
@@ -1300,15 +1300,15 @@ async fn several_networks_on_one_node_are_all_counted() {
     assert_eq!(c["demand_unmet"], 3, "both networks count: {c}");
     let nodes = c["by_node"].as_array().unwrap();
     assert_eq!(nodes.len(), 2, "one entry per network");
-    let qc01 = c["by_host"]
+    let cpu_b = c["by_host"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|h| h["host"] == "qc01")
+        .find(|h| h["host"] == "cpu-b")
         .unwrap();
-    assert_eq!(qc01["nodes_live"], 1, "one node");
-    assert_eq!(qc01["demand_unmet"], 3);
-    assert_eq!(qc01["kernel_demand"]["active_dendrite"], 5);
+    assert_eq!(cpu_b["nodes_live"], 1, "one node");
+    assert_eq!(cpu_b["demand_unmet"], 3);
+    assert_eq!(cpu_b["kernel_demand"]["active_dendrite"], 5);
     let (_, _, m) = get_raw(&e.router, "/metrics").await;
     let unmet: Vec<&str> = m
         .lines()
@@ -1316,7 +1316,7 @@ async fn several_networks_on_one_node_are_all_counted() {
         .collect();
     assert_eq!(
         unmet,
-        vec!["ames_fpaa_demand_unmet{node=\"native-qc01\",host=\"qc01\"} 3"],
+        vec!["ames_fpaa_demand_unmet{node=\"native-cpu-b\",host=\"cpu-b\"} 3"],
         "one series per node"
     );
     let rtt: Vec<&str> = m
@@ -1325,18 +1325,18 @@ async fn several_networks_on_one_node_are_all_counted() {
         .collect();
     assert_eq!(
         rtt,
-        vec!["ames_fpaa_rtt_ms{node=\"native-qc01\",board=\"pika-crowpi2\"} 2.5"],
+        vec!["ames_fpaa_rtt_ms{node=\"native-cpu-b\",board=\"pika-board\"} 2.5"],
         "one series per node and board, the lowest"
     );
     assert!(
-        m.contains("ames_fpaa_kernel_demand{kernel=\"active_dendrite\",host=\"qc01\"} 5"),
+        m.contains("ames_fpaa_kernel_demand{kernel=\"active_dendrite\",host=\"cpu-b\"} 5"),
         "{m}"
     );
     // A newer report for one network replaces only that network's entry.
     let again = json!({
-        "node_id": "native-qc01", "host": "qc01", "network_id": "brain-a",
+        "node_id": "native-cpu-b", "host": "cpu-b", "network_id": "brain-a",
         "layers_total": 4, "layers_fpaa_served": 0, "layers_wanting_fpaa_unserved": 0,
-        "kernels_wanted": {}, "rtt_ms_to_boards": {"pika-crowpi2": 3.0}, "interval_s": 15
+        "kernels_wanted": {}, "rtt_ms_to_boards": {"pika-board": 3.0}, "interval_s": 15
     });
     let (s, _) = post_json(&e.router, "/api/ames/v1/fpaa/demand", &again).await;
     assert_eq!(s, StatusCode::OK);

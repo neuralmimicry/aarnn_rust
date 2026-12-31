@@ -644,8 +644,8 @@ mod tests {
         line.split_whitespace().map(str::to_string).collect()
     }
 
-    // sm00, 16 Dec 2026: two Gail servers, the AARNN node, 2742 MiB free.
-    fn sm00(util: u32) -> Inventory {
+    // gpu-a, 16 Dec 2026: two Gail servers, the AARNN node, 2742 MiB free.
+    fn gpu_a(util: u32) -> Inventory {
         Inventory {
             gpus: vec![Gpu {
                 vendor: Vendor::Nvidia,
@@ -663,7 +663,7 @@ mod tests {
                 ComputeApp {
                     gpu_uuid: UUID.into(),
                     pid: 3349448,
-                    process_name: "/opt/llama.cpp/build-sm00/bin/llama-server".into(),
+                    process_name: "/opt/llama.cpp/build-gpu-a/bin/llama-server".into(),
                     used_mib: Some(5452),
                 },
                 ComputeApp {
@@ -675,7 +675,7 @@ mod tests {
                 ComputeApp {
                     gpu_uuid: UUID.into(),
                     pid: 3155429,
-                    process_name: "/opt/llama.cpp/build-sm00/bin/llama-server".into(),
+                    process_name: "/opt/llama.cpp/build-gpu-a/bin/llama-server".into(),
                     used_mib: Some(3354),
                 },
             ],
@@ -686,12 +686,12 @@ mod tests {
         }
     }
 
-    const SM00_QWEN: &str = "/opt/llama.cpp/build-sm00/bin/llama-server --model /m --port 18080 --ctx-size 16384 --n-gpu-layers 999 --split-mode none";
-    const N1SDP_FIT: &str = "/opt/llama.cpp/bin/llama-server --model /m --fit --fit-target 1536";
+    const GPU_A_QWEN: &str = "/opt/llama.cpp/build-gpu-a/bin/llama-server --model /m --port 18080 --ctx-size 16384 --n-gpu-layers 999 --split-mode none";
+    const LLM_HOST_FIT: &str = "/opt/llama.cpp/bin/llama-server --model /m --fit --fit-target 1536";
 
-    fn sm00_cmdlines(pid: u32) -> Option<Vec<String>> {
+    fn gpu_a_cmdlines(pid: u32) -> Option<Vec<String>> {
         match pid {
-            3349448 | 3155429 => Some(args(SM00_QWEN)),
+            3349448 | 3155429 => Some(args(GPU_A_QWEN)),
             621043 => Some(args("/usr/bin/aarnn_rust --node")),
             _ => None,
         }
@@ -710,16 +710,16 @@ mod tests {
         state_error: Option<String>,
     }
 
-    const SM00_GAIL_MIB: u64 = 5452 + 3354;
+    const GPU_A_GAIL_MIB: u64 = 5452 + 3354;
 
     impl Case {
         fn new(inventory: Inventory) -> Self {
             Self {
                 inventory,
-                // A configured host: sm00's floor is its Gail servers' size
+                // A configured host: gpu-a's floor is its Gail servers' size
                 // (5452 + 3354 MiB). The unset floor has its own test.
                 config: Config {
-                    gail_floor_mib: Some(SM00_GAIL_MIB),
+                    gail_floor_mib: Some(GPU_A_GAIL_MIB),
                     ..Config::default()
                 },
                 status: ConfigStatus::Defaults {
@@ -727,7 +727,7 @@ mod tests {
                 },
                 leases: Vec::new(),
                 seen: BTreeMap::new(),
-                cmdline: sm00_cmdlines,
+                cmdline: gpu_a_cmdlines,
                 holder_sm: None,
                 foreign: false,
                 requests: Vec::new(),
@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn spare_vram_beyond_gail_and_the_margin_is_handed_out() {
-        let decision = Case::new(sm00(10)).decide("webots", 1024, None);
+        let decision = Case::new(gpu_a(10)).decide("webots", 1024, None);
         assert_eq!(decision.exit_code(), 0, "{}", decision.reason);
         assert_eq!(
             decision.line(),
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn more_than_the_spare_vram_is_refused_with_the_arithmetic() {
-        let decision = Case::new(sm00(10)).decide("webots", 2000, None);
+        let decision = Case::new(gpu_a(10)).decide("webots", 2000, None);
         assert_eq!(decision.exit_code(), 3);
         assert!(
             decision.reason.contains("needs 2000 MiB, spare 1718 MiB"),
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn a_busy_gpu_is_not_spare() {
-        let decision = Case::new(sm00(90)).decide("aarnn", 64, None);
+        let decision = Case::new(gpu_a(90)).decide("aarnn", 64, None);
         assert_eq!(decision.exit_code(), 3);
         assert!(
             decision.reason.contains("utilisation 90%"),
@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn a_holder_rechecking_discounts_its_own_vram_and_load() {
-        let mut case = Case::new(sm00(85));
+        let mut case = Case::new(gpu_a(85));
         case.holder_sm = Some(20);
         // The AARNN node (pid 621043) leased 512 MiB and holds 136 already.
         case.leases.push(Lease {
@@ -831,10 +831,10 @@ mod tests {
 
     #[test]
     fn a_fit_server_blocks_unless_allowed() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.cmdline = |pid| match pid {
-            3349448 => Some(args(N1SDP_FIT)),
-            _ => sm00_cmdlines(pid),
+            3349448 => Some(args(LLM_HOST_FIT)),
+            _ => gpu_a_cmdlines(pid),
         };
         let decision = case.decide("webots", 64, None);
         assert_eq!(decision.exit_code(), 3);
@@ -852,7 +852,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_llama_server_command_line_blocks() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.cmdline = |_| None;
         let decision = case.decide("webots", 64, None);
         assert_eq!(decision.exit_code(), 3);
@@ -865,8 +865,8 @@ mod tests {
 
     #[test]
     fn fit_detection_follows_llama_cpp_arguments() {
-        assert!(!uses_fit(&args(SM00_QWEN)));
-        assert!(uses_fit(&args(N1SDP_FIT)));
+        assert!(!uses_fit(&args(GPU_A_QWEN)));
+        assert!(uses_fit(&args(LLM_HOST_FIT)));
         assert!(uses_fit(&args("llama-server -fit on -ngl 99 -c 4096")));
         assert!(uses_fit(&args("llama-server --fit=on -ngl 99 -c 4096")));
         assert!(!uses_fit(&args("llama-server --fit off -m x")));
@@ -884,13 +884,13 @@ mod tests {
 
     #[test]
     fn gail_planned_vram_and_restarting_servers_are_reserved() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.config.gail_reserve_mib = 1000;
         let decision = case.decide("webots", 1000, None);
         assert_eq!(decision.exit_code(), 3, "{}", decision.reason);
         assert_eq!(decision.gpus[0].spare_mib, 2742 - 1024 - 1000);
         // One server is restarting: its 3354 MiB looks free but stays Gail's.
-        let mut inventory = sm00(10);
+        let mut inventory = gpu_a(10);
         inventory.apps.retain(|a| a.pid != 3155429);
         inventory.gpus[0].memory_free_mib = Some(2742 + 3354);
         let mut case = Case::new(inventory);
@@ -909,7 +909,7 @@ mod tests {
 
     #[test]
     fn other_leases_reserve_their_unallocated_vram() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.leases.push(Lease {
             purpose: "webots".into(),
             pid: 4242,
@@ -940,7 +940,7 @@ mod tests {
 
     #[test]
     fn deny_list_and_bad_configuration_block() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.config.deny = vec!["webots".into()];
         assert_eq!(case.decide("webots", 64, None).exit_code(), 3);
         assert_eq!(case.decide("aarnn", 64, None).exit_code(), 0);
@@ -960,7 +960,7 @@ mod tests {
 
     #[test]
     fn a_driver_mismatch_is_not_spare_rather_than_no_gpu() {
-        let mut inventory = sm00(0);
+        let mut inventory = gpu_a(0);
         inventory.gpus[0].memory_free_mib = None;
         inventory.smi_error = Some("nvidia-smi exited with status 18: Failed to initialize NVML: Driver/library version mismatch".into());
         inventory.apps.clear();
@@ -976,7 +976,7 @@ mod tests {
     #[test]
     fn an_unidentifiable_compute_process_blocks() {
         // nvidia-smi names a pid it cannot see "[Not Found]"; no proc entry.
-        let mut inventory = sm00(10);
+        let mut inventory = gpu_a(10);
         inventory.apps.push(ComputeApp {
             gpu_uuid: UUID.into(),
             pid: 4242,
@@ -998,7 +998,7 @@ mod tests {
 
     #[test]
     fn a_gail_server_named_as_holder_gets_no_credit() {
-        let case = Case::new(sm00(10));
+        let case = Case::new(gpu_a(10));
         let honest = case.decide("webots", 6000, None);
         let claimed = case.decide("webots", 6000, Some(3349448));
         assert_eq!(claimed.gpus[0].holder_credit_mib, 0);
@@ -1011,7 +1011,7 @@ mod tests {
         let rows = crate::smi::parse_compute_apps("GPU-x, [N/A], 5452, llama-server\n");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].pid, 0);
-        let mut inventory = sm00(10);
+        let mut inventory = gpu_a(10);
         inventory.apps.push(ComputeApp {
             gpu_uuid: UUID.into(),
             pid: 0,
@@ -1029,7 +1029,7 @@ mod tests {
 
     #[test]
     fn remembered_gail_vram_is_capped_at_the_gpu_size() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.seen.insert(
             UUID.into(),
             GailSeen {
@@ -1048,7 +1048,7 @@ mod tests {
 
     #[test]
     fn inside_a_container_nothing_is_spare() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.foreign = true;
         let decision = case.decide("aarnn", 512, None);
         assert_eq!(decision.outcome, Outcome::NotSpare);
@@ -1057,14 +1057,14 @@ mod tests {
 
     #[test]
     fn a_need_beyond_i64_is_not_spare() {
-        let case = Case::new(sm00(10));
+        let case = Case::new(gpu_a(10));
         let decision = case.decide("aarnn", u64::MAX, None);
         assert_eq!(decision.outcome, Outcome::NotSpare);
     }
 
     #[test]
     fn the_gpu_with_most_spare_vram_wins() {
-        let mut inventory = sm00(10);
+        let mut inventory = gpu_a(10);
         let mut second = inventory.gpus[0].clone();
         second.index = 1;
         second.uuid = "GPU-second".into();
@@ -1076,7 +1076,7 @@ mod tests {
         let case = |inventory: Inventory| {
             let mut case = Case::new(inventory);
             case.config.gail_floor_mib_by_gpu =
-                BTreeMap::from([(UUID.to_string(), SM00_GAIL_MIB), ("1".to_string(), 0)]);
+                BTreeMap::from([(UUID.to_string(), GPU_A_GAIL_MIB), ("1".to_string(), 0)]);
             case
         };
         let decision = case(inventory.clone()).decide("aarnn", 512, None);
@@ -1103,7 +1103,7 @@ mod tests {
     // Review finding 1: a lease's MiB is written by any local user.
     #[test]
     fn a_lease_claiming_more_than_the_gpu_cannot_create_spare_vram() {
-        let mut inventory = sm00(10);
+        let mut inventory = gpu_a(10);
         inventory.apps.push(ComputeApp {
             gpu_uuid: UUID.into(),
             pid: 4242,
@@ -1130,14 +1130,14 @@ mod tests {
 
     fn rotating_gpu(gail_mib: Option<u64>) -> Inventory {
         // A 12 GB GPU; Gail's only server is restarting (or holds gail_mib).
-        let mut inventory = sm00(5);
+        let mut inventory = gpu_a(5);
         inventory.apps.clear();
         let used = gail_mib.unwrap_or(0);
         if let Some(mib) = gail_mib {
             inventory.apps.push(ComputeApp {
                 gpu_uuid: UUID.into(),
                 pid: 3349448,
-                process_name: "/opt/llama.cpp/build-sm00/bin/llama-server".into(),
+                process_name: "/opt/llama.cpp/build-gpu-a/bin/llama-server".into(),
                 used_mib: Some(mib),
             });
         }
@@ -1183,7 +1183,7 @@ mod tests {
         inventory.gpus[0].memory_free_mib = Some(4288);
         let mut case = Case::new(inventory);
         case.cmdline = |pid| match pid {
-            3349448 => Some(args(SM00_QWEN)),
+            3349448 => Some(args(GPU_A_QWEN)),
             4242 => Some(args("/usr/bin/aarnn_rust --node")),
             _ => None,
         };
@@ -1311,7 +1311,7 @@ mod tests {
     // nvidia-smi lists none of the host's processes.
     #[test]
     fn vram_that_no_listed_process_holds_blocks() {
-        let mut inventory = sm00(10);
+        let mut inventory = gpu_a(10);
         inventory.apps.clear();
         let decision = Case::new(inventory).decide("aarnn", 64, None);
         assert_eq!(decision.outcome, Outcome::NotSpare);
@@ -1322,9 +1322,9 @@ mod tests {
             "{}",
             decision.reason
         );
-        // sm00 as captured: 226 MiB are the driver's own.
+        // gpu-a as captured: 226 MiB are the driver's own.
         assert_eq!(
-            Case::new(sm00(10)).decide("aarnn", 64, None).outcome,
+            Case::new(gpu_a(10)).decide("aarnn", 64, None).outcome,
             Outcome::Spare
         );
     }
@@ -1332,7 +1332,7 @@ mod tests {
     // Review finding 3 (policy side): an unusable lease directory blocks.
     #[test]
     fn an_unusable_lease_directory_blocks() {
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.state_error = Some("/run/nm-gpu: No such file or directory".into());
         let decision = case.decide("aarnn", 64, None);
         assert_eq!(decision.outcome, Outcome::NotSpare);
@@ -1392,7 +1392,7 @@ mod tests {
     fn a_zero_floor_where_gail_runs_blocks() {
         const REASON: &str = "gail_floor_mib is 0 but Gail runs on this GPU; set its model size";
         // Gail resident.
-        let mut case = Case::new(sm00(10));
+        let mut case = Case::new(gpu_a(10));
         case.config.gail_floor_mib = Some(0);
         let decision = case.decide("aarnn", 64, None);
         assert_eq!(decision.outcome, Outcome::NotSpare);
@@ -1419,8 +1419,8 @@ mod tests {
         case.seen.clear();
         assert_eq!(case.decide("aarnn", 64, None).outcome, Outcome::Spare);
         // A real floor where Gail runs.
-        let mut case = Case::new(sm00(10));
-        case.config.gail_floor_mib = Some(SM00_GAIL_MIB);
+        let mut case = Case::new(gpu_a(10));
+        case.config.gail_floor_mib = Some(GPU_A_GAIL_MIB);
         let decision = case.decide("aarnn", 64, None);
         assert!(!decision.reason.contains(REASON), "{}", decision.reason);
         assert_eq!(decision.outcome, Outcome::Spare, "{}", decision.reason);
@@ -1470,7 +1470,7 @@ mod tests {
         inventory.gpus[0].memory_free_mib = Some(4288);
         let mut case = Case::new(inventory);
         case.cmdline = |pid| match pid {
-            3349448 => Some(args(SM00_QWEN)),
+            3349448 => Some(args(GPU_A_QWEN)),
             _ => Some(args("/usr/bin/x")),
         };
         let decision = case.decide("x", 4000, Some(4242));
@@ -1492,7 +1492,7 @@ mod tests {
     // Round 2, item 4: graphics users made the GPU "not spare".
     #[test]
     fn graphics_processes_with_reported_memory_are_accounted() {
-        let mut inventory = sm00(10);
+        let mut inventory = gpu_a(10);
         // Webots renders with 1500 MiB (not a compute process).
         inventory.gpus[0].memory_used_mib = Some(9168 + 1500);
         inventory.gpus[0].memory_free_mib = Some(2742 - 1500);

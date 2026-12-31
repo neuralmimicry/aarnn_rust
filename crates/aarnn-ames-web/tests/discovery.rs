@@ -119,7 +119,7 @@ async fn the_loop_queues_runs_ranks_promotes_and_asks_for_approval() {
 
     // A node wants short-term plasticity on hardware.
     let report: DemandReport = serde_json::from_value(json!({
-        "node_id": "node-a", "host": "qc01", "interval_s": 30.0,
+        "node_id": "node-a", "host": "cpu-b", "interval_s": 30.0,
         "layers_total": 4, "layers_wanting_fpaa_unserved": 2,
         "kernels_wanted": {"short_term_plasticity": 6},
     }))

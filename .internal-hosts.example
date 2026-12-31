@@ -1,0 +1,5 @@
+# Site host-name patterns for scripts/qa/check_internal_hosts.py: copy to .internal-hosts
+# (untracked) and list your own hosts, one extended regular expression per line (case is
+# ignored). Private addresses and home paths are built in. Examples:
+\bbuildhost[0-9]+\b
+\bgpu-node-[a-z]+\b

@@ -1,1 +1,1 @@
-[{"network_id": "hexapod", "network_path": "/home/pbisaacs/aarnn-cluster-test/multinet/nets/network_hexapod.json"}]
+[{"network_id": "hexapod", "network_path": "@MULTINET_BASE@/nets/network_hexapod.json"}]

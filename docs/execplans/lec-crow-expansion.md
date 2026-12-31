@@ -38,7 +38,7 @@ No purchase, vendor contact, gated asset retrieval through an account, hardware 
 
 ## Repository orientation
 
-Workspace `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`, initial HEAD `a02c9c43089b5cb488094b50124d034ae51b4ca3`, branch `codex/lec-crow-expansion-20261023`. Initial dirty state contained only the two supplied untracked input packs. Neither is edited. Existing networks are untouched. `cargo metadata --no-deps --format-version 1` established the existing workspace; no second workspace was created. Discovery covered workspace manifests, contributing/generated-file guidance, CI, deployment/mobile/signing files, ADRs and phase plans. No narrower simulator/script instructions were found.
+Workspace `~/Developer/neuralmimicry/aarnn_rust`, initial HEAD `a02c9c43089b5cb488094b50124d034ae51b4ca3`, branch `codex/lec-crow-expansion-20261023`. Initial dirty state contained only the two supplied untracked input packs. Neither is edited. Existing networks are untouched. `cargo metadata --no-deps --format-version 1` established the existing workspace; no second workspace was created. Discovery covered workspace manifests, contributing/generated-file guidance, CI, deployment/mobile/signing files, ADRs and phase plans. No narrower simulator/script instructions were found.
 
 Canonical paths:
 
@@ -173,7 +173,7 @@ Authoritative commands are catalogued by xtask: `lec-crow`, `lec-crow-mujoco`, `
 
 Native environment:
 
-    export AARNN_MUJOCO_DIR=/home/pbisaacs/Developer/mujoco-3.17.0
+    export AARNN_MUJOCO_DIR=$HOME/Developer/mujoco-3.17.0
     export LD_LIBRARY_PATH="$AARNN_MUJOCO_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     cargo test --locked -p aarnn-aer-legacy -p aarnn-embodiment -p aarnn-mujoco --features aarnn-mujoco/service
     cargo xtask qa run --suite lec-crow-rust-service

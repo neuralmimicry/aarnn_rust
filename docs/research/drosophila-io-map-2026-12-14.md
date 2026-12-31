@@ -345,7 +345,7 @@ World: soak WorldInfo (basicTimeStep 8, ENU, gravity 9.81, the three soak Contac
 Physics is deterministic: identical worlds give identical contacts/height/tilt/path, so behaviour
 comparisons are exact. Baseline repeated 4x (start x2, middle, end): medians 51.8 / 51.9 / 50.6 / 48.5 ms
 (mean 50.7 ms, about 7% drift from laptop thermals; differences under about 5% are noise).
-Laptop baseline 50.7 ms is about 2.1x faster than the soak's amd64 worker (about 107 ms) and 2.5x faster than qc03 (about 129 ms).
+Laptop baseline 50.7 ms is about 2.1x faster than the soak's amd64 worker (about 107 ms) and 2.5x faster than cpu-d (about 129 ms).
 
 ### Main table
 
@@ -397,7 +397,7 @@ Per the PROTO controllerArgs and `config_drosophila_banc_webots.io_alignment.jso
   output-motor maxTorque (all within +-3%) do not help. The fly averages only about 3 contact points, and
   stiffness does not change how many rows the dense LCP has.
 - **basicTimeStep 16** (biological-cadence change, needs owner approval) gives 1.9x (26-27 ms on the laptop, so
-  about 55-57 ms on the soak amd64 host, about 66 ms on qc03). It also changes behaviour: contacts 5.4 vs 3.2,
+  about 55-57 ms on the soak amd64 host, about 66 ms on cpu-d). It also changes behaviour: contacts 5.4 vs 3.2,
   maximum 27, and the gait slides about 2.7x further (path 672 vs 246 mm).
 - **Real time (<=32 ms at 2 CPUs) for one fly:** no allowed change reaches it on the soak hosts. The best allowed
   result at 8 ms is about 50 ms on the laptop, about 106 ms on amd64. basicTimeStep 16 reaches real time on this laptop only,

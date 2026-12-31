@@ -350,7 +350,7 @@ pub struct EngineCapabilities {
     pub parallel_runs: u32,
     /// Cores each run's step uses.
     pub cores_per_run: u32,
-    /// Node class for cost accounting (e.g. `qc`, `sm`, `laptop`).
+    /// Node class for cost accounting (e.g. `cpu`, `gpu`, `laptop`).
     pub node_class: String,
 }
 

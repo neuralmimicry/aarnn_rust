@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Path globs (fnmatch, matched against the repository-relative path) that
+# scripts/qa/check_internal_hosts.py skips: vendored upstream code, and third-party
+# assets whose generated metadata names the vendor's own build paths.
+third_party/*
+aarnn-lec-crow-agent-pack/assets/galbot-g1-golf/usd/*
+.agent/robot-expansion/assets/galbot-g1-golf/usd/*

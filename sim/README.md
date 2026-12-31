@@ -158,7 +158,7 @@ two modules:
 **Build (verified against UE 5.8):**
 
 ```bash
-ENGINE=/path/to/UnrealEngine/Engine   # this machine: /home/pbisaacs/Developer/Engine
+ENGINE=/path/to/UnrealEngine/Engine   # this machine: ~/Developer/Engine
 "$ENGINE/Build/BatchFiles/Linux/Build.sh" \
     NeuralMimicrySimEditor Linux Development \
     -Project="$(pwd)/sim/unreal/NeuralMimicrySim.uproject" -WaitMutex

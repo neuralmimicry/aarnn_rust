@@ -14,7 +14,7 @@ uid="$(id -u)"
 # limit (REQ-CI-001).
 job_identity="${GITHUB_JOB:-job}-${BASHPID}"
 job_key="$(printf '%s' "${job_identity}" | sha256sum | cut -c1-12)"
-# /tmp is a size-limited tmpfs on sm00. Container layers for the three
+# /tmp is a size-limited tmpfs on gpu-a. Container layers for the three
 # manifest jobs can remain resident long enough to exhaust it before the
 # latest-alias promotion starts. Keep Podman's runroot below 50 characters,
 # but put its potentially multi-gigabyte graphroot on the disk-backed volume.

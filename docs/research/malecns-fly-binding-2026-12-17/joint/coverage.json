@@ -1,5 +1,5 @@
 {
-  "circuit": "/home/srv-archive/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1/circuit_config.json",
+  "circuit": "<archive>/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1/circuit_config.json",
   "files": {
     "binding": "OUT/joint/binding.json",
     "circuit_config": "OUT/joint/circuit_config.json",

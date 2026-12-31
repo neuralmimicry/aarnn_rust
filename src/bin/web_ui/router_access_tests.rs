@@ -1982,11 +1982,11 @@ fn trusted_proxies_parse_and_match() {
     let none = TrustedProxies::parse(Some("none")).unwrap();
     assert!(!none.contains("127.0.0.1".parse().unwrap()));
 
-    let listed = TrustedProxies::parse(Some("10.42.0.0/16, 192.168.1.5,fd00::/8")).unwrap();
+    let listed = TrustedProxies::parse(Some("10.42.0.0/16, 192.0.2.5,fd00::/8")).unwrap();
     assert!(listed.contains("10.42.7.9".parse().unwrap()));
     assert!(!listed.contains("10.43.0.1".parse().unwrap()));
-    assert!(listed.contains("192.168.1.5".parse().unwrap()));
-    assert!(!listed.contains("192.168.1.6".parse().unwrap()));
+    assert!(listed.contains("192.0.2.5".parse().unwrap()));
+    assert!(!listed.contains("192.0.2.6".parse().unwrap()));
     assert!(listed.contains("fd12::1".parse().unwrap()));
     assert!(!listed.contains("127.0.0.1".parse().unwrap()));
 
@@ -2001,7 +2001,7 @@ fn listen_loopback_detection() {
     assert!(listen_is_loopback("[::1]:8080"));
     assert!(listen_is_loopback("localhost:8080"));
     assert!(!listen_is_loopback("0.0.0.0:8080"));
-    assert!(!listen_is_loopback("192.168.1.5:8080"));
+    assert!(!listen_is_loopback("192.0.2.5:8080"));
 }
 
 /// A request body of `total` bytes that counts how much of it the server

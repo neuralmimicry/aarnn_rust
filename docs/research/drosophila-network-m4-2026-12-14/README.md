@@ -49,7 +49,7 @@ Surprises (M4) and in M3's D50.
 
 ## Regenerate
 
-Connectome files (copied read-only from the qc01 archive):
+Connectome files (copied read-only from the cpu-b archive):
 `~/.cache/aarnn-assets/connectomes/banc_v888/` and
 `~/.cache/aarnn-assets/connectomes/male_cns_v1.0/` (see each `SOURCE.md`).
 

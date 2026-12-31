@@ -133,7 +133,7 @@ loads). **The floor is required.** A detected GPU is not spare until
 `gail_floor_mib` is set, including when the policy file is missing (reason
 `gail_floor_mib not configured; set 0 explicitly on hosts without Gail`). Set
 it to the VRAM Gail's largest model needs on every GPU host that runs Gail
-(sm00, sm01, n1sdp) and to an explicit `0` on GPU hosts without Gail; the
+(gpu-a, gpu-b, llm-host) and to an explicit `0` on GPU hosts without Gail; the
 swarmhpc role writes it. A floor of `0` on a GPU where Gail runs or ran in
 the last `gail_memory_secs` makes it not spare (`gail_floor_mib is 0 but
 Gail runs on this GPU; set its model size`), so a template default such as
@@ -496,9 +496,9 @@ k3s, Kubernetes service-link variables are detected automatically inside pods;
 outside Kubernetes, configure workers explicitly:
 
 ```bash
-NM_ORCHESTRATOR_ADDRS=http://192.168.1.61:50051
-NM_ADVERTISE_ADDR=192.168.1.60:50051
-NM_NODE_ID=native-qc00
+NM_ORCHESTRATOR_ADDRS=http://192.0.2.61:50051
+NM_ADVERTISE_ADDR=192.0.2.60:50051
+NM_NODE_ID=native-cpu-a
 NM_PRELOAD_NODE_NETWORK=0
 ```
 

@@ -8002,7 +8002,7 @@ mod orchestrator_endpoint_tests {
     use super::explicit_or_autodetected_endpoints;
     use crate::distributed::discovered_orchestrator_admissible;
 
-    const ESTATE: &str = "http://192.168.1.65:50051";
+    const ESTATE: &str = "http://192.0.2.65:50051";
 
     #[test]
     fn an_explicit_orchestrator_excludes_the_autodetected_one() {

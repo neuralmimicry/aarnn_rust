@@ -413,8 +413,8 @@ mod tests {
     fn the_audit_logs_once_per_peer_and_action_every_ten_minutes_and_counts_all() {
         let auth = ControlAuth::default();
         let start = Instant::now();
-        let peer = |port| Some(SocketAddr::from(([192, 168, 1, 30], port)));
-        let other = Some(SocketAddr::from(([192, 168, 1, 31], 5000)));
+        let peer = |port| Some(SocketAddr::from(([192, 0, 2, 30], port)));
+        let other = Some(SocketAddr::from(([192, 0, 2, 31], 5000)));
         let record = |action, verdict, peer, node_id, now, now_ms| {
             auth.record(action, verdict, peer, node_id, now, now_ms)
         };
@@ -428,7 +428,7 @@ mod tests {
                 "stop",
                 Verdict::Missing,
                 peer(40001),
-                Some("qc02"),
+                Some("cpu-c"),
                 start,
                 2
             ),
@@ -473,7 +473,7 @@ mod tests {
             .map(|(_, _, count)| count.clone())
             .unwrap();
         assert_eq!(stop_missing.count, 4);
-        assert_eq!(stop_missing.last_peer, "192.168.1.30:40004");
+        assert_eq!(stop_missing.last_peer, "192.0.2.30:40004");
         assert_eq!(stop_missing.last_seen_ms, 6);
         assert_eq!(counts.len(), 3, "{counts:?}");
         let text = auth.prometheus_text();

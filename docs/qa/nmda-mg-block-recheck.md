@@ -109,7 +109,7 @@ not be run, the verdict is "A PASS, B/C not run".
 Made after two legacy-only timing runs (input seed 99, not one of the test
 seeds) and before any mg_block run. The pass criteria do not change.
 
-- **Compute moved.** The plan was Slurm on qc00. qc00 became unreachable a few
+- **Compute moved.** The plan was Slurm on cpu-a. cpu-a became unreachable a few
   minutes into the build job, so everything runs on the laptop, one heavy
   process at a time (12 GB scope cap).
 - **Morphology scheduling: asynchronous**, `NM_MORPHO_ASYNC=1`, not 0. The
@@ -155,7 +155,7 @@ verdict uses stage 1 only, with the criteria above unchanged.
 ### Check A: production shared brain, stage 1 — FAIL
 
 **Network.** A read-only copy of production `neuralmimicry-shared-snn`
-`latest.snapshot.json`, read from the orchestrator's NFS volume (qc01, PVC
+`latest.snapshot.json`, read from the orchestrator's NFS volume (cpu-b, PVC
 `aarnn-web-ui-data`).
 - Written 2026-12-10 23:12:41 UTC by release 388aa55; 2,584,144,096 bytes;
   sha256 `17558fd7bdda436c3d6e707cd9418d4aaf777cabfbb7962278165290fa8ee167`.
@@ -262,7 +262,7 @@ the growth skew do not.
   wall time on 23 Nov (`cl6_learn`). A VX-001 run (400 s of care plus 12
   releases of 36 s) is of the same order.
 - 4 seeds x 2 arms of each is 16 runs, about 14 h on one machine, one at a
-  time. qc00 went down and qc04 was withdrawn, and check A had priority.
+  time. cpu-a went down and cpu-e was withdrawn, and check A had priority.
 - Verdict wording for B and C is therefore "not run". The measurement below
   shows why they cannot differ, but it does not replace the closed loop.
 

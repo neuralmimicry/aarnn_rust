@@ -41,7 +41,7 @@
 aarnn-explorer slurm render --job P/runs/<job>/job.json --cpus 2 --mem-mib 4096 --time 00:30:00 --partition arm64
 aarnn-explorer slurm submit --job P/runs/<job>/job.json --dry-run   # prints the sbatch command only
 aarnn-explorer slurm submit --job P/runs/<job>/job.json --cpus 2 --mem-mib 4096 \
-  --worker-exe /opt/aarnn-explorer/bin/aarnn-explorer --sbatch-arg=--nodelist=qc02
+  --worker-exe /opt/aarnn-explorer/bin/aarnn-explorer --sbatch-arg=--nodelist=cpu-c
 aarnn-explorer slurm status --id 4242
 aarnn-explorer slurm cancel --id 4242
 ```

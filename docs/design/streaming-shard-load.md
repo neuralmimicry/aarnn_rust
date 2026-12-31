@@ -18,7 +18,7 @@ Line references are to `origin/main` 06defc50. For every file cited here, that i
 
 | Source | Reader | Code |
 |---|---|---|
-| `latest.snapshot.json` on the NFS PVC on qc01. Written by the web UI's local workspace runtime (`docs/execplans/shared-brain-output-silence.md:386-388`); the cluster restores from it at orchestrator start (ibid. 578-580). | Orchestrator (`NM_ORCHESTRATOR_NETWORK_SPECS.network_path`; production sets `NM_DISTRIBUTE_STARTUP_SNAPSHOT=1`, ibid. 376) | `build_orchestrator_startup_networks` (`src/main.rs:1587`).<br>`load_network_config_or_snapshot` (`main.rs:1302`) reads the whole file into a `String` (1303) and fully decodes it (1305).<br>`align_startup_snapshot_io` (`main.rs:1390`) may build a `Runner`, import, resize and export the whole network again (1471-1516).<br>Only without distribution, and above `LARGE_STARTUP_SNAPSHOT_BYTES` = 256 MiB (`main.rs:4577`), is only the metadata streamed (`startup_config_only_for_large_snapshot`, `main.rs:1272`). |
+| `latest.snapshot.json` on the NFS PVC on cpu-b. Written by the web UI's local workspace runtime (`docs/execplans/shared-brain-output-silence.md:386-388`); the cluster restores from it at orchestrator start (ibid. 578-580). | Orchestrator (`NM_ORCHESTRATOR_NETWORK_SPECS.network_path`; production sets `NM_DISTRIBUTE_STARTUP_SNAPSHOT=1`, ibid. 376) | `build_orchestrator_startup_networks` (`src/main.rs:1587`).<br>`load_network_config_or_snapshot` (`main.rs:1302`) reads the whole file into a `String` (1303) and fully decodes it (1305).<br>`align_startup_snapshot_io` (`main.rs:1390`) may build a `Runner`, import, resize and export the whole network again (1471-1516).<br>Only without distribution, and above `LARGE_STARTUP_SNAPSHOT_BYTES` = 256 MiB (`main.rs:4577`), is only the metadata streamed (`startup_config_only_for_large_snapshot`, `main.rs:1272`). |
 | The same file, or a copy, passed with `--network` (or a snapshot passed as `--config`) | Every worker. Node preload is on by default (`NM_PRELOAD_NODE_NETWORK`), and production workers use it (shared-brain-output-silence.md:360-365). | `main.rs:4706-5014`:<br>- `read_to_string` (4760), full decode (4855), `import_snapshot` (4864);<br>- every layer assigned (4918-4919);<br>- inserted as a provisional network that steps and grows (5010). |
 | A snapshot uploaded through `UpdateNetwork{config}` | Orchestrator | `src/distributed.rs:14013-14121`:<br>- full decode under the cluster state **write** lock (13980, 14050);<br>- stored as the held payload (14055) **and** as `NetworkStatus.config_json` (14048);<br>- one copy per hosting node in commands (14111). |
 | A live worker (`StreamNetworkSnapshot`) | Orchestrator, for deployment transitions | `fetch_live_network_snapshot` (8937) assembles the whole JSON (`collect_snapshot_stream`, `src/snapshot_transfer.rs:237`).<br>`payload_with_updated_deployment` (1770) or `snapshot_with_network_config` (2495) then decodes and re-serialises it, and the result replaces the held payload (10959-10962). |
@@ -74,8 +74,8 @@ A node without the mount can only get a network through the orchestrator's held 
 
 ### 1.5 Consequences
 
-- Transfer volume is H × payload, all from one uplink: 6 × 647 MB ≈ 3.9 GB through the orchestrator, or 6 × 2.6 GB through qc01 when workers preload over NFS.
-- Every rejoin refetches the whole payload: qc02 fetched 647 MB (12.86 M connections) on 10 Dec.
+- Transfer volume is H × payload, all from one uplink: 6 × 647 MB ≈ 3.9 GB through the orchestrator, or 6 × 2.6 GB through cpu-b when workers preload over NFS.
+- Every rejoin refetches the whole payload: cpu-c fetched 647 MB (12.86 M connections) on 10 Dec.
 - Integrity relies on FNV-1a and `DefaultHasher` fingerprints (6315: "only compared within one process"). There is no cryptographic check.
 
 ---
@@ -89,7 +89,7 @@ A node without the mount can only get a network through the orchestrator's held 
   - Plans from manifest sizes, issues load sessions and tracks readiness.
   - Never opens a checkpoint, never decodes one, and needs no store mount.
 - **Loader.** Any process that can read a checkpoint source:
-  - a `--checkpoint-loader` agent on the store host (qc01);
+  - a `--checkpoint-loader` agent on the store host (cpu-b);
   - a worker holding a local copy;
   - an owner holding its own shard checkpoint (local restore);
   - a live runner: the web UI runtime, or a migration source.
@@ -337,7 +337,7 @@ The spatial summary feeds `area_layer_units` / `NeuralUnit` (`src/hierarchical_s
 
 - **No node holds the whole network to save it**, neither an owner, a store node nor the orchestrator. Every component's memory is bounded by its own shard plus a fixed window, independent of network size.
 - **Owners never clone a shard to save it.** They encode blocks straight from the live runner through a bounded window (5.1). The pause is bounded by the window and the consistent cut, not by shard size. Today's `snapshot()` plus pretty JSON per node is acceptable only as an interim tool at today's sizes.
-- **The central backup is logically central and physically sharded.** Each network and cut has one cluster manifest (the catalog, O(row groups), kilobytes to megabytes). The blocks themselves go to one or more store nodes chosen by capacity. Today that is qc01 alone; the interfaces must allow many.
+- **The central backup is logically central and physically sharded.** Each network and cut has one cluster manifest (the catalog, O(row groups), kilobytes to megabytes). The blocks themselves go to one or more store nodes chosen by capacity. Today that is cpu-b alone; the interfaces must allow many.
 - **Checkpoints are incremental.** Only blocks whose content hash changed since the last published cut are written, so periodic backup cost scales with change, not size.
 - **Restore is the reverse streaming load** (section 2), per shard, from whichever store nodes hold the blocks.
 - **Whole-network single-file export is optional and derived** (5.3 assembler, streamed). Backup and restore never require it.
@@ -481,12 +481,12 @@ Old peers ignore the new fields, and old servers answer the new service with `UN
 | Scenario | Bytes on the bottleneck link | Transfer time |
 |---|---|---|
 | Today: 6 workers fetch a 647 MB payload by reference | 3.9 GB, orchestrator egress | 33 s, plus a per-worker decode and import (minutes) |
-| Today: 6 workers preload 2.6 GB over NFS | 15.6 GB, qc01 egress | 133 s |
+| Today: 6 workers preload 2.6 GB over NFS | 15.6 GB, cpu-b egress | 133 s |
 | Pre-M4, 6 full-copy hosts, 0.9 GB container, direct | 5.4 GB, loader egress | 46 s |
 | Pre-M4, same, relay chain loader → h1 → … → h6 | 0.9 GB | ≈ 8 s + (H − 1) × ~10 ms |
 | Post-M4, R = 1, 0.37 GB, direct | 0.74 GB | 6.3 s |
 | Post-M4, R = 1, owner → replica relay | 0.37 GB | 3.2 s |
-| JSON first load (one time per file) | read 2.6 GB (22 s over NFS; parse-bound locally on qc01) and parse at P | ≈ 30-45 s on x86, ≈ 60-90 s on an A76; later loads read the cached container |
+| JSON first load (one time per file) | read 2.6 GB (22 s over NFS; parse-bound locally on cpu-b) and parse at P | ≈ 30-45 s on x86, ≈ 60-90 s on an A76; later loads read the cached container |
 
 **Post-M4 per-node figures** (0.37 GB, R = 1, single loader, direct):
 
@@ -568,7 +568,7 @@ Fixtures:
 
 ## 11. Measurement plan
 
-**12 GB-capped emulated node** (M6 harness, on a qc host within its budget; binaries copied in, no builds there):
+**12 GB-capped emulated node** (M6 harness, on a cpu-x host within its budget; binaries copied in, no builds there):
 
 - Run each node in its own cgroup and network namespace:
 
@@ -586,16 +586,16 @@ Fixtures:
 - Phase timestamps (`[load] describe|place|stream|import|ready`).
 - Three repetitions, reporting median and max. Include the orchestrator-RSS sweep and the owner checkpoint pause.
 
-**dpslot3** (Raspberry Pi CM5, 8 GB, 4 KB pages, A76), with the cap scaled to `MemoryHigh=6G`:
+**pi-3** (Raspberry Pi CM5, 8 GB, 4 KB pages, A76), with the cap scaled to `MemoryHigh=6G`:
 
 1. Microbenchmarks:
    - `serde_json` scan and transcode throughput (`IgnoredAny`, and full f64) on a 256 MB slice;
    - container block decode plus SHA-256 throughput;
    - tonic receive at 1 GbE with `tls-ring` on and off.
-2. End to end: receive a ≈ 2 GB shard from a qc loader over the real link, checking peak ≤ 1.10 × live, and record import and `finish_import` time per GB.
-3. Record `getconf PAGESIZE` (dpslot3 runs 4 KB pages). Repeat on a CM5 slot booted with a 16 KB-page kernel (the Pi OS default), for example dpslot1 (16 GB) once its changed ssh host key is confirmed: RSS granularity and lazily zeroed matrices behave differently with 16 KB pages.
+2. End to end: receive a ≈ 2 GB shard from a cpu-x loader over the real link, checking peak ≤ 1.10 × live, and record import and `finish_import` time per GB.
+3. Record `getconf PAGESIZE` (pi-3 runs 4 KB pages). Repeat on a CM5 slot booted with a 16 KB-page kernel (the Pi OS default), for example pi-1 (16 GB) once its changed ssh host key is confirmed: RSS granularity and lazily zeroed matrices behave differently with 16 KB pages.
 
-Keep the load light (one job, nice and ionice), as dpslot3 is shared.
+Keep the load light (one job, nice and ionice), as pi-3 is shared.
 
 ---
 
@@ -638,7 +638,7 @@ Keep the load light (one job, nice and ionice), as dpslot3 is shared.
 - **O1.** `finish_import` transients on the shared brain and on raw-connectome first imports. If they exceed +10 %, perform first imports of raw connectomes once on a full-size node and checkpoint.
 - **O2.** Partition-invariant startup I/O resize and point-only reconstruction under M4.
 - **O3.** Replica refresh: owner-checkpoint pause versus phase 6 WAL shipping, at 4.8 GB shards.
-- **O4.** Loader agent on qc01, given its 2 Dec hard lock: one core, ionice idle, an egress cap, and placement of the agent itself.
+- **O4.** Loader agent on cpu-b, given its 2 Dec hard lock: one core, ionice idle, an egress cap, and placement of the agent itself.
 - **O5.** Whether row-group routes are fine enough for M5's savings at sub-layer scale, or per-cell consumer bitmaps are needed (computed by receivers after import and sent as route deltas).
 - **O6.** Measured P on x86 and A76, which sets the JSON first-load time.
 

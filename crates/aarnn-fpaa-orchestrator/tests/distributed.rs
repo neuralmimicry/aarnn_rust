@@ -511,7 +511,7 @@ fn service_access_tokens_are_checked_with_customers() {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             let body = match auth {
-                "Bearer svc-use" => json!({"authenticated": true, "user": "svc-aarnn-qc01",
+                "Bearer svc-use" => json!({"authenticated": true, "user": "svc-aarnn-cpu-b",
                     "identity_type": "service_account",
                     "service_access": {"fpaa": {"access_level": "use", "can_observe": true, "can_use": true, "can_control": false}}}),
                 "Bearer svc-none" => json!({"authenticated": true, "user": "svc-other",
@@ -529,16 +529,16 @@ fn service_access_tokens_are_checked_with_customers() {
     c.auth.customers_api_base = Some(customers.url());
     let gw = gateway::spawn(c).unwrap();
     let api = Api::new(&gw);
-    assert_eq!(api.lease("svc-use", "qc01", &[0]).0, 201);
+    assert_eq!(api.lease("svc-use", "cpu-b", &[0]).0, 201);
     assert_eq!(
-        api.lease("svc-none", "qc02", &[1]).0,
+        api.lease("svc-none", "cpu-c", &[1]).0,
         403,
         "no fpaa entry: no grant"
     );
-    assert_eq!(api.lease("svc-bad", "qc03", &[1]).0, 401);
+    assert_eq!(api.lease("svc-bad", "cpu-d", &[1]).0, 401);
     drop(customers);
     // Customers gone: a new token cannot be checked (cached ones still can).
-    assert_eq!(api.lease("svc-fresh", "qc04", &[2]).0, 503);
+    assert_eq!(api.lease("svc-fresh", "cpu-e", &[2]).0, 503);
     assert_eq!(api.get("/fpaa/v1/status", Some("svc-use")).0, 200);
 }
 
@@ -549,7 +549,7 @@ fn heartbeats_reach_the_hub_and_a_missing_hub_never_blocks() {
     let hub_token = dir.join("hub-token");
     std::fs::write(&hub_token, "hub-secret\n").unwrap();
     let pika = mock(7);
-    let gw = gateway(&pika, "crowpi2", |c| {
+    let gw = gateway(&pika, "pika-host", |c| {
         c.hub = Some(gateway::HubConfig {
             url: hub.url(),
             token_file: Some(hub_token.clone()),
@@ -557,7 +557,7 @@ fn heartbeats_reach_the_hub_and_a_missing_hub_never_blocks() {
         });
     });
     let api = Api::new(&gw);
-    assert_eq!(api.lease(NODE_A, "qc01", &[2]).0, 201);
+    assert_eq!(api.lease(NODE_A, "cpu-b", &[2]).0, 201);
     assert!(
         wait_for(
             || seen
@@ -613,8 +613,8 @@ fn heartbeats_reach_the_hub_and_a_missing_hub_never_blocks() {
     assert_eq!(hb["circuits"][0]["shared"], false);
     assert_eq!(hb["stack_positions_used"], 1);
     assert_eq!(hb["stack_positions_max"], 8);
-    assert_eq!(hb["board_id"], "crowpi2:0");
-    assert_eq!(hb["host"], "crowpi2");
+    assert_eq!(hb["board_id"], "pika-host:0");
+    assert_eq!(hb["host"], "pika-host");
     assert_eq!(hb["chips"], 4);
     assert_eq!(hb["slots_total"], 4);
     assert_eq!(hb["kernels_available"], json!(["fpaa_rhythm"]));
@@ -629,7 +629,7 @@ fn heartbeats_reach_the_hub_and_a_missing_hub_never_blocks() {
     ] {
         assert!(lease.get(k).is_some(), "lease entry missing {k}");
     }
-    assert_eq!(lease["node_id"], "qc01");
+    assert_eq!(lease["node_id"], "cpu-b");
     assert_eq!(lease["chip"], 2);
     assert_eq!(hb["_authorization"], "Bearer hub-secret");
 
@@ -645,7 +645,7 @@ fn heartbeats_reach_the_hub_and_a_missing_hub_never_blocks() {
     let api2 = Api::new(&gw2);
     std::thread::sleep(Duration::from_millis(400));
     let t0 = Instant::now();
-    assert_eq!(api2.lease(NODE_A, "qc01", &[0]).0, 201);
+    assert_eq!(api2.lease(NODE_A, "cpu-b", &[0]).0, 201);
     assert!(t0.elapsed() < Duration::from_secs(2));
     let text = api2.get("/metrics", None).1;
     assert!(
@@ -674,14 +674,14 @@ fn remote_board_leases_renews_measures_and_gives_back() {
     // The lease must outlive a late renewal on a loaded CI runner: with a
     // 600 ms TTL and 150 ms renewals, a renewal more than 450 ms late lost
     // the lease (two concurrent test processes, 11 Dec 2026).
-    let gw = gateway(&pika, "crowpi2", |c| {
+    let gw = gateway(&pika, "pika-host", |c| {
         c.lease.ttl_ms = 2000;
         c.lease.renew_ms = 250;
     });
     let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
         endpoint: gw.url(),
-        node_id: "qc01".into(),
-        node_host: "qc01".into(),
+        node_id: "cpu-b".into(),
+        node_host: "cpu-b".into(),
         kernel: "fpaa_rhythm".into(),
         client: client(NODE_A, 5.0),
         mode: LeaseMode::Exclusive,
@@ -707,7 +707,7 @@ fn remote_board_leases_renews_measures_and_gives_back() {
     let loc = b.locate(3).unwrap();
     assert_eq!(
         (loc.board_id.as_str(), loc.host.as_str()),
-        ("crowpi2:0", "crowpi2")
+        ("pika-host:0", "pika-host")
     );
     // Given back: the gateway shows no lease.
     b.release(slot);
@@ -806,7 +806,7 @@ fn two_slot_mock(seed: u64, legacy: bool) -> MockPika {
 #[test]
 fn a_two_slot_gateway_measures_both_outputs_of_a_chip_apart() {
     let pika = two_slot_mock(31, false);
-    let gw = gateway(&pika, "crowpi2", |c| {
+    let gw = gateway(&pika, "pika-host", |c| {
         c.cabs = gateway::two_slot_cabs(4);
         c.lease.max_slots_per_node = 8;
     });
@@ -823,8 +823,8 @@ fn a_two_slot_gateway_measures_both_outputs_of_a_chip_apart() {
     // A node drives both outputs of chip 0, each measured on its own pin.
     let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
         endpoint: gw.url(),
-        node_id: "qc01".into(),
-        node_host: "qc01".into(),
+        node_id: "cpu-b".into(),
+        node_host: "cpu-b".into(),
         kernel: "fpaa_rhythm".into(),
         client: client(NODE_A, 5.0),
         mode: LeaseMode::Exclusive,
@@ -846,7 +846,7 @@ fn a_two_slot_gateway_measures_both_outputs_of_a_chip_apart() {
     let (code, l) = api.post(
         "/fpaa/v1/leases",
         Some(NODE_B),
-        json!({"node_id": "qc05", "host": "qc05-host",
+        json!({"node_id": "cpu-f", "host": "cpu-f-host",
                "slots": [{"chip": 2, "cab": 2}, {"chip": 2, "cab": 3}],
                "band_hz": [1.0, 100.0], "kernel": "fpaa_rhythm"}),
     );
@@ -878,14 +878,14 @@ fn a_two_slot_gateway_measures_both_outputs_of_a_chip_apart() {
     // A pika serve older than pins reads IO5P whatever is asked and names
     // no pin: the gateway refuses rather than report the wrong oscillator.
     let old = two_slot_mock(32, true);
-    let gw_old = gateway(&old, "crowpi2", |c| {
+    let gw_old = gateway(&old, "pika-host", |c| {
         c.cabs = gateway::two_slot_cabs(4);
         c.lease.max_slots_per_node = 8;
     });
     let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
         endpoint: gw_old.url(),
-        node_id: "qc01".into(),
-        node_host: "qc01".into(),
+        node_id: "cpu-b".into(),
+        node_host: "cpu-b".into(),
         kernel: "fpaa_rhythm".into(),
         client: client(NODE_A, 5.0),
         mode: LeaseMode::Exclusive,
@@ -911,14 +911,14 @@ fn a_two_slot_gateway_measures_both_outputs_of_a_chip_apart() {
         ..MockPikaConfig::default()
     })
     .unwrap();
-    let gw_four = gateway(&four, "crowpi2", |c| {
+    let gw_four = gateway(&four, "pika-host", |c| {
         c.cabs = gateway::two_slot_cabs(4);
         c.lease.max_slots_per_node = 8;
     });
     let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
         endpoint: gw_four.url(),
-        node_id: "qc01".into(),
-        node_host: "qc01".into(),
+        node_id: "cpu-b".into(),
+        node_host: "cpu-b".into(),
         kernel: "fpaa_rhythm".into(),
         client: client(NODE_A, 5.0),
         mode: LeaseMode::Exclusive,
@@ -936,7 +936,7 @@ fn a_two_slot_gateway_measures_both_outputs_of_a_chip_apart() {
 #[test]
 fn one_node_runs_two_layers_on_one_chip_with_a_two_slot_gateway() {
     let pika = two_slot_mock(41, false);
-    let gw = gateway(&pika, "crowpi2", |c| {
+    let gw = gateway(&pika, "pika-host", |c| {
         c.cabs = gateway::two_slot_cabs(4);
         c.lease.max_slots_per_node = 8;
     });
@@ -963,15 +963,15 @@ fn one_node_runs_two_layers_on_one_chip_with_a_two_slot_gateway() {
 #[test]
 fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
     let (p1, p2, p3) = (mock(11), mock(12), mock(13));
-    let near = gateway(&p1, "qc01", |_| {});
-    let fast = gateway(&p2, "qc02", |_| {});
-    let slow_gw = gateway(&p3, "qc03", |_| {});
+    let near = gateway(&p1, "cpu-b", |_| {});
+    let fast = gateway(&p2, "cpu-c", |_| {});
+    let slow_gw = gateway(&p3, "cpu-d", |_| {});
     // Chips are numbered once, from each gateway's first probe, and that
     // probe includes connection setup. On a loaded CI runner a loopback
-    // first probe has taken more than 40 ms (sm00, 11 Dec 2026), which ranked
+    // first probe has taken more than 40 ms (gpu-a, 11 Dec 2026), which ranked
     // the "fast" gateway behind the slow one, so the margin is wide.
     let (slow_addr, stop) = delay_proxy(slow_gw.addr, Duration::from_millis(250));
-    let mut cfg = PoolConfig::new("qc01_node", "qc01");
+    let mut cfg = PoolConfig::new("cpu_b_node", "cpu-b");
     cfg.client = client(NODE_A, 5.0);
     // Listed worst first: the order must not matter.
     cfg.gateways = vec![
@@ -981,7 +981,7 @@ fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
     ];
     let mut pool = FpaaPool::new(cfg);
     // All three listen on loopback; their own host names decide locality
-    // (qc02 and qc03 are remote, as through a tunnel).
+    // (cpu-c and cpu-d are remote, as through a tunnel).
     assert!(pool.status().unwrap().usable().is_ok());
     let offers = pool.inventory().unwrap();
     assert_eq!(
@@ -991,10 +991,10 @@ fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
     );
     let board_of = |chip: usize| pool.locate(chip).unwrap().board_id;
     // Chips are numbered best first: this host, then the fast remote.
-    assert_eq!(board_of(0), "qc01:0");
-    assert_eq!(board_of(1), "qc01:0");
-    assert_eq!(board_of(2), "qc02:0");
-    assert_eq!(board_of(6), "qc03:0");
+    assert_eq!(board_of(0), "cpu-b:0");
+    assert_eq!(board_of(1), "cpu-b:0");
+    assert_eq!(board_of(2), "cpu-c:0");
+    assert_eq!(board_of(6), "cpu-d:0");
     let rank = |board: &str| {
         offers
             .iter()
@@ -1006,24 +1006,24 @@ fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
     assert!(
         links
             .iter()
-            .find(|l| l.board_id == "qc01:0")
+            .find(|l| l.board_id == "cpu-b:0")
             .unwrap()
             .same_host
     );
     assert!(
         !links
             .iter()
-            .find(|l| l.board_id == "qc03:0")
+            .find(|l| l.board_id == "cpu-d:0")
             .unwrap()
             .same_host
     );
-    assert_eq!(rank("qc01:0"), 0);
+    assert_eq!(rank("cpu-b:0"), 0);
     assert!(
-        rank("qc02:0") > 0 && rank("qc02:0") < rank("qc03:0"),
+        rank("cpu-c:0") > 0 && rank("cpu-c:0") < rank("cpu-d:0"),
         "near {} fast {} slow {}",
-        rank("qc01:0"),
-        rank("qc02:0"),
-        rank("qc03:0")
+        rank("cpu-b:0"),
+        rank("cpu-c:0"),
+        rank("cpu-d:0")
     );
     // The orchestrator's slot table takes them in that order.
     let mut t = SlotTable::new(Vec::new(), true);
@@ -1034,9 +1034,9 @@ fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
         assert!(t.assign(s, layer, 0));
         order.push(board_of(s.chip));
     }
-    assert_eq!(&order[..2], &["qc01:0", "qc01:0"]);
-    assert!(order[2..6].iter().all(|b| b == "qc02:0"), "{order:?}");
-    assert!(order[6..].iter().all(|b| b == "qc03:0"), "{order:?}");
+    assert_eq!(&order[..2], &["cpu-b:0", "cpu-b:0"]);
+    assert!(order[2..6].iter().all(|b| b == "cpu-c:0"), "{order:?}");
+    assert!(order[6..].iter().all(|b| b == "cpu-d:0"), "{order:?}");
     // The local chip ids map back to each board's own chips.
     assert_eq!(pool.locate(2).unwrap().local_chip, 0);
     stop.store(true, Ordering::Relaxed);
@@ -1049,9 +1049,9 @@ fn links_of_one_node_never_queue_for_each_others_cab() {
     // CAB (it looked like the node's own), queued behind it for good and
     // left the layer in software while other CABs were free.
     let p = mock(21);
-    let gw = gateway(&p, "crowpi2", |_| {});
+    let gw = gateway(&p, "pika-host", |_| {});
     let link = || {
-        let mut cfg = PoolConfig::new("tenant-aarnn-qc01", "qc01");
+        let mut cfg = PoolConfig::new("tenant-aarnn-cpu-b", "cpu-b");
         cfg.client = client(NODE_A, 5.0);
         cfg.probe_every = Duration::from_millis(50);
         cfg.gateways = vec![GatewayTarget::parse(&gw.url()).unwrap()];
@@ -1135,8 +1135,8 @@ fn is_fpaa(c: &Command) -> bool {
 #[test]
 fn a_remote_failure_moves_layers_to_software_and_shows_as_unmet_demand() {
     let pika = mock(14);
-    let gw = gateway(&pika, "crowpi2", |_| {});
-    let mut cfg = PoolConfig::new("qc01_node", "qc01");
+    let gw = gateway(&pika, "pika-host", |_| {});
+    let mut cfg = PoolConfig::new("cpu_b_node", "cpu-b");
     cfg.client = client(NODE_A, 5.0);
     cfg.gateways = vec![GatewayTarget::parse(&gw.url()).unwrap()];
     cfg.probe_every = Duration::from_millis(100);
@@ -1162,7 +1162,7 @@ fn a_remote_failure_moves_layers_to_software_and_shows_as_unmet_demand() {
         .find(|d| d.event == DecisionEvent::Board && d.reason.starts_with("inventory"))
         .expect("the pool's slots are recorded");
     assert!(
-        inventory.reason.contains("crowpi2:0 on crowpi2"),
+        inventory.reason.contains("pika-host:0 on pika-host"),
         "{}",
         inventory.reason
     );
@@ -1270,7 +1270,7 @@ fn two_nodes(seed: u64) -> (NodeRun, NodeRun, BTreeSet<String>, Vec<String>) {
         ..MockPikaConfig::default()
     })
     .unwrap();
-    let gw = gateway(&pika, "crowpi2", |c| c.lease.max_slots_per_node = 2);
+    let gw = gateway(&pika, "pika-host", |c| c.lease.max_slots_per_node = 2);
     let url = gw.url();
     // Watch who holds leases while the nodes run.
     let holders: Arc<Mutex<BTreeSet<String>>> = Arc::default();
@@ -1322,10 +1322,8 @@ fn two_nodes_share_one_gateway_with_deterministic_decisions() {
             }
         }
         assert!(
-            run.decisions
-                .iter()
-                .any(|d| d.event == DecisionEvent::Board
-                    && d.reason.contains("crowpi2:0 on crowpi2")),
+            run.decisions.iter().any(|d| d.event == DecisionEvent::Board
+                && d.reason.contains("pika-host:0 on pika-host")),
             "node {name} never recorded its slots"
         );
     }
@@ -1377,18 +1375,18 @@ fn two_nodes_share_one_gateway_with_deterministic_decisions() {
 fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
     let (hub, seen) = recording_hub();
     let pika = mock(31);
-    let gw = gateway(&pika, "crowpi2", |_| {});
+    let gw = gateway(&pika, "pika-host", |_| {});
     let demand = |url: String| DemandReportConfig {
         hub_url: url,
         token_file: None,
-        node_id: "qc01_mpi0".into(),
-        host: "qc01".into(),
+        node_id: "cpu_b_mpi0".into(),
+        host: "cpu-b".into(),
         brain_id: "brain-7".into(),
         interval_s: 0.2,
         software_kernel_instances: [("synaptic_filter".to_string(), 2)].into_iter().collect(),
     };
     let start = |url: String, node: &str| {
-        let mut pc = PoolConfig::new(node, "qc01");
+        let mut pc = PoolConfig::new(node, "cpu-b");
         pc.client = client(NODE_A, 5.0);
         pc.gateways = vec![GatewayTarget::parse(&gw.url()).unwrap()];
         OrchestratorHandle::spawn(
@@ -1404,8 +1402,8 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
         )
         .unwrap()
     };
-    let h = start(hub.url(), "qc01_mpi0");
-    let dead = start(closed_port(), "qc01_mpi1");
+    let h = start(hub.url(), "cpu_b_mpi0");
+    let dead = start(closed_port(), "cpu_b_mpi1");
     let mut net = SyntheticNetwork::new(&SyntheticConfig {
         layers: 3,
         seed: 5,
@@ -1439,7 +1437,7 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
             .find(|(_, v)| {
                 !complete
                     || (v["layers_total"] == 3
-                        && v["rtt_ms_to_boards"]["crowpi2:0"].as_f64().is_some())
+                        && v["rtt_ms_to_boards"]["pika-host:0"].as_f64().is_some())
             })
             .map(|(_, v)| v.clone())
     };
@@ -1449,8 +1447,8 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
         latest(false).map(|v| (v["layers_total"].clone(), v["boards"].clone()))
     );
     let report = latest(true).unwrap();
-    assert_eq!(report["node_id"], "qc01_mpi0");
-    assert_eq!(report["host"], "qc01");
+    assert_eq!(report["node_id"], "cpu_b_mpi0");
+    assert_eq!(report["host"], "cpu-b");
     assert_eq!(report["network_id"], "brain-7");
     assert!(report.get("brain_id").is_none(), "one name for the network");
     assert!(report["kernels_wanted"]["fpaa_rhythm"].as_u64().is_some());
@@ -1528,7 +1526,7 @@ fn two_boards_on_one_host_are_one_gateway() {
     assert_eq!(st["slots"][5]["board_id"], "pistack:1");
     assert_eq!(st["slots"][5]["local_chip"], 1);
     // Chip 5 is board 1's chip 1: only that board's service hears of it.
-    let (code, a) = api.lease(NODE_A, "qc01", &[5]);
+    let (code, a) = api.lease(NODE_A, "cpu-b", &[5]);
     assert_eq!(code, 201, "{a}");
     assert_eq!(a["placement"][0]["board_id"], "pistack:1");
     let id = a["lease_id"].as_str().unwrap().to_string();
@@ -1575,7 +1573,7 @@ fn two_boards_on_one_host_are_one_gateway() {
         || api.get("/fpaa/v1/status", Some(OBSERVER)).1["boards"][1]["usable"] == false,
         5.0
     ));
-    let (code, e) = api.lease(NODE_B, "qc02", &[6]);
+    let (code, e) = api.lease(NODE_B, "cpu-c", &[6]);
     assert_eq!(
         (code, e["error"].as_str()),
         (503, Some("board_unusable")),
@@ -1584,7 +1582,7 @@ fn two_boards_on_one_host_are_one_gateway() {
     let (code, b) = api.post(
         "/fpaa/v1/leases",
         Some(NODE_B),
-        json!({"node_id": "qc02", "host": "qc02", "count": 2,
+        json!({"node_id": "cpu-c", "host": "cpu-c", "count": 2,
                "band_hz": [1.0, 100.0], "kernel": "fpaa_rhythm"}),
     );
     assert_eq!(code, 201, "{b}");
@@ -1596,7 +1594,7 @@ fn two_boards_on_one_host_are_one_gateway() {
             .all(|p| p["board_id"] == "pistack:0")
     );
     // A node's pool sees both boards, with their own ids and local chips.
-    let mut pc = PoolConfig::new("qc09", "qc09");
+    let mut pc = PoolConfig::new("cpu-j", "cpu-j");
     pc.client = client(NODE_A, 5.0);
     pc.gateways = vec![GatewayTarget::parse(&gw.url()).unwrap()];
     let mut pool = FpaaPool::new(pc);
@@ -1631,7 +1629,7 @@ fn two_boards_on_one_host_are_one_gateway() {
 #[test]
 fn shared_leases_multiplex_one_circuit_across_nodes() {
     let pika = mock(51);
-    let gw = gateway(&pika, "crowpi2", |_| {});
+    let gw = gateway(&pika, "pika-host", |_| {});
     let api = Api::new(&gw);
     let shared = |token: &str, node: &str, hz: f64| {
         api.post(
@@ -1642,7 +1640,7 @@ fn shared_leases_multiplex_one_circuit_across_nodes() {
                    "tolerance_pct": 2.0}),
         )
     };
-    let (code, a) = shared(NODE_A, "qc01", 8.0);
+    let (code, a) = shared(NODE_A, "cpu-b", 8.0);
     assert_eq!(code, 201, "{a}");
     let ida = a["lease_id"].as_str().unwrap().to_string();
     let chip = a["slots"][0]["chip"].as_u64().unwrap();
@@ -1656,7 +1654,7 @@ fn shared_leases_multiplex_one_circuit_across_nodes() {
     assert_eq!(rhythm(NODE_A, &ida, 8.0).0, 200);
     // Another node, another network, wants 8.1 Hz: it joins the running
     // circuit instead of taking another chip.
-    let (code, b) = shared(NODE_B, "qc02", 8.1);
+    let (code, b) = shared(NODE_B, "cpu-c", 8.1);
     assert_eq!(code, 201, "{b}");
     assert_eq!(b["slots"][0]["chip"].as_u64(), Some(chip), "joined");
     let idb = b["lease_id"].as_str().unwrap().to_string();
@@ -1695,7 +1693,7 @@ fn shared_leases_multiplex_one_circuit_across_nodes() {
     );
     assert!(e["alternative"]["chip"].as_u64().is_some());
     // An exclusive lease cannot take a shared circuit.
-    let (code, _) = api.lease(ADMIN, "qc03", &[chip as usize]);
+    let (code, _) = api.lease(ADMIN, "cpu-d", &[chip as usize]);
     assert_eq!(code, 409);
     // Through the node-side board, in shared mode, two nodes end up on one
     // circuit too.
@@ -1713,8 +1711,8 @@ fn shared_leases_multiplex_one_circuit_across_nodes() {
         chip: other,
         cab: 1,
     };
-    let mut n1 = RemoteFpaaBoard::new(cfg("qc04", NODE_A));
-    let mut n2 = RemoteFpaaBoard::new(cfg("qc05", NODE_B));
+    let mut n1 = RemoteFpaaBoard::new(cfg("cpu-e", NODE_A));
+    let mut n2 = RemoteFpaaBoard::new(cfg("cpu-f", NODE_B));
     n1.prepare(slot, 1.0, 100.0).unwrap();
     n1.set_rhythm(slot, 20.0).unwrap();
     n2.prepare(slot, 1.0, 100.0).unwrap();
@@ -1739,7 +1737,7 @@ fn shared_leases_multiplex_one_circuit_across_nodes() {
 #[test]
 fn packing_fills_free_cabs_and_time_division_is_explicit() {
     let pika = mock(61);
-    let gw = gateway(&pika, "crowpi2", |c| c.lease.max_slots_per_node = 4);
+    let gw = gateway(&pika, "pika-host", |c| c.lease.max_slots_per_node = 4);
     let api = Api::new(&gw);
     let count = |token: &str, node: &str, n: usize, mode: &str| {
         api.post(
@@ -1749,15 +1747,15 @@ fn packing_fills_free_cabs_and_time_division_is_explicit() {
                    "kernel": "fpaa_rhythm", "mode": mode}),
         )
     };
-    let (code, a) = count(NODE_A, "qc01", 3, "exclusive");
+    let (code, a) = count(NODE_A, "cpu-b", 3, "exclusive");
     assert_eq!(code, 201, "{a}");
     assert_eq!(a["slots"].as_array().unwrap().len(), 3);
-    let (code, b) = count(NODE_B, "qc02", 1, "exclusive");
+    let (code, b) = count(NODE_B, "cpu-c", 1, "exclusive");
     assert_eq!(code, 201, "{b}");
     let (_, st) = api.get("/fpaa/v1/status", Some(OBSERVER));
     assert_eq!(st["packing_efficiency"], 1.0, "every offered CAB in use");
     // Packing and sharing exhausted: unmet, and counted as capacity.
-    let (code, e) = count(ADMIN, "qc03", 1, "exclusive");
+    let (code, e) = count(ADMIN, "cpu-d", 1, "exclusive");
     assert_eq!(
         (code, e["error"].as_str()),
         (409, Some("no_circuit")),
@@ -1766,7 +1764,7 @@ fn packing_fills_free_cabs_and_time_division_is_explicit() {
     let (_, st) = api.get("/fpaa/v1/status", Some(OBSERVER));
     assert!(st["counters"]["refused_capacity"].as_u64().unwrap() >= 1);
     // Time division is never implicit: off by default.
-    let (code, e) = count(ADMIN, "qc03", 1, "time_shared");
+    let (code, e) = count(ADMIN, "cpu-d", 1, "time_shared");
     assert_eq!(
         (code, e["error"].as_str()),
         (409, Some("tdm_refused")),
@@ -1776,11 +1774,11 @@ fn packing_fills_free_cabs_and_time_division_is_explicit() {
     // Enabled, it is still refused for a kernel without a TDM profile (a
     // continuous oscillator).
     let pika2 = mock(62);
-    let gw2 = gateway(&pika2, "crowpi3", |c| c.lease.tdm_enabled = true);
+    let gw2 = gateway(&pika2, "pika-host-2", |c| c.lease.tdm_enabled = true);
     let (code, e) = Api::new(&gw2).post(
         "/fpaa/v1/leases",
         Some(ADMIN),
-        json!({"node_id": "qc03", "host": "qc03", "count": 1, "band_hz": [1.0, 100.0],
+        json!({"node_id": "cpu-d", "host": "cpu-d", "count": 1, "band_hz": [1.0, 100.0],
                "kernel": "fpaa_rhythm", "mode": "time_shared"}),
     );
     assert_eq!(code, 409, "{e}");

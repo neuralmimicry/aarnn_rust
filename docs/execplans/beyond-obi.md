@@ -92,7 +92,7 @@ Where this plan proposes behaviour the specification does not cover, the item is
 
 ## 5. Repository orientation
 
-Root: `/home/pbisaacs/Developer/neuralmimicry/aarnn_rust`. Surveyed at `origin/main` `47c4fd3b`.
+Root: `~/Developer/neuralmimicry/aarnn_rust`. Surveyed at `origin/main` `47c4fd3b`.
 
 | Area | Paths |
 |---|---|
@@ -455,7 +455,7 @@ Each entry gives its value / effort and plan item in brackets, then what it is, 
     - This is AARNN's answer to a pre-rendered descent: a live brain.
   - **"Find a region"**: a command palette (Ctrl/Cmd-K) searching name, code and function, e.g. "Mushroom body — learning odours". A live count card per region (neurons, synapses, rate sparkline) whose bars select the region in 3D.
 - **Where:** `web_ui/app.js`, `web_ui/shell.js`; the `src/ui.rs` top bar; atlas data from NE (i) `atlas.rs`.
-  - Fly neuropil names from BANC and the male CNS (CC BY 4.0, already on qc01); JRC2018 templates only after their licence is verified (D5).
+  - Fly neuropil names from BANC and the male CNS (CC BY 4.0, already on cpu-b); JRC2018 templates only after their licence is verified (D5).
   - Mouse CCF region names are facts, but CCF meshes and volumes stay out of hosted builds (§6.3.3).
 - **Extends:** #1's "exceeds" column (function labels, live activity on regions). B1 gets the palette and the count card; F8 and S1 get the tour; S4 gets the ladder.
 - **Acceptance:** with a fake clock, the tour pauses on input and resumes after the idle timeout. Every rung opens at the same run time. The palette finds fixture regions by name, code and function. Count-card values equal NE analytics for the same snapshot.
@@ -828,7 +828,7 @@ Programmes E1–E4, H1–H3, S3, S5, I1.
 - **D2 (decided 17 Dec)**: arming happens only on the robot itself (local CLI), with a watchdog of about 200 ms. Stand mode comes before floor mode. A physical e-stop button will be added later as hardware.
 - **D3 (decided 17 Dec)**: (b) now. Channels with no real source are efference-copy estimates, labelled as estimates. (a) follows as a hardware upgrade: foot switches and servo current sensing. The I/O contract stays identical to the twin's.
 - **D9 (decided 17 Dec)**: move the Webots hexapod (and every engine's twin) to Freenove geometry, and update the contract-test pins.
-- **D10**: where pinned controllers live (repo LFS, or the qc01 archive).
+- **D10**: where pinned controllers live (repo LFS, or the cpu-b archive).
 
 ### Phase E: Immersion and closed-loop science
 

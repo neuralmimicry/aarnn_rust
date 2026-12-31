@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn only_an_explicit_fpaa_entry_grants() {
         let p = principal_from_session(&json!({
-            "authenticated": true, "user": "svc-aarnn-qc01", "identity_type": "service_account",
+            "authenticated": true, "user": "svc-aarnn-cpu-b", "identity_type": "service_account",
             "service_access": {"fpaa": {"access_level": "use", "can_observe": true, "can_use": true, "can_control": false}}
         }))
         .unwrap();
