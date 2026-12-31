@@ -101,11 +101,13 @@ use axum_extra::extract::cookie::{Cookie, CookieJar};
 use clap::Parser;
 use futures_util::StreamExt;
 use openidconnect::{
-    AccessToken, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
-    EndpointNotSet, EndpointSet, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+    AccessToken, AdditionalClaims, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EndpointMaybeSet, EndpointNotSet, EndpointSet, IdToken, IdTokenClaims, IssuerUrl, Nonce,
+    NonceVerifier, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    TokenResponse,
     core::{
-        CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata, CoreUserInfoClaims,
+        CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJweContentEncryptionAlgorithm,
+        CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreUserInfoClaims,
     },
     reqwest,
 };
@@ -1655,6 +1657,48 @@ struct OidcConfig {
     http_client: reqwest::Client,
     issuer: String,
     pending: Arc<FileOidcPendingStore>,
+}
+
+/// The ID token's start time (`nbf`), which `openidconnect` does not read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StartTime {
+    #[serde(default, deserialize_with = "present_number")]
+    nbf: Option<f64>,
+}
+
+impl AdditionalClaims for StartTime {}
+
+/// A claim that is there must be a number; `null` is refused.
+fn present_number<'de, D: serde::Deserializer<'de>>(claim: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(claim).map(Some)
+}
+
+type SignInToken =
+    IdToken<StartTime, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm>;
+
+/// Clock difference with the provider that a start time may show, in seconds;
+/// the management API uses the same.
+const START_TIME_LEEWAY_S: f64 = 60.0;
+
+impl OidcConfig {
+    /// The claims of an ID token, if the provider signed it for us and it is
+    /// valid now.
+    fn sign_in_claims(
+        &self,
+        id_token: &str,
+        nonce: impl NonceVerifier,
+    ) -> Result<IdTokenClaims<StartTime, CoreGenderClaim>, String> {
+        let claims = SignInToken::from_str(id_token)
+            .map_err(|error| error.to_string())?
+            .into_claims(&self.client.id_token_verifier(), nonce)
+            .map_err(|error| error.to_string())?;
+        match claims.additional_claims().nbf {
+            Some(start) if start > now_ts() as f64 + START_TIME_LEEWAY_S => {
+                Err("ID token is not valid yet".to_owned())
+            }
+            _ => Ok(claims),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -7083,7 +7127,8 @@ async fn oidc_callback(
                 .into_response();
         }
     };
-    let claims = match id_token.claims(&oidc.client.id_token_verifier(), &pending_nonce) {
+    let raw_id_token = id_token.to_string();
+    let claims = match oidc.sign_in_claims(&raw_id_token, &pending_nonce) {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -7095,7 +7140,6 @@ async fn oidc_callback(
     };
     let subject = claims.subject().as_str().to_string();
     let email = claims.email().map(|e| e.as_str().to_string());
-    let raw_id_token = id_token.to_string();
     let raw_access_token = token_resp.access_token().secret().to_string();
 
     if let Some(central) = state.auth.central.as_ref() {
@@ -7302,18 +7346,7 @@ async fn oidc_exchange(
             .map(str::trim)
             .filter(|t| !t.is_empty())
         {
-            let id_token = match CoreIdToken::from_str(raw) {
-                Ok(token) => token,
-                Err(_) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "invalid id_token" })),
-                    )
-                        .into_response();
-                }
-            };
-            let verifier = oidc.client.id_token_verifier();
-            let claims = match id_token.claims(&verifier, |_: Option<&Nonce>| Ok(())) {
+            let claims = match oidc.sign_in_claims(raw, |_: Option<&Nonce>| Ok(())) {
                 Ok(claims) => claims,
                 Err(_) => {
                     return (

@@ -2451,6 +2451,9 @@ fn verify_oidc_management_token_with_jwks(
     let key = jsonwebtoken::DecodingKey::from_jwk(jwk)
         .map_err(|error| format!("invalid JWK: {error}"))?;
     let mut validation = jsonwebtoken::Validation::new(algorithm);
+    // The library ignores `nbf` unless asked. Its leeway of 60 seconds for
+    // `exp` and `nbf` covers clock differences with the issuer.
+    validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[audience]);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);

@@ -104,13 +104,13 @@ pub const CLAIM_CASES: [Case; 20] = [
     }),
     ("start time is zero", true, |c| set(c, "nbf", json!(0))),
     ("started", true, |c| set_time(c, "nbf", -120)),
-    // Neither verifier reads the start time (`nbf`) today.
+    // Within the 60 seconds allowed for clock differences.
     ("starts in a moment", true, |c| set_time(c, "nbf", 30)),
-    ("starts later", true, |c| set_time(c, "nbf", 300)),
-    ("start time is no number", true, |c| {
+    ("starts later", false, |c| set_time(c, "nbf", 300)),
+    ("start time is no number", false, |c| {
         set(c, "nbf", json!("later"))
     }),
-    ("start time is null", true, |c| set(c, "nbf", Value::Null)),
+    ("start time is null", false, |c| set(c, "nbf", Value::Null)),
 ];
 
 /// Tokens with good claims whose signature proves nothing.
