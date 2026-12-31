@@ -9,11 +9,12 @@ use super::*;
 use crate::test_tokens::{self as tokens, AUDIENCE, ISSUER, set, set_time};
 
 /// A gateway in OIDC mode that already holds the issuer's public keys.
-async fn gateway(token_endpoint: &str) -> TestGateway {
+async fn gateway(provider: &str) -> TestGateway {
     let metadata: CoreProviderMetadata = serde_json::from_value(json!({
         "issuer": ISSUER,
         "authorization_endpoint": format!("{ISSUER}/authorize"),
-        "token_endpoint": token_endpoint,
+        "token_endpoint": format!("{provider}/token"),
+        "userinfo_endpoint": format!("{provider}/userinfo"),
         "jwks_uri": format!("{ISSUER}/keys"),
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
@@ -34,6 +35,20 @@ async fn gateway(token_endpoint: &str) -> TestGateway {
         ..Default::default()
     })
     .await
+}
+
+/// A provider whose token and userinfo endpoints give the answer set here.
+async fn provider() -> (String, Arc<StdMutex<Value>>) {
+    let answer = Arc::new(StdMutex::new(Value::Null));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let set_answer = answer.clone();
+    let reply = move || std::future::ready(Json(answer.lock().unwrap().clone()));
+    let app = Router::new()
+        .route("/token", post(reply.clone()))
+        .route("/userinfo", get(reply));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, set_answer)
 }
 
 fn http() -> reqwest::Client {
@@ -57,7 +72,7 @@ fn signed_in(response: &reqwest::Response, name: &str) -> bool {
 
 #[tokio::test]
 async fn exchange_accepts_only_current_tokens_from_the_issuer_for_us() {
-    let gateway = gateway("http://127.0.0.1:9/token").await;
+    let gateway = gateway("http://127.0.0.1:9").await;
     let http = http();
     let exchange = async |name: &str, token: &str| {
         let request = http
@@ -90,26 +105,14 @@ async fn exchange_accepts_only_current_tokens_from_the_issuer_for_us() {
 
 #[tokio::test]
 async fn callback_accepts_only_the_token_of_this_sign_in() {
-    // The provider's token endpoint answers with the token set here.
-    let answer = Arc::new(StdMutex::new(String::new()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
-    let id_token = answer.clone();
-    let provider = Router::new().route(
-        "/token",
-        post(move || async move {
-            let id_token = id_token.lock().unwrap().clone();
-            Json(json!({"access_token": "a", "token_type": "Bearer", "id_token": id_token}))
-        }),
-    );
-    let provider = tokio::spawn(async move { axum::serve(listener, provider).await });
-
-    let gateway = gateway(&endpoint).await;
+    let (url, answer) = provider().await;
+    let gateway = gateway(&url).await;
     let pending = &gateway.state.auth.oidc.as_ref().unwrap().pending;
     let http = http();
     let url = format!("{}/auth/oidc/callback?code=c&state=s1", gateway.base);
     let callback = async |name: &str, token: String| {
-        *answer.lock().unwrap() = token;
+        *answer.lock().unwrap() =
+            json!({"access_token": "a", "token_type": "Bearer", "id_token": token});
         let sign_in = OidcPendingRecord {
             nonce: "n1".to_owned(),
             pkce_verifier: "v".repeat(43),
@@ -132,5 +135,39 @@ async fn callback_accepts_only_the_token_of_this_sign_in() {
 
     let again = http.get(&url).send().await.unwrap();
     assert!(!signed_in(&again, "used state"));
-    provider.abort();
+}
+
+#[tokio::test]
+async fn exchange_needs_the_id_token_and_uses_userinfo_only_for_the_same_subject() {
+    let (url, answer) = provider().await;
+    let gateway = gateway(&url).await;
+    let http = http();
+    let exchange = async |name: &str, body: String| {
+        let request = http
+            .post(format!("{}/auth/oidc/exchange", gateway.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body);
+        signed_in(&request.send().await.unwrap(), name)
+    };
+    let accounts = async || {
+        let users = gateway.state.users.read().await;
+        let account = |user: &UserRecord| (user.oidc_subject.clone(), user.email.clone());
+        users.users.iter().map(account).collect::<Vec<_>>()
+    };
+    let alice = Some("alice".to_owned());
+
+    *answer.lock().unwrap() = json!({"sub": "alice", "email": "alice@example.com"});
+    assert!(!exchange("access token only", "access_token=a".to_owned()).await);
+    assert!(!exchange("empty ID token", "access_token=a&id_token=".to_owned()).await);
+    assert_eq!(accounts().await, []);
+
+    let body = format!("access_token=a&id_token={}", tokens::token(|_| {}));
+    *answer.lock().unwrap() = json!({"sub": "mallory", "email": "mallory@example.com"});
+    assert!(exchange("userinfo for another subject", body.clone()).await);
+    assert_eq!(accounts().await, [(alice.clone(), None)]);
+
+    *answer.lock().unwrap() = json!({"sub": "alice", "email": "alice@example.com"});
+    assert!(exchange("userinfo for the same subject", body).await);
+    let email = Some("alice@example.com".to_owned());
+    assert_eq!(accounts().await, [(alice, email)]);
 }

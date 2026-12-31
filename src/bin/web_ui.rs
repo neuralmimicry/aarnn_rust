@@ -4204,9 +4204,10 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
           },
           "OidcExchangePayload": {
             "type": "object",
+            "required": ["id_token"],
             "properties": {
               "access_token": { "type": "string", "nullable": true },
-              "id_token": { "type": "string", "nullable": true },
+              "id_token": { "type": "string" },
               "next": { "type": "string", "nullable": true }
             }
           }
@@ -7292,6 +7293,10 @@ async fn oidc_callback(
     (jar, Redirect::to("/")).into_response()
 }
 
+fn given_token(token: &Option<String>) -> Option<&str> {
+    token.as_deref().map(str::trim).filter(|t| !t.is_empty())
+}
+
 async fn oidc_exchange(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
@@ -7316,90 +7321,47 @@ async fn oidc_exchange(
     };
     let next_path = safe_next_path(payload.next);
 
-    let mut subject: Option<String> = None;
-    let mut email: Option<String> = None;
-    let mut preferred_username: Option<String> = None;
-
-    if let Some(token) = payload
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        let access_token = AccessToken::new(token.to_string());
-        let userinfo = match oidc.client.user_info(access_token, None) {
-            Ok(req) => req.request_async(&oidc.http_client).await.ok(),
-            Err(_) => None,
-        };
-        let userinfo: Option<CoreUserInfoClaims> = userinfo;
-        if let Some(info) = userinfo {
-            subject = Some(info.subject().as_str().to_string());
-            email = info.email().map(|e| e.as_str().to_string());
-            preferred_username = info.preferred_username().map(|u| u.as_str().to_string());
-        }
-    }
-
-    if subject.is_none() {
-        if let Some(raw) = payload
-            .id_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            let claims = match oidc.sign_in_claims(raw, |_: Option<&Nonce>| Ok(())) {
-                Ok(claims) => claims,
-                Err(_) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "invalid id_token" })),
-                    )
-                        .into_response();
-                }
-            };
-            subject = Some(claims.subject().as_str().to_string());
-            email = claims.email().map(|e| e.as_str().to_string());
-            preferred_username = claims.preferred_username().map(|u| u.as_str().to_string());
-        }
-    }
-
-    let subject = match subject {
-        Some(subject) => subject,
-        None => {
+    let Some(id_token) = given_token(&payload.id_token) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "id_token required" })),
+        )
+            .into_response();
+    };
+    let access_token = given_token(&payload.access_token);
+    let claims = match oidc.sign_in_claims(id_token, |_: Option<&Nonce>| Ok(())) {
+        Ok(claims) => claims,
+        Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "missing token claims" })),
+                Json(json!({ "error": "invalid id_token" })),
             )
                 .into_response();
         }
     };
+    let subject = claims.subject().as_str().to_string();
+    let mut email = claims.email().map(|e| e.as_str().to_string());
+    let mut preferred_username = claims.preferred_username().map(|u| u.as_str().to_string());
+
+    // Userinfo only fills in what the ID token leaves out, and only when it is
+    // about the same subject.
+    if let Some(token) = access_token
+        && (email.is_none() || preferred_username.is_none())
+        && let Ok(request) = oidc.client.user_info(
+            AccessToken::new(token.to_owned()),
+            Some(claims.subject().clone()),
+        )
+    {
+        let info: Option<CoreUserInfoClaims> = request.request_async(&oidc.http_client).await.ok();
+        if let Some(info) = info {
+            email = email.or_else(|| info.email().map(|e| e.as_str().to_string()));
+            preferred_username = preferred_username
+                .or_else(|| info.preferred_username().map(|u| u.as_str().to_string()));
+        }
+    }
 
     if let Some(central) = state.auth.central.as_ref() {
-        let raw_id_token = match payload
-            .id_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(value) => value,
-            None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "id_token required" })),
-                )
-                    .into_response();
-            }
-        };
-        let response = match central
-            .oidc_exchange(
-                raw_id_token,
-                payload
-                    .access_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty()),
-            )
-            .await
-        {
+        let response = match central.oidc_exchange(id_token, access_token).await {
             Ok(response) => response,
             Err(err) => {
                 return (
