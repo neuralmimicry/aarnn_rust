@@ -677,6 +677,12 @@ pub struct SnapshotRuntimeState {
     /// filter (a restored filter without it restarts at its cells' input).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub neurite_i_h: Vec<Vec<(usize, f64)>>,
+    /// [`Runner::relay_phase_h`]; absent while every relay is at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_phase_h: Vec<(usize, f64)>,
+    /// [`Runner::relay_phase_o`]; absent while every relay is at 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_phase_o: Vec<(usize, f64)>,
     pub x_pre_in: Vec<f64>,
     pub pred_s: Vec<f64>,
     pub x_post_h: Vec<Vec<f64>>,
@@ -5266,6 +5272,12 @@ pub struct Runner {
     /// reaching its spike initiation zone), sorted by cell. Empty while no
     /// hidden cell has a neurite filter.
     pub neurite_i_h: Vec<Vec<(usize, f64)>>,
+    /// Accumulated input share of the hidden relay cells of layer 0 that are
+    /// fed by several channels (`AarnnBioParams::spike_relay`), sorted by
+    /// cell; a cell at 0 (every relay of one channel) has no entry.
+    pub relay_phase_h: Vec<(usize, f64)>,
+    /// [`Self::relay_phase_h`] of the output cells.
+    pub relay_phase_o: Vec<(usize, f64)>,
 
     pub x_pre_in: Array1<f64>,
     pub pred_s: Array1<f64>,
@@ -7792,6 +7804,16 @@ impl Runner {
         // The device transition has neither the conductance-based
         // inhibition of `inhibitory_reversal_mv` nor separate channels.
         if self.net.aarnn_bio.inhibitory_reversal_mv.is_some() || self.synaptic_split() {
+            return false;
+        }
+        // Nor a relayed spike or a release scaled by presynaptic inhibition.
+        if self.spike_relay_configured() || self.presynaptic_inhibition_configured() {
+            let msg = "spike_relay or presynaptic_inhibition_max is set: the device transition \
+                       implements neither, so this network runs the CPU transition";
+            if first_report(msg) {
+                eprintln!("[error] [relay] {msg}");
+                nm_log!("[error] [relay] {msg}");
+            }
             return false;
         }
         #[cfg(feature = "growth3d")]
@@ -12499,6 +12521,8 @@ impl Runner {
             dend_ca_h: (0..l_count).map(|_| Array1::<f64>::zeros(h_size)).collect(),
             dend_plateau_h: (0..l_count).map(|_| Array1::<f64>::zeros(h_size)).collect(),
             neurite_i_h: Vec::new(),
+            relay_phase_h: Vec::new(),
+            relay_phase_o: Vec::new(),
             x_pre_in,
             pred_s,
             x_post_h,
@@ -13014,6 +13038,8 @@ impl Runner {
             dend_ca_h: vec_from_layers_f64(&self.dend_ca_h),
             dend_plateau_h: vec_from_layers_f64(&self.dend_plateau_h),
             neurite_i_h: self.neurite_i_h.clone(),
+            relay_phase_h: self.relay_phase_h.clone(),
+            relay_phase_o: self.relay_phase_o.clone(),
             x_pre_in: vec_from_arr1_f64(&self.x_pre_in),
             pred_s: vec_from_arr1_f64(&self.pred_s),
             x_post_h: vec_from_layers_f64(&self.x_post_h),
@@ -13273,6 +13299,8 @@ impl Runner {
         self.dend_ca_h = layers_from_vec_f64(&state.dend_ca_h, &hidden_sizes);
         self.dend_plateau_h = layers_from_vec_f64(&state.dend_plateau_h, &hidden_sizes);
         self.neurite_i_h = state.neurite_i_h.clone();
+        self.relay_phase_h = state.relay_phase_h.clone();
+        self.relay_phase_o = state.relay_phase_o.clone();
         self.x_pre_in = array1_from_vec_f64(&state.x_pre_in, self.net.num_sensory_neurons);
         self.pred_s = array1_from_vec_f64(&state.pred_s, self.net.num_sensory_neurons);
         self.x_post_h = layers_from_vec_f64(&state.x_post_h, &hidden_sizes);
@@ -14026,6 +14054,25 @@ impl Runner {
                     );
                     eprintln!("[info] [neurite] {msg}");
                     nm_log!("[info] [neurite] {msg}");
+                }
+                if let Some(msg) = self
+                    .spike_relay_refusal()
+                    .or_else(|| self.presynaptic_inhibition_refusal())
+                {
+                    eprintln!("[error] [relay] {msg}");
+                    nm_log!("[error] [relay] {msg}");
+                    anyhow::bail!(msg);
+                }
+                let (hidden, output, inhibited) = self.spike_relay_counts();
+                if hidden + output + inhibited > 0 {
+                    let msg = format!(
+                        "{hidden} afferent cells carry their channel's spikes and {output} \
+                         output units their motor neuron's one to one (spike_relay); on \
+                         {inhibited} hidden cells inhibition acts on the release \
+                         (presynaptic_inhibition_max)"
+                    );
+                    eprintln!("[info] [relay] {msg}");
+                    nm_log!("[info] [relay] {msg}");
                 }
                 warn_per_type_biology_ignored(&self.net);
             }
@@ -19665,9 +19712,13 @@ impl Runner {
             for (i, r) in stp_release_s.iter_mut().enumerate() {
                 *r /= self.stp_baseline_s(i);
             }
+            let presynaptic = is_aarnn && self.presynaptic_inhibition_configured();
             for (l, release) in stp_release_h.iter_mut().enumerate() {
                 for (j, r) in release.iter_mut().enumerate() {
                     *r /= self.stp_baseline_h(l, j);
+                    if presynaptic && *r != 0.0 {
+                        *r *= self.presynaptic_release_factor(l, j);
+                    }
                 }
             }
             // `stp_release_h` is the exact release of the frame emitted last
@@ -21293,6 +21344,7 @@ impl Runner {
                     &default_decays,
                 );
             }
+            self.move_inhibition_to_release(0, &mut syn_h0);
             if let Some(g) = graded_h0_post {
                 i_h0 += &g;
             }
@@ -21634,6 +21686,7 @@ impl Runner {
             } else {
                 self.finish_graded_hidden(0, &graded_pre_h0, &i_h0, &syn_h0, spk_h0)
             };
+            let spk_h0 = self.finish_relay_hidden(&s_t, spk_h0);
             let spk_h0 = self.merge_neuron_shard_hidden(0, spk_h0);
             self.record_hidden_spike_phase(
                 0,
@@ -23769,6 +23822,7 @@ impl Runner {
                     );
                     i_b.fill(0.0);
                 }
+                self.move_inhibition_to_release(l, &mut syn_l);
                 if let Some(g) = graded_l_post {
                     i_f += &g;
                 }
@@ -25576,6 +25630,7 @@ impl Runner {
         } else {
             self.finish_graded_output(&graded_pre_o, &i_o, &syn_o, spk_o)
         };
+        let spk_o = self.finish_relay_output(out_conn_layer, spk_o);
         let spk_o = self.merge_neuron_shard_output(spk_o);
         self.record_output_spike_phase(
             &spk_o,
@@ -29601,11 +29656,13 @@ impl Runner {
         (u * x).clamp(0.0, 1.0)
     }
 
-    /// Normalised provisional release (see `stp_baseline_h`).
+    /// Normalised provisional release (see `stp_baseline_h`), under the
+    /// inhibition of the cell's terminals.
     #[inline]
     fn stp_provisional(&self, layer: usize, j: usize) -> f64 {
         Self::stp_provisional_raw(&self.stp_u_h, &self.stp_x_h, layer, j)
             / self.stp_baseline_h(layer, j)
+            * self.presynaptic_release_factor(layer, j)
     }
 
     /// Resting STP utilisation `U` of a sensory channel (normalisation base).
@@ -33993,6 +34050,7 @@ impl Runner {
                 }
             }
         }
+        self.relay_phase_remove_cell(l, j);
         if let Some(izh_ref) = self.izh_refr_h.as_mut() {
             izh_ref[l] = Self::remove_idx(&izh_ref[l], j);
         }
@@ -50472,3 +50530,6 @@ pub use snapshot_write::{
 mod snapshot_write_tests;
 #[cfg(test)]
 mod sparse_tests;
+mod spike_relay;
+#[cfg(all(test, feature = "growth3d"))]
+mod spike_relay_tests;

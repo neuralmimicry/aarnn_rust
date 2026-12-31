@@ -121,6 +121,20 @@ pub fn izh_resting_state(params: IzhikevichParams) -> (f64, f64) {
     (v, b * v)
 }
 
+/// Input conductance of an unstimulated cell of `params`' preset at its
+/// stable rest: the slope of `0.04 v^2 + (5 - b) v + 140` there, with the
+/// recovery variable following (0.8 for RS). At least
+/// [`f64::MIN_POSITIVE`]; a preset without a resting state has none.
+pub(crate) fn izh_resting_conductance(params: IzhikevichParams) -> f64 {
+    let k = 5.0 - params.recovery_sensitivity_b;
+    let disc = k * k - 4.0 * 0.04 * 140.0;
+    if disc.is_finite() {
+        disc.max(0.0).sqrt().max(f64::MIN_POSITIVE)
+    } else {
+        f64::MIN_POSITIVE
+    }
+}
+
 /// One semi-implicit (backward Euler in the conductance term) sub-step of
 /// length `h` of `dv/dt = f + GE - G v`, where `f` is the explicit
 /// (intrinsic plus current-based) part and `(G, GE)` the synaptic
