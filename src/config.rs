@@ -557,6 +557,26 @@ pub struct AarnnBioParams {
     /// See [`DendriticPicParams`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dendritic_pic: Option<DendriticPicParams>,
+    /// A passive neurite between the cell's synapses and its spike
+    /// initiation zone (SIZ): the membrane time constant (ms) of a
+    /// first-order low-pass (cable and membrane RC filtering) through which
+    /// the cell's whole input current, its synaptic channels taken at the
+    /// SIZ potential, reaches the spike generator. Unit DC gain, so the
+    /// steady-state drive and the rheobase are unchanged; fast input
+    /// fluctuations are attenuated before the spike generator sees them, as
+    /// in insect neurons, whose synapses lie on neurites away from an axonal
+    /// SIZ (Gouwens & Wilson 2009, doi:10.1523/JNEUROSCI.0764-09.2009).
+    /// Measured adult fly values: MN5 C 127 pF x R_in 97 MOhm, about 12 ms
+    /// (Herrera-Valdez et al. 2013, doi:10.1007/s10827-012-0416-6); antennal
+    /// lobe PN Rm Cm about 16.6 ms (Gouwens & Wilson 2009). `None` (the
+    /// default) keeps the input unfiltered. Implemented for hidden cells,
+    /// the cells that integrate synapses (in the imported fly connectomes
+    /// the motor neurons are hidden "motor" cells, and each output node is a
+    /// 1:1 "Effector" relay of one of them); per-cell state is kept for the
+    /// flagged cells only. An output or sensory cell with the key, and a
+    /// time that is not positive, are refused at import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neurite_filter_tau_ms: Option<f64>,
 
     /// Izhikevich preset name (e.g. "RS", "FS", "IB").
     pub izh_preset: String,
@@ -807,6 +827,7 @@ impl Default for AarnnBioParams {
             dendritic_plateau_threshold: 1.0,
             dendritic_plateau_gain: 0.40,
             dendritic_pic: None,
+            neurite_filter_tau_ms: None,
             izh_preset: "RS".to_string(),
             adaptive_threshold_enabled: true,
             adaptive_threshold_tau_ms: 200.0,
