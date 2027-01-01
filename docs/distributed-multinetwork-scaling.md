@@ -914,7 +914,8 @@ Order, with a way back at each step:
 3. **Policy in dry run.** On the orchestrator (swarmhpc k8s manifest for
    the AARNN orchestrator pod): `NM_AUTOSCALE=1`,
    `NM_AUTOSCALE_DRY_RUN=1`, `NM_AUTOSCALE_TARGET_STEP_MS=18` (the production
-   depth target), `NM_AUTOSCALE_METRICS_ADDR=0.0.0.0:9466`, plus a Service
+   depth target), `NM_AUTOSCALE_METRICS_ADDR=0.0.0.0:9466` with
+   `NM_AUTOSCALE_METRICS_TOKEN_FILE`, plus a Service
    port and the Prometheus scrape job and alert rules from the next section.
    Read the `proposed_*` events for a week.
 4. **Policy live, existing nodes only.** Drop the dry run, keep
@@ -967,6 +968,22 @@ contract the orchestrator now offers and what each of them has to add.
   `aarnn_network_aarnn_depth{network,kind}` (current, desired),
   `aarnn_node_networks{node}`, `aarnn_node_host_cpu_percent{node}`,
   `aarnn_node_memory_headroom_bytes{node}`.
+  Per network and hosting node, so that a brain going quiet shows:
+  `aarnn_network_spikes_per_second`, `aarnn_network_input_events_per_second`
+  (both over the last step-watch window), `aarnn_network_dopamine_level`,
+  `aarnn_network_serotonin_level`, `aarnn_network_noradrenaline_level`, all
+  with `{network,node}`.
+  The endpoint runs on the orchestrator whenever the address is set, with the
+  policy on or off. On an address that is not loopback it needs
+  `NM_AUTOSCALE_METRICS_TOKEN_FILE`, a file with a bearer token: without it
+  the endpoint does not start (one log line says why) and the orchestrator
+  runs on. Prometheus sends the token with
+  `authorization: { credentials_file: ... }`; other callers get 401. The file
+  is read for each request, so the token can be replaced without a restart.
+  `network` is the id of a network the orchestrator starts with. Any other
+  network may carry a name its customer typed, so its label is
+  `sha256-<first 12 hex digits of the id's SHA-256>`:
+  `printf %s "$ID" | sha256sum | cut -c1-12`.
 - **Events**: every decision is one log line
   `[autoscale] action=<kind> network=<id> node=<id> reason=<text>` and is
   kept (last 64) in `GetSystemStatus.autoscale.events`.

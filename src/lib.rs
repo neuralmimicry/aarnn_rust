@@ -105,6 +105,8 @@ pub mod managed_shard_runtime;
 pub mod managed_stable_executor;
 /// Orchestrator-authorised versioned management reference types.
 pub mod management;
+/// Who may read the orchestrator's Prometheus endpoint.
+pub mod metrics_access;
 /// Staged migration, canary and rollback evidence.
 pub mod migration;
 /// Quorum lease, transfer and registry cutover composition.
