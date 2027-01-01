@@ -1712,6 +1712,18 @@ pub fn batch_simulator_refusal(cfg: &NetworkConfig, neuron_model: NeuronModel) -
     if reversal_set {
         asked.push("inhibitory_reversal_mv (conductance-based inhibition)");
     }
+    let sets = |f: fn(&crate::config::AarnnBioParams) -> bool| {
+        matches!(neuron_model, NeuronModel::Aarnn)
+            && (f(&cfg.aarnn_bio)
+                || (cfg!(feature = "growth3d")
+                    && cfg.neuron_types.iter().any(|t| f(&t.bio_params))))
+    };
+    if sets(|b| b.spike_relay) {
+        asked.push("spike_relay (a one-to-one spike relay)");
+    }
+    if sets(|b| b.presynaptic_inhibition_max.is_some()) {
+        asked.push("presynaptic_inhibition_max (inhibition of release)");
+    }
     (!asked.is_empty()).then(|| {
         format!(
             "{} is not implemented by the batch simulator (sim::run_snn); step the network \

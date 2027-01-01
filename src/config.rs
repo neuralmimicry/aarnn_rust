@@ -578,6 +578,63 @@ pub struct AarnnBioParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neurite_filter_tau_ms: Option<f64>,
 
+    /// One spike in, one spike out: the cell carries the spikes of its one
+    /// source and integrates nothing. For a link that is one-to-one in the
+    /// animal but that an import represents as a synapse onto a second
+    /// integrating cell, which then loses spikes to that cell's adaptation
+    /// and to the synapse's short-term depression.
+    ///
+    /// On a hidden cell of the sensory ingress layer it carries the cell's
+    /// sensory channel (`w_in`): the channel is the afferent's own spike
+    /// generator, so both are the same cell. Synaptic input to an afferent
+    /// in the central nervous system evokes no spike that travels out
+    /// (Burrows & Matheson 1994, doi:10.1523/JNEUROSCI.14-01-00272.1994,
+    /// locust leg chordotonal afferents). On an output cell it carries the
+    /// cell's motor neuron (`w_out`), at a constant one unit spike per motor
+    /// neuron spike: Drosophila leg muscle force follows single motor neuron
+    /// spikes (Azevedo et al. 2020, doi:10.7554/eLife.56754), and what
+    /// depends on frequency beyond that belongs to the muscle model.
+    /// The rate of the output cells also drives the network's dopamine
+    /// (`aarnn_neuromod_activity_dopamine_gain`), so a relay that restores
+    /// motor spikes raises that drive with them.
+    ///
+    /// An afferent with several channels fires at the mean of their rates
+    /// weighted by the weights. An effector with several motor neurons fires
+    /// at the rate of the strongest plus the others' in proportion to their
+    /// weights. A flagged cell without a source is not a relay.
+    /// Opt-in per cell type; false (the default) is not written and changes
+    /// nothing. Refused at import on a graded type, with a source that
+    /// inhibits, on a hidden cell outside the sensory ingress layer 0, and
+    /// on a network with axonal delays. The batch simulator refuses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spike_relay: bool,
+
+    /// The cell's inhibitory input sits on its axon terminals, as on an
+    /// afferent in the central nervous system: it lowers the transmitter
+    /// released per spike and does not act on the spike generator. The value
+    /// is the largest reduction of release, a fraction in `[0, 1)`.
+    ///
+    /// Release per spike is scaled by `1 - m g / (g + g_rest)`: `m` this
+    /// value, `g` the cell's inhibitory conductance and `g_rest` its
+    /// preset's input conductance at rest, so half of `m` is reached when
+    /// inhibition doubles the resting conductance, and no spike is ever
+    /// blocked.
+    ///
+    /// Measured in locust leg proprioceptive afferents: presynaptic
+    /// depolarisation lowers the spike's amplitude by 12 to 28 % and the
+    /// EPSP it evokes by up to 50 % (Burrows & Matheson 1994,
+    /// doi:10.1523/JNEUROSCI.14-01-00272.1994); the same input exists on
+    /// insect leg campaniform (load) afferents (Stein & Schmitz 1999,
+    /// doi:10.1152/jn.1999.82.1.512). A value for Drosophila is an ESTIMATE
+    /// in 0.12 to 0.5, and so is the form of the dependence on `g`.
+    ///
+    /// Opt-in per cell type; `None` (the default) is not written and changes
+    /// nothing. Needs separate synaptic channels and short-term plasticity;
+    /// refused at import without them, on a graded type and on an output or
+    /// sensory cell. The batch simulator refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presynaptic_inhibition_max: Option<f64>,
+
     /// Izhikevich preset name (e.g. "RS", "FS", "IB").
     pub izh_preset: String,
     /// Adaptive threshold enabled for AARNN/Izh neurons.
@@ -828,6 +885,8 @@ impl Default for AarnnBioParams {
             dendritic_plateau_gain: 0.40,
             dendritic_pic: None,
             neurite_filter_tau_ms: None,
+            spike_relay: false,
+            presynaptic_inhibition_max: None,
             izh_preset: "RS".to_string(),
             adaptive_threshold_enabled: true,
             adaptive_threshold_tau_ms: 200.0,

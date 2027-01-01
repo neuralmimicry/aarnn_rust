@@ -228,6 +228,8 @@ impl Runner {
             dend_plateau_h: Layers(&self.dend_plateau_h),
             neurite_i_h: (!self.neurite_i_h.iter().all(Vec::is_empty))
                 .then_some(&self.neurite_i_h[..]),
+            relay_phase_h: &self.relay_phase_h,
+            relay_phase_o: &self.relay_phase_o,
             x_pre_in: Seq(&self.x_pre_in),
             pred_s: Seq(&self.pred_s),
             x_post_h: Layers(&self.x_post_h),
@@ -450,6 +452,10 @@ struct SnapshotRuntimeStateView<'a> {
     dend_plateau_h: Layers<'a, f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     neurite_i_h: Option<&'a [Vec<(usize, f64)>]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    relay_phase_h: &'a [(usize, f64)],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    relay_phase_o: &'a [(usize, f64)],
     x_pre_in: Seq<'a, f64>,
     pred_s: Seq<'a, f64>,
     x_post_h: Layers<'a, f64>,
@@ -630,6 +636,8 @@ fn snapshot_fields_are_viewed(snapshot: Snapshot, state: SnapshotRuntimeState) {
         dend_ca_h: _,
         dend_plateau_h: _,
         neurite_i_h: _,
+        relay_phase_h: _,
+        relay_phase_o: _,
         x_pre_in: _,
         pred_s: _,
         x_post_h: _,
