@@ -99,6 +99,18 @@ use std::sync::OnceLock;
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+/// Without the `parallel` feature the step's per-cell maps run on the calling
+/// thread: `into_par_iter` is the plain iterator. Rayon collects in the same
+/// order, so the results are the same.
+#[cfg(not(feature = "parallel"))]
+pub(crate) trait IntoParallelIterator: IntoIterator + Sized {
+    fn into_par_iter(self) -> Self::IntoIter {
+        self.into_iter()
+    }
+}
+#[cfg(not(feature = "parallel"))]
+impl<T: IntoIterator> IntoParallelIterator for T {}
+
 /// What a device plasticity launch stages from the host (see
 /// [`Runner::device_plasticity_inputs`]).
 #[derive(Debug, PartialEq)]
@@ -21512,7 +21524,6 @@ impl Runner {
                                 (0..num_hidden_0_neurons).map(|j| self.v_h[0][j]).collect(),
                                 (0..num_hidden_0_neurons).map(|j| refh[0][j]).collect(),
                             );
-                            #[cfg(feature = "parallel")]
                             if can_parallel_heavy(num_hidden_0_neurons) {
                                 let res: Vec<(f64, i32, i8)> = (0..num_hidden_0_neurons)
                                     .into_par_iter()

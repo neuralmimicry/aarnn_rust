@@ -2858,7 +2858,11 @@ fn population_worker_threads_base(pop_size: usize) -> usize {
     }
     let active = GA_ACTIVE_POPULATIONS.load(Ordering::SeqCst).max(1);
     let available = crate::affinity::process_parallelism();
+    #[cfg(feature = "parallel")]
     let rayon_limit = rayon::current_num_threads().max(1);
+    // Without rayon the individuals are evaluated one after another.
+    #[cfg(not(feature = "parallel"))]
+    let rayon_limit = 1;
     let base = available.min(rayon_limit).max(1);
     let reserve = ga_reserved_cores();
     let budget = base.saturating_sub(reserve).max(1);
@@ -3867,72 +3871,50 @@ impl GASearch {
                 let start = pending.len().saturating_sub(batch_len);
                 let batch: Vec<_> = pending.split_off(start);
                 let inflight_batch = Arc::clone(&inflight_worker);
-                #[cfg_attr(not(feature = "core_affinity"), allow(unused_mut))]
-                let mut builder = rayon::ThreadPoolBuilder::new()
-                    .num_threads(num_threads)
-                    .thread_name(|i| format!("ga-worker-{}", i));
-                #[cfg(feature = "core_affinity")]
-                if let Some(core_ids) = ga_affinity_core_ids() {
-                    ga_record_core_usage(&core_ids);
-                    let ids = core_ids.clone();
-                    builder = builder.start_handler(move |idx| {
-                        let core = ids[idx % ids.len()];
-                        let _ = core_affinity::set_for_current(core);
-                    });
-                }
-                let pool_result = builder.build();
-                if let Ok(pool) = pool_result {
-                    pool.install(|| {
-                        use rayon::prelude::*;
-                        batch.into_par_iter().for_each(|(i, cfg)| {
-                            if GA_ABORT_REQUESTED.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            {
-                                let mut guard =
-                                    inflight_batch.lock().expect("GA inflight lock poisoned");
-                                guard.insert(i);
-                            }
-                            thermal_wait_blocking("evaluation");
-                            if GA_ABORT_REQUESTED.load(Ordering::SeqCst) {
-                                let mut guard =
-                                    inflight_batch.lock().expect("GA inflight lock poisoned");
-                                guard.remove(&i);
-                                return;
-                            }
-                            let fitness =
-                                Self::evaluate_individual(&cfg, sim_time_ms, seed + i as u64);
-                            let _ = fit_tx.send((i, fitness));
-                            let mut guard =
-                                inflight_batch.lock().expect("GA inflight lock poisoned");
-                            guard.remove(&i);
-                        });
-                    });
-                } else {
-                    // Fallback to global pool if custom pool creation fails
-                    use rayon::prelude::*;
-                    batch.into_par_iter().for_each(|(i, cfg)| {
-                        if GA_ABORT_REQUESTED.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        {
-                            let mut guard =
-                                inflight_batch.lock().expect("GA inflight lock poisoned");
-                            guard.insert(i);
-                        }
-                        thermal_wait_blocking("evaluation");
-                        if GA_ABORT_REQUESTED.load(Ordering::SeqCst) {
-                            let mut guard =
-                                inflight_batch.lock().expect("GA inflight lock poisoned");
-                            guard.remove(&i);
-                            return;
-                        }
-                        let fitness = Self::evaluate_individual(&cfg, sim_time_ms, seed + i as u64);
-                        let _ = fit_tx.send((i, fitness));
+                let evaluate = |(i, cfg): (usize, NetworkConfig)| {
+                    if GA_ABORT_REQUESTED.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    {
+                        let mut guard = inflight_batch.lock().expect("GA inflight lock poisoned");
+                        guard.insert(i);
+                    }
+                    thermal_wait_blocking("evaluation");
+                    if GA_ABORT_REQUESTED.load(Ordering::SeqCst) {
                         let mut guard = inflight_batch.lock().expect("GA inflight lock poisoned");
                         guard.remove(&i);
-                    });
+                        return;
+                    }
+                    let fitness = Self::evaluate_individual(&cfg, sim_time_ms, seed + i as u64);
+                    let _ = fit_tx.send((i, fitness));
+                    let mut guard = inflight_batch.lock().expect("GA inflight lock poisoned");
+                    guard.remove(&i);
+                };
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    #[cfg_attr(not(feature = "core_affinity"), allow(unused_mut))]
+                    let mut builder = rayon::ThreadPoolBuilder::new()
+                        .num_threads(num_threads)
+                        .thread_name(|i| format!("ga-worker-{}", i));
+                    #[cfg(feature = "core_affinity")]
+                    if let Some(core_ids) = ga_affinity_core_ids() {
+                        ga_record_core_usage(&core_ids);
+                        let ids = core_ids.clone();
+                        builder = builder.start_handler(move |idx| {
+                            let core = ids[idx % ids.len()];
+                            let _ = core_affinity::set_for_current(core);
+                        });
+                    }
+                    if let Ok(pool) = builder.build() {
+                        pool.install(|| batch.into_par_iter().for_each(&evaluate));
+                    } else {
+                        // The global pool, when a pool of its own can not be built.
+                        batch.into_par_iter().for_each(&evaluate);
+                    }
                 }
+                #[cfg(not(feature = "parallel"))]
+                batch.into_iter().for_each(evaluate);
             }
         });
 

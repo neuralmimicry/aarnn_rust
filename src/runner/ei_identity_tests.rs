@@ -124,7 +124,9 @@ fn hash_steps(mut r: Runner, steps: usize, width: usize, branches: Branches) -> 
         }
         h.i8s(out.spk_o.iter());
     }
-    if forced.is_some() {
+    // without the `parallel` feature there is no such branch: the same steps
+    // run on the calling thread and must give the same hash
+    if forced.is_some() && cfg!(feature = "parallel") {
         let entries = PARALLEL_ACCUMULATION_ENTRIES.with(std::cell::Cell::take);
         assert!(
             entries.layer0 > 0 && entries.hidden > 0 && entries.readout > 0,
@@ -449,7 +451,8 @@ fn main_hashes() -> &'static [(&'static str, u64); 8] {
 /// and receptor state of a growth-heavy run at its own depth and at depths
 /// 0, 1 and 2, of the same network frozen at depths 0 and 1, and of a wide
 /// typed network (graded cells, tonic currents, gap routes) on the
-/// parallel branches at depths 0 and 1.
+/// parallel branches at depths 0 and 1. A build without the `parallel`
+/// feature must reach the same hashes one cell after another.
 #[test]
 fn default_synaptic_integration_is_bit_identical_to_main() {
     assert!(

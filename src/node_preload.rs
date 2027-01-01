@@ -872,6 +872,10 @@ mod tests {
         let cfg = crate::runner::decode_snapshot_metadata_from_path(std::path::Path::new(&path))
             .unwrap()
             .net;
+        #[cfg(feature = "parallel")]
+        let rayon_threads = rayon::current_num_threads();
+        #[cfg(not(feature = "parallel"))]
+        let rayon_threads = 1;
         println!(
             "[bench] {path}: {} MB, layers={} x {} sensory={} outputs={} rayon_threads={}",
             json.len() >> 20,
@@ -879,7 +883,7 @@ mod tests {
             cfg.num_hidden_per_layer_initial,
             cfg.num_sensory_neurons,
             cfg.num_output_neurons,
-            rayon::current_num_threads()
+            rayon_threads
         );
         let pool_threads = std::env::var("NM_PRELOAD_BENCH_POOL_THREADS")
             .ok()
