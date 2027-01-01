@@ -123,6 +123,7 @@ version = "0.1.0"
 dependencies = [
  "aarnn-explorer",
  "aarnn-sonata",
+ "aarnn_rust",
  "anyhow",
  "arrow-array",
  "arrow-ipc",

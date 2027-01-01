@@ -37,6 +37,35 @@ pub const LABEL_SCHEMA: &str = "aarnn-fly-bio-labels-v1";
 
 // ------------------------------------------------------------------ config
 
+/// Runner settings that put current into hidden cells from outside the
+/// connectome, all off for an imported fly. A field the snapshot does not
+/// name is filled on load, from the runner's Drosophila profile or from the
+/// network defaults, and there every one of these is on:
+/// - `theta_rhythm_enabled`: an 8 Hz square-wave current (strength 10, on
+///   for about a third of the cycle) into every cell of the first hidden
+///   layer. Here that is every hidden cell: the import has one hidden layer;
+/// - `aarnn_synaptic_energy_randomness`: what runs in its place when the
+///   rhythm is off, a kick of 10 to each of those cells with probability 0.1
+///   per ms. Switching off the rhythm alone therefore does not help;
+/// - `perceptual_loop_enabled`: one current into all of those cells, in
+///   proportion to the mean sensory prediction error;
+/// - `aarnn_ambient_energy_level`: kicks to the cells inside the skull
+///   membrane, when the network has one;
+/// - `aarnn_resonance_gain`: kicks of 10 to a cell that has just fired.
+///
+/// The connectome holds none of these sources. A fly's spontaneous activity
+/// comes from its own cells: the sensory neurons' spontaneous firing and the
+/// circuits behind them.
+pub fn no_artificial_drives() -> Value {
+    json!({
+        "theta_rhythm_enabled": false,
+        "aarnn_synaptic_energy_randomness": 0.0,
+        "perceptual_loop_enabled": false,
+        "aarnn_ambient_energy_level": 0.0,
+        "aarnn_resonance_gain": 0.0,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BioConfig {
@@ -1185,6 +1214,10 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         "spike_io": {"profile": "drosophila", "input_strategy": "profile_default",
                      "output_strategy": "profile_default"},
     });
+    let mut net = net;
+    if let (Some(net), Some(off)) = (net.as_object_mut(), no_artificial_drives().as_object()) {
+        net.extend(off.clone());
+    }
 
     let input_labels: Vec<String> = sel.channels.iter().map(|(l, _)| l.clone()).collect();
     let output_labels: Vec<String> = sel
