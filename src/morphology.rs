@@ -42,6 +42,8 @@ impl Hasher for NoHasher {
     }
 }
 pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<NoHasher>>;
+#[cfg(not(feature = "parallel"))]
+use crate::runner::IntoParallelIterator;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 #[cfg(feature = "opencl")]
@@ -13143,5 +13145,52 @@ mod tests {
             moved <= max_move,
             "Soma moved too far in one step: moved={moved:.6}, limit={max_move:.6}"
         );
+    }
+
+    /// Builds and runs with and without the `parallel` feature: the forces are
+    /// worked out soma by soma and must come back in the order of the somas.
+    #[test]
+    fn spatial_forces_go_to_their_own_soma() {
+        use crate::topology::Node3D;
+
+        let at = |x: f32| Node3D {
+            x,
+            layer: 0,
+            ..Default::default()
+        };
+        // The first and the third soma stand too close together, the second is alone.
+        let topo: Vec<Vec<Node3D>> = vec![vec![at(0.0), at(0.5), at(0.01)]];
+        let w_in = ndarray::Array2::<f64>::zeros((3, 0));
+        let w_out = ndarray::Array2::<f64>::zeros((0, 3));
+
+        let mut config = crate::config::NetworkConfig::default();
+        config.num_sensory_neurons = 0;
+        config.num_output_neurons = 0;
+        config.min_node_sep = 0.02;
+        config.spatial_repulsion_strength = 1.0;
+        config.spatial_clumping_strength = 0.0;
+        config.columnar_enabled = false;
+
+        let mut m = Morphology::from_weights(
+            &topo,
+            &Vec::new(),
+            &Vec::new(),
+            &w_in,
+            &Vec::new(),
+            &Vec::new(),
+            &Vec::new(),
+            &w_out,
+            &config,
+            false,
+        );
+        for (soma, x) in m.somas[0].iter_mut().zip([0.0, 0.5, 0.01]) {
+            soma.pos = Point3 { x, y: 0.0, z: 0.0 };
+        }
+        m.apply_spatial_forces(&config, true, 1.0);
+
+        let x: Vec<f32> = m.somas[0].iter().map(|s| s.pos.x).collect();
+        assert!(x[0] < 0.0, "first soma must be pushed to the left: {x:?}");
+        assert_eq!(x[1], 0.5, "the soma without a neighbour must stay: {x:?}");
+        assert!(x[2] > 0.01, "third soma must be pushed to the right: {x:?}");
     }
 }
