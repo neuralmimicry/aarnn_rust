@@ -298,6 +298,9 @@ pub mod monitor;
 /// Optional CPU-core affinity helpers for proactive thread distribution.
 pub mod affinity;
 
+#[cfg(test)]
+mod test_tokens;
+
 /// F: every loop that can keep a runner alive without stepping it (the
 /// distributed worker, held or paced; the UI sim thread, paused or
 /// waiting; the runtime scheduler, per handle) drops a given-back GPU

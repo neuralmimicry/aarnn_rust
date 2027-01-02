@@ -2451,6 +2451,9 @@ fn verify_oidc_management_token_with_jwks(
     let key = jsonwebtoken::DecodingKey::from_jwk(jwk)
         .map_err(|error| format!("invalid JWK: {error}"))?;
     let mut validation = jsonwebtoken::Validation::new(algorithm);
+    // The library ignores `nbf` unless asked. Its leeway of 60 seconds for
+    // `exp` and `nbf` covers clock differences with the issuer.
+    validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[audience]);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
@@ -5516,6 +5519,34 @@ mod tests {
         )
         .expect_err("symmetric issuer keys must be rejected");
         assert!(error.contains("symmetric JWKs are not accepted"));
+    }
+
+    #[test]
+    fn oidc_verifier_accepts_only_current_tokens_from_the_issuer_for_us() {
+        use crate::test_tokens::{self as tokens, AUDIENCE, ISSUER, set, set_time};
+        let jwks = serde_json::from_value(tokens::public_keys()).unwrap();
+        let subject =
+            |token: &str| verify_oidc_management_token_with_jwks(token, ISSUER, AUDIENCE, &jwks);
+        assert_eq!(subject(&tokens::token(|_| {})).unwrap(), "alice");
+        assert_eq!(subject(tokens::RS256_TOKEN).unwrap(), "alice");
+
+        let only_here: [tokens::Case; 4] = [
+            ("audience list with us", true, |c| {
+                set(c, "aud", serde_json::json!(["other", AUDIENCE]))
+            }),
+            ("no issue time", true, |c| drop(c.remove("iat"))),
+            ("just expired", true, |c| set_time(c, "exp", -30)),
+            ("empty subject", false, |c| {
+                set(c, "sub", serde_json::json!(" "))
+            }),
+        ];
+        for (name, accepted, change) in tokens::CLAIM_CASES.into_iter().chain(only_here) {
+            let answer = subject(&tokens::token(change));
+            assert_eq!(answer.is_ok(), accepted, "{name}: {answer:?}");
+        }
+        for (name, token) in tokens::unproven_tokens() {
+            assert!(subject(&token).is_err(), "{name}");
+        }
     }
 
     #[test]
