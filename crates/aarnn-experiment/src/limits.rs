@@ -99,3 +99,24 @@ pub const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
 /// Most PSTH bins one analysis may produce per run.
 pub const MAX_PSTH_BINS: usize = 100_000;
 pub const MAX_TEXT_LEN: usize = 4_000;
+
+/// Most characters of a signal formula.
+pub const MAX_FORMULA_LEN: usize = 512;
+/// Deepest nesting of brackets, signs and powers in a formula. It bounds the
+/// recursion of the parser.
+pub const MAX_FORMULA_DEPTH: usize = 32;
+/// Most operations of a formula per sample. It bounds the time one sample
+/// takes inside a simulation step, and the evaluation stack.
+pub const MAX_FORMULA_OPS: usize = 256;
+/// Most named parameters of a formula.
+pub const MAX_FORMULA_PARAMETERS: usize = 16;
+/// Most samples of one signal at the step it is checked for: a preview holds
+/// every sample (8 bytes each, so 8 MiB).
+pub const MAX_SIGNAL_SAMPLES: u64 = 1 << 20;
+/// Most sweeps of one signal.
+pub const MAX_SIGNAL_SWEEPS: u32 = 1_000_000;
+/// Largest magnitude of any level of a signal. Far above every physical
+/// range of the sites, which set their own limits; it keeps sums finite.
+pub const MAX_SIGNAL_LEVEL: f64 = 1.0e9;
+/// Largest CSV text a signal is read from.
+pub const MAX_SIGNAL_CSV_BYTES: usize = 32 * 1024 * 1024;

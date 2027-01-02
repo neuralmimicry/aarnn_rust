@@ -15,6 +15,8 @@
 //! - [`campaign`]: grid and coupled scan expansion and digests.
 //! - [`estimate`]: the data-driven resource and credit estimate.
 //! - [`program`]: the deterministic per-step stimulus program and recorder.
+//! - [`signal`]: signals for interactive clamps, previewed and injected by
+//!   the same code; [`formula`]: the closed formula language for them.
 //! - [`service`]: submit, status, cancel, results, progress, quotas,
 //!   idempotency, accounting and bounded storage over a [`service::RunExecutor`].
 //! - [`form`]: propose-with-diff form editing with RFC 6902 JSON Patch.
@@ -29,6 +31,7 @@ pub mod campaign;
 pub mod error;
 pub mod estimate;
 pub mod form;
+pub mod formula;
 pub mod library;
 pub mod limits;
 #[cfg(any(test, feature = "mock"))]
@@ -39,8 +42,10 @@ pub mod rng;
 pub mod scan;
 pub mod schema;
 pub mod service;
+pub mod signal;
 pub mod spec;
 pub mod validate;
+mod waveform;
 
 pub use error::ExperimentError;
 pub use service::{ExperimentService, RunExecutor, ServiceConfig};

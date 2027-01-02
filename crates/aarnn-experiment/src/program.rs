@@ -16,6 +16,7 @@ use crate::artefacts::{NeuromodulatorTrace, RateSeries, RunArtefacts, SpikeData,
 use crate::network::NeuronAddress;
 use crate::rng::Rng;
 use crate::spec::*;
+use crate::waveform::{At, Waveform, spike_probability};
 use std::collections::{BTreeMap, HashMap};
 
 /// Membrane capacitance used when the spec gives none (Izhikevich 2007,
@@ -24,31 +25,6 @@ pub const DEFAULT_CAPACITANCE_PF: f64 = 100.0;
 /// Potential silenced neurons are held at (near the K+ reversal, as with an
 /// inhibitory opsin or Kir channel overexpression).
 pub const SILENCE_MV: f64 = -90.0;
-
-#[derive(Clone, Debug)]
-enum Waveform {
-    Constant(f64),
-    Linear {
-        start: f64,
-        end: f64,
-    },
-    Pulse {
-        amplitude: f64,
-        width_ms: f64,
-        period_ms: f64,
-    },
-    Sine {
-        amplitude: f64,
-        frequency_hz: f64,
-        offset: f64,
-        phase_rad: f64,
-    },
-    Noise {
-        mean: f64,
-        sd: f64,
-        tau_ms: Option<f64>,
-    },
-}
 
 #[derive(Clone, Debug)]
 struct CurrentSource {
@@ -380,7 +356,8 @@ impl RunProgram {
                     let scales = per_neuron(&s.per_neuron_scale, &mut rng);
                     currents.push(current(
                         Waveform::Pulse {
-                            amplitude: s.amplitude_na.get(),
+                            on: s.amplitude_na.get(),
+                            off: 0.0,
                             width_ms: s.width_ms.get(),
                             period_ms: 1000.0 / s.frequency_hz.get().max(1e-9),
                         },
@@ -671,52 +648,17 @@ impl RunProgram {
             else {
                 continue;
             };
-            let t_ms = (step - start) as f64 * dt;
-            let length_ms = (end - start) as f64 * dt;
+            let at = At {
+                t_ms: (step - start) as f64 * dt,
+                length_ms: (end - start) as f64 * dt,
+                since_ms: dt,
+                step_ms: dt,
+                edge_ms: 0.0,
+            };
             for (i, neuron) in source.neurons.iter().enumerate() {
-                let value = match &source.waveform {
-                    Waveform::Constant(a) => *a,
-                    Waveform::Linear { start, end } => {
-                        start + (end - start) * (t_ms / length_ms.max(dt))
-                    }
-                    Waveform::Pulse {
-                        amplitude,
-                        width_ms,
-                        period_ms,
-                    } => {
-                        if t_ms % period_ms < *width_ms {
-                            *amplitude
-                        } else {
-                            0.0
-                        }
-                    }
-                    Waveform::Sine {
-                        amplitude,
-                        frequency_hz,
-                        offset,
-                        phase_rad,
-                    } => {
-                        offset
-                            + amplitude
-                                * libm::sin(
-                                    std::f64::consts::TAU * frequency_hz * t_ms / 1000.0
-                                        + phase_rad,
-                                )
-                    }
-                    Waveform::Noise { mean, sd, tau_ms } => {
-                        let state = &mut source.noise_state[i];
-                        let z = source.rng.normal();
-                        *state = match tau_ms {
-                            Some(tau) if state.is_finite() => {
-                                let decay = libm::exp(-dt / tau);
-                                mean + (*state - mean) * decay
-                                    + sd * libm::sqrt(1.0 - decay * decay) * z
-                            }
-                            _ => mean + sd * z,
-                        };
-                        *state
-                    }
-                };
+                let value = source
+                    .waveform
+                    .sample(at, &mut source.noise_state[i], &mut source.rng);
                 *out.current_na.entry(*neuron).or_insert(0.0) += value * source.scales[i];
             }
         }
@@ -726,10 +668,11 @@ impl RunProgram {
                 continue;
             };
             let t_ms = (step - start) as f64 * dt;
-            let probability = |rate_hz: f64| 1.0 - libm::exp(-rate_hz.max(0.0) * dt / 1000.0);
             for &neuron in &source.neurons {
                 let fire = match &source.pattern {
-                    SpikePattern::Poisson { rate_hz } => source.rng.f64() < probability(*rate_hz),
+                    SpikePattern::Poisson { rate_hz } => {
+                        source.rng.f64() < spike_probability(*rate_hz, dt)
+                    }
                     SpikePattern::SinusoidalPoisson {
                         min_hz,
                         max_hz,
@@ -737,7 +680,7 @@ impl RunProgram {
                     } => {
                         let phase = libm::sin(std::f64::consts::TAU * frequency_hz * t_ms / 1000.0);
                         let rate = min_hz + (max_hz - min_hz) * 0.5 * (1.0 + phase);
-                        source.rng.f64() < probability(rate)
+                        source.rng.f64() < spike_probability(rate, dt)
                     }
                     SpikePattern::Regular { period_steps } => {
                         (step - start).is_multiple_of(*period_steps)
@@ -973,4 +916,103 @@ mod tests {
         assert!((5300..6700).contains(&high), "{high}");
         assert_eq!(trace_a, trace_b);
     }
+
+    /// Every current and spike stimulus, bit for bit. The digest was taken
+    /// before the waveforms moved into their own module; a change here means
+    /// that reruns of stored experiments no longer give the same input.
+    #[test]
+    fn stimuli_keep_their_samples_bit_for_bit() {
+        use sha2::{Digest, Sha256};
+        let delivery = serde_json::json!({"targeted": "h", "timestamps": "t", "duration_ms": 70});
+        let mut stimuli = serde_json::Map::new();
+        for (name, mut stimulus) in [
+            (
+                "constant",
+                serde_json::json!({"type": "constant_current", "amplitude_na": 0.3, "per_neuron_scale": "d"}),
+            ),
+            (
+                "linear",
+                serde_json::json!({"type": "linear_current", "start_amplitude_na": -0.1, "end_amplitude_na": 0.7}),
+            ),
+            (
+                "pulse",
+                serde_json::json!({"type": "pulse_current", "amplitude_na": 0.2, "width_ms": 3.3, "frequency_hz": 70}),
+            ),
+            (
+                "sine",
+                serde_json::json!({"type": "sinusoidal_current", "amplitude_na": 0.4, "frequency_hz": 13, "offset_na": 0.05, "phase_deg": 30}),
+            ),
+            (
+                "white",
+                serde_json::json!({"type": "noise_current", "mean_na": 0.1, "sd_na": 0.2}),
+            ),
+            (
+                "ou",
+                serde_json::json!({"type": "noise_current", "mean_na": 0.1, "sd_na": 0.2, "tau_ms": 4}),
+            ),
+            (
+                "rel",
+                serde_json::json!({"type": "relative_constant_current", "percentage_of_rheobase": 120}),
+            ),
+            (
+                "rel_linear",
+                serde_json::json!({"type": "relative_linear_current", "start_percentage_of_rheobase": 10, "end_percentage_of_rheobase": 90}),
+            ),
+            (
+                "rel_noise",
+                serde_json::json!({"type": "relative_noise_current", "mean_percentage_of_rheobase": 10, "sd_percentage_of_rheobase": 5, "tau_ms": 7}),
+            ),
+            (
+                "poisson",
+                serde_json::json!({"type": "poisson_spikes", "rate_hz": 90}),
+            ),
+            (
+                "sine_poisson",
+                serde_json::json!({"type": "sinusoidal_poisson_spikes", "minimum_rate_hz": 5, "maximum_rate_hz": 200, "modulation_frequency_hz": 9}),
+            ),
+            (
+                "regular",
+                serde_json::json!({"type": "regular_spikes", "frequency_hz": 30}),
+            ),
+        ] {
+            stimulus["delivery"] = delivery.clone();
+            stimuli.insert(name.into(), stimulus);
+        }
+        let spec: ExperimentSpec = serde_json::from_value(serde_json::json!({
+            "info": {"title": "t"},
+            "initialise": {"network": {"kind": "template", "template": "x"}, "duration_ms": 200, "random_seed": 9},
+            "neuron_sets": {"h": {"type": "population", "population": "hidden"}},
+            "distributions": {"d": {"type": "normal", "mean": 1, "sd": 0.2}},
+            "timestamps": {"t": {"type": "regular", "start_time_ms": 3, "interval_ms": 90, "number_of_repetitions": 2}},
+            "stimuli": stimuli
+        }))
+        .unwrap();
+        let runs = expand(&spec, 64).unwrap();
+        let mut digest = Sha256::new();
+        let mut spikes = 0;
+        for dt in [1.0, 0.5, 0.1, 0.3] {
+            let sets = resolve_sets(&runs[0].spec.neuron_sets, &layout()).unwrap();
+            let mut p =
+                RunProgram::compile(0, &runs[0].spec, sets, dt, &|n| 0.4 + f64::from(n.index));
+            let mut inputs = StepInputs::default();
+            for step in 0..p.steps {
+                p.inputs(step, &mut inputs);
+                for index in 0..2 {
+                    let hidden = NeuronAddress::new(PopulationKind::Hidden, index);
+                    if let Some(current) = inputs.current_na.get(&hidden) {
+                        digest.update(current.to_bits().to_le_bytes());
+                    }
+                }
+                for neuron in &inputs.forced_spikes {
+                    digest.update(step.to_le_bytes());
+                    digest.update(neuron.index.to_le_bytes());
+                    spikes += 1;
+                }
+            }
+        }
+        assert!(spikes > 100, "{spikes}");
+        assert_eq!(hex::encode(digest.finalize()), GOLDEN_STIMULI);
+    }
+
+    const GOLDEN_STIMULI: &str = "e58b6e0bf5ed8e22b121addbc2feb67c0c74e2692776532a5cb624f37a2a1aad";
 }
